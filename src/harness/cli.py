@@ -38,6 +38,11 @@ def create_parser():
     prompts.add_parser("validate")
 
     ontology = commands.add_parser("ontology").add_subparsers(dest="action", required=True)
+    export_linkml = ontology.add_parser("export-linkml", help="Export a service ontology as validated LinkML YAML")
+    export_linkml.add_argument("--ontology", type=Path, required=True)
+    export_linkml.add_argument("--output", type=Path, required=True)
+    validate_linkml = ontology.add_parser("validate-linkml", help="Validate LinkML schema and restored service ontology")
+    validate_linkml.add_argument("--input", type=Path, required=True)
     enrich = ontology.add_parser("enrich", help="Materialize public data and write the service operator worklist")
     enrich.add_argument("--ontology", type=Path, required=True)
     enrich.add_argument("--output-dir", type=Path, required=True)
@@ -99,6 +104,17 @@ def execute(args, root):
 
         return {"prompt_release_id": PromptRelease.load(root / "prompts").release_id}
     if args.command == "ontology":
+        if args.action == "export-linkml":
+            from .service_ontology.catalog import ServiceOntology
+            from .service_ontology.linkml_store import save_linkml_ontology
+
+            ontology = ServiceOntology.model_validate_json(args.ontology.read_bytes())
+            output = save_linkml_ontology(ontology, args.output)
+            return {"valid": True, "output": str(output), "digest": ontology.digest()}
+        if args.action == "validate-linkml":
+            from .service_ontology.linkml_store import validate_linkml_yaml
+
+            return validate_linkml_yaml(args.input.read_text(encoding="utf-8-sig"))
         if args.action == "attach-events":
             from .service_ontology.enrichment import attach_scheduled_events_asof
 

@@ -85,7 +85,8 @@ class PropertyRef(Contract):
     property: Text
 
 
-class ServiceProperty(Contract):
+class ServiceProperty(_EnrichmentMetadata):
+    _optional_metadata = frozenset({"role", "special_values"})
     name: Text
     data_type: Text
     meaning: Text
@@ -94,15 +95,20 @@ class ServiceProperty(Contract):
     sources: list[ColumnRef] = Field(default_factory=list)
     derived_from: list[PropertyRef] = Field(default_factory=list)
     transformation: Text | None = None
+    role: Text | None = None
+    special_values: list[Text] = Field(default_factory=list)
 
 
-class ServiceEntity(Contract):
+class ServiceEntity(_EnrichmentMetadata):
+    _optional_metadata = frozenset({"name", "source_table_id"})
     entity_id: ID
     description: Text
     grain: Text
     status: Literal["materialized", "defined", "unavailable"]
     key: list[Text] = Field(default_factory=list)
     properties: list[ServiceProperty] = Field(default_factory=list)
+    name: Text | None = None
+    source_table_id: ID | None = None
 
 
 class JoinKey(Contract):
@@ -110,15 +116,17 @@ class JoinKey(Contract):
     to_property: Text
 
 
-class Relationship(Contract):
+class Relationship(_EnrichmentMetadata):
+    _optional_metadata = frozenset({"temporal_condition"})
     relationship_id: ID
     from_entity: ID
     to_entity: ID
     meaning: Text
     cardinality: Literal["1:1", "1:N", "N:1", "N:N", "unknown"]
-    status: Literal["validated", "defined", "unavailable"]
+    status: Literal["validated", "defined", "unavailable", "candidate"]
     keys: list[JoinKey] = Field(default_factory=list)
     evidence: Text | None = None
+    temporal_condition: Text | None = None
 
 
 class ExternalReference(_EnrichmentMetadata):
@@ -165,7 +173,8 @@ class ServiceGap(_EnrichmentMetadata):
     expected_cadence: Text | None = None
 
 
-class ServiceAction(Contract):
+class ServiceAction(_EnrichmentMetadata):
+    _optional_metadata = frozenset({"decision_time", "target_property"})
     action_id: ID
     description: Text
     entity_id: ID
@@ -175,10 +184,12 @@ class ServiceAction(Contract):
     required_permission: Literal["service_analyst", "service_operator"]
     blocked_by_gaps: list[ID] = Field(default_factory=list)
     provenance: list[Text] = Field(min_length=1)
+    decision_time: Text | None = None
+    target_property: Text | None = None
 
 
 class ServiceOntology(_EnrichmentMetadata):
-    _optional_metadata = frozenset({"rejected_sources"})
+    _optional_metadata = frozenset({"rejected_sources", "excluded_inputs", "exclusion_reasons"})
     schema_version: Literal["service-ontology.v1"] = "service-ontology.v1"
     service_id: ID
     service_name: Text
@@ -190,6 +201,8 @@ class ServiceOntology(_EnrichmentMetadata):
     gaps: list[ServiceGap] = Field(default_factory=list)
     actions: list[ServiceAction] = Field(default_factory=list)
     rejected_sources: list[Text] = Field(default_factory=list)
+    excluded_inputs: list[Text] = Field(default_factory=list)
+    exclusion_reasons: dict[str, str] | None = None
 
     @model_validator(mode="after")
     def check_graph(self) -> Self:
@@ -215,6 +228,9 @@ class ServiceOntology(_EnrichmentMetadata):
             raise ValueError("Inventory references an undeclared external source")
         if any(entity_id not in entities for gap in self.gaps for entity_id in gap.affected_entities):
             raise ValueError("Gap references an unknown entity")
+        if any(entity.source_table_id is not None and entity.source_table_id not in inventory
+               for entity in self.entities):
+            raise ValueError("Entity references an unknown source table")
         if any(gap.reference_id is not None and gap.reference_id not in references for gap in self.gaps):
             raise ValueError("Gap references an unknown external source")
 
@@ -225,6 +241,8 @@ class ServiceOntology(_EnrichmentMetadata):
         column_lineage = self._check_lineage(columns, properties)
         self._check_relationships(entities, properties)
         for action in self.actions:
+            if action.target_property is not None and action.target_property not in action.required_properties:
+                raise ValueError(f"Action target must be a required property: {action.action_id}")
             if not set(action.blocked_by_gaps).issubset(gaps) or any(
                 (action.entity_id, name) not in properties for name in action.required_properties
             ):
@@ -417,11 +435,15 @@ def require_model_catalog(
         for name, (_, prop) in property_inventory.items()
     }
     approved_lineage = set()
+    excluded = set(catalog.excluded_inputs)
     for name in TopologicalSorter(dependencies).static_order():
         status, prop = property_inventory[name]
+        input_names = {prop.name, f"{name[0]}.{prop.name}"}
+        input_names.update(f"{item.table_id}.{item.column}" for item in prop.sources)
         if (
             status == "materialized" and dependencies[name].issubset(approved_lineage)
             and all(item.table_id in approved_tables for item in prop.sources)
+            and not input_names.intersection(excluded)
         ):
             approved_lineage.add(name)
     for feature in features:
