@@ -1,0 +1,801 @@
+{
+  "$defs": {
+    "CustomSubmission": {
+      "additionalProperties": false,
+      "properties": {
+        "reason": {
+          "minLength": 1,
+          "title": "Reason",
+          "type": "string"
+        },
+        "source_code": {
+          "maxLength": 131072,
+          "minLength": 1,
+          "title": "Source Code",
+          "type": "string"
+        },
+        "required_libraries": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Required Libraries",
+          "type": "array"
+        }
+      },
+      "required": [
+        "reason",
+        "source_code"
+      ],
+      "title": "CustomSubmission",
+      "type": "object"
+    },
+    "JsonValue": {},
+    "PatchSubmission": {
+      "additionalProperties": false,
+      "properties": {
+        "parent_bundle_id": {
+          "minLength": 1,
+          "title": "Parent Bundle Id",
+          "type": "string"
+        },
+        "parent_source_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Parent Source Sha256",
+          "type": "string"
+        },
+        "patches": {
+          "items": {
+            "$ref": "#/$defs/SlotPatch"
+          },
+          "maxItems": 5,
+          "minItems": 1,
+          "title": "Patches",
+          "type": "array"
+        }
+      },
+      "required": [
+        "parent_bundle_id",
+        "parent_source_sha256",
+        "patches"
+      ],
+      "title": "PatchSubmission",
+      "type": "object"
+    },
+    "PipelineSpec": {
+      "additionalProperties": false,
+      "description": "Declarative ModularPipeline options; contract fields are assertions only.\n\nparam_grid lists concrete hyperparameter trials, evaluated on an inner split.\nHistory clocks and input names must agree with the execution contract.",
+      "properties": {
+        "estimator_id": {
+          "enum": [
+            "linear_regularized",
+            "hist_gbdt",
+            "lightgbm",
+            "catboost",
+            "xgboost"
+          ],
+          "title": "Estimator Id",
+          "type": "string"
+        },
+        "task": {
+          "anyOf": [
+            {
+              "enum": [
+                "regression",
+                "binary",
+                "multiclass",
+                "ranking"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Task"
+        },
+        "feature_cols": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Feature Cols"
+        },
+        "target_col": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Target Col"
+        },
+        "objective": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Objective"
+        },
+        "target_transform": {
+          "default": "identity",
+          "enum": [
+            "identity",
+            "log1p",
+            "anchor_residual"
+          ],
+          "title": "Target Transform",
+          "type": "string"
+        },
+        "postprocess": {
+          "default": "none",
+          "title": "Postprocess",
+          "type": "string"
+        },
+        "params": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "title": "Params",
+          "type": "object"
+        },
+        "param_grid": {
+          "anyOf": [
+            {
+              "items": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/JsonValue"
+                },
+                "type": "object"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Param Grid"
+        },
+        "preprocessing": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "title": "Preprocessing",
+          "type": "object"
+        },
+        "postprocess_params": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "title": "Postprocess Params",
+          "type": "object"
+        },
+        "history_config": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "$ref": "#/$defs/JsonValue"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "History Config"
+        },
+        "anchor_col": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Anchor Col"
+        },
+        "split_options": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "title": "Split Options",
+          "type": "object"
+        }
+      },
+      "required": [
+        "estimator_id"
+      ],
+      "title": "PipelineSpec",
+      "type": "object"
+    },
+    "SlotPatch": {
+      "additionalProperties": false,
+      "description": "One function, with imports inside it. No module-level side effects.\n\nfeature_transform(frame, context) -> extra feature DataFrame\nestimator_factory(estimator_id, *, task, objective=None, seed=42, params=None)\nobjective(task, estimator_id, context) -> supported training loss name\ntarget_transform(task, context) -> identity/log1p/anchor_residual\npostprocessor(prediction, postprocess_state, context) -> predictions\n\nLoss and target selectors preserve ModularPipeline's tuning, calibration and\ninverse-transform semantics. Arbitrary loss/transform algorithms use custom.",
+      "properties": {
+        "slot": {
+          "enum": [
+            "feature_transform",
+            "estimator_factory",
+            "objective",
+            "target_transform",
+            "postprocessor"
+          ],
+          "title": "Slot",
+          "type": "string"
+        },
+        "source_code": {
+          "maxLength": 32768,
+          "minLength": 1,
+          "title": "Source Code",
+          "type": "string"
+        }
+      },
+      "required": [
+        "slot",
+        "source_code"
+      ],
+      "title": "SlotPatch",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "oneOf": [
+    {
+      "properties": {
+        "action": {
+          "const": "submit_candidate"
+        },
+        "implementation_kind": {
+          "const": "compose"
+        },
+        "reason": {
+          "type": "null"
+        },
+        "patch": {
+          "type": "null"
+        },
+        "component_ids": {
+          "type": "null"
+        },
+        "package_name": {
+          "type": "null"
+        },
+        "custom": {
+          "type": "null"
+        },
+        "import_name": {
+          "type": "null"
+        },
+        "expected_gain": {
+          "type": "null"
+        },
+        "missing_signals": {
+          "type": "null"
+        },
+        "recommended_bundle_id": {
+          "type": "null"
+        },
+        "compose": {
+          "not": {
+            "type": "null"
+          }
+        }
+      },
+      "required": [
+        "action",
+        "compose",
+        "implementation_kind"
+      ]
+    },
+    {
+      "properties": {
+        "action": {
+          "const": "submit_candidate"
+        },
+        "implementation_kind": {
+          "const": "patch"
+        },
+        "reason": {
+          "type": "null"
+        },
+        "compose": {
+          "type": "null"
+        },
+        "component_ids": {
+          "type": "null"
+        },
+        "package_name": {
+          "type": "null"
+        },
+        "custom": {
+          "type": "null"
+        },
+        "import_name": {
+          "type": "null"
+        },
+        "expected_gain": {
+          "type": "null"
+        },
+        "missing_signals": {
+          "type": "null"
+        },
+        "recommended_bundle_id": {
+          "type": "null"
+        },
+        "patch": {
+          "not": {
+            "type": "null"
+          }
+        }
+      },
+      "required": [
+        "action",
+        "implementation_kind",
+        "patch"
+      ]
+    },
+    {
+      "properties": {
+        "action": {
+          "const": "submit_candidate"
+        },
+        "implementation_kind": {
+          "const": "custom"
+        },
+        "reason": {
+          "type": "null"
+        },
+        "compose": {
+          "type": "null"
+        },
+        "patch": {
+          "type": "null"
+        },
+        "component_ids": {
+          "type": "null"
+        },
+        "package_name": {
+          "type": "null"
+        },
+        "import_name": {
+          "type": "null"
+        },
+        "expected_gain": {
+          "type": "null"
+        },
+        "missing_signals": {
+          "type": "null"
+        },
+        "recommended_bundle_id": {
+          "type": "null"
+        },
+        "custom": {
+          "not": {
+            "type": "null"
+          }
+        }
+      },
+      "required": [
+        "action",
+        "custom",
+        "implementation_kind"
+      ]
+    },
+    {
+      "properties": {
+        "action": {
+          "const": "inspect_component"
+        },
+        "implementation_kind": {
+          "const": null
+        },
+        "reason": {
+          "type": "null"
+        },
+        "compose": {
+          "type": "null"
+        },
+        "patch": {
+          "type": "null"
+        },
+        "package_name": {
+          "type": "null"
+        },
+        "custom": {
+          "type": "null"
+        },
+        "import_name": {
+          "type": "null"
+        },
+        "expected_gain": {
+          "type": "null"
+        },
+        "missing_signals": {
+          "type": "null"
+        },
+        "recommended_bundle_id": {
+          "type": "null"
+        },
+        "component_ids": {
+          "not": {
+            "type": "null"
+          }
+        }
+      },
+      "required": [
+        "action",
+        "component_ids"
+      ]
+    },
+    {
+      "properties": {
+        "action": {
+          "const": "request_library"
+        },
+        "implementation_kind": {
+          "const": null
+        },
+        "compose": {
+          "type": "null"
+        },
+        "patch": {
+          "type": "null"
+        },
+        "component_ids": {
+          "type": "null"
+        },
+        "custom": {
+          "type": "null"
+        },
+        "missing_signals": {
+          "type": "null"
+        },
+        "recommended_bundle_id": {
+          "type": "null"
+        },
+        "import_name": {
+          "not": {
+            "type": "null"
+          }
+        },
+        "expected_gain": {
+          "not": {
+            "type": "null"
+          }
+        },
+        "reason": {
+          "not": {
+            "type": "null"
+          }
+        },
+        "package_name": {
+          "not": {
+            "type": "null"
+          }
+        }
+      },
+      "required": [
+        "action",
+        "expected_gain",
+        "import_name",
+        "package_name",
+        "reason"
+      ]
+    },
+    {
+      "properties": {
+        "action": {
+          "const": "needs_enrichment"
+        },
+        "implementation_kind": {
+          "const": null
+        },
+        "compose": {
+          "type": "null"
+        },
+        "patch": {
+          "type": "null"
+        },
+        "component_ids": {
+          "type": "null"
+        },
+        "package_name": {
+          "type": "null"
+        },
+        "custom": {
+          "type": "null"
+        },
+        "import_name": {
+          "type": "null"
+        },
+        "expected_gain": {
+          "type": "null"
+        },
+        "recommended_bundle_id": {
+          "type": "null"
+        },
+        "reason": {
+          "not": {
+            "type": "null"
+          }
+        },
+        "missing_signals": {
+          "not": {
+            "type": "null"
+          }
+        }
+      },
+      "required": [
+        "action",
+        "missing_signals",
+        "reason"
+      ]
+    },
+    {
+      "properties": {
+        "action": {
+          "const": "stop_and_promote"
+        },
+        "implementation_kind": {
+          "const": null
+        },
+        "compose": {
+          "type": "null"
+        },
+        "patch": {
+          "type": "null"
+        },
+        "component_ids": {
+          "type": "null"
+        },
+        "package_name": {
+          "type": "null"
+        },
+        "custom": {
+          "type": "null"
+        },
+        "import_name": {
+          "type": "null"
+        },
+        "expected_gain": {
+          "type": "null"
+        },
+        "missing_signals": {
+          "type": "null"
+        },
+        "recommended_bundle_id": {
+          "not": {
+            "type": "null"
+          }
+        },
+        "reason": {
+          "not": {
+            "type": "null"
+          }
+        }
+      },
+      "required": [
+        "action",
+        "reason",
+        "recommended_bundle_id"
+      ]
+    }
+  ],
+  "properties": {
+    "action": {
+      "enum": [
+        "submit_candidate",
+        "inspect_component",
+        "request_library",
+        "needs_enrichment",
+        "stop_and_promote"
+      ],
+      "title": "Action",
+      "type": "string"
+    },
+    "implementation_kind": {
+      "anyOf": [
+        {
+          "enum": [
+            "compose",
+            "patch",
+            "custom"
+          ],
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Implementation Kind"
+    },
+    "compose": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/PipelineSpec"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "patch": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/PatchSubmission"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "custom": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/CustomSubmission"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "component_ids": {
+      "anyOf": [
+        {
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Component Ids"
+    },
+    "package_name": {
+      "anyOf": [
+        {
+          "minLength": 1,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Package Name"
+    },
+    "import_name": {
+      "anyOf": [
+        {
+          "minLength": 1,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Import Name"
+    },
+    "reason": {
+      "anyOf": [
+        {
+          "minLength": 1,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Reason"
+    },
+    "expected_gain": {
+      "anyOf": [
+        {
+          "minLength": 1,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Expected Gain"
+    },
+    "missing_signals": {
+      "anyOf": [
+        {
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Missing Signals"
+    },
+    "recommended_bundle_id": {
+      "anyOf": [
+        {
+          "minLength": 1,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Recommended Bundle Id"
+    },
+    "schema_version": {
+      "const": "candidate-design-turn.v1",
+      "default": "candidate-design-turn.v1",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "execution_contract_id": {
+      "minLength": 1,
+      "title": "Execution Contract Id",
+      "type": "string"
+    },
+    "hypothesis": {
+      "minLength": 1,
+      "title": "Hypothesis",
+      "type": "string"
+    },
+    "target_weakness": {
+      "minLength": 1,
+      "title": "Target Weakness",
+      "type": "string"
+    },
+    "expected_gain_note": {
+      "minLength": 1,
+      "title": "Expected Gain Note",
+      "type": "string"
+    }
+  },
+  "required": [
+    "action",
+    "execution_contract_id",
+    "hypothesis",
+    "target_weakness",
+    "expected_gain_note"
+  ],
+  "title": "CandidateDesignTurn",
+  "type": "object"
+}

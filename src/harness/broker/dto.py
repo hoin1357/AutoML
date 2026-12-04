@@ -6,6 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from harness.contracts.consultation import AdjustmentReason, ConsultationTrack, DecisionTerms, ScopeResponse
 from harness.service_ontology.catalog import Availability
+from harness.model_lab.candidates.contracts import CandidateDesignTurn as CandidateDesignTurn
 
 
 PublicConnector = Literal["public_holidays", "weather_forecast", "macro_indicator"]

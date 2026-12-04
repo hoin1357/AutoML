@@ -1,11 +1,14 @@
 """Validate and run open model pipelines in a fresh isolated worker."""
 
 import ast
+from collections.abc import Iterable
 from dataclasses import dataclass
 import json
+import keyword
 import math
 import pickle
 import struct
+import sys
 
 import numpy as np
 import pandas as pd
@@ -20,6 +23,7 @@ _ALLOWED_MODULES = frozenset({
     "math", "statistics", "datetime", "collections", "itertools", "functools",
     "re", "json", "numbers", "typing", "numpy", "pandas", "scipy", "sklearn",
     "lightgbm", "xgboost", "catboost", "statsmodels",
+    "optuna", "statsforecast", "shap", "mapie", "category_encoders",
 })
 _BLOCKED_NAMES = frozenset({
     "subprocess", "socket", "urllib", "http", "requests", "ftplib", "smtplib",
@@ -75,7 +79,29 @@ class KitchenBatchResult:
     blend_weights: tuple[float, ...] | None = None
 
 
-def _import_name(path, node, *, from_import=False):
+def validate_extra_allowed_modules(modules: Iterable[str] = ()) -> tuple[str, ...]:
+    """Validate host approvals; a package request never grants import access.
+
+    Only top-level public Python module names are accepted. This is a static
+    import policy, not a replacement for the worker's OS isolation.
+    """
+    if isinstance(modules, (str, bytes)):
+        raise KitchenSecurityError("extra_allowed_modules must be an iterable of module names.")
+    try:
+        names = tuple(modules)
+    except TypeError as exc:
+        raise KitchenSecurityError("Invalid extra_allowed_modules.") from exc
+    for name in names:
+        if (not isinstance(name, str) or not name.isidentifier() or keyword.iskeyword(name)
+                or name.casefold().startswith(("_", "harness")) or name in _BLOCKED_NAMES
+                or name.casefold() in _BLOCKED_NAMES
+                or name.casefold() in _BLOCKED_MODULE_PARTS
+                or name.casefold() in sys.stdlib_module_names and name not in _ALLOWED_MODULES):
+            raise KitchenSecurityError(f"Extra allowed module {name!r} is blocked.")
+    return tuple(sorted(set(names)))
+
+
+def _import_name(path, node, *, from_import=False, allowed_modules=_ALLOWED_MODULES):
     if path == 'harness' or path.startswith('harness.'):
         base = 'harness.model_lab.components'
         allowed = {base, *(f'{base}.{module}' for module in COMPONENT_EXPORTS)}
@@ -86,7 +112,7 @@ def _import_name(path, node, *, from_import=False):
             raise KitchenSecurityError(f"Candidate import {path!r} is blocked (line {node.lineno}).")
         return
     root, *parts = path.split(".")
-    if root not in _ALLOWED_MODULES or any(
+    if root not in allowed_modules or any(
         part.startswith("_") or part in _BLOCKED_NAMES or part in _BLOCKED_MODULE_PARTS
         for part in parts
     ):
@@ -97,8 +123,9 @@ def _blocked_access(name):
     return name.startswith(("__", "read_", "fetch_")) or name in _BLOCKED_NAMES
 
 
-def validate_candidate(source: str) -> None:
+def validate_candidate(source: str, *, extra_allowed_modules: Iterable[str] = ()) -> None:
     """Reject external access, reflection and code-generation primitives before launch."""
+    allowed_modules = _ALLOWED_MODULES | set(validate_extra_allowed_modules(extra_allowed_modules))
     if not isinstance(source, str) or not 0 < len(source.encode("utf-8")) <= _MAX_SOURCE_BYTES:
         raise KitchenSecurityError("Candidate source must be nonempty UTF-8 within the size limit.")
     try:
@@ -109,7 +136,7 @@ def validate_candidate(source: str) -> None:
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for name in node.names:
-                _import_name(name.name, node)
+                _import_name(name.name, node, allowed_modules=allowed_modules)
         elif isinstance(node, ast.ImportFrom):
             if node.level or node.module is None:
                 raise KitchenSecurityError(f"Relative candidate imports are blocked (line {node.lineno}).")
@@ -120,7 +147,7 @@ def validate_candidate(source: str) -> None:
                     # Importing the parent harness/model_lab packages is never allowed.
                     if node.module in {'harness', 'harness.model_lab'}:
                         raise KitchenSecurityError(f"Candidate import {node.module!r} is blocked (line {node.lineno}).")
-                    _import_name(f"{node.module}.{name.name}", node, from_import=True)
+                    _import_name(f"{node.module}.{name.name}", node, from_import=True, allowed_modules=allowed_modules)
         elif isinstance(node, (ast.Name, ast.Attribute)):
             name = node.id if isinstance(node, ast.Name) else node.attr
             if _blocked_access(name) or isinstance(node, ast.Attribute) and (
@@ -220,9 +247,10 @@ def _validate_predictions(predictions, batches):
         raise KitchenExecutionError("The kitchen returned invalid prediction values or dimensions.")
 
 
-def run_candidate_batches(source, train_df, batches, target_col, context, *, timeout=120, verify_parity=True):
+def run_candidate_batches(source, train_df, batches, target_col, context, *, timeout=120, verify_parity=True,
+                          extra_allowed_modules: Iterable[str] = ()):
     """Fit once, predict in memory, then replay each batch in a fresh process."""
-    validate_candidate(source)
+    validate_candidate(source, extra_allowed_modules=extra_allowed_modules)
     train = _frame(train_df)
     if target_col not in train:
         raise ValueError("The training target is missing from the kitchen input.")
@@ -242,10 +270,12 @@ def run_candidate_batches(source, train_df, batches, target_col, context, *, tim
     return KitchenBatchResult(predictions, model, max_error, weights)
 
 
-def run_candidate(source, train_df, eval_df, target_col, context, *, timeout=120, predict_context=None):
+def run_candidate(source, train_df, eval_df, target_col, context, *, timeout=120, predict_context=None,
+                  extra_allowed_modules: Iterable[str] = ()):
     """Run one evaluation batch and replay it from its serialized model."""
     batch_context = context if predict_context is None else predict_context
-    result = run_candidate_batches(source, train_df, [(eval_df, batch_context)], target_col, context, timeout=timeout)
+    result = run_candidate_batches(source, train_df, [(eval_df, batch_context)], target_col, context,
+                                   timeout=timeout, extra_allowed_modules=extra_allowed_modules)
     return KitchenResult(result.predictions[0], result.model_bytes, result.parity_max_error)
 
 
@@ -259,13 +289,16 @@ def _predict_prepared(payload, model, timeout):
     return predictions
 
 
-def predict_frozen_batches(source, model_bytes, batches, target_col, *, timeout=120):
+def predict_frozen_batches(source, model_bytes, batches, target_col, *, timeout=120,
+                           extra_allowed_modules: Iterable[str] = ()):
     """Load the frozen model only inside the isolated inference process."""
-    validate_candidate(source)
+    validate_candidate(source, extra_allowed_modules=extra_allowed_modules)
     prepared = _batches(batches, target_col)
     return _predict_prepared({"source": source, "batches": prepared}, model_bytes, timeout)
 
 
-def predict_frozen(source, model_bytes, eval_df, target_col, context, *, timeout=120):
+def predict_frozen(source, model_bytes, eval_df, target_col, context, *, timeout=120,
+                   extra_allowed_modules: Iterable[str] = ()):
     """Predict one batch from a frozen artifact."""
-    return predict_frozen_batches(source, model_bytes, [(eval_df, context)], target_col, timeout=timeout)[0]
+    return predict_frozen_batches(source, model_bytes, [(eval_df, context)], target_col,
+                                  timeout=timeout, extra_allowed_modules=extra_allowed_modules)[0]
