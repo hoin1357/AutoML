@@ -1,14 +1,64 @@
 
 name: Windows contracts
-on: [push, pull_request]
+'on': [push, pull_request]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-contracts-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   contracts:
     runs-on: windows-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      HARNESS_KITCHEN_BACKEND: windows_guarded
+      PYTHONUTF8: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      NUMEXPR_NUM_THREADS: '1'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: python -m pip install -e ".[dev,api,model-lab]"
-      - run: python -m harness doctor
-      - run: python -m pytest -q
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install all dependencies
+        run: python -m pip install -e ".[dev,api,model-lab,research]"
+      - name: Check environment
+        run: python -m harness doctor
+      - name: Validate prompts
+        run: python -m harness prompts validate
+      - name: Check ontology CLI
+        run: python -m harness ontology --help
+      - name: Check model design CLI
+        run: python -m harness model-lab --help
+      - name: Run native Windows integration contracts
+        run: >-
+          python -m pytest -q
+          tests/local/test_paths.py
+          tests/local/test_components_library.py
+          tests/local/test_linkml_ontology_tools.py
+          tests/local/test_design_package.py
+          tests/local/test_candidates_assembly.py
+          tests/local/test_design_controller.py
+          tests/local/test_windows_runtime.py
+          tests/local/test_kitchen_sandbox.py
+          tests/local/test_kitchen_batch_replay.py
+          tests/local/test_broker.py
+          --durations=10
+      - name: Run ontology and delivery contracts
+        run: >-
+          python -m pytest -q
+          tests/local/test_service_ontology_catalog.py
+          tests/local/test_ontology_enrichment.py
+          tests/local/test_model_lab_contract.py
+          tests/local/test_customer_report_export.py
+          --durations=10

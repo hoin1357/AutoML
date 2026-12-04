@@ -5,8 +5,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "shopping-research-harness"
-version = "2.2.0"
-description = "Windows-native online shopping research harness"
+version = "3.0.0"
+description = "Fourth-generation decision AutoML harness with LinkML ontologies, autonomous model design, and guarded Windows execution"
 requires-python = ">=3.11,<3.15"
 dependencies = ["pydantic>=2.10,<3", "linkml-runtime>=1.10,<2", "pyyaml>=6,<7"]
 
