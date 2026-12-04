@@ -53,6 +53,14 @@ def kitchen_model_design_instruction(root: Path, *, production: bool = False) ->
     return common.decode("utf-8-sig") + "\n" + selected.decode("utf-8")
 
 
+def autonomous_model_design_instruction(prompts_dir: Path) -> str:
+    """Independent instructions leave archived and current role hashes unchanged."""
+    root = prompts_dir.resolve(strict=True)
+    common = _read_prompt(root, _read_manifest(root)["common"])
+    autonomous = _read_prompt(root, "autonomous_model_design.md")
+    return common.decode("utf-8-sig") + "\n" + autonomous.decode("utf-8-sig")
+
+
 @dataclass(frozen=True)
 class FrozenRole:
     actor: str

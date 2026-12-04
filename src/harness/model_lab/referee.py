@@ -1,6 +1,9 @@
 """Fixed development scoring and one-time, sealed holdout evaluation."""
 
 from contextlib import contextmanager
+from contextvars import ContextVar
+from collections.abc import Iterable
+from functools import wraps
 from dataclasses import asdict, dataclass, replace
 import hashlib
 from importlib.metadata import version
@@ -33,6 +36,44 @@ from ._referee_temporal_rules import predict_temporal_rules
 
 
 TOLERANCE = 1e-12
+_EXTRA_MODULES = ContextVar("referee_extra_allowed_modules", default=())
+
+
+def _module_scope(function):
+    """Carry host approvals through all nested probes without changing legacy helpers.
+
+    ContextVar tokens isolate concurrent calls and are reset even on worker errors.
+    Empty approvals omit the kitchen keyword for existing adapters/test doubles.
+    """
+    @wraps(function)
+    def scoped(*args, **kwargs):
+        approved = kitchen.validate_extra_allowed_modules(kwargs.get("extra_allowed_modules", ()))
+        if "extra_allowed_modules" in kwargs:
+            kwargs["extra_allowed_modules"] = approved
+        token = _EXTRA_MODULES.set(approved)
+        try:
+            return function(*args, **kwargs)
+        finally:
+            _EXTRA_MODULES.reset(token)
+    return scoped
+
+
+def _module_kwargs():
+    approved = _EXTRA_MODULES.get()
+    return {"extra_allowed_modules": approved} if approved else {}
+
+
+def _restore_modules(run_dir):
+    # Validate registry anchoring before trusting persisted host approvals.
+    _open_run(run_dir, check_engine=True)
+    manifest = json.loads((Path(run_dir) / "manifest.json").read_bytes())
+    saved = kitchen.validate_extra_allowed_modules(manifest.get("extra_allowed_modules", ()))
+    requested = _EXTRA_MODULES.get()
+    if requested and requested != saved:
+        raise ValueError("Import approvals differ from the frozen Search run.")
+    _EXTRA_MODULES.set(saved)
+
+
 _FAILED_ERROR = float(np.finfo(float).max)
 _FORMAT = 1
 _REQUIRED_SNAPSHOTS = {"candidate_pipeline.py", "recipe.json", "report.json"}
@@ -396,6 +437,7 @@ def _fit_candidate(source, inputs, batches, recipe, *, verify_parity=True):
     train, context = inputs
     return kitchen.run_candidate_batches(
         source, train, batches, recipe.target_col, context, timeout=recipe.timeout,
+        **_module_kwargs(),
         **({} if verify_parity else {"verify_parity": False}),
     )
 
@@ -403,6 +445,7 @@ def _fit_candidate(source, inputs, batches, recipe, *, verify_parity=True):
 def _frozen_probe_predictions(source, fitted, batches, recipe):
     predictions = kitchen.predict_frozen_batches(
         source, fitted.model_bytes, batches, recipe.target_col, timeout=recipe.timeout,
+        **_module_kwargs(),
     )
     return [
         normalize_predictions(recipe.task, prediction, len(frame), recipe.classes)
@@ -719,6 +762,7 @@ def _commit_run(output_dir, snapshots):
         "version": _FORMAT,
         "files": {name: _digest(content) for name, content in snapshots.items()},
         "engine_sha256": _engine_digest(),
+        "extra_allowed_modules": list(_EXTRA_MODULES.get()),
     })
     output_dir.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".referee-", dir=output_dir.parent) as temp:
@@ -800,16 +844,17 @@ def summarize_anchor_screens(recipe, screens):
     }
 
 
+@_module_scope
 def quick_screen_candidate(
     candidate_path, recipe, development, *, fold_id=None, journal_dir=None,
     candidate_id=None, parent_id=None, hypothesis=None, family_id=None, include_prediction_errors=False,
-    include_blend_inputs=False,
+    include_blend_inputs=False, extra_allowed_modules: Iterable[str] = (),
 ):
     """Fit and score one registered Search fold with no replay or mutation probes."""
     start = perf_counter()
     source_bytes = Path(candidate_path).read_bytes()
     source = source_bytes.decode("utf-8-sig")
-    kitchen.validate_candidate(source)
+    kitchen.validate_candidate(source, **_module_kwargs())
     recipe, search = prepare_search_development(recipe, development)
     requested_fold = fold_id if fold_id is not None else search_anchor_fold_ids(recipe)[0]
     fold, = make_folds(search, recipe, fold_id=requested_fold)
@@ -912,9 +957,11 @@ def _full_search(source, search, recipe, subsets):
     return report, status == "QUALIFIED" and bool(eligible) and gain >= recipe.gate["min_gain"], practical_rule
 
 
+@_module_scope
 def measure_search_ablations(search_run_dir, development):
     """Refit a frozen Search candidate without subsets of its registered inputs."""
     files, _ = _open_run(search_run_dir, check_engine=True)
+    _restore_modules(search_run_dir)
     report = json.loads(_snapshot(search_run_dir, files, "report.json"))
     if report.get("stage") != "search" or report.get("selected_feature_subset") != "all_features":
         raise ValueError("Production ablation requires a frozen Search run on all_features.")
@@ -1052,9 +1099,11 @@ def _finalize_development(source, development, recipe, subsets, report, search_q
     return snapshots
 
 
+@_module_scope
 def run_development(
     candidate_path, recipe, development, output_dir, *, evaluate_confirmation=True, search_run_dir=None,
     candidate_id=None, parent_id=None, hypothesis=None, family_id=None, shared_features_only=False,
+    extra_allowed_modules: Iterable[str] = (),
 ):
     """Score Search folds and optionally validate a winner on locked Confirmation."""
     output_dir = Path(output_dir).resolve()
@@ -1062,9 +1111,11 @@ def run_development(
         raise ValueError("Referee output directory already exists.")
     if search_run_dir is not None and not evaluate_confirmation:
         raise ValueError("A prior Search run can only be used for staged Confirmation.")
+    if search_run_dir is not None:
+        _restore_modules(search_run_dir)
     source_bytes = Path(candidate_path).read_bytes()
     source = source_bytes.decode("utf-8-sig")
-    kitchen.validate_candidate(source)
+    kitchen.validate_candidate(source, **_module_kwargs())
     recipe_bytes, document, recipe = _read_recipe(recipe)
     snapshots = {}
     stage = None
@@ -1181,9 +1232,12 @@ def _regression_holdout_rows(recipe, evaluation, predictions, baseline):
     return rows.to_csv(index=False, lineterminator="\n").encode("utf-8")
 
 
-def freeze_and_evaluate_holdout(run_dir, holdout_path, *, approve_rule=False, _forward_evidence=None):
+@_module_scope
+def freeze_and_evaluate_holdout(run_dir, holdout_path, *, approve_rule=False, _forward_evidence=None,
+                                extra_allowed_modules: Iterable[str] = ()):
     """Verify the frozen run, claim a preregistered holdout once and report aggregate scores."""
     files, manifest_digest = _open_run(run_dir, check_engine=True)
+    _restore_modules(run_dir)
     report = json.loads(_snapshot(run_dir, files, "report.json"))
     decision = report["deployment_recommendation"]
     if report["status"] != "QUALIFIED" or not (decision == "deploy_ml" or (decision == "deploy_rule" and approve_rule is True)):
@@ -1246,7 +1300,8 @@ def freeze_and_evaluate_holdout(run_dir, holdout_path, *, approve_rule=False, _f
             strict_history=_forward_evidence is not None,
         )
         with _timed_phase("holdout_prediction", "holdout"):
-            parts = kitchen.predict_frozen_batches(source, model_bytes, batches, recipe.target_col, timeout=recipe.timeout)
+            parts = kitchen.predict_frozen_batches(source, model_bytes, batches, recipe.target_col,
+                                                  timeout=recipe.timeout, **_module_kwargs())
         predictions = _restore_order(parts, positions, recipe)
         scores = _score(recipe, evaluation, predictions, policy.get("ml_threshold"), rule.get("avg_decision_cost"))
     scores.update(_shortfall_gains(recipe, scores, rule))

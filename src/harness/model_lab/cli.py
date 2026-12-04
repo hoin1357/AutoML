@@ -25,6 +25,14 @@ def add_parser(commands):
     lab = commands.add_parser("model-lab", help="Prepare service ontologies, data and model comparisons")
     actions = lab.add_subparsers(dest="action", required=True)
     actions.add_parser("schema")
+    design_run = actions.add_parser("design-run", help="Iterate candidate designs and confirm one Search winner")
+    _transport_arguments(design_run)
+    for name in ("design-package", "contract", "development", "output-dir"):
+        design_run.add_argument(f"--{name}", type=Path, required=True)
+    design_run.add_argument("--max-turns", type=int, default=8)
+    design_run.add_argument("--max-candidates", type=int, default=5)
+    design_run.add_argument("--allow-library-install", action="store_true")
+    design_run.add_argument("--resume", action="store_true")
     build_contract = actions.add_parser("build-contract", help="Compile an agreed ontology into an execution contract and referee recipe")
     for name in ("ontology", "agreement", "config", "output"):
         build_contract.add_argument(f"--{name}", type=Path, required=True)
@@ -118,6 +126,14 @@ def add_parser(commands):
 
 def handle(args, root):
     action = args.action
+    if action == "design-run":
+        from .orchestration import DesignBudget, IterativeDesignController
+
+        budget = DesignBudget(max_turns=args.max_turns, max_candidates=args.max_candidates,
+                              allow_library_install=args.allow_library_install)
+        return IterativeDesignController(_make_transport(args, root), prompts_dir=root / "prompts", budget=budget).run(
+            args.design_package, args.contract, args.development, args.output_dir, resume=args.resume,
+        )
     if action == "build-contract":
         import json
 
