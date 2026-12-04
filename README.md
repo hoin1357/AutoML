@@ -23,7 +23,7 @@ PowerShell에서 프로젝트 루트로 이동한 뒤 실행합니다. 네이티
 .\scripts\smoke.ps1
 ```
 
-Windows의 후보 실행은 WSL2와 Bubblewrap 환경을 사용합니다. 환경 설정과 후보 실행 방법은 [Model Lab 사용법](docs/model-lab.md)을 따릅니다.
+Windows의 후보 실행은 현재 Windows Python과 Job Object를 사용하는 `windows_guarded`가 기본입니다. Linux와 선택적 WSL 실행은 `linux_bwrap`을 사용합니다. 환경 설정과 보호 범위는 [Model Lab 사용법](docs/model-lab.md)을 따릅니다.
 
 ## OpenAI 연결
 

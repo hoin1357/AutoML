@@ -60,6 +60,7 @@ def test_runtime_dispatch_preserves_isolation(
 
 
 def test_runtime_probe_reports_only_importable_modules(monkeypatch):
+    monkeypatch.setenv("HARNESS_KITCHEN_BACKEND", "linux_bwrap")
     monkeypatch.setattr(sandbox, "_runtime", lambda: ((), "/usr/bin/python3"))
 
     def sandbox_command(prefix, interpreter, modules):

@@ -64,9 +64,15 @@ def predict(eval_df, model_state, context):
 
 ### 실행과 다음 후보 개선
 
-자유 주방은 Linux의 Bubblewrap(`bwrap`)으로 프로세스, 파일 시스템, 네트워크를 격리합니다. 후보의 작업 디렉터리는 샌드박스마다 새로 만들고, 승인된 Python 라이브러리는 읽기 전용으로 제공하며, 입력과 예측은 파이프로 전달합니다. 실행 시간 기본 한도는 120초이며 레시피의 `timeout`은 초 단위입니다. 격리가 시작되지 않으면 후보 실행을 중단합니다.
+자유 주방은 `HARNESS_KITCHEN_BACKEND=auto`가 기본이며, Windows에서는 `windows_guarded`, Linux에서는 `linux_bwrap`을 선택합니다. 실행 시간 기본 한도는 120초이며 레시피의 `timeout`은 초 단위입니다. 보호 기능이 시작되지 않으면 후보 실행을 중단합니다.
 
-Windows에서는 아래 CLI를 PowerShell에서 실행하고, 자유 주방은 WSL2 Linux에서 실행합니다. 해당 배포판에 Bubblewrap과 전용 Linux Python 환경을 준비합니다. Python 환경에는 `numpy`, `pandas`, `joblib`과 후보가 고른 허용 라이브러리를 설치합니다. `HARNESS_KITCHEN_WSL_DISTRO`로 배포판을 선택하고 `HARNESS_KITCHEN_PYTHON`에 Linux Python의 절대경로를 지정할 수 있습니다. Windows와 Linux의 호환되는 pandas 버전을 사용합니다. Linux에서 직접 실행하면 기본으로 현재 Python을 사용합니다.
+Windows에서는 현재 실행 중인 `.venv` Python을 그대로 사용하므로 WSL2와 Bubblewrap이 필요 없습니다. Job Object는 워커 프로세스를 1개로 제한하고, 프로세스·Job 메모리를 각각 기본 4 GiB로 제한하며, 부모 종료 시 워커를 정리합니다. 저수준 `run_windows_worker(..., memory_limit_bytes=...)`로 메모리 한도를 바꿀 수 있습니다. Windows venv 실행기가 별도 Python 자식을 만드는 경우 실제 워커 PID를 받아 Job에 할당한 뒤에만 후보 입력을 전달합니다. 생성·설정·할당 실패 시 보호 없는 실행으로 전환하지 않습니다.
+
+실행별 시스템 TEMP 폴더에 `work/`, `tmp/`, `mlkit/`을 만들고, 안전한 컴포넌트 9개와 전용 초기화 파일만 복사합니다. 환경변수는 Windows 실행에 필요한 항목과 단일 스레드 설정만 전달합니다. 호스트 API 키와 `HARNESS_*` 변수는 전달하지 않습니다. `-I -s -S -P -B -X utf8`로 실행하며, `sys.path`는 최소 컴포넌트·표준 라이브러리·설치 패키지 경로로 구성합니다. `.pth`와 editable 설치 초기화는 실행하지 않습니다. 응답 파이프는 128 MiB를 넘으면 즉시 종료합니다. `PYTHONHASHSEED=0`은 환경에 넣지만 CPython의 `-I`가 이를 무시하므로 해시 순서는 보장하지 않습니다. 실제 모델 결정성은 새 프로세스 재로딩과 referee 재현성 검사로 확인합니다.
+
+Windows 백엔드는 **통제된 개인/실험 환경용 보호 실행기이며 OS 계정/컨테이너 수준 멀티테넌트 샌드박스가 아닙니다.** AST 검증과 audit hook으로 프로세스·네트워크·레지스트리 접근을 제한하지만, 파일 시스템 namespace나 네이티브 확장 코드의 OS 접근을 격리하지는 않습니다. `dateutil`의 Windows 시간대 정보는 Job 할당 후 audit hook 설치 전에 초기화합니다. 후보 실행 중에는 `winreg.*`를 차단합니다. 현재 보호 목록은 `harness.model_lab.runtime.backend_info()`로 확인합니다.
+
+Linux의 `linux_bwrap`은 기존 Bubblewrap(`bwrap`)의 프로세스·파일 시스템·네트워크 격리와 읽기 전용 라이브러리 마운트를 유지합니다. Windows에서 선택적으로 WSL2를 쓰려면 `HARNESS_KITCHEN_BACKEND=linux_bwrap`을 설정하고, 배포판에 Bubblewrap과 Linux Python을 준비합니다. `HARNESS_KITCHEN_WSL_DISTRO`로 배포판을, `HARNESS_KITCHEN_PYTHON`으로 Linux Python 절대경로를 지정합니다. Python 환경에는 `numpy`, `pandas`, `joblib`과 후보가 고른 허용 라이브러리가 필요하며, Windows와 Linux의 pandas 버전은 호환되어야 합니다. Linux에서 직접 실행하면 기본으로 현재 Python을 사용합니다.
 
 ```powershell
 python -m harness model-lab referee-run --candidate candidate_pipeline.py --recipe referee-recipe.json --development development.csv --output-dir referee-run-1

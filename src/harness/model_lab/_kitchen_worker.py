@@ -6,14 +6,18 @@ import io
 import json
 import os
 import pickle
-import resource
 import struct
 import sys
 import traceback
 import types
 
+if sys.platform.startswith("linux"):
+    import resource
+
 
 def restrict_resources():
+    if not sys.platform.startswith("linux"):
+        return  # Windows resource limits are mandatory in the parent Job Object.
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     resource.setrlimit(resource.RLIMIT_FSIZE, (128 * 1024 * 1024,) * 2)
     resource.setrlimit(resource.RLIMIT_AS, (8 * 1024**3,) * 2)
@@ -22,10 +26,18 @@ def restrict_resources():
 
 
 def restrict_process_access(event, _arguments):
-    if event.startswith(("socket.", "subprocess.", "os.exec", "os.spawn", "os.fork")) or event in {
+    if event.startswith(("socket.", "subprocess.", "os.exec", "os.spawn", "os.fork", "winreg.", "os.startfile")) or event in {
         "os.system", "os.posix_spawn", "os.kill", "os.killpg", "pty.spawn",
     }:
         raise PermissionError("The kitchen disallows process and network access.")
+
+
+def prepare_platform():
+    if sys.platform == "win32":
+        # dateutil reads Windows timezone registry keys at import time. Warm only
+        # this trusted dependency before the hook; candidate registry access stays
+        # blocked. The parent has already attached the Job Object at this point.
+        import dateutil.tz
 
 
 def _failure_metadata(exc):
@@ -118,6 +130,10 @@ def execute(request, request_pipe):
 def main():
     restrict_resources()
     sys.path.extend(sys.argv[1:])
+    if sys.platform == "win32":
+        import msvcrt
+        msvcrt.setmode(sys.stdin.buffer.fileno(), os.O_BINARY)
+        msvcrt.setmode(sys.stdout.buffer.fileno(), os.O_BINARY)
     with (
         os.fdopen(os.dup(sys.stdout.fileno()), "wb") as result_pipe,
         os.fdopen(os.dup(sys.stdin.fileno()), "rb") as request_pipe,
@@ -126,6 +142,7 @@ def main():
             with open(os.devnull, "r+b") as null:
                 for fd in (0, 1, 2):
                     os.dup2(null.fileno(), fd)
+            prepare_platform()
             sys.addaudithook(restrict_process_access)
             request = pickle.load(request_pipe)
             metadata, model = execute(request, request_pipe)
