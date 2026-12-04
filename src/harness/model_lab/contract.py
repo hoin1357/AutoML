@@ -7,16 +7,18 @@ from typing import Annotated, Literal, Self
 from pydantic import Field, StringConstraints, model_serializer, model_validator
 
 from harness.contracts.common import Contract, ISODate
+from harness.contracts.modeling import TaskType
 from harness.service_ontology.catalog import PropertyRef, ServiceOntology, SourceTable, require_model_catalog
 
 from . import rows
 
 
-Task = Literal["regression", "binary", "ranking"]
+Task = TaskType
 Family = Literal["ridge", "logistic", "random_forest", "lightgbm", "lightgbm_ranker", "median_residual"]
 FAMILIES = {
     "regression": ("ridge", "random_forest", "lightgbm", "median_residual"),
     "binary": ("logistic", "random_forest", "lightgbm"),
+    "multiclass": ("logistic", "random_forest", "lightgbm"),
     "ranking": ("lightgbm_ranker", "lightgbm", "random_forest", "ridge"),
 }
 MODEL_TIME_AVAILABILITY = ("static", "known_in_advance", "after_close")

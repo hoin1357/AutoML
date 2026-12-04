@@ -16,6 +16,8 @@ import numpy as np
 import pandas as pd
 from sklearn.model_selection import GroupKFold, GroupShuffleSplit, StratifiedKFold, StratifiedShuffleSplit
 
+from harness.contracts.modeling import FinalFitScope, TaskType
+
 from ._referee_metrics import REGRESSION_SHORTFALL_GATES, SECONDARY_GATES
 from ._referee_temporal_rules import parse_temporal_rules
 
@@ -53,7 +55,7 @@ class TimeFold:
 
 @dataclass(frozen=True)
 class Recipe:
-    task: str
+    task: TaskType
     target_col: str
     split_mode: str
     holdout_sha256: str
@@ -96,6 +98,7 @@ class Recipe:
     masked_feature_cols: tuple[str, ...] = ()
     calibration_fraction: float = 0.3
     min_promotion_gain: float | None = None
+    final_fit_scope: FinalFitScope = "development_excluding_confirmation"
 
     @property
     def chronological(self) -> bool:
@@ -277,10 +280,14 @@ def parse_recipe(document: dict) -> Recipe:
         "history_feature_cols", "release_regression_holdout_rows",
         "regression_large_shortfall_threshold",
         "min_promotion_gain",
+        "final_fit_scope",
     }
     if not required <= document.keys() <= required | optional:
         raise ValueError("Invalid referee recipe keys.")
     task = _name(document["task"], "task")
+    final_fit_scope = _name(document.get("final_fit_scope", "development_excluding_confirmation"), "final_fit_scope")
+    if final_fit_scope not in {"search_only", "development_excluding_confirmation"}:
+        raise ValueError("Unsupported final_fit_scope.")
     mode = _name(document["split_mode"], "split_mode")
     target = _name(document["target_col"], "target_col")
     if task not in _TASKS or mode not in _STATIC_MODES | {"chronological"}:
@@ -414,6 +421,7 @@ def parse_recipe(document: dict) -> Recipe:
     history_limit = document.get("history_max_origins")
     return Recipe(
         task=task,
+        final_fit_scope=final_fit_scope,
         target_col=target,
         split_mode=mode,
         holdout_sha256=sha,
@@ -757,9 +765,25 @@ def _make_time_folds(frame, recipe, windows):
 
 
 def final_training(frame: pd.DataFrame, recipe: Recipe) -> pd.DataFrame:
+    """Select final-fit rows from the full development frame, never Confirmation."""
+    if recipe.final_fit_scope not in {"search_only", "development_excluding_confirmation"}:
+        raise ValueError("Unsupported final_fit_scope.")
     if not recipe.chronological:
+        if recipe.confirmation_fraction is not None:
+            train, _ = static_confirmation_indices(frame, recipe)
+            return frame.iloc[train]
         return frame
     train = _train_before(frame, recipe, recipe.deployment_start, strict=True)
+    if recipe.final_fit_scope == "search_only":
+        if recipe.confirmation_folds:
+            train = train.loc[train[recipe.cohort_column].lt(recipe.confirmation_folds[0].validation_start)]
+        else:
+            boundary = recipe.folds[-1].validation_end
+            train = _train_before(train, recipe, boundary, strict=False)
+            train = train.loc[train[recipe.cohort_column].le(boundary)]
+    else:
+        for window in recipe.confirmation_folds:
+            train = train.loc[~train[recipe.cohort_column].between(window.validation_start, window.validation_end)]
     if train.empty:
         raise ValueError("No training labels were available strictly before the deployment boundary.")
     return train

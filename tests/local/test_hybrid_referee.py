@@ -653,12 +653,12 @@ def test_csv_lag_disclosure_and_confirmed_holdout_receipts(tmp_path):
     ]
     assert result['strongest_baseline'] == 'category_mean:category'
     rule = result['strongest_baseline_result']
-    residuals = np.array([-12.9, 5.0, -4.0, -15.0, 13.1])
+    residuals = np.array([-80 / 9 - 3, 3.25, -5.75, -16.75, -80 / 9 + 23])
     assert rule['metrics']['mae'] == pytest.approx(np.abs(residuals).mean())
     assert rule['metrics']['rmse'] == pytest.approx(np.sqrt(np.square(residuals).mean()))
     assert rule['error_diagnostics']['mean_residual'] == pytest.approx(residuals.mean())
     assert [row['mean_residual'] for row in rule['error_diagnostics']['target_quantile_bias']] == pytest.approx(
-        [13.1, residuals[:3].mean(), -15.0],
+        [residuals[-1], residuals[:3].mean(), residuals[3]],
     )
     assert json.loads((run_dir / 'evaluation.json').read_bytes()) == result
     assert (run_dir / 'holdout.json').read_bytes() == (run_dir / 'evaluation.json').read_bytes()
@@ -900,7 +900,7 @@ def test_binary_threshold_policy_search_feedback_and_sealed_holdout(tmp_path, ca
         assert official['metrics']['avg_decision_cost'] == pytest.approx(0.0 if bayes else 0.6)
         assert official['error_diagnostics']['confusion_matrix'] == [[12, 0], [0, 3] if bayes else [3, 0]]
         baseline_threshold = official['strongest_baseline_result']['threshold']
-        assert baseline_threshold == pytest.approx(0.25 if bayes else (12 + 0.2) / 37)
+        assert baseline_threshold == pytest.approx(0.25 if bayes else (11 + 0.2) / 33)
         with pytest.raises(ValueError, match='one-time official evaluation'):
             freeze_and_evaluate_holdout(run_dir, holdout)
 

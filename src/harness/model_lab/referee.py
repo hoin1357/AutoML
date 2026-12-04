@@ -664,6 +664,8 @@ def _confirm_candidate(source, development, recipe, folds, features, rule_featur
 
 
 def _freeze_state(source, development, recipe, subsets, selected, best_rule, deployed_rule, decision):
+    # Partition the full registered frame once. Baselines, calibration and model
+    # fitting must all consume this same Confirmation-free training selection.
     raw_train = final_training(development, recipe)
     rule_train = candidate_train(raw_train, recipe, subsets["all_features"])
     fitted_rules = _fit_rules(recipe, rule_train)
@@ -1016,7 +1018,7 @@ def _finalize_development(source, development, recipe, subsets, report, search_q
             if confirmation is None:
                 raise
             confirmation["finalization_status"] = "CANDIDATE_FINALIZATION_FAILED"
-            confirmation["finalization_failure_context"] = exc.failure_context
+            confirmation["finalization_failure_context"] = getattr(exc, "failure_context", None)
             final_error = _FAILED_ERROR
         parity = max(parity, final_error)
         if parity > TOLERANCE:

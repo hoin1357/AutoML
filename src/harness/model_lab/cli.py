@@ -25,6 +25,9 @@ def add_parser(commands):
     lab = commands.add_parser("model-lab", help="Prepare service ontologies, data and model comparisons")
     actions = lab.add_subparsers(dest="action", required=True)
     actions.add_parser("schema")
+    build_contract = actions.add_parser("build-contract", help="Compile an agreed ontology into an execution contract and referee recipe")
+    for name in ("ontology", "agreement", "config", "output"):
+        build_contract.add_argument(f"--{name}", type=Path, required=True)
     raw = actions.add_parser("raw-profile", help="Inspect source CSV structure without running a model")
     raw.add_argument("--sources", type=Path, required=True)
     raw.add_argument("--development-missing-rates", action="store_true",
@@ -115,6 +118,30 @@ def add_parser(commands):
 
 def handle(args, root):
     action = args.action
+    if action == "build-contract":
+        import json
+
+        from harness._artifact_io import read_json
+        from .design_package import (
+            build_design_package, build_execution_contract, execution_contract_to_referee_recipe, save_design_package,
+        )
+
+        package = build_design_package(ontology=args.ontology, design_agreement=args.agreement)
+        contract = build_execution_contract(package, read_json(args.config))
+        recipe = execution_contract_to_referee_recipe(contract)
+        output = args.output.resolve()
+        # Validate every artifact before writing; never replace an existing contract.
+        if any((output / f"{name}.json").exists() for name in ("design_package", "execution_contract", "recipe")):
+            raise ValueError("build-contract output artifacts already exist.")
+        output.mkdir(parents=True, exist_ok=True)
+        save_design_package(package, output / "design_package.json")
+        (output / "execution_contract.json").write_text(contract.model_dump_json(indent=2) + "\n", encoding="utf-8")
+        (output / "recipe.json").write_text(json.dumps(recipe, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        return {"status": "built", "contract_id": contract.contract_id, "task": contract.task,
+                "feature_cols": contract.feature_cols, "final_fit_scope": contract.final_fit_scope,
+                "package_sha256": contract.package_sha256,
+                "files": {name: str(output / f"{name}.json")
+                          for name in ("design_package", "execution_contract", "recipe")}}
     if action == "monitor-champion":
         from .champion_challenger import monitor_champion_on_wave
 

@@ -105,8 +105,10 @@ def test_frozen_training_precedes_earliest_eligible_sealed_decision(document, de
     assert held["decision_on"].min() == pd.Timestamp("2025-01-17", tz="UTC")
     frozen_train = final_training(prepared, recipe)
     assert frozen_train["row_id"].tolist() == [
-        "early", "late_outcome", "train_edge", "search_edge", "search_same_day", "confirm_edge",
+        "early", "late_outcome", "train_edge", "search_edge", "search_same_day",
     ]
+    confirmation, = make_confirmation_folds(prepared, recipe)
+    assert set(frozen_train["row_id"]).isdisjoint(confirmation.evaluation["row_id"])
     assert frozen_train["outcome_on"].max() < held["decision_on"].min()
 
 
@@ -164,4 +166,8 @@ def test_refuses_holdout_crossing_and_negative_cohort_lead(document, development
 
     legacy = parse_recipe({key: value for key, value in document.items() if not key.startswith("cohort_")})
     prepared = prepare_frame(development.drop(columns="cohort_on").dropna(subset=["y"]), legacy)
-    assert "confirm_same_day" in final_training(prepared, legacy)["row_id"].tolist()
+    assert "confirm_same_day" not in final_training(prepared, legacy)["row_id"].tolist()
+    # Without a registered Confirmation window, the original deployment boundary remains unchanged.
+    unpartitioned = parse_recipe({key: value for key, value in document.items()
+                                 if not key.startswith("cohort_") and key != "confirmation_folds"})
+    assert "confirm_same_day" in final_training(prepared, unpartitioned)["row_id"].tolist()
