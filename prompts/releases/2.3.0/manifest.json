@@ -1,0 +1,40 @@
+{
+  "schema_version": "2.2",
+  "version": "2.3.0",
+  "change_reason": "상담에 원천 메타데이터 요약, 실현가능성 진단, 네 방향 제안과 고객 합의 검증을 추가했다. v2.2 인계 재생을 지원한다.",
+  "common": "common_rules.md",
+  "context_builder_version": "2",
+  "roles": {
+    "customer_simulator": {
+      "prompt": "customer_simulator.md",
+      "supplemental_prompt": "service_customer_dialogue.md",
+      "schema": "CustomerTurn",
+      "tools": []
+    },
+    "consultation": {
+      "prompt": "consultation.md",
+      "schema": "ConsultationStep",
+      "tools": []
+    },
+    "ontology": {
+      "prompt": "ontology.md",
+      "schema": "OntologyProposal",
+      "tools": []
+    },
+    "model_design": {
+      "prompt": "model_design.md",
+      "schema": "ModelDesignProposal",
+      "tools": []
+    },
+    "customer_assessment": {
+      "prompt": "customer_assessment.md",
+      "schema": "CustomerAssessment",
+      "tools": []
+    },
+    "evaluator": {
+      "prompt": "evaluator.md",
+      "schema": "EvaluationProposal",
+      "tools": []
+    }
+  }
+}

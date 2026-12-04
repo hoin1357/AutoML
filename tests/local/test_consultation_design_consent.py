@@ -1,0 +1,508 @@
+"""Scope acceptance goes through actual broker calls using only artificial column metadata."""
+
+from copy import deepcopy
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from harness.broker import AutoMessageBroker, BrokerError, PromptRelease, RoleArtifact, RoleScope, ScriptedTransport
+
+
+pytestmark = pytest.mark.local_contract
+PROMPTS = Path(__file__).resolve().parents[2] / "prompts"
+SCOPE = RoleScope("consent", "ep", "consultation", "CONSULTING")
+OPENING = {"turn_id": "u1", "role": "customer", "text": "Please show yesterday's sales by store."}
+META = {"tables": [
+    {"table_id": "ledger", "columns": ["store_id", "dt", "units_sold", "label",
+                                        {"name": "empty_column", "missing_rate": 1}]},
+    {"table_id": "schedule", "columns": [{"name": "holiday", "availability": "known_in_advance"}]},
+    {"table_id": "catalog", "source_status": "documented", "columns": ["item_id"]},
+    {"table_id": "unlinked_calendar", "source_status": "unlinked", "columns": ["holiday"]},
+]}
+
+
+def ref(column, table="ledger"):
+    return {"table_id": table, "column": column}
+
+
+def offer():
+    return {"action": "propose_scope_adjustment", "payload": {
+        "source_turn_ids": ["u1"], "questions": ["Would you like both views?"],
+        "customer_brief": None, "ready_for_ontology": None, "ready_for_training": None, "open_questions": [],
+        "recommended_track": "rule_first", "infeasible_requests": [], "required_additional_data": [],
+        "data_evidence_ids": ["meta"], "proposed_grain": "store by day", "enrichment_suggestions": [],
+        "proposed_direction": "Keep the store sales table and add a list of shelves to review.",
+        "adjustment_reason": "added_value", "unobserved_signals": [], "decision_terms": {
+            "original_option": OPENING["text"], "keep_original": True, "action": "manual shelf review",
+            "decision_time": "after prior close", "comparison": "compare sales ranking to shelf review",
+            "grain_columns": [ref("store_id"), ref("dt")], "signal_columns": [ref("units_sold")],
+            "outcome_columns": [], "accepted_external_tables": [], "rejected_external_tables": ["weather"],
+            "capacity": None, "miss_cost": 4, "false_alarm_cost": 1,
+        },
+    }}
+
+
+def handoff(proposed, customer="u2"):
+    payload = deepcopy(proposed["payload"])
+    payload.update(source_turn_ids=["u1", customer], questions=None, customer_brief=payload["proposed_direction"],
+                   ready_for_ontology=False, ready_for_training=False)
+    return {"action": "submit_consultation_handoff", "payload": payload}
+
+
+def exchange(proposed, choice="accept", text="Yes.", index=1):
+    payload = proposed["payload"]
+    offer_id = f"q{index}"
+    customer = {"role": "customer", "turn_id": f"u{index + 1}", "text": text}
+    if choice:
+        customer["scope_response"] = {"proposal_turn_id": offer_id, "choice": choice}
+    return [{"turn_id": offer_id, "role": "consultation",
+             "text": " ".join([payload["proposed_direction"], *payload["questions"]])}, customer]
+
+
+def dispatch(broker, turns, *, scope=SCOPE, sources=None, verified_metadata=None):
+    state = {"case_id": scope.case_id, "episode_id": scope.episode_id, "workflow_state": scope.stage}
+    contents = [("dialogue", "transcript", {"turns": turns})]
+    if scope.actor == "consultation":
+        contents.extend((name, "data_profile", value) for name, value in (sources or {"meta": META}).items())
+    inputs = tuple(RoleArtifact.freeze(name, kind, scope.case_id, scope.episode_id, frozenset({scope.actor}), value,
+                                       verified_source_metadata=(verified_metadata or {}).get(name))
+                   for name, kind, value in contents)
+    return broker.dispatch(scope, state, inputs).envelope
+
+
+def broker_for(*steps, strict=True, version=None):
+    return AutoMessageBroker(PromptRelease.load(PROMPTS, version=version), ScriptedTransport(steps),
+                             require_decision_terms=strict)
+
+
+def test_original_is_preserved_and_unknowns_survive_offer_and_receipt():
+    proposal = offer()
+    proposal["payload"]["decision_terms"]["grain_columns"] += [ref("item_id", "catalog")]
+    proposal["payload"]["decision_terms"]["signal_columns"] += [ref("holiday", "schedule")]
+    proposal["payload"]["decision_terms"]["accepted_external_tables"] = ["schedule"]
+    final = handoff(proposal)
+    broker = broker_for(proposal, final)
+    assert dispatch(broker, [OPENING])["payload"]["infeasible_requests"] == []
+    actual = dispatch(broker, [OPENING, *exchange(proposal)])
+    assert actual["payload"]["decision_terms"] == proposal["payload"]["decision_terms"]
+    assert actual["payload"]["decision_terms"]["capacity"] is None
+
+
+@pytest.mark.parametrize("choice,text,expected", [
+    ("accept", "Both choices work for me.", True), (None, "Yes, proceed as proposed.", True),
+    (None, "네, 그렇게 해 주세요.", True), (None, "Yes, if the shift manager agrees.", False),
+    (None, "네, 자료부터 확인되면 할게요.", False), (None, "네, 두 번째 표는 빼주세요.", False),
+    (None, "I'll think about it.", False), ("accept", "No, I reject this.", False),
+    ("revise", "I would like different timing.", False), ("keep_original", "Just the original, please.", False),
+    ("decline", "I decline.", False),
+])
+def test_which_customer_response_can_authorize_the_shown_offer(choice, text, expected):
+    step = offer()
+    broker = broker_for(step, handoff(step))
+    dispatch(broker, [OPENING])
+    turns = [OPENING, *exchange(step, choice, text)]
+    if expected:
+        assert dispatch(broker, turns)["action"] == "submit_consultation_handoff"
+    else:
+        with pytest.raises(BrokerError, match="LLM_SEMANTIC_INVALID"):
+            dispatch(broker, turns)
+
+
+@pytest.mark.parametrize("change", ["old_citation", "question_only", "missing_question", "changed_prefix",
+                                    "later_turn", "wrong_offer"])
+def test_acceptance_requires_the_displayed_offer_unchanged_history_and_latest_citation(change):
+    step = offer()
+    final = handoff(step)
+    earlier = [OPENING, {"turn_id": "q0", "role": "consultation", "text": "Which shift?"},
+               {"turn_id": "u0", "role": "customer", "text": "The morning shift."}]
+    step["payload"]["source_turn_ids"].append("u0")
+    turns = deepcopy(earlier) + exchange(step)
+    if change == "old_citation":
+        final["payload"]["source_turn_ids"] = ["u1", "u0"]
+    elif change == "question_only":
+        turns[-2]["text"] = step["payload"]["questions"][0]
+    elif change == "missing_question":
+        turns[-2]["text"] = step["payload"]["proposed_direction"]
+    elif change == "changed_prefix":
+        turns[2]["text"] = "The evening shift."
+    elif change == "later_turn":
+        turns.extend([{"turn_id": "q2", "role": "consultation", "text": "Who should receive this?"},
+                      {"turn_id": "u3", "role": "customer", "text": "Please change the scope."}])
+        final["payload"]["source_turn_ids"].append("u3")
+    elif change == "wrong_offer":
+        turns[-1]["scope_response"]["proposal_turn_id"] = "q0"
+    broker = broker_for(step, final)
+    dispatch(broker, earlier)
+    with pytest.raises(BrokerError, match="LLM_SEMANTIC_INVALID"):
+        dispatch(broker, turns)
+
+
+@pytest.mark.parametrize("field,new", [
+    ("capacity", 9), ("decision_time", "17:00"), ("false_alarm_cost", 2), ("keep_original", False),
+    ("action", "place orders"), ("comparison", "drop the old sales table"),
+    ("grain_columns", [ref("dt")]), ("signal_columns", []), ("outcome_columns", [ref("label")]),
+    ("accepted_external_tables", ["schedule"]), ("rejected_external_tables", []),
+    ("required_additional_data", ["new report"]), ("adjustment_reason", "customer_revision"),
+    ("unobserved_signals", ["inventory_quantity"]), ("enrichment_suggestions", ["new proposal"]),
+])
+def test_handoff_may_not_introduce_any_unaccepted_scope_change(field, new):
+    step = offer()
+    final = handoff(step)
+    target = final["payload"]["decision_terms"] if field in final["payload"]["decision_terms"] else final["payload"]
+    target[field] = new
+    broker = broker_for(step, final)
+    dispatch(broker, [OPENING])
+    with pytest.raises(BrokerError, match="LLM_SEMANTIC_INVALID"):
+        dispatch(broker, [OPENING, *exchange(step)])
+
+
+@pytest.mark.parametrize("field,value", [
+    ("grain_columns", [ref("missing")]), ("signal_columns", [ref("units_sold", "catalog")]),
+    ("signal_columns", [ref("empty_column")]), ("signal_columns", [ref("label")]),
+    ("signal_columns", [ref("holiday", "unlinked_calendar")]), ("signal_columns", [ref("dt"), ref("dt")]),
+    ("original_option", "A different customer wants me to order stock."), ("keep_original", False),
+    ("accepted_external_tables", ["unlinked_calendar"]), ("accepted_external_tables", ["missing_forecast"]),
+    ("accepted_external_tables", ["weather"]), ("capacity", -1), ("miss_cost", -1),
+])
+def test_column_references_and_external_choices_must_be_supported_by_cited_evidence(field, value):
+    step = offer()
+    step["payload"]["decision_terms"][field] = value
+    # Non-null structured fields invoke the same guard on a scripted, non-strict broker.
+    with pytest.raises(BrokerError, match="LLM_SEMANTIC_INVALID"):
+        dispatch(broker_for(step, strict=False), [OPENING])
+
+
+@pytest.mark.parametrize("declared,expected", [
+    ("sales", False), ("invented_new_signal", False), ("inventory_quantity", True), (None, False),
+])
+def test_missing_signals_are_checked_against_visible_metadata_even_if_adviser_omits_a_source(declared, expected):
+    step = offer()
+    step["payload"].update(adjustment_reason="feasibility_limit", unobserved_signals=[declared] if declared else [],
+                           infeasible_requests=["A current count is missing." if declared else "The data has no sales column."],
+                           required_additional_data=["an opening stock count"])
+    no_sales = {"tables": [{"table_id": "store_lookup", "columns": ["store_id"]}]}
+    step["payload"]["decision_terms"].update(grain_columns=[ref("store_id", "store_lookup")], signal_columns=[])
+    sources = {"meta": no_sales, "additional_metadata": META}
+    if expected:
+        assert dispatch(broker_for(step), [OPENING], sources=sources)["action"] == "propose_scope_adjustment"
+    else:
+        with pytest.raises(BrokerError, match="LLM_SEMANTIC_INVALID"):
+            dispatch(broker_for(step), [OPENING], sources=sources)
+
+
+@pytest.mark.parametrize("choice", ["revise", "keep_original"])
+def test_a_revised_or_original_only_choice_needs_a_new_offer_and_acceptance(choice):
+    first = offer()
+    revised = deepcopy(first)
+    revised["payload"].update(source_turn_ids=["u1", "u2"], adjustment_reason="customer_revision",
+                              proposed_direction="Keep just the original daily sales table.",
+                              questions=["Shall we keep the original table alone?"])
+    revised["payload"]["decision_terms"].update(action="deliver the daily table", comparison="use the existing ranking")
+    turns = [OPENING, *exchange(first, choice, "Please send only the original.")]
+    broker = broker_for(first, revised, handoff(revised, "u3"))
+    dispatch(broker, [OPENING])
+    dispatch(broker, turns)
+    assert dispatch(broker, [*turns, *exchange(revised, index=2)])["payload"]["decision_terms"]["keep_original"]
+    unchanged = deepcopy(first)
+    unchanged["payload"].update(source_turn_ids=["u2"], questions=["Do you want the previous suggestion again?"])
+    broker = broker_for(first, unchanged)
+    dispatch(broker, [OPENING])
+    with pytest.raises(BrokerError, match="LLM_SEMANTIC_INVALID"):
+        dispatch(broker, turns)
+
+
+def test_question_and_customer_answer_cannot_substitute_for_an_actual_proposal():
+    final = handoff(offer())
+    ask = {"action": "ask_questions", "payload": {"source_turn_ids": ["u1"], "questions": ["What time?"],
+           "customer_brief": None, "ready_for_ontology": None, "ready_for_training": None, "open_questions": []}}
+    broker = broker_for(ask, final)
+    dispatch(broker, [OPENING])
+    with pytest.raises(BrokerError, match="LLM_SEMANTIC_INVALID"):
+        dispatch(broker, [OPENING, {"turn_id": "q1", "role": "consultation", "text": "What time?"},
+                          {"turn_id": "u2", "role": "customer", "text": "Before opening."}])
+
+
+def test_archived_schema_rejects_new_even_null_fields_and_keeps_the_old_question_shape():
+    ask = {"action": "ask_questions", "payload": {"source_turn_ids": ["u1"], "questions": ["What time?"],
+           "customer_brief": None, "ready_for_ontology": None, "ready_for_training": None, "open_questions": []}}
+    assert "decision_terms" not in dispatch(broker_for(ask, version="2.3.0"), [OPENING])["payload"]
+    ask["payload"]["decision_terms"] = None
+    with pytest.raises(BrokerError, match="LLM_SCHEMA_INVALID"):
+        dispatch(broker_for(ask, version="2.3.0"), [OPENING])
+
+
+def test_simulated_customer_can_only_choose_an_offer_on_the_visible_adviser_turn():
+    scope = RoleScope(SCOPE.case_id, SCOPE.episode_id, "customer_simulator", "CONSULTING")
+    turns = [OPENING, {"role": "consultation", "turn_id": "q1", "text": "Would you like both views?"}]
+    message = {"action": "customer_turn", "payload": {"utterance": "Yes.", "can_answer": True, "unknown_items": [],
+               "scope_response": {"proposal_turn_id": "q1", "choice": "accept"}}}
+    assert dispatch(broker_for(message), turns, scope=scope)["payload"]["scope_response"]["choice"] == "accept"
+    message["payload"]["scope_response"]["proposal_turn_id"] = "unseen"
+    with pytest.raises(BrokerError, match="LLM_SEMANTIC_INVALID"):
+        dispatch(broker_for(message), turns, scope=scope)
+
+
+@pytest.mark.parametrize("status,allowed", [
+    ("profiled", False), ("documented", False), ("all_missing", True),
+])
+def test_documented_or_observed_signals_cannot_be_declared_unobserved(status, allowed):
+    step = offer()
+    step["payload"].update(adjustment_reason="feasibility_limit", infeasible_requests=["Visits cannot be counted."],
+                           required_additional_data=["visitor counts"], unobserved_signals=["usage_count"])
+    extra = {"table_id": "visits", "source_status": "profiled" if status == "all_missing" else status,
+             "columns": [{"name": "usage_count", "missing_rate": 1 if status == "all_missing" else None}]}
+    sources = {"meta": {"tables": [*META["tables"], extra]}}
+    if allowed:
+        assert dispatch(broker_for(step), [OPENING], sources=sources)["action"] == "propose_scope_adjustment"
+    else:
+        with pytest.raises(BrokerError, match="LLM_SEMANTIC_INVALID"):
+            dispatch(broker_for(step), [OPENING], sources=sources)
+
+
+def test_added_value_requires_a_grounded_unit_and_signal_while_a_data_hold_can_lack_them():
+    step = offer()
+    terms = step["payload"]["decision_terms"]
+    terms.update(grain_columns=[], signal_columns=[], outcome_columns=[])
+    with pytest.raises(BrokerError, match="LLM_SEMANTIC_INVALID"):
+        dispatch(broker_for(step), [OPENING])
+    step["payload"].update(adjustment_reason="feasibility_limit", recommended_track="blocked_needs_data",
+                           infeasible_requests=["No opening stock"], required_additional_data=["a stock count"],
+                           unobserved_signals=["inventory_quantity"])
+    assert dispatch(broker_for(step), [OPENING])["payload"]["decision_terms"]["signal_columns"] == []
+
+
+@pytest.mark.parametrize("clock,as_outcome,use_as_grain,allowed", [
+    ("dated", True, False, True), ("dated", False, False, False), ("dated", True, True, False),
+    ("untrusted", True, False, False), ("unbounded", True, False, False), ("too_early", True, False, False),
+])
+def test_historical_outcome_candidate_requires_later_verified_publication(clock, as_outcome, use_as_grain, allowed):
+    step = offer()
+    terms = step["payload"]["decision_terms"]
+    terms["signal_columns"] = [ref("label")]
+    if as_outcome:
+        terms["outcome_columns"] = [ref("label")]
+    if use_as_grain:
+        terms["grain_columns"] = [ref("label")]
+    published = "2020-01-01" if clock == "too_early" else "2020-03-01"
+    usable = "2020-01-02" if clock == "too_early" else "2020-03-02"
+    facts = {"case_id": SCOPE.case_id, "schema_version": "consultation-source-clock-facts.v1", "timezone": "UTC",
+             "facts": [{"table_id": "ledger", "valid_from": "2020-01-15", "valid_through": "2020-02-01",
+                        "published_on": published, "publication_kind": "listed_modification_date",
+                        "conservative_usable_at": None if clock == "unbounded" else usable + "T00:00:00+00:00",
+                        "official_host": "agency.example", "source_url": "https://agency.example/edition",
+                        "evidence_kind": "source_listing_transcription", "evidence_sha256": "a" * 64}]}
+    # Only the sidecar verified by the caller may supply timing evidence.
+    sources = {"meta": {**META, **facts}} if clock == "untrusted" else {"meta": META}
+    verified = None if clock == "untrusted" else {"meta": facts}
+    if allowed:
+        actual = dispatch(broker_for(step), [OPENING], sources=sources, verified_metadata=verified)
+        assert actual["payload"]["decision_terms"]["outcome_columns"] == [ref("label")]
+    else:
+        with pytest.raises(BrokerError, match="LLM_SEMANTIC_INVALID"):
+            dispatch(broker_for(step), [OPENING], sources=sources, verified_metadata=verified)
+
+
+def revision_broker(version, *steps):
+    release = replace(PromptRelease.load(PROMPTS), context_builder_version=version)
+    return AutoMessageBroker(release, ScriptedTransport(steps), require_decision_terms=True)
+
+
+def checklist_revision(step, customer):
+    changed = deepcopy(step)
+    changed["payload"].update(adjustment_reason="customer_revision", source_turn_ids=[customer],
+                              proposed_direction="기존 표를 빼고 개관 전에 종이 점검표만 준비합니다.",
+                              questions=["종이 점검표 한 장만 준비할까요?"])
+    changed["payload"]["decision_terms"].update(action="개관 전 종이 점검표 준비", keep_original=False,
+                                                grain_columns=[], signal_columns=[], outcome_columns=[])
+    return changed
+
+
+def test_v6_numeric_ten_thousand_does_not_convert_a_revision_to_original_only():
+    first = offer()
+    revised = deepcopy(first)
+    revised["payload"].update(
+        adjustment_reason="customer_revision", source_turn_ids=["u2"],
+        proposed_direction="혼잡 구간 실패 횟수를 별도로 비교합니다.",
+        questions=["혼잡 구간 비교를 추가할까요?"],
+    )
+    revised["payload"]["decision_terms"]["comparison"] = (
+        "최소 개선 4만 건 기준과 함께 혼잡 구간 실패 횟수를 별도로 비교합니다."
+    )
+    broker = revision_broker("6", first, revised, handoff(revised, "u3"))
+    dispatch(broker, [OPENING])
+    turns = [OPENING, *exchange(first, "revise", "기존 규칙보다 4만 건 이상 좋아야 합니다. 혼잡 구간 실패 횟수를 별도로 비교해 주세요.")]
+    assert dispatch(broker, turns)["action"] == "propose_scope_adjustment"
+    assert dispatch(broker, [*turns, *exchange(revised, index=2)])["action"] == "submit_consultation_handoff"
+
+
+@pytest.mark.parametrize("version,expected", [("4", True), ("5", False)])
+def test_first_customer_request_never_authorizes_a_v5_revision(version, expected):
+    revised = checklist_revision(offer(), "u1")
+    if expected:
+        assert dispatch(revision_broker(version, revised), [OPENING])["action"] == "propose_scope_adjustment"
+    else:
+        with pytest.raises(BrokerError, match="LLM_SEMANTIC_INVALID"):
+            dispatch(revision_broker(version, revised), [OPENING])
+
+
+@pytest.mark.parametrize("choice,text,expected", [
+    ("revise", "이번엔 판매표를 빼 주세요. 개관 전에 종이 점검표만 주세요.", True),
+    ("decline", "아니요. 대신 개관 전에 종이 점검표만 주세요.", True),
+    (None, "아니요, 종이 점검표를 주세요.", True),
+    (None, "그 두 가지 말고 종이 점검표만 주세요.", True),
+    (None, "네, 다음 주에 가능하면 종이 점검표만 주세요.", False),
+    ("revise", "행사 날짜를 바꿔 주세요.", False),
+    ("revise", "점검표는 6장으로 바꿔 주세요.", False),
+    ("accept", "네, 그대로 진행해 주세요.", False),
+    (None, "생각해 보겠습니다.", False),
+    ("decline", "아니요. 여기서 그만해 주세요.", False),
+    ("revise", "Please revise.", False),
+    ("keep_original", "Please send only the original.", False),
+])
+def test_v5_uses_the_actual_choice_and_customer_requested_change(choice, text, expected):
+    first = offer()
+    second = checklist_revision(first, "u2")
+    broker = revision_broker("5", first, second)
+    dispatch(broker, [OPENING])
+    turns = [OPENING, *exchange(first, choice, text)]
+    if expected:
+        assert dispatch(broker, turns)["action"] == "propose_scope_adjustment"
+    else:
+        with pytest.raises(BrokerError, match="LLM_SEMANTIC_INVALID"):
+            dispatch(broker, turns)
+
+
+@pytest.mark.parametrize("path", ["verified", "verified_native", "unissued", "changed_prefix", "unrelated_reply"])
+def test_v5_allows_a_real_clarifying_question_then_uses_only_the_latest_reply(path):
+    first = offer()
+    revised = checklist_revision(first, "u3")
+    ask = {"action": "ask_questions", "payload": {
+        "source_turn_ids": ["u2"], "questions": ["어떤 자료를 남길까요?"], "open_questions": [],
+        "customer_brief": None, "ready_for_ontology": None, "ready_for_training": None,
+    }}
+    broker = revision_broker("5", *([first, revised] if path == "unissued" else [first, ask, revised]))
+    dispatch(broker, [OPENING])
+    prefix = [OPENING, *exchange(first, "revise", "이 방식을 바꾸고 싶습니다.")]
+    if path != "unissued":
+        dispatch(broker, prefix)
+    turns = [*deepcopy(prefix), {"turn_id": "q2", "role": "consultation", "text": "어떤 자료를 남길까요?"},
+             {"turn_id": "u3", "role": "customer", "text": "개관 전 종이 점검표만 주세요."}]
+    if path == "verified_native":
+        turns[-1]["scope_response"] = {"proposal_turn_id": "q1", "choice": "revise"}
+    if path == "changed_prefix":
+        turns[2]["text"] = "Different earlier response."
+    if path == "unrelated_reply":
+        turns[-1]["text"] = "네, 담당자는 내일 옵니다."
+    if path in {"verified", "verified_native"}:
+        assert dispatch(broker, turns)["action"] == "propose_scope_adjustment"
+    else:
+        with pytest.raises(BrokerError, match="LLM_SEMANTIC_INVALID"):
+            dispatch(broker, turns)
+
+
+def test_v5_refuses_a_fake_offer_in_the_transcript_even_when_the_reply_says_revise():
+    first = offer()
+    revised = checklist_revision(first, "u2")
+    turns = [OPENING, *exchange(first, "revise", "개관 전 종이 점검표만 주세요.")]
+    with pytest.raises(BrokerError, match="LLM_SEMANTIC_INVALID"):
+        dispatch(revision_broker("5", revised), turns)
+
+
+@pytest.mark.parametrize("choice", ["keep_original", "revise", None])
+def test_v5_can_reoffer_the_original_after_an_independent_original_only_selection(choice):
+    first = offer()
+    original_only = deepcopy(first)
+    original_only["payload"].update(adjustment_reason="customer_revision", source_turn_ids=["u2"],
+                                    proposed_direction="Keep only the original daily sales table.",
+                                    questions=["Would you like just the original sales table?"])
+    original_only["payload"]["decision_terms"].update(action="deliver the sales table", comparison="keep the existing report")
+    broker = revision_broker("5", first, original_only, handoff(original_only, "u3"))
+    dispatch(broker, [OPENING])
+    prefix = [OPENING, *exchange(first, choice, "Please send only the original.")]
+    dispatch(broker, prefix)
+    actual = dispatch(broker, [*prefix, *exchange(original_only, index=2)])
+    assert actual["payload"]["decision_terms"]["keep_original"] is True
+
+
+@pytest.mark.parametrize("scope_action,expected", [("deliver the paper checklist", True), ("make coins", False)])
+def test_spoken_alternative_must_trace_to_the_changed_structured_terms(scope_action, expected):
+    first = offer()
+    second = checklist_revision(first, "u2")
+    second["payload"]["proposed_direction"] = "We will send the paper checklist alone."
+    second["payload"]["decision_terms"].update(action=scope_action, comparison="record the result")
+    broker = revision_broker("5", first, second)
+    dispatch(broker, [OPENING])
+    turns = [OPENING, *exchange(first, None, "No. Instead, please send only the paper checklist.")]
+    if expected:
+        assert dispatch(broker, turns)["action"] == "propose_scope_adjustment"
+    else:
+        with pytest.raises(BrokerError, match="LLM_SEMANTIC_INVALID"):
+            dispatch(broker, turns)
+
+
+@pytest.mark.parametrize("customer,allowed", [
+    ("Please send only the paper checklist. The manager can explain the entries to staff afterwards.", True),
+    ("The paper checklist is already on the shelf. Please send the quarterly payroll file. I will review the figures.", False),
+    ("Please send the paper checklist. Actually, stop here.", False),
+    ("Instead, please send 4 paper checklists. Staff will fill these in during opening.", False),
+])
+def test_v6_native_revision_reads_the_requested_change_before_an_explanation(customer, allowed):
+    first = offer()
+    revised = checklist_revision(first, "u2")
+    revised["payload"]["proposed_direction"] = "We will send only the paper checklist."
+    revised["payload"]["decision_terms"].update(action="deliver the paper checklist", comparison="record the result")
+    broker = revision_broker("6", first, revised, handoff(revised, "u3"))
+    dispatch(broker, [OPENING])
+    turns = [OPENING, *exchange(first, "revise", customer)]
+    if allowed:
+        assert dispatch(broker, turns)["action"] == "propose_scope_adjustment"
+        with pytest.raises(BrokerError, match="LLM_SEMANTIC_INVALID"):
+            dispatch(broker, [*turns, *exchange(revised, "decline", "Please stop.", index=2)])
+    else:
+        with pytest.raises(BrokerError, match="LLM_SEMANTIC_INVALID"):
+            dispatch(broker, turns)
+
+
+@pytest.mark.parametrize("latest,allowed", [
+    ("그날 종이 점검표를 쓴다면 개관 때 6곳만 확인해 주세요.", True),
+    ("No. I do not want to proceed.", False), ("The paper checklist was printed.", False),
+    ("Please use 9 locations.", False), ("네.", True),
+])
+def test_v6_native_change_remains_bound_through_a_real_followup(latest, allowed):
+    first = offer()
+    revised = checklist_revision(first, "u3")
+    revised["payload"]["decision_terms"].update(capacity=6, comparison="개관 때 6곳에서 종이 점검표 사용")
+    ask = {"action": "ask_questions", "payload": {
+        "source_turn_ids": ["u2"], "questions": ["점검표를 쓸 때 여섯 곳으로 할까요?"], "open_questions": [],
+        "customer_brief": None, "ready_for_ontology": None, "ready_for_training": None,
+    }}
+    broker = revision_broker("6", first, ask, revised)
+    dispatch(broker, [OPENING])
+    prefix = [OPENING, *exchange(first, "revise", "종이 점검표만 주세요. 마감할 때 직원과 함께 볼게요.")]
+    dispatch(broker, prefix)
+    turns = [*prefix, {"turn_id": "q2", "role": "consultation", "text": ask["payload"]["questions"][0]},
+             {"turn_id": "u3", "role": "customer", "text": latest}]
+    if allowed:
+        assert dispatch(broker, turns)["action"] == "propose_scope_adjustment"
+    else:
+        with pytest.raises(BrokerError, match="LLM_SEMANTIC_INVALID"):
+            dispatch(broker, turns)
+
+
+@pytest.mark.parametrize("keep_condition", [True, False])
+def test_a_native_revise_does_not_remove_a_separately_stated_prerequisite(keep_condition):
+    first = offer()
+    revised = checklist_revision(first, "u2")
+    instruction = "Send the paper checklist" + (" once the duty manager approves it" if keep_condition else "")
+    revised["payload"]["proposed_direction"] = instruction
+    revised["payload"]["decision_terms"]["action"] = instruction
+    broker = revision_broker("6", first, revised)
+    dispatch(broker, [OPENING])
+    text = "Please send a paper checklist only if the duty manager approves it first."
+    turns = [OPENING, *exchange(first, "revise", text)]
+    if keep_condition:
+        assert dispatch(broker, turns)["action"] == "propose_scope_adjustment"
+    else:
+        with pytest.raises(BrokerError, match="LLM_SEMANTIC_INVALID"):
+            dispatch(broker, turns)

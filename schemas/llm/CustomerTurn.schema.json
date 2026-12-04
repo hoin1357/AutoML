@@ -1,0 +1,90 @@
+{
+  "$defs": {
+    "CustomerPayload": {
+      "additionalProperties": false,
+      "properties": {
+        "utterance": {
+          "title": "Utterance",
+          "type": "string"
+        },
+        "can_answer": {
+          "title": "Can Answer",
+          "type": "boolean"
+        },
+        "unknown_items": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Unknown Items",
+          "type": "array"
+        },
+        "scope_response": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScopeResponse"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "utterance",
+        "can_answer",
+        "unknown_items",
+        "scope_response"
+      ],
+      "title": "CustomerPayload",
+      "type": "object"
+    },
+    "ScopeResponse": {
+      "additionalProperties": false,
+      "description": "A choice recorded on the customer side for a particular displayed offer.",
+      "properties": {
+        "proposal_turn_id": {
+          "maxLength": 200,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+          "title": "Proposal Turn Id",
+          "type": "string"
+        },
+        "choice": {
+          "enum": [
+            "accept",
+            "keep_original",
+            "revise",
+            "decline"
+          ],
+          "title": "Choice",
+          "type": "string"
+        }
+      },
+      "required": [
+        "proposal_turn_id",
+        "choice"
+      ],
+      "title": "ScopeResponse",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "action": {
+      "title": "Action",
+      "type": "string",
+      "enum": [
+        "customer_turn"
+      ]
+    },
+    "payload": {
+      "$ref": "#/$defs/CustomerPayload"
+    }
+  },
+  "required": [
+    "action",
+    "payload"
+  ],
+  "title": "CustomerTurn",
+  "type": "object"
+}

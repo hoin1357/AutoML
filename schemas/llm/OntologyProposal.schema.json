@@ -1,0 +1,811 @@
+{
+  "$defs": {
+    "ActionProposal": {
+      "additionalProperties": false,
+      "properties": {
+        "action_id": {
+          "title": "Action Id",
+          "type": "string"
+        },
+        "entity_name": {
+          "title": "Entity Name",
+          "type": "string"
+        },
+        "decision_time": {
+          "title": "Decision Time",
+          "type": "string"
+        },
+        "description": {
+          "title": "Description",
+          "type": "string"
+        },
+        "target_property": {
+          "title": "Target Property",
+          "type": "string"
+        }
+      },
+      "required": [
+        "action_id",
+        "entity_name",
+        "decision_time",
+        "description",
+        "target_property"
+      ],
+      "title": "ActionProposal",
+      "type": "object"
+    },
+    "EntityProposal": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "meaning": {
+          "title": "Meaning",
+          "type": "string"
+        },
+        "source_artifact_id": {
+          "title": "Source Artifact Id",
+          "type": "string"
+        },
+        "source_table_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Source Table Id"
+        },
+        "key_columns": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Key Columns",
+          "type": "array"
+        },
+        "available_at_column": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Available At Column"
+        },
+        "grain": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Grain"
+        },
+        "source_status": {
+          "anyOf": [
+            {
+              "enum": [
+                "materialized",
+                "documented",
+                "unavailable"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Source Status"
+        },
+        "properties": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/PropertyProposal"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Properties"
+        }
+      },
+      "required": [
+        "name",
+        "meaning",
+        "source_artifact_id",
+        "key_columns",
+        "available_at_column",
+        "source_table_id",
+        "grain",
+        "source_status",
+        "properties"
+      ],
+      "title": "EntityProposal",
+      "type": "object"
+    },
+    "ExternalReferenceProposal": {
+      "additionalProperties": false,
+      "properties": {
+        "reference_id": {
+          "title": "Reference Id",
+          "type": "string"
+        },
+        "source_artifact_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Source Artifact Id"
+        },
+        "status": {
+          "enum": [
+            "candidate",
+            "joined",
+            "reference_only",
+            "blocked"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "effective_at_column": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Effective At Column"
+        },
+        "published_at_column": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Published At Column"
+        },
+        "join_keys": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Join Keys",
+          "type": "array"
+        },
+        "rationale": {
+          "title": "Rationale",
+          "type": "string"
+        },
+        "connector": {
+          "anyOf": [
+            {
+              "enum": [
+                "public_holidays",
+                "weather_forecast",
+                "macro_indicator"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Connector"
+        },
+        "parameters": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PublicParametersProposal"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "base_entity": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Base Entity"
+        },
+        "left_on": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Left On"
+        },
+        "right_on": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Right On"
+        }
+      },
+      "required": [
+        "reference_id",
+        "status",
+        "join_keys",
+        "rationale",
+        "source_artifact_id",
+        "effective_at_column",
+        "published_at_column",
+        "connector",
+        "parameters",
+        "base_entity",
+        "left_on",
+        "right_on"
+      ],
+      "title": "ExternalReferenceProposal",
+      "type": "object"
+    },
+    "GapProposal": {
+      "additionalProperties": false,
+      "properties": {
+        "gap_id": {
+          "title": "Gap Id",
+          "type": "string"
+        },
+        "description": {
+          "title": "Description",
+          "type": "string"
+        },
+        "affected_entities": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Affected Entities",
+          "type": "array"
+        },
+        "blocks_decisions": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Blocks Decisions",
+          "type": "array"
+        },
+        "required_source": {
+          "title": "Required Source",
+          "type": "string"
+        },
+        "resolution": {
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "service_operator"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Resolution"
+        },
+        "data_category": {
+          "anyOf": [
+            {
+              "enum": [
+                "realtime_stream",
+                "internal_snapshot",
+                "historical_archive",
+                "external_api_credentials"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Data Category"
+        },
+        "join_keys": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Join Keys"
+        },
+        "required_columns": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Required Columns"
+        },
+        "required_timestamp_column": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Required Timestamp Column"
+        },
+        "expected_cadence": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Expected Cadence"
+        },
+        "reference_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Reference Id"
+        }
+      },
+      "required": [
+        "gap_id",
+        "description",
+        "affected_entities",
+        "blocks_decisions",
+        "required_source",
+        "resolution",
+        "data_category",
+        "join_keys",
+        "required_columns",
+        "required_timestamp_column",
+        "expected_cadence",
+        "reference_id"
+      ],
+      "title": "GapProposal",
+      "type": "object"
+    },
+    "OntologyPayload": {
+      "additionalProperties": false,
+      "properties": {
+        "entities": {
+          "items": {
+            "$ref": "#/$defs/EntityProposal"
+          },
+          "title": "Entities",
+          "type": "array"
+        },
+        "relationships": {
+          "items": {
+            "$ref": "#/$defs/RelationshipProposal"
+          },
+          "title": "Relationships",
+          "type": "array"
+        },
+        "open_questions": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Open Questions",
+          "type": "array"
+        },
+        "decision_grain": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Decision Grain"
+        },
+        "external_references": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/ExternalReferenceProposal"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "External References"
+        },
+        "actions": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/ActionProposal"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Actions"
+        },
+        "gaps": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/GapProposal"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Gaps"
+        },
+        "excluded_inputs": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Excluded Inputs"
+        }
+      },
+      "required": [
+        "entities",
+        "relationships",
+        "open_questions",
+        "decision_grain",
+        "external_references",
+        "actions",
+        "gaps",
+        "excluded_inputs"
+      ],
+      "title": "OntologyPayload",
+      "type": "object"
+    },
+    "PropertyProposal": {
+      "additionalProperties": false,
+      "properties": {
+        "column": {
+          "title": "Column",
+          "type": "string"
+        },
+        "data_type": {
+          "title": "Data Type",
+          "type": "string"
+        },
+        "meaning": {
+          "title": "Meaning",
+          "type": "string"
+        },
+        "availability": {
+          "enum": [
+            "known_in_advance",
+            "at_event",
+            "after_close",
+            "after_outcome",
+            "unknown",
+            "static"
+          ],
+          "title": "Availability",
+          "type": "string"
+        },
+        "availability_basis": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Availability Basis"
+        },
+        "role": {
+          "enum": [
+            "key",
+            "input",
+            "outcome",
+            "clock",
+            "metadata"
+          ],
+          "title": "Role",
+          "type": "string"
+        },
+        "special_values": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Special Values"
+        }
+      },
+      "required": [
+        "column",
+        "data_type",
+        "meaning",
+        "availability",
+        "role",
+        "availability_basis",
+        "special_values"
+      ],
+      "title": "PropertyProposal",
+      "type": "object"
+    },
+    "PublicParametersProposal": {
+      "additionalProperties": false,
+      "properties": {
+        "country": {
+          "anyOf": [
+            {
+              "pattern": "^[A-Za-z]{2}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Country"
+        },
+        "latitude": {
+          "anyOf": [
+            {
+              "maximum": 90,
+              "minimum": -90,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Latitude"
+        },
+        "longitude": {
+          "anyOf": [
+            {
+              "maximum": 180,
+              "minimum": -180,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Longitude"
+        },
+        "date_start": {
+          "anyOf": [
+            {
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Date Start"
+        },
+        "date_end": {
+          "anyOf": [
+            {
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Date End"
+        },
+        "macro_series": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Macro Series"
+        },
+        "publication_lag_days": {
+          "anyOf": [
+            {
+              "maximum": 30,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Publication Lag Days"
+        }
+      },
+      "title": "PublicParametersProposal",
+      "type": "object",
+      "required": [
+        "country",
+        "latitude",
+        "longitude",
+        "date_start",
+        "date_end",
+        "macro_series",
+        "publication_lag_days"
+      ]
+    },
+    "RelationshipProposal": {
+      "additionalProperties": false,
+      "properties": {
+        "left_entity": {
+          "title": "Left Entity",
+          "type": "string"
+        },
+        "right_entity": {
+          "title": "Right Entity",
+          "type": "string"
+        },
+        "left_columns": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Left Columns",
+          "type": "array"
+        },
+        "right_columns": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Right Columns",
+          "type": "array"
+        },
+        "expected_cardinality": {
+          "enum": [
+            "one_to_one",
+            "one_to_many",
+            "many_to_one",
+            "unknown"
+          ],
+          "title": "Expected Cardinality",
+          "type": "string"
+        },
+        "status": {
+          "anyOf": [
+            {
+              "enum": [
+                "validated",
+                "candidate",
+                "unavailable"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Status"
+        },
+        "evidence": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Evidence"
+        },
+        "temporal_condition": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Temporal Condition"
+        }
+      },
+      "required": [
+        "left_entity",
+        "right_entity",
+        "left_columns",
+        "right_columns",
+        "expected_cardinality",
+        "status",
+        "evidence",
+        "temporal_condition"
+      ],
+      "title": "RelationshipProposal",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "action": {
+      "enum": [
+        "propose_ontology",
+        "request_clarification"
+      ],
+      "title": "Action",
+      "type": "string"
+    },
+    "payload": {
+      "$ref": "#/$defs/OntologyPayload"
+    }
+  },
+  "required": [
+    "action",
+    "payload"
+  ],
+  "title": "OntologyProposal",
+  "type": "object"
+}

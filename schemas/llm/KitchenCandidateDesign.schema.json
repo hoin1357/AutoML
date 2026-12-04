@@ -1,0 +1,39 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "family_id": {
+      "pattern": "^[a-z][a-z0-9_]*$",
+      "title": "Family Id",
+      "type": "string"
+    },
+    "hypothesis": {
+      "minLength": 1,
+      "title": "Hypothesis",
+      "type": "string"
+    },
+    "target_weakness": {
+      "minLength": 1,
+      "title": "Target Weakness",
+      "type": "string"
+    },
+    "candidate_pipeline_code": {
+      "minLength": 1,
+      "title": "Candidate Pipeline Code",
+      "type": "string"
+    },
+    "expected_gain_note": {
+      "minLength": 1,
+      "title": "Expected Gain Note",
+      "type": "string"
+    }
+  },
+  "required": [
+    "family_id",
+    "hypothesis",
+    "target_weakness",
+    "candidate_pipeline_code",
+    "expected_gain_note"
+  ],
+  "title": "KitchenCandidateDesign",
+  "type": "object"
+}

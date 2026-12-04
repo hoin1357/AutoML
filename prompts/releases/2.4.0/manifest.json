@@ -1,0 +1,41 @@
+{
+  "schema_version": "2.2",
+  "version": "2.4.0",
+  "revision": "decision-options.2.1",
+  "change_reason": "고객이 직접 수정한 안에서 요청 문장과 뒤이은 설명을 함께 대조하고, 수정안 채택에는 별도의 수락을 확인한다.",
+  "common": "common_rules.md",
+  "context_builder_version": "6",
+  "roles": {
+    "customer_simulator": {
+      "prompt": "customer_simulator.md",
+      "supplemental_prompt": "service_customer_dialogue.md",
+      "schema": "CustomerTurn",
+      "tools": []
+    },
+    "consultation": {
+      "prompt": "consultation.md",
+      "schema": "ConsultationStep",
+      "tools": []
+    },
+    "ontology": {
+      "prompt": "ontology.md",
+      "schema": "OntologyProposal",
+      "tools": []
+    },
+    "model_design": {
+      "prompt": "model_design.md",
+      "schema": "ModelDesignProposal",
+      "tools": []
+    },
+    "customer_assessment": {
+      "prompt": "customer_assessment.md",
+      "schema": "CustomerAssessment",
+      "tools": []
+    },
+    "evaluator": {
+      "prompt": "evaluator.md",
+      "schema": "EvaluationProposal",
+      "tools": []
+    }
+  }
+}

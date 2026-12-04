@@ -1,0 +1,38 @@
+
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "shopping-research-harness"
+version = "2.2.0"
+description = "Windows-native online shopping research harness"
+requires-python = ">=3.11,<3.15"
+dependencies = ["pydantic>=2.10,<3"]
+
+[project.optional-dependencies]
+research = ["openpyxl>=3.1,<4"]
+dev = ["pytest>=8.3,<10"]
+api = ["openai>=2,<3", "python-dotenv>=1,<2"]
+model-lab = [
+    "duckdb>=1.4,<2",
+    "pandera[pandas]>=0.26,<0.37",
+    "scikit-learn>=1.7,<2",
+    "lightgbm>=4.6,<5",
+    "catboost>=1.2,<2",
+    "xgboost>=2.1,<4",
+]
+
+[project.scripts]
+harness = "harness.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "local_contract: deterministic local tests",
+    "e2e_api: explicitly enabled live API tests",
+    "ui_smoke: customer report checks",
+]

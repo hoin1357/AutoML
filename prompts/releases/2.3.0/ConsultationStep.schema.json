@@ -1,0 +1,179 @@
+{
+  "$defs": {
+    "ConsultationPayload": {
+      "additionalProperties": false,
+      "properties": {
+        "source_turn_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Source Turn Ids",
+          "type": "array"
+        },
+        "questions": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Questions"
+        },
+        "customer_brief": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Customer Brief"
+        },
+        "ready_for_ontology": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Ready For Ontology"
+        },
+        "ready_for_training": {
+          "anyOf": [
+            {
+              "type": "boolean",
+              "enum": [
+                false
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Ready For Training"
+        },
+        "open_questions": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Open Questions",
+          "type": "array"
+        },
+        "recommended_track": {
+          "anyOf": [
+            {
+              "enum": [
+                "predictive_modeling",
+                "reframed_prediction",
+                "rule_first",
+                "blocked_needs_data"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Recommended Track"
+        },
+        "infeasible_requests": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Infeasible Requests"
+        },
+        "proposed_direction": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Proposed Direction"
+        },
+        "required_additional_data": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Required Additional Data"
+        },
+        "data_evidence_ids": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Data Evidence Ids"
+        }
+      },
+      "required": [
+        "source_turn_ids",
+        "questions",
+        "customer_brief",
+        "ready_for_ontology",
+        "ready_for_training",
+        "open_questions",
+        "recommended_track",
+        "infeasible_requests",
+        "proposed_direction",
+        "required_additional_data",
+        "data_evidence_ids"
+      ],
+      "title": "ConsultationPayload",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "action": {
+      "enum": [
+        "ask_questions",
+        "propose_scope_adjustment",
+        "submit_consultation_handoff"
+      ],
+      "title": "Action",
+      "type": "string"
+    },
+    "payload": {
+      "$ref": "#/$defs/ConsultationPayload"
+    }
+  },
+  "required": [
+    "action",
+    "payload"
+  ],
+  "title": "ConsultationStep",
+  "type": "object"
+}

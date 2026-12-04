@@ -1,0 +1,147 @@
+{
+  "$defs": {
+    "EntityProposal": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "meaning": {
+          "title": "Meaning",
+          "type": "string"
+        },
+        "source_artifact_id": {
+          "title": "Source Artifact Id",
+          "type": "string"
+        },
+        "key_columns": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Key Columns",
+          "type": "array"
+        },
+        "available_at_column": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Available At Column"
+        }
+      },
+      "required": [
+        "name",
+        "meaning",
+        "source_artifact_id",
+        "key_columns",
+        "available_at_column"
+      ],
+      "title": "EntityProposal",
+      "type": "object"
+    },
+    "OntologyPayload": {
+      "additionalProperties": false,
+      "properties": {
+        "entities": {
+          "items": {
+            "$ref": "#/$defs/EntityProposal"
+          },
+          "title": "Entities",
+          "type": "array"
+        },
+        "relationships": {
+          "items": {
+            "$ref": "#/$defs/RelationshipProposal"
+          },
+          "title": "Relationships",
+          "type": "array"
+        },
+        "open_questions": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Open Questions",
+          "type": "array"
+        }
+      },
+      "required": [
+        "entities",
+        "relationships",
+        "open_questions"
+      ],
+      "title": "OntologyPayload",
+      "type": "object"
+    },
+    "RelationshipProposal": {
+      "additionalProperties": false,
+      "properties": {
+        "left_entity": {
+          "title": "Left Entity",
+          "type": "string"
+        },
+        "right_entity": {
+          "title": "Right Entity",
+          "type": "string"
+        },
+        "left_columns": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Left Columns",
+          "type": "array"
+        },
+        "right_columns": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Right Columns",
+          "type": "array"
+        },
+        "expected_cardinality": {
+          "enum": [
+            "one_to_one",
+            "one_to_many",
+            "many_to_one",
+            "unknown"
+          ],
+          "title": "Expected Cardinality",
+          "type": "string"
+        }
+      },
+      "required": [
+        "left_entity",
+        "right_entity",
+        "left_columns",
+        "right_columns",
+        "expected_cardinality"
+      ],
+      "title": "RelationshipProposal",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "action": {
+      "enum": [
+        "propose_ontology",
+        "request_clarification"
+      ],
+      "title": "Action",
+      "type": "string"
+    },
+    "payload": {
+      "$ref": "#/$defs/OntologyPayload"
+    }
+  },
+  "required": [
+    "action",
+    "payload"
+  ],
+  "title": "OntologyProposal",
+  "type": "object"
+}

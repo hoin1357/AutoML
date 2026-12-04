@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+.pytest_cache/
+*.egg-info/
+build/
+dist/
+var/
+.env
+.env.*
+!.env.example
+kaggle.json
+.kaggle/
+access_token

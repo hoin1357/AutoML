@@ -1,0 +1,22 @@
+{
+  "schema_version": "2.2",
+  "artifact_scope": "test_only",
+  "request_id": "G01-request-004",
+  "episode_id": "G01-predictive",
+  "role_session_id": "G01-consultation-call-004",
+  "actor": "consultation",
+  "parent_state_hash": "6c88aabbf8a4d5b7ef63c4302f41caf3f27355e44659642e4d76eab12e123cd9",
+  "action": "submit_consultation_handoff",
+  "payload": {
+    "source_turn_ids": [
+      "u0",
+      "u1",
+      "u2",
+      "u3"
+    ],
+    "customer_brief": "상품별 주간 판매 개수를 보고 재고 확인 순서를 검토하려는 요청이다. 발주량은 산정하지 않는다.",
+    "ready_for_ontology": true,
+    "ready_for_training": false,
+    "open_questions": []
+  }
+}

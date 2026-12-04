@@ -1,0 +1,101 @@
+{
+  "$defs": {
+    "AssessmentPayload": {
+      "additionalProperties": false,
+      "properties": {
+        "satisfaction": {
+          "enum": [
+            "satisfied",
+            "partially_satisfied",
+            "unsatisfied",
+            "unknown"
+          ],
+          "title": "Satisfaction",
+          "type": "string"
+        },
+        "reason": {
+          "title": "Reason",
+          "type": "string"
+        },
+        "unknown_items": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Unknown Items",
+          "type": "array"
+        }
+      },
+      "required": [
+        "satisfaction",
+        "reason",
+        "unknown_items"
+      ],
+      "title": "AssessmentPayload",
+      "type": "object"
+    },
+    "CustomerAssessment": {
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "title": "Action",
+          "type": "string",
+          "enum": [
+            "assess_delivery"
+          ]
+        },
+        "payload": {
+          "$ref": "#/$defs/AssessmentPayload"
+        }
+      },
+      "required": [
+        "action",
+        "payload"
+      ],
+      "title": "CustomerAssessment",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "broker": {
+      "$ref": "#/$defs/CustomerAssessment"
+    },
+    "score": {
+      "maximum": 10,
+      "minimum": 0,
+      "title": "Score",
+      "type": "integer"
+    },
+    "operational_acceptance": {
+      "enum": [
+        "accepted",
+        "conditionally_accepted",
+        "rejected",
+        "unknown"
+      ],
+      "title": "Operational Acceptance",
+      "type": "string"
+    },
+    "customer_comment": {
+      "minLength": 1,
+      "title": "Customer Comment",
+      "type": "string"
+    },
+    "priority_fixes": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Priority Fixes",
+      "type": "array"
+    }
+  },
+  "required": [
+    "broker",
+    "score",
+    "operational_acceptance",
+    "customer_comment",
+    "priority_fixes"
+  ],
+  "title": "RatedCustomerAssessment",
+  "type": "object"
+}

@@ -1,0 +1,50 @@
+{
+  "schema_version": "2.2",
+  "artifact_scope": "test_only",
+  "case_id": "G01",
+  "episode_id": "G01-predictive",
+  "turns": [
+    {
+      "turn_id": "u0",
+      "role": "customer",
+      "text": "상품별로 앞으로 두 주에 얼마나 팔릴지 보고 재고를 확인할 순서를 정하고 싶어요.",
+      "received_at": "2024-01-29T00:00:00Z"
+    },
+    {
+      "turn_id": "a1",
+      "role": "consultation",
+      "text": "자료의 한 행과 판매 숫자는 무엇을 뜻하나요?",
+      "received_at": "2024-01-29T00:01:00Z"
+    },
+    {
+      "turn_id": "u1",
+      "role": "customer",
+      "text": "한 행은 상품 하나의 월요일부터 일요일까지의 판매 개수예요. 매출 금액은 아니에요.",
+      "received_at": "2024-01-29T00:02:00Z"
+    },
+    {
+      "turn_id": "a2",
+      "role": "consultation",
+      "text": "언제 판단하고 언제까지의 자료를 사용할 수 있나요?",
+      "received_at": "2024-01-29T00:03:00Z"
+    },
+    {
+      "turn_id": "u2",
+      "role": "customer",
+      "text": "매주 월요일 0시에 직전 주 집계가 확정돼요. 그때 앞으로 두 주를 각각 보고 싶어요.",
+      "received_at": "2024-01-29T00:04:00Z"
+    },
+    {
+      "turn_id": "a3",
+      "role": "consultation",
+      "text": "결과로 어떤 행동을 하며, 틀렸을 때 어느 쪽 오류가 더 중요한가요?",
+      "received_at": "2024-01-29T00:05:00Z"
+    },
+    {
+      "turn_id": "u3",
+      "role": "customer",
+      "text": "이번 예시에서는 상품 하나를 확인할 수 있어요. 과소와 과대 예측은 비슷하게 중요해요. 현재고와 입고 자료가 없으니 주문량을 확정하지 말아 주세요.",
+      "received_at": "2024-01-29T00:06:00Z"
+    }
+  ]
+}
