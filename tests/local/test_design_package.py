@@ -335,3 +335,101 @@ def test_cli_build_contract(tmp_path, capsys, existing_directory):
     recipe = json.loads((output / "recipe.json").read_text(encoding="utf-8"))
     assert referee.parse_recipe(recipe).feature_cols == tuple(package.approved_inputs)
     assert recipe == execution_contract_to_referee_recipe(contract)
+
+
+def test_consultation_handoff_derived_clock_and_standard_public_connectors():
+    catalog = ServiceOntology.model_validate(dict(
+        service_id="transit",
+        service_name="Transit",
+        scope="Real-data handoff pattern",
+        external_references=[
+            dict(reference_id="pub-holidays", name="Public Holidays", url="urn:holidays",
+                 status="joined", connector="public_holidays", rationale="Calendar", join_or_blocker="Joined",
+                 license="Public domain", evidence="Verified federal schedule",
+                 relationship_ids=["pub-holidays-rel"]),
+        ],
+        relationships=[
+            dict(relationship_id="pub-holidays-rel", from_entity="service_day", to_entity="holidays_entity",
+                 keys=[{"from_property": "service_date", "to_property": "is_public_holiday"}],
+                 meaning="Service day to holiday", cardinality="N:1", status="validated",
+                 temporal_condition="ASOF published_at < origin", evidence="Verified join"),
+        ],
+        inventory=[
+            dict(table_id="daily", source_url="urn:daily", asset="daily.csv", table="daily",
+                 status="documented", grain="day",
+                 columns=[dict(name=n, data_type="number", meaning=n)
+                          for n in ("service_date", "rail_boardings", "bus", "day_type")]),
+            dict(table_id="holidays", source_url="urn:holidays", asset="holidays.csv", table="holidays",
+                 status="profiled", grain="day", external_reference_id="pub-holidays",
+                 rows=365, sha256="b" * 64, kind="table", license="Public domain",
+                 columns=[dict(name="is_public_holiday", data_type="number", meaning="Holiday")]),
+        ],
+        entities=[
+            dict(entity_id="service_day", description="Service day", grain="day", status="materialized",
+                 key=["service_date"],
+                 properties=[
+                     dict(name="service_date", data_type="date", meaning="Date", availability="known_in_advance",
+                          sources=[{"table_id": "daily", "column": "service_date"}]),
+                     dict(name="weekday", data_type="number", meaning="Weekday", availability="known_in_advance",
+                          derived_from=[{"entity_id": "service_day", "property": "service_date"}], transformation="weekday"),
+                     dict(name="bus_published_at", data_type="timestamp", meaning="Bus clock", availability="after_outcome",
+                          derived_from=[{"entity_id": "service_day", "property": "service_date"}], transformation="plus3d"),
+                     dict(name="rail_boardings", data_type="number", meaning="Target", availability="after_outcome",
+                          sources=[{"table_id": "daily", "column": "rail_boardings"}]),
+                     dict(name="bus", data_type="number", meaning="Historic bus", availability="after_outcome",
+                          sources=[{"table_id": "daily", "column": "bus"}]),
+                     dict(name="day_type", data_type="string", meaning="Unknown timing", availability="unknown",
+                          sources=[{"table_id": "daily", "column": "day_type"}]),
+                 ]),
+            dict(entity_id="holidays_entity", description="Holidays", grain="day", status="materialized",
+                 key=["is_public_holiday"],
+                 properties=[
+                     dict(name="is_public_holiday", data_type="number", meaning="Holiday", availability="known_in_advance",
+                          sources=[{"table_id": "holidays", "column": "is_public_holiday"}]),
+                 ]),
+        ],
+    ))
+    wrapped_agreement = dict(
+        schema_version="consultation-design-requirements.v1",
+        handoff=dict(
+            recommended_track="reframed_prediction",
+            proposed_grain="One row per service date",
+            decision_terms=dict(
+                decision_time="17:00 America/Chicago",
+                accepted_external_tables=[],
+                rejected_external_tables=[],
+                signal_columns=[{"table_id": "daily", "column": "service_date"}],
+                outcome_columns=[{"table_id": "daily", "column": "rail_boardings"}],
+            ),
+        ),
+    )
+    package = build_design_package(ontology=to_linkml_yaml(catalog), design_agreement=wrapped_agreement)
+    assert {"weekday", "is_public_holiday"} <= set(package.approved_inputs)
+    assert {"bus", "bus_published_at", "day_type", "rail_boardings"} <= set(package.excluded_inputs)
+    settings = dict(
+        task="regression",
+        target_col="rail_boardings",
+        split_mode="chronological",
+        row_id_col="service_date",
+        origin_col="origin",
+        target_on_col="target_on",
+        feature_cols=["weekday", "is_public_holiday", "bus"],
+        history_feature_cols=["bus"],
+        feature_available_on={"is_public_holiday": "holiday_published_at", "bus": "bus_published_at"},
+        holdout_start="2025-01-10",
+        holdout_sha256="a" * 64,
+        gate={"mean_max": 100.0, "worst_max": 200.0, "min_gain": 0.0},
+        folds=[dict(fold_id="s1", train_end="2025-01-02", validation_start="2025-01-03", validation_end="2025-01-04")],
+        confirmation_folds=[dict(fold_id="c1", train_end="2025-01-05", validation_start="2025-01-06", validation_end="2025-01-07")],
+    )
+    contract = build_execution_contract(package, settings)
+    parsed = referee.parse_recipe(execution_contract_to_referee_recipe(contract))
+    assert parsed.feature_cols == ("weekday", "is_public_holiday", "bus")
+    assert parsed.history_feature_cols == ("bus",)
+    assert parsed.feature_available_on == {"is_public_holiday": "holiday_published_at", "bus": "bus_published_at"}
+    # Unknown-availability columns remain strictly blocked even as history features.
+    with pytest.raises(ValueError, match="unapproved"):
+        build_execution_contract(package, {**settings, "feature_cols": ["weekday", "day_type"], "history_feature_cols": ["day_type"], "feature_available_on": {"day_type": "bus_published_at"}})
+    # Inventing a clock for a non-public, non-history column remains blocked.
+    with pytest.raises(ValueError, match="override"):
+        build_execution_contract(package, {**settings, "feature_available_on": {"weekday": "invented_clock", "bus": "bus_published_at"}})

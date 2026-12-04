@@ -41,10 +41,11 @@ def build_rolling_history_features(
             raise ValueError('History lags and windows must be positive integers.')
     history = history_df.reset_index(drop=True)
     events = pd.to_datetime(history[target_on_col], utc=True, errors='raise')
+    history_origins = pd.to_datetime(history[origin_col], utc=True, errors='raise') if origin_col in history.columns else None
     releases = pd.to_datetime(history[available_on_col], utc=True, errors='raise') if available_on_col else events
     origins = pd.to_datetime(frame[origin_col], utc=True, errors='raise')
-    targets = pd.to_datetime(frame[target_on_col], utc=True, errors='raise')
-    if origins.isna().any() or targets.isna().any():
+    targets = pd.to_datetime(frame[target_on_col], utc=True, errors='raise') if target_on_col in frame.columns else None
+    if origins.isna().any() or (targets is not None and targets.isna().any()):
         raise ValueError('Prediction clocks must not be missing.')
     publication = dict(feature_available_on or {})
     columns = list(dict.fromkeys([target_col, *history_feature_cols]))
@@ -53,25 +54,66 @@ def build_rolling_history_features(
         *[f'{col}_rolling_mean_{n}' for n in windows],
         *[f'{col}_same_weekday_mean_{n}' for n in same_weekday_windows],
     )]
+    pub_times = {
+        col: pd.to_datetime(history[publication[col]], utc=True, errors='raise').to_numpy()
+        for col in columns if col in publication
+    }
+    numeric_vals = {
+        col: pd.to_numeric(history[col], errors='coerce').replace([np.inf, -np.inf], np.nan).to_numpy(dtype=float)
+        for col in columns
+    }
+    event_arr = events.to_numpy()
+    release_arr = releases.to_numpy()
+    event_weekdays = events.dt.day_of_week.to_numpy()
+    history_origin_arr = history_origins.to_numpy() if history_origins is not None else None
+    group_series = history[group_col] if group_col else None
+    origin_arr = origins.to_numpy()
+    target_weekdays = targets.dt.day_of_week.to_numpy() if targets is not None else None
     result = []
-    for position, origin in enumerate(origins):
-        base = events.lt(origin) & (releases.le(origin) if rolling_observed else releases.lt(origin))
+    for position, origin in enumerate(origin_arr):
+        base = (event_arr < origin) & (release_arr <= origin if rolling_observed else release_arr < origin)
         if group_col:
             group = frame.iloc[position][group_col]
-            base &= history[group_col].isna() if pd.isna(group) else history[group_col].eq(group)
+            gmask = group_series.isna().to_numpy() if pd.isna(group) else group_series.eq(group).to_numpy()
+            base = base & gmask
+        if target_weekdays is not None:
+            target_weekday = int(target_weekdays[position])
+        elif history_origin_arr is not None and base.any():
+            past_leads = pd.Series(events[base] - history_origins[base]).dropna()
+            target_weekday = int((origins.iloc[position] + past_leads.median()).day_of_week) if len(past_leads) else int(origins.iloc[position].day_of_week)
+        else:
+            target_weekday = int(origins.iloc[position].day_of_week)
         row = []
         for col in columns:
-            mask = base.copy()
-            if col in publication:
-                released = pd.to_datetime(history[publication[col]], utc=True, errors='raise')
-                mask &= released.le(origin) if rolling_observed else released.lt(origin)
-            # Sort by value too: floating-point aggregation is independent of input order.
-            eligible = pd.DataFrame({'event': events[mask], 'value': pd.to_numeric(history.loc[mask, col], errors='coerce')})
-            eligible = eligible.replace([np.inf, -np.inf], np.nan).dropna().sort_values(['event', 'value'])
-            series = eligible.groupby('event', sort=True)['value'].mean()
-            row.extend(float(series.iloc[-n]) if len(series) >= n else np.nan for n in lags)
-            row.extend(float(series.iloc[-n:].mean()) if len(series) else np.nan for n in windows)
-            weekday = series[series.index.day_of_week == targets.iloc[position].day_of_week]
-            row.extend(float(weekday.iloc[-n:].mean()) if len(weekday) else np.nan for n in same_weekday_windows)
+            mask = base
+            if col in pub_times:
+                released = pub_times[col]
+                mask = mask & (released <= origin if rolling_observed else released < origin)
+            vals = numeric_vals[col][mask]
+            evts = event_arr[mask]
+            valid = ~np.isnan(vals)
+            if not valid.any():
+                row.extend([np.nan] * (len(lags) + len(windows) + len(same_weekday_windows)))
+                continue
+            vals = vals[valid]
+            evts = evts[valid]
+            wds = event_weekdays[mask][valid]
+            # Sort by (event, value) so floating-point aggregation is independent of input order.
+            order = np.lexsort((vals, evts))
+            evts_s = evts[order]
+            vals_s = vals[order]
+            wds_s = wds[order]
+            uniq_evts, idx, counts = np.unique(evts_s, return_index=True, return_counts=True)
+            if len(uniq_evts) == len(evts_s):
+                series_vals = vals_s
+                series_wds = wds_s
+            else:
+                series_vals = np.add.reduceat(vals_s, idx) / counts
+                series_wds = wds_s[idx]
+            n_series = len(series_vals)
+            row.extend(float(series_vals[-n]) if n_series >= n else np.nan for n in lags)
+            row.extend(float(series_vals[-n:].mean()) for n in windows)
+            wd_vals = series_vals[series_wds == target_weekday]
+            row.extend(float(wd_vals[-n:].mean()) if len(wd_vals) else np.nan for n in same_weekday_windows)
         result.append(row)
     return pd.DataFrame(result, columns=names, index=frame.index, dtype=float)

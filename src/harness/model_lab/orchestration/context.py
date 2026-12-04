@@ -32,13 +32,33 @@ def _number(value):
 
 def safe_error(error: Exception) -> str:
     # Exception messages/tracebacks may contain raw rows, credentials or paths.
+    import json
+    from pydantic import ValidationError
+    from harness.broker.injection_guard import InjectionBlocked
+
     if isinstance(error, SyntaxError):
         return "invalid_python_syntax"
+    if isinstance(error, json.JSONDecodeError):
+        return "invalid_json_encoding"
+    if isinstance(error, InjectionBlocked):
+        return "output_policy_blocked"
+    if isinstance(error, KeyError):
+        return "unknown_component_id"
     from ..kitchen import KitchenSecurityError, KitchenExecutionError
     if isinstance(error, KitchenSecurityError):
         return "security_policy_denied"
     if isinstance(error, KitchenExecutionError):
         return "candidate_execution_failed"
+    if isinstance(error, ValidationError):
+        if any("Action must contain exactly its required payload fields" in str(item.get("msg", ""))
+               for item in error.errors()):
+            return "invalid_action_payload_fields_set_unused_to_null"
+        return "invalid_request_or_execution_failed"
+    text = str(error)
+    if text == "Execution contract mismatch.":
+        return "execution_contract_id_mismatch"
+    if text == "Unknown patch parent.":
+        return "unknown_patch_parent_bundle"
     return "invalid_request_or_execution_failed"
 
 

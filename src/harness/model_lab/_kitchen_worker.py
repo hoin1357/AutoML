@@ -80,6 +80,33 @@ def predict_batches(prepare, batches, numpy):
     return predictions
 
 
+def _normalize_deterministic_state(value, seen=None):
+    """Strip non-semantic random IDs (such as CatBoost model_guid) before hashing."""
+    if seen is None:
+        seen = set()
+    obj_id = id(value)
+    if obj_id in seen:
+        return
+    if type(value).__module__.startswith("catboost.") and hasattr(value, "get_metadata"):
+        try:
+            meta = value.get_metadata()
+            if "model_guid" in meta:
+                meta["model_guid"] = "deterministic"
+            if "train_finish_time" in meta:
+                meta["train_finish_time"] = "1970-01-01T00:00:00Z"
+        except Exception:
+            pass
+        return
+    if isinstance(value, dict):
+        seen.add(obj_id)
+        for item in value.values():
+            _normalize_deterministic_state(item, seen)
+    elif isinstance(value, (list, tuple)):
+        seen.add(obj_id)
+        for item in value:
+            _normalize_deterministic_state(item, seen)
+
+
 def execute(request, request_pipe):
     import joblib
     import numpy
@@ -89,6 +116,7 @@ def execute(request, request_pipe):
     if request["mode"] == "fit":
         candidate = load_candidate(code)
         state = candidate.fit(request["train"], request["target_col"], request["context"])
+        _normalize_deterministic_state(state)
         artifact = io.BytesIO()
         joblib.dump(state, artifact)
         model = artifact.getvalue()

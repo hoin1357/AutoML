@@ -115,7 +115,11 @@ def validate_pipeline_spec(spec, contract) -> dict:
         if set(history) - {*fixed, "history_feature_cols", "lags", "windows", "same_weekday_windows"}:
             raise ValueError("Unsupported history_config or contract override.")
         for name, expected in fixed.items():
-            if name in history and history[name] != expected:
+            if name == "feature_available_on" and name in history:
+                provided = history[name]
+                if not isinstance(provided, dict) or any(expected.get(k) != v for k, v in provided.items()):
+                    raise ValueError(f"history_config cannot override contract {name}.")
+            elif name in history and history[name] != expected:
                 raise ValueError(f"history_config cannot override contract {name}.")
         features = history.get("history_feature_cols", contract.history_feature_cols)
         if not isinstance(features, list) or not set(features) <= set(contract.history_feature_cols):
@@ -124,7 +128,7 @@ def validate_pipeline_spec(spec, contract) -> dict:
             if name in history and (not isinstance(history[name], list)
                     or any(type(size) is not int or size <= 0 for size in history[name])):
                 raise ValueError("History windows must contain positive integers.")
-        options["history_config"] = {**fixed, **history, "history_feature_cols": features}
+        options["history_config"] = {**history, **fixed, "history_feature_cols": features}
     # No candidate-created estimators are fitted or candidate code executed here.
     ModularPipeline(**options)
     return options

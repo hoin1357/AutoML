@@ -373,6 +373,15 @@ def test_history_contract_overrides_fail_at_assembly(history):
         compose(history_contract(), history_config=history)
 
 
+def test_history_config_accepts_matching_subset_of_publication_clocks():
+    contract = history_contract().model_copy(update={
+        "feature_cols": ["x", "other"],
+        "feature_available_on": {"x": "released", "other": "other_clock"},
+    })
+    bundle = compose(contract, history_config={"feature_available_on": {"x": "released"}, "lags": [1], "windows": [3], "same_weekday_windows": []})
+    assert bundle.family_id == "linear_regularized"
+
+
 def test_execution_contract_binding_and_missing_patch_parent(contract):
     proposal = turn(contract, action="submit_candidate", implementation_kind="compose", compose={"estimator_id": "hist_gbdt"})
     proposal.execution_contract_id = "other"

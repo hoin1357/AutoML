@@ -7,6 +7,13 @@ The provider schema uses JSON-encoded strings for open compose parameter maps
 (params, preprocessing, postprocess_params, history_config, split_options and each
 param_grid item). Use "{}" for an empty map and null for absent optional fields.
 The host decodes these strings and validates the full CandidateDesignTurn contract.
+Every action must populate ONLY its required payload fields and set ALL other action
+payload fields to null:
+- inspect_component: component_ids only (implementation_kind and reason MUST be null).
+- submit_candidate: implementation_kind plus ONLY the matching field (compose, patch, or custom); reason and all other payload fields MUST be null.
+- request_library: package_name, import_name, reason, expected_gain only.
+- needs_enrichment: missing_signals, reason only.
+- stop_and_promote: reason, recommended_bundle_id only.
 
 Use the dedicated ML library harness.model_lab.components. Read its catalog and
 request inspect_component to obtain actual Python module source and examples.

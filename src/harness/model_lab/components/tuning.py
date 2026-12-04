@@ -74,6 +74,12 @@ def fit_estimator(estimator, features, y, *, task, groups=None):
             options = {'group_id': codes} if name == 'catboost' else {'qid': codes} if name == 'xgboost' else {
                 'group': np.unique(codes, return_counts=True)[1]}
             estimator.fit(features[order], np.asarray(y)[order], **options)
+    if type(estimator).__module__.startswith('catboost.') and hasattr(estimator, 'get_metadata'):
+        meta = estimator.get_metadata()
+        if 'model_guid' in meta:
+            meta['model_guid'] = 'deterministic'
+        if 'train_finish_time' in meta:
+            meta['train_finish_time'] = '1970-01-01T00:00:00Z'
     return estimator
 
 

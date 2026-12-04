@@ -12,6 +12,19 @@ from ..candidates import CandidateDesignTurn
 
 
 _MAP_FIELDS = ("params", "preprocessing", "postprocess_params", "history_config", "split_options")
+_ACTION_FIELD_DESCRIPTIONS = {
+    "implementation_kind": "Required ONLY when action='submit_candidate' ('compose', 'patch', or 'custom'); MUST be null for all other actions.",
+    "compose": "Required ONLY when action='submit_candidate' and implementation_kind='compose'; MUST be null otherwise.",
+    "patch": "Required ONLY when action='submit_candidate' and implementation_kind='patch'; MUST be null otherwise.",
+    "custom": "Required ONLY when action='submit_candidate' and implementation_kind='custom'; MUST be null otherwise.",
+    "component_ids": "Required ONLY when action='inspect_component'; MUST be null otherwise.",
+    "package_name": "Required ONLY when action='request_library'; MUST be null otherwise.",
+    "import_name": "Required ONLY when action='request_library'; MUST be null otherwise.",
+    "expected_gain": "Required ONLY when action='request_library'; MUST be null otherwise.",
+    "missing_signals": "Required ONLY when action='needs_enrichment'; MUST be null otherwise.",
+    "recommended_bundle_id": "Required ONLY when action='stop_and_promote'; MUST be null otherwise.",
+    "reason": "Required ONLY when action is 'request_library', 'needs_enrichment', or 'stop_and_promote'; MUST be null for 'inspect_component' and 'submit_candidate'.",
+}
 
 
 def candidate_design_schema() -> dict:
@@ -37,6 +50,9 @@ def candidate_design_schema() -> dict:
             normalize(node["items"])
 
     normalize(schema)
+    for field, hint in _ACTION_FIELD_DESCRIPTIONS.items():
+        if field in schema.get("properties", {}):
+            schema["properties"][field]["description"] = hint
     schema.get("$defs", {}).pop("JsonValue", None)
     return schema
 

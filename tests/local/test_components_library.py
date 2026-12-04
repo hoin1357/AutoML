@@ -494,3 +494,28 @@ def test_pipeline_target_transforms_and_calibration(mode):
                                           frame.anchor.iloc[valid] if mode == 'anchor_residual' else None)
     assert state['postprocessor']['offset'] == np.median(frame.target.iloc[valid].to_numpy() - prediction)
     assert np.isfinite(predict_modular_pipeline(frame.iloc[:3], state)).all()
+
+
+def test_catboost_state_is_byte_deterministic_and_history_predict_handles_hidden_target_on():
+    import io
+    import joblib
+    from harness.model_lab.components.features import build_rolling_history_features
+    from harness.model_lab.components.tuning import fit_estimator
+
+    X = np.arange(80, dtype=float).reshape(40, 2)
+    y = X[:, 0] * 1.5 - X[:, 1] * 0.5
+    m1 = fit_estimator(make_standard_estimator('catboost', task='regression', objective='mse', seed=42, params={'iterations': 12}), X, y, task='regression')
+    m2 = fit_estimator(make_standard_estimator('catboost', task='regression', objective='mse', seed=42, params={'iterations': 12}), X, y, task='regression')
+    b1, b2 = io.BytesIO(), io.BytesIO()
+    joblib.dump(m1, b1)
+    joblib.dump(m2, b2)
+    assert b1.getvalue() == b2.getvalue()
+
+    origins = pd.date_range('2024-01-01T22:00:00Z', periods=20, freq='D')
+    targets = origins + pd.Timedelta(days=3, hours=7)
+    history = pd.DataFrame({'origin': origins, 'target_on': targets, 'y': np.arange(20, dtype=float)})
+    eval_with_target = history.iloc[[-1]].drop(columns=['y'])
+    eval_without_target = eval_with_target.drop(columns=['target_on'])
+    f_with = build_rolling_history_features(eval_with_target, history, target_col='y', origin_col='origin', target_on_col='target_on', lags=(1,), windows=(7,), same_weekday_windows=(2,))
+    f_without = build_rolling_history_features(eval_without_target, history, target_col='y', origin_col='origin', target_on_col='target_on', lags=(1,), windows=(7,), same_weekday_windows=(2,))
+    pd.testing.assert_frame_equal(f_with, f_without)

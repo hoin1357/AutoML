@@ -91,14 +91,18 @@ def _names(values, field):
 def _package_fields(catalog, agreement):
     if not isinstance(agreement, dict):
         raise ValueError("design_agreement must be a JSON object.")
-    track = agreement.get("recommended_track")
+    handoff = agreement.get("handoff") if isinstance(agreement.get("handoff"), dict) else {}
+    track = agreement.get("recommended_track", handoff.get("recommended_track"))
     if track not in {"predictive_modeling", "reframed_prediction"}:
         raise ValueError(f"recommended_track={track!r} cannot issue a training package.")
-    terms = agreement.get("decision_terms", agreement)
+    terms = agreement.get("decision_terms", handoff.get("decision_terms", agreement))
     if not isinstance(terms, dict):
         raise ValueError("decision_terms must be an object.")
-    grain = agreement.get("decision_grain", agreement.get("proposed_grain", terms.get("decision_grain")))
-    decision_time = terms.get("decision_time", agreement.get("decision_time"))
+    grain = agreement.get(
+        "decision_grain",
+        agreement.get("proposed_grain", handoff.get("decision_grain", handoff.get("proposed_grain", terms.get("decision_grain")))),
+    )
+    decision_time = terms.get("decision_time", agreement.get("decision_time", handoff.get("decision_time")))
     if not isinstance(grain, str) or not grain.strip() or not isinstance(decision_time, str) or not decision_time.strip():
         raise ValueError("Agreement requires decision_grain (or proposed_grain) and decision_time.")
     for field in ("service_id", "service_name"):
@@ -165,10 +169,18 @@ def _package_fields(catalog, agreement):
             rejected.update(_names(obj.get(field, []), field))
     accepted = terms.get("accepted_external_tables", agreement.get("accepted_external_tables", []))
     accepted = set(_names(accepted, "accepted_external_tables"))
+    standard_joined_refs = {
+        ref.reference_id
+        for ref in catalog.external_references
+        if ref.status == "joined"
+        and ref.connector in {"public_holidays", "weather_forecast", "macro_indicator"}
+        and not ({ref.reference_id, ref.url, ref.name} & rejected)
+    }
     blocked_tables = set()
     for name, table in tables.items():
         aliases = {name, table.source_url, table.external_reference_id}
-        if aliases & rejected or (table.external_reference_id and not aliases & accepted):
+        auto_public = table.external_reference_id in standard_joined_refs
+        if aliases & rejected or (table.external_reference_id and not auto_public and not (aliases & accepted)):
             blocked_tables.add(name)
     for ref in catalog.external_references:
         if ref.status != "joined" or {ref.reference_id, ref.url, ref.name} & rejected:
@@ -180,6 +192,9 @@ def _package_fields(catalog, agreement):
     }
     # Approval follows the physical source columns through aliases/derived properties.
     allowed_refs = set().union(*(lineage[key] for key in allowed)) if allowed else set()
+    for name, table in tables.items():
+        if table.external_reference_id in standard_joined_refs and name not in blocked_tables:
+            allowed_refs.update((name, col.name) for col in table.columns)
     history = resolve(agreement.get("history_only_inputs", terms.get("history_only_inputs", [])), "history_only_inputs")
     publications = agreement.get("feature_available_on", terms.get("feature_available_on", {}))
     if not isinstance(publications, dict):
@@ -193,13 +208,15 @@ def _package_fields(catalog, agreement):
     forbidden_refs = set(outcome_refs)
     forbidden_history_refs = set()
     for key, prop in properties.items():
-        refs = lineage[key]
+        direct_refs = {(s.table_id, s.column) for s in prop.sources}
+        if not direct_refs:
+            continue
         aliases = {key[1], f"{key[0]}.{key[1]}"}
-        aliases.update(alias for table, column in refs for alias in (column, f"{table}.{column}"))
+        aliases.update(alias for table, column in direct_refs for alias in (column, f"{table}.{column}"))
         if prop.availability in {"after_outcome", "unknown"} or aliases & explicit_excluded:
-            forbidden_refs.update(refs)
+            forbidden_refs.update(direct_refs)
         if prop.availability == "unknown" or aliases & explicit_excluded:
-            forbidden_history_refs.update(refs)
+            forbidden_history_refs.update(direct_refs)
     approved, history_only = set(), set()
     for key, prop in properties.items():
         refs = lineage[key]
@@ -233,8 +250,10 @@ def _package_fields(catalog, agreement):
 def build_design_package(*, ontology: ServiceOntology | str | Path,
                          design_agreement: dict | Path) -> ValidatedDesignPackage:
     agreement = _read_json(design_agreement) if isinstance(design_agreement, Path) else design_agreement
+    handoff = agreement.get("handoff") if isinstance(agreement, dict) and isinstance(agreement.get("handoff"), dict) else {}
+    track = agreement.get("recommended_track", handoff.get("recommended_track")) if isinstance(agreement, dict) else None
     # Block non-model tracks before doing any ontology processing.
-    if not isinstance(agreement, dict) or agreement.get("recommended_track") not in {"predictive_modeling", "reframed_prediction"}:
+    if not isinstance(agreement, dict) or track not in {"predictive_modeling", "reframed_prediction"}:
         raise ValueError("recommended_track does not permit a training package.")
     agreement = json.loads(json.dumps(agreement, allow_nan=False))
     catalog, format_name = _load_ontology(ontology)
@@ -295,6 +314,14 @@ class ExecutionContract(Contract):
     classes: list[str] | None = None
     seed: int = 0
     final_fit_scope: FinalFitScope = "development_excluding_confirmation"
+    timestamp_trust: str | None = None
+    conservative_lag_assumption: str | None = None
+    history_policy: str | None = None
+    history_max_origins: int | None = None
+    min_promotion_gain: float | None = None
+    regression_large_shortfall_threshold: float | None = None
+    release_regression_holdout_rows: bool | None = None
+    timeout: float | None = None
 
     @model_validator(mode="after")
     def check_recipe(self):
@@ -327,15 +354,69 @@ def build_execution_contract(package: ValidatedDesignPackage, config: dict) -> E
     if not isinstance(config, dict):
         raise ValueError("config must be an object.")
     values = dict(config)
+    catalog = ServiceOntology.model_validate(package.ontology)
+    explicit_excluded = set(catalog.excluded_inputs)
+    handoff = package.agreement.get("handoff") if isinstance(package.agreement.get("handoff"), dict) else {}
+    terms = package.agreement.get("decision_terms", handoff.get("decision_terms", package.agreement))
+    for obj in (package.agreement, terms if isinstance(terms, dict) else {}):
+        explicit_excluded.update(_names(obj.get("excluded_inputs", []), "excluded_inputs"))
+    late_history_ok = {
+        prop.name
+        for entity in catalog.entities
+        for prop in entity.properties
+        if prop.availability == "after_outcome"
+        and prop.name not in explicit_excluded
+        and prop.name not in set(package.outcome_columns)
+    }
+    requested_history = set(values.get("history_feature_cols") or ())
+    requested_clocks = values.get("feature_available_on") or {}
+    if not isinstance(requested_clocks, dict):
+        raise ValueError("feature_available_on must be an object.")
+    approved_history = {
+        name for name in requested_history
+        if name in (set(package.history_only_inputs) | late_history_ok) and name in requested_clocks
+    }
+    allowed_features = set(package.approved_inputs) | approved_history
+    effective_excluded = set(package.excluded_inputs) - approved_history
     features = _names(values.setdefault("feature_cols", list(package.approved_inputs)), "feature_cols")
-    if set(features) - set(package.approved_inputs) or set(features) & set(package.excluded_inputs):
+    if set(features) - allowed_features or set(features) & effective_excluded:
         raise ValueError("feature_cols request excluded or unapproved inputs.")
     if values.get("target_col") not in package.outcome_columns:
         raise ValueError("target_col must match package.outcome_columns.")
+    standard_public_tables = {
+        table.table_id
+        for table in catalog.inventory
+        if table.external_reference_id in {
+            ref.reference_id
+            for ref in catalog.external_references
+            if ref.status == "joined"
+            and ref.connector in {"public_holidays", "weather_forecast", "macro_indicator"}
+            and not ({ref.reference_id, ref.url, ref.name} & set(package.rejected_sources))
+        }
+    }
+    standard_public_inputs = {
+        prop.name
+        for entity in catalog.entities
+        for prop in entity.properties
+        if any(s.table_id in standard_public_tables for s in prop.sources)
+    }
     clocks = {k: v for k, v in package.feature_available_on.items() if k in features}
-    if values.get("feature_available_on", clocks) != clocks:
-        raise ValueError("feature_available_on cannot override agreed publication clocks.")
-    values["feature_available_on"] = clocks
+    if "feature_available_on" in values:
+        for k, v in clocks.items():
+            if requested_clocks.get(k) != v:
+                raise ValueError("feature_available_on cannot override agreed publication clocks.")
+        extra_clock_allowed = approved_history | standard_public_inputs
+        for k, v in requested_clocks.items():
+            if (
+                k not in features
+                or not isinstance(v, str)
+                or not v.strip()
+                or (k not in clocks and k not in extra_clock_allowed)
+            ):
+                raise ValueError("feature_available_on cannot override agreed publication clocks.")
+        values["feature_available_on"] = dict(requested_clocks)
+    else:
+        values["feature_available_on"] = clocks
     for name in ("decision_grain", "decision_time", "agreement_sha256", "ontology_sha256"):
         expected = getattr(package, name)
         if name in values and values[name] != expected:
@@ -345,7 +426,7 @@ def build_execution_contract(package: ValidatedDesignPackage, config: dict) -> E
     if "package_sha256" in values and values["package_sha256"] != digest:
         raise ValueError("config cannot override package_sha256.")
     values["package_sha256"] = digest
-    terms = package.agreement.get("decision_terms", package.agreement)
+    terms = terms if isinstance(terms, dict) else package.agreement
     for name in ("capacity", "miss_cost", "false_alarm_cost"):
         if terms.get(name) is not None:
             if name in values and values[name] != terms[name]:
