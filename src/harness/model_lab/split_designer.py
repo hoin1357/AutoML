@@ -193,6 +193,12 @@ def validate_split_plan(
             holdout = pd.to_datetime(plan.holdout_start, utc=True)
             if pd.isna(holdout):
                 raise ValueError()
+            if base_config.get("holdout_start") is not None:
+                fixed_holdout = pd.to_datetime(base_config["holdout_start"], utc=True)
+                if holdout != fixed_holdout:
+                    raise _InvalidSplit("fixed_holdout_start_mismatch")
+        except _InvalidSplit:
+            raise
         except (ValueError, TypeError, OverflowError):
             raise _InvalidSplit("invalid_fold_order") from None
         search = [(pd.Timestamp(w["validation_start"]), pd.Timestamp(w["validation_end"])) for w in updates["folds"]]
@@ -220,6 +226,8 @@ def validate_split_plan(
             or not set(plan.screen_fold_ids) <= search_ids):
         raise _InvalidSplit("invalid_screen_fold_ids")
     merged = deepcopy(base_config)
+    if base_config.get("temporal_rule_baselines") and not updates.get("temporal_rule_baselines"):
+        updates.pop("temporal_rule_baselines", None)
     merged.update(updates)
     try:
         contract = build_execution_contract(package, merged)
@@ -256,6 +264,7 @@ def design_splits_with_llm(
     summary = _project(base_config, (
         "task", "target_col", "feature_cols", "history_feature_cols", "feature_available_on",
         "origin_col", "target_on_col", "available_on_col", "group_col", "row_id_col",
+        "holdout_start", "temporal_rule_baselines",
         "gate", "secondary_gates", "seed", "final_fit_scope",
     ))
     payload = {"metadata": metadata, "base_config": summary,
