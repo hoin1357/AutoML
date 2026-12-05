@@ -13,17 +13,19 @@ from ..candidates import CandidateDesignTurn
 
 _MAP_FIELDS = ("params", "preprocessing", "postprocess_params", "history_config", "split_options")
 _ACTION_FIELD_DESCRIPTIONS = {
-    "implementation_kind": "Required ONLY when action='submit_candidate' ('compose', 'patch', or 'custom'); MUST be null for all other actions.",
-    "compose": "Required ONLY when action='submit_candidate' and implementation_kind='compose'; MUST be null otherwise.",
-    "patch": "Required ONLY when action='submit_candidate' and implementation_kind='patch'; MUST be null otherwise.",
-    "custom": "Required ONLY when action='submit_candidate' and implementation_kind='custom'; MUST be null otherwise.",
+    "action": "Choose screen_candidate for fast single-fold Search exploration (never promotion eligible), submit_candidate for full Search, inspect_candidate for full saved candidate source, inspect_component for toolbox source, request_library, needs_enrichment, or stop_and_promote. The host selects the best eligible full Search candidate.",
+    "implementation_kind": "Required ONLY for submit_candidate or screen_candidate ('compose', 'patch', or 'custom'); MUST be null otherwise.",
+    "compose": "Required ONLY for submit_candidate or screen_candidate with implementation_kind='compose'; MUST be null otherwise.",
+    "patch": "Required ONLY for submit_candidate or screen_candidate with implementation_kind='patch'; MUST be null otherwise.",
+    "custom": "Required ONLY for submit_candidate or screen_candidate with implementation_kind='custom'; MUST be null otherwise.",
+    "bundle_ids": "Required ONLY when action='inspect_candidate': a nonempty list of this run's saved full Search or screened bundle IDs; MUST be null otherwise.",
     "component_ids": "Required ONLY when action='inspect_component'; MUST be null otherwise.",
     "package_name": "Required ONLY when action='request_library'; MUST be null otherwise.",
     "import_name": "Required ONLY when action='request_library'; MUST be null otherwise.",
     "expected_gain": "Required ONLY when action='request_library'; MUST be null otherwise.",
     "missing_signals": "Required ONLY when action='needs_enrichment'; MUST be null otherwise.",
     "recommended_bundle_id": "Required ONLY when action='stop_and_promote'; MUST be null otherwise.",
-    "reason": "Required ONLY when action is 'request_library', 'needs_enrichment', or 'stop_and_promote'; MUST be null for 'inspect_component' and 'submit_candidate'.",
+    "reason": "Required ONLY when action is 'request_library', 'needs_enrichment', or 'stop_and_promote'; MUST be null for all other actions.",
 }
 
 

@@ -20,9 +20,9 @@ from ..design_package import (
     ExecutionContract, ValidatedDesignPackage, build_execution_contract, execution_contract_to_referee_recipe,
 )
 from .context import (build_model_design_context, build_search_data_profile, candidate_memory,
-                      project_search_feedback, safe_error, safe_error_fields)
+                      project_quick_screen_feedback, project_search_feedback, safe_error, safe_error_fields)
 from .journal import DesignJournal, atomic_json
-from .policy import DesignBudget, preserves_secondary_gates, select_final_candidate
+from .policy import DesignBudget, select_final_candidate
 from .schema import candidate_design_schema, decode_candidate_turn
 
 
@@ -63,21 +63,27 @@ class IterativeDesignController:
     """
 
     def __init__(self, transport: APITransport, *, prompts_dir: Path, budget: DesignBudget | None = None,
-                 evaluator=None, library_installer=None):
+                 evaluator=None, screener=None, library_installer=None):
         self.transport = transport
         self.prompts_dir = Path(prompts_dir)
         self.budget = budget or DesignBudget()
         self.evaluator = evaluator or referee.run_development
+        self.screener = screener or referee.quick_screen_candidate
         self.library_installer = library_installer or _install
 
     def run(self, design_package, execution_contract, development_path, output_dir, *, resume=False) -> dict:
-        package = _load(design_package, ValidatedDesignPackage)
-        contract = _load(execution_contract, ExecutionContract)
-        rebuilt = build_execution_contract(package, contract.model_dump(mode="json"))
-        if rebuilt != contract:
-            raise ValueError("ExecutionContract differs from the validated design package.")
-        if not (contract.confirmation_folds or contract.confirmation_fraction is not None):
-            raise ValueError("Design runs require a locked Confirmation partition.")
+        try:
+            package = _load(design_package, ValidatedDesignPackage)
+            contract = _load(execution_contract, ExecutionContract)
+            rebuilt = build_execution_contract(package, contract.model_dump(mode="json"))
+            if rebuilt != contract:
+                raise ValueError("ExecutionContract differs from the validated design package.")
+            if not (contract.confirmation_folds or contract.confirmation_fraction is not None):
+                raise ValueError("Design runs require a locked Confirmation partition.")
+        except ValueError:
+            if resume:
+                raise ValueError("Resume inputs, instructions or budget differ from the saved run.") from None
+            raise
         development_path, output_dir = Path(development_path).resolve(), Path(output_dir).resolve()
         instruction = autonomous_model_design_instruction(self.prompts_dir)
         # Hash bytes locally; neither the bytes nor their path enter an LLM request.
@@ -90,16 +96,42 @@ class IterativeDesignController:
         with journal.exclusive():
             if resume:
                 state = journal.restore()
-                if state["binding"] != binding:
+                saved_budget = state.get("budget")
+                current_budget = self.budget.model_dump(mode="json")
+                expandable = {"max_turns", "max_candidates", "max_failed_attempts", "max_screen_attempts",
+                              "max_inspect_turns", "max_library_requests", "max_runtime_seconds"}
+                budget_matches = state["binding"]["budget"] == binding["budget"]
+                if saved_budget is not None:
+                    budget_matches = (canonical_sha256(saved_budget) == state["binding"]["budget"]
+                                      and saved_budget.keys() == current_budget.keys()
+                                      and all(current_budget[key] >= value if key in expandable
+                                              else current_budget[key] == value
+                                              for key, value in saved_budget.items()))
+                if (any(state["binding"].get(key) != binding[key]
+                        for key in ("package", "contract", "development", "instruction")) or not budget_matches):
                     raise ValueError("Resume inputs, instructions or budget differ from the saved run.")
+                expanded = state["binding"]["budget"] != binding["budget"]
+                state.update(binding=binding, budget=current_budget)
+                for key in ("failed_attempts", "screen_attempts"):
+                    state.setdefault(key, 0)
+                for key in ("screened_candidates", "inspected_candidates"):
+                    state.setdefault(key, [])
+                # Only budget-stopped Search may reopen. Private evaluation locks
+                # and explicit enrichment stops remain terminal even after expansion.
+                if (expanded and state["phase"] == "STOPPED" and state["confirmation"] is None
+                        and state["status"] in {"no_qualified_candidate", "runtime_exhausted"}):
+                    state.update(phase="PREPARE_CONTEXT", status="running")
+                if expanded:
+                    journal.record(state, "budget_expanded")
                 if state["phase"] in {"DONE", "STOPPED", "FAILED"}:
                     return self._result(state, output_dir)
                 # A killed process cannot report its last call's duration. Charge
                 # the unaccounted wall interval conservatively, including downtime.
                 state["elapsed_seconds"] += max(0., time.time() - state["checkpoint_at"])
-                for entry in state["candidates"]:
+                for entry in [*state["candidates"], *state["screened_candidates"]]:
                     if entry["evaluation_status"] == "reserved":
                         entry["evaluation_status"] = "interrupted"
+                        state["failed_attempts"] += 1
                 if state["confirmation"] is not None:
                     if state["confirmation"]["status"] == "completed" and state["status"] == "ready_for_holdout":
                         self._freeze(output_dir, state["selected_bundle_id"], contract)
@@ -115,8 +147,10 @@ class IterativeDesignController:
                     raise ValueError("Design output already exists; use resume=True.")
                 state = {"version": 1, "binding": binding, "phase": "VALIDATE_DESIGN", "status": "running",
                          "turns": 0, "candidate_attempts": 0, "inspect_turns": 0, "library_requests": 0,
+                         "failed_attempts": 0, "screen_attempts": 0, "budget": self.budget.model_dump(mode="json"),
                          "elapsed_seconds": 0., "checkpoint_at": time.time(),
                          "extra_allowed_modules": [], "inspected_components": [],
+                         "screened_candidates": [], "inspected_candidates": [],
                          "feedback": [], "candidates": [], "confirmation": None, "selected_bundle_id": None}
                 journal.record(state, "validated")
             recipe = execution_contract_to_referee_recipe(contract)
@@ -136,6 +170,8 @@ class IterativeDesignController:
                 elapsed = previous_elapsed + time.monotonic() - started
                 return {"turns": max(0, self.budget.max_turns - state["turns"]),
                         "candidates": max(0, self.budget.max_candidates - state["candidate_attempts"]),
+                        "failed_attempts": max(0, self.budget.max_failed_attempts - state["failed_attempts"]),
+                        "screen_attempts": max(0, self.budget.max_screen_attempts - state["screen_attempts"]),
                         "inspect_turns": max(0, self.budget.max_inspect_turns - state["inspect_turns"]),
                         "library_requests": max(0, self.budget.max_library_requests - state["library_requests"]),
                         "runtime_seconds": max(0., self.budget.max_runtime_seconds - elapsed)}
@@ -146,13 +182,24 @@ class IterativeDesignController:
                 state["feedback"].append(item)
                 checkpoint("RETURN_FEEDBACK")
 
+            def saved_bundle(bundle_id):
+                # Resolve only host-recorded IDs; never form paths from an unknown request.
+                for collection, directory in (("candidates", "bundles"), ("screened_candidates", "screen_bundles")):
+                    for entry in state[collection]:
+                        if entry["bundle_id"] == bundle_id:
+                            return load_bundle(output_dir / directory / entry["bundle_id"])
+                raise ValueError("Unknown saved candidate bundle.")
+
             try:
                 while (state["phase"] not in {"SELECT_FINAL", "CONFIRM_ONCE", "FREEZE"}
-                       and remaining()["turns"] and remaining()["candidates"] and remaining()["runtime_seconds"]):
+                       and remaining()["turns"] and remaining()["candidates"]
+                       and remaining()["failed_attempts"] and remaining()["runtime_seconds"]):
                     checkpoint("PREPARE_CONTEXT")
                     context = build_model_design_context(
                         package, contract, extra_allowed_modules=state["extra_allowed_modules"],
                         inspected_components=state["inspected_components"], candidates=state["candidates"],
+                        screened_candidates=state["screened_candidates"],
+                        inspected_candidates=state["inspected_candidates"],
                         remaining_budget=remaining(), feedback=state["feedback"], system_instruction=instruction,
                         search_data_profile=search_data_profile,
                     )
@@ -165,6 +212,7 @@ class IterativeDesignController:
                     try:
                         response = self.transport.send(request)
                         if response.status != "completed" or not response.output:
+                            state["failed_attempts"] += 1
                             feedback(action, "rejected", "transport_not_completed")
                             continue
                         if len(response.output.encode("utf-8")) > 1024 * 1024:
@@ -172,14 +220,17 @@ class IterativeDesignController:
                         raw = json.loads(response.output)
                         if not isinstance(raw, dict):
                             raise ValueError("Expected one candidate action.")
-                        action = raw.get("action")
-                        if action not in {"inspect_component", "request_library", "submit_candidate",
-                                          "needs_enrichment", "stop_and_promote"}:
-                            action = "invalid"
-                        # Charge attempts before semantic/static validation, including dangerous requests.
+                        proposed_action = raw.get("action")
+                        if type(proposed_action) is str and proposed_action in {
+                            "inspect_component", "inspect_candidate", "request_library", "submit_candidate",
+                            "screen_candidate", "needs_enrichment", "stop_and_promote",
+                        }:
+                            action = proposed_action
+                        # Inspection/library requests reserve their own budgets up front.
+                        # Candidate/screen budgets count only completed evaluations.
                         counter, limit = {
-                            "submit_candidate": ("candidate_attempts", self.budget.max_candidates),
                             "inspect_component": ("inspect_turns", self.budget.max_inspect_turns),
+                            "inspect_candidate": ("inspect_turns", self.budget.max_inspect_turns),
                             "request_library": ("library_requests", self.budget.max_library_requests),
                         }.get(action, (None, None))
                         if counter:
@@ -187,6 +238,9 @@ class IterativeDesignController:
                                 feedback(action, "denied", "action_budget_exhausted")
                                 continue
                             state[counter] += 1
+                        if action == "screen_candidate" and not remaining()["screen_attempts"]:
+                            feedback(action, "denied", "action_budget_exhausted")
+                            continue
                         checkpoint("VALIDATE_CANDIDATE", "action_reserved")
                         raw = decode_candidate_turn(raw)
                         validate_output(raw, instruction)
@@ -201,6 +255,17 @@ class IterativeDesignController:
                             by_id.update({item["component_id"]: item for item in inspected})
                             state["inspected_components"] = list(by_id.values())
                             feedback(action, "completed", "component_source_available")
+                        elif action == "inspect_candidate":
+                            inspected = []
+                            for bundle_id in turn.bundle_ids:
+                                bundle = saved_bundle(bundle_id)
+                                item = {**candidate_memory(bundle), "source_code": bundle.source_code}
+                                validate_output(item, instruction)
+                                inspected.append(item)
+                            by_id = {item["bundle_id"]: item for item in state["inspected_candidates"]}
+                            by_id.update({item["bundle_id"]: item for item in inspected})
+                            state["inspected_candidates"] = list(by_id.values())
+                            feedback(action, "completed", "candidate_source_available")
                         elif action == "request_library":
                             self._request_library(turn, state, remaining()["runtime_seconds"])
                             feedback(action, "approved", "import_approved")
@@ -210,46 +275,60 @@ class IterativeDesignController:
                             checkpoint("STOPPED")
                             return self._result(state, output_dir)
                         elif action == "stop_and_promote":
+                            state["llm_recommended_bundle_id"] = turn.recommended_bundle_id
                             checkpoint("SELECT_FINAL")
                             break
-                        elif action == "submit_candidate":
+                        elif action in {"submit_candidate", "screen_candidate"}:
                             parent = None
                             if turn.patch:
-                                parent_entry = next((c for c in state["candidates"]
-                                                     if c["bundle_id"] == turn.patch.parent_bundle_id), None)
-                                if parent_entry is None:
+                                try:
+                                    parent = saved_bundle(turn.patch.parent_bundle_id)
+                                except ValueError:
                                     raise ValueError("Unknown patch parent.")
-                                parent = load_bundle(output_dir / "bundles" / parent_entry["bundle_id"])
                             bundle = assemble_candidate(turn, contract, parent_bundle=parent,
                                                         extra_allowed_modules=state["extra_allowed_modules"])
+                            screening = action == "screen_candidate"
+                            collection = state["screened_candidates" if screening else "candidates"]
                             if any(c["bundle_id"] == bundle.bundle_id or c["source_sha256"] == bundle.source_sha256
-                                   for c in state["candidates"]):
+                                   for c in collection):
                                 feedback(action, "skipped", "candidate_already_reserved_or_evaluated")
                                 continue
-                            bundle_dir = output_dir / "bundles" / bundle.bundle_id
+                            bundle_dir = output_dir / ("screen_bundles" if screening else "bundles") / bundle.bundle_id
                             save_bundle(bundle, bundle_dir)
                             entry = {**candidate_memory(bundle), "evaluation_status": "reserved"}
                             validate_output(entry, instruction)
-                            state["candidates"].append(entry)
-                            checkpoint("SEARCH_EVALUATE", "search_reserved")
+                            collection.append(entry)
+                            checkpoint("SCREEN_EVALUATE" if screening else "SEARCH_EVALUATE",
+                                       "screen_reserved" if screening else "search_reserved")
                             try:
-                                report = self.evaluator(
-                                    bundle_dir / "candidate_pipeline.py", recipe_path, development_path,
-                                    output_dir / "search" / bundle.bundle_id, evaluate_confirmation=False,
-                                    extra_allowed_modules=tuple(bundle.extra_allowed_modules),
-                                    candidate_id=bundle.bundle_id, family_id=bundle.family_id,
-                                )
-                                entry["search"] = project_search_feedback(report, recipe)
+                                if screening:
+                                    report = self.screener(
+                                        bundle_dir / "candidate_pipeline.py", recipe_path, development_path,
+                                        include_prediction_errors=False, include_blend_inputs=False,
+                                        extra_allowed_modules=tuple(bundle.extra_allowed_modules),
+                                        candidate_id=bundle.bundle_id, family_id=bundle.family_id,
+                                    )
+                                    projected = project_quick_screen_feedback(report, recipe)
+                                else:
+                                    report = self.evaluator(
+                                        bundle_dir / "candidate_pipeline.py", recipe_path, development_path,
+                                        output_dir / "search" / bundle.bundle_id, evaluate_confirmation=False,
+                                        extra_allowed_modules=tuple(bundle.extra_allowed_modules),
+                                        candidate_id=bundle.bundle_id, family_id=bundle.family_id,
+                                    )
+                                    projected = project_search_feedback(report, recipe)
+                                validate_output(projected, instruction)
+                                entry["quick_screen" if screening else "search"] = projected
                                 entry["evaluation_status"] = "completed"
-                                if parent is not None and "search" in parent_entry:
-                                    entry["preserves_secondary_gates"] = preserves_secondary_gates(
-                                        parent_entry["search"], entry["search"], recipe)
+                                state["screen_attempts" if screening else "candidate_attempts"] += 1
                             except Exception as error:
                                 entry["evaluation_status"] = "failed"
+                                state["failed_attempts"] += 1
                                 feedback(action, "rejected", safe_error(error), **safe_error_fields(error, bundle.source_code))
                                 continue
-                            feedback(action, "completed", "search_feedback_available")
+                            feedback(action, "completed", "screen_feedback_available" if screening else "search_feedback_available")
                     except Exception as error:
+                        state["failed_attempts"] += 1
                         code = str(error) if isinstance(error, _LibraryDenied) else safe_error(error)
                         feedback(action, "denied" if action == "request_library" else "rejected", code,
                                  **safe_error_fields(error))
@@ -324,6 +403,7 @@ class IterativeDesignController:
         return {"status": state["status"], "phase": state["phase"],
                 "selected_bundle_id": state["selected_bundle_id"],
                 "turns": state["turns"], "candidate_attempts": state["candidate_attempts"],
+                "failed_attempts": state.get("failed_attempts", 0), "screen_attempts": state.get("screen_attempts", 0),
                 "confirmation_attempts": int(state["confirmation"] is not None),
                 "extra_allowed_modules": state["extra_allowed_modules"], "output_dir": str(output_dir),
                 **({"enrichment": state["enrichment"]} if "enrichment" in state else {})}

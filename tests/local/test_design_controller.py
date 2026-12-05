@@ -34,7 +34,7 @@ def inputs(tmp_path):
 def turn(contract, action="submit_candidate", **kwargs):
     result = dict(execution_contract_id=contract.contract_id, hypothesis="Reduce bias",
                   target_weakness="Search error", expected_gain_note="Improve MAE", action=action)
-    if action == "submit_candidate" and not kwargs:
+    if action in {"submit_candidate", "screen_candidate"} and not kwargs:
         kwargs = dict(implementation_kind="compose", compose={"estimator_id": "linear_regularized"})
     if action == "stop_and_promote":
         kwargs = {"reason": "Search complete", "recommended_bundle_id": "host-selects", **kwargs}
@@ -198,7 +198,8 @@ def test_resume_deduplicates_bundle_and_source_hash(inputs):
                                            prompts_dir=PROMPTS, evaluator=evaluator)
     result = controller.run(*inputs, resume=True)
     assert result["status"] == "ready_for_holdout" and len(evaluator.calls) == 2
-    assert result["candidate_attempts"] == 3
+    assert result["candidate_attempts"] == 1
+    assert result["failed_attempts"] == 0
 
 
 @pytest.mark.parametrize("interrupt_at", [0, 1])
@@ -218,7 +219,8 @@ def test_static_and_runtime_failures_charge_budget_and_redact_errors(inputs):
     bad = turn(contract, implementation_kind="custom", custom={"reason": "test", "source_code": "import os"})
     evaluator = Evaluator(errors=[ValueError("raw_row_secret 987654321 C:/private/secret")])
     result, transport, evaluator = run(inputs, [bad, turn(contract), turn(contract, "stop_and_promote")], evaluator)
-    assert result["candidate_attempts"] == 2 and result["turns"] == 3
+    assert result["candidate_attempts"] == 0 and result["turns"] == 3
+    assert result["failed_attempts"] == 2
     assert len(evaluator.calls) == 1
     assert "raw_row_secret" not in json.dumps(transport.contexts)
     assert "987654321" not in json.dumps(transport.contexts)
@@ -484,7 +486,8 @@ def test_resume_rejects_changed_contract_or_development(inputs):
     run(inputs, [turn(inputs[1], "stop_and_promote")])
     inputs[2].write_text("changed")
     with pytest.raises(ValueError, match="Resume inputs"):
-        IterativeDesignController(Transport([]), prompts_dir=PROMPTS).run(*inputs, resume=True)
+        IterativeDesignController(Transport([]), prompts_dir=PROMPTS,
+                                  budget=DesignBudget(max_turns=100)).run(*inputs, resume=True)
 
 
 def test_provider_wire_schema_is_closed_and_decodes_parameter_maps(inputs):
@@ -541,10 +544,330 @@ def test_turn_candidate_and_inspect_budgets(inputs):
     assert state["inspect_turns"] == 1 and state["feedback"][-1]["code"] == "action_budget_exhausted"
 
 
-def test_candidate_budget_includes_static_failure(inputs):
+def test_candidate_budget_excludes_static_failure(inputs):
     bad = turn(inputs[1], implementation_kind="custom", custom={"reason": "test", "source_code": "import os"})
     result, transport, evaluator = run(inputs, [bad, turn(inputs[1])], budget=DesignBudget(max_candidates=1))
-    assert result["candidate_attempts"] == 1 and len(transport.contexts) == 1 and not evaluator.calls
+    assert result["candidate_attempts"] == 1 and len(transport.contexts) == 2
+    assert result["failed_attempts"] == 1 and len(evaluator.calls) == 2
+
+
+def screen_report():
+    return {"stage": "quick_screen", "primary_metric": "mae", "primary_score": .3,
+            "strongest_baseline": "group_mean", "baseline_score": .8, "gain": .625,
+            "elapsed_seconds": .01, "metrics": {"mae": .3, "rmse": .4, "raw_category": 7,
+                                                "brier": float("nan")},
+            "error_diagnostics": {"mean_residual": -.1, "raw_rows": ["row_secret"],
+                                  "target_quantile_bias": [{"interval": "upper_quartile", "count": 10, "mae": .5}]},
+            "prediction_errors": [987654321], "_blend_inputs": {"targets": [987654321]},
+            "confirmation": {"metrics": {"mae": 987654321}}, "holdout": {"mae": 987654321},
+            "search_qualified": True, "leakage_check": {"passed": True}, "reproducibility": {"passed": True}}
+
+
+def test_screen_safe_feedback_separate_budget_and_no_promotion(inputs):
+    calls = []
+    def screener(*args, **kwargs):
+        calls.append((args, kwargs))
+        return screen_report()
+    first = turn(inputs[1], "screen_candidate")
+    bundle = assemble_candidate(CandidateDesignTurn.model_validate(first), inputs[1])
+    result, transport, evaluator = run(inputs, [first, turn(inputs[1], "stop_and_promote",
+        recommended_bundle_id=bundle.bundle_id)], screener=screener)
+    assert result["screen_attempts"] == 1 and result["candidate_attempts"] == result["failed_attempts"] == 0
+    assert result["confirmation_attempts"] == 0 and not evaluator.calls
+    assert result["selected_bundle_id"] is None
+    assert len(calls) == 1
+    assert calls[0][1]["include_prediction_errors"] is calls[0][1]["include_blend_inputs"] is False
+    assert calls[0][0][0].parent.parent.name == "screen_bundles"
+    state = DesignJournal(inputs[3]).restore()
+    assert state["candidates"] == [] and state["llm_recommended_bundle_id"] == bundle.bundle_id
+    projected = transport.contexts[-1]["screened_candidates"][0]["quick_screen"]
+    assert projected["metrics"] == {"mae": .3, "rmse": .4}
+    assert projected["error_diagnostics"]["mean_residual"] == -.1
+    assert projected["strongest_baseline"] == "group_mean"
+    assert transport.contexts[-1]["remaining_budget"]["screen_attempts"] == 29
+    encoded = json.dumps([transport.contexts, state["screened_candidates"]], allow_nan=False)
+    for forbidden in ("prediction_errors", "_blend_inputs", "987654321", "row_secret", "raw_category", '"confirmation"', '"holdout"'):
+        assert forbidden not in encoded
+
+
+@pytest.mark.parametrize("stage", ["search", "confirmation", "holdout", None])
+def test_screen_projection_rejects_other_stages(stage):
+    from harness.model_lab.orchestration.context import project_quick_screen_feedback
+    with pytest.raises(ValueError, match="Only Search quick_screen"):
+        project_quick_screen_feedback({**screen_report(), "stage": stage}, config())
+
+
+def test_screen_projection_idempotent_and_strips_unregistered_labels():
+    from harness.model_lab.orchestration.context import project_quick_screen_feedback
+    report = screen_report()
+    report.update(primary_metric="C:/private/file", strongest_baseline="raw_category",
+                  primary_score=float("inf"), elapsed_seconds="sk-proj-abcdefghijklmnop")
+    report["error_diagnostics"]["by_fold"] = {"confirmation-1": {"mae": 123456789}}
+    safe = project_quick_screen_feedback(report, config())
+    assert safe["primary_metric"] == "mae" and safe["strongest_baseline"] is None
+    assert safe["primary_score"] is safe["elapsed_seconds"] is None
+    assert project_quick_screen_feedback(safe, config()) == safe
+    assert "123456789" not in json.dumps(safe)
+
+
+def test_failed_screen_charges_failure_budget_only(inputs):
+    def screener(*args, **kwargs):
+        raise ValueError("raw_category C:/private/file 987654321")
+    result, _, evaluator = run(inputs, [turn(inputs[1], "screen_candidate")],
+                               screener=screener, budget=DesignBudget(max_failed_attempts=1))
+    assert result["failed_attempts"] == 1 and result["candidate_attempts"] == result["screen_attempts"] == 0
+    assert not evaluator.calls
+    state = DesignJournal(inputs[3]).restore()
+    assert state["screened_candidates"][0]["evaluation_status"] == "failed"
+    assert "987654321" not in json.dumps(state)
+
+
+def test_screen_duplicate_and_cap_do_not_block_full_search(inputs):
+    calls = []
+    def screener(*args, **kwargs):
+        calls.append(args)
+        return screen_report()
+    first = turn(inputs[1], "screen_candidate")
+    result, transport, evaluator = run(inputs, [first, first, turn(inputs[1]), turn(inputs[1], "stop_and_promote")],
+                                       screener=screener, budget=DesignBudget(max_screen_attempts=1))
+    assert len(calls) == 1 and len(evaluator.calls) == 2
+    assert result["screen_attempts"] == result["candidate_attempts"] == 1
+    assert result["failed_attempts"] == 0
+    assert transport.contexts[2]["feedback"][-1]["code"] == "action_budget_exhausted"
+
+
+@pytest.mark.parametrize("action", ["submit_candidate", "screen_candidate"])
+def test_inspect_candidate_returns_full_source_from_saved_bundle(inputs, action):
+    source = TWO_STAGE + "\n# harmless padding\n" * 1100
+    first = turn(inputs[1], action, implementation_kind="custom",
+                 custom={"reason": "Two stages", "source_code": source})
+    bundle = assemble_candidate(CandidateDesignTurn.model_validate(first), inputs[1])
+    result, transport, _ = run(inputs, [first,
+        turn(inputs[1], "inspect_candidate", bundle_ids=[bundle.bundle_id]), turn(inputs[1], "stop_and_promote")],
+        screener=lambda *args, **kwargs: screen_report())
+    inspected = transport.contexts[-1]["inspected_candidates"][0]
+    assert inspected["source_code"] == bundle.source_code and len(inspected["source_code"]) > 16384
+    assert inspected["hypothesis"] == first["hypothesis"] and inspected["implementation_kind"] == "custom"
+    state = DesignJournal(inputs[3]).restore()
+    assert state["inspect_turns"] == 1 and result["failed_attempts"] == 0
+
+
+def test_unknown_inspect_id_fails_safely_and_charges_shared_inspection_budget(inputs):
+    result, transport, _ = run(inputs, [turn(inputs[1], "inspect_candidate", bundle_ids=["unknown"]),
+        turn(inputs[1], "inspect_component", component_ids=["make_standard_estimator"]),
+        turn(inputs[1], "stop_and_promote")], budget=DesignBudget(max_inspect_turns=1))
+    assert result["candidate_attempts"] == 0 and result["failed_attempts"] == 1
+    assert transport.contexts[1]["feedback"][-1]["code"] == "unknown_candidate_bundle"
+    assert transport.contexts[-1]["feedback"][-1]["code"] == "action_budget_exhausted"
+    assert transport.contexts[-1]["inspected_candidates"] == []
+
+
+def test_screen_bundle_can_be_full_search_patch_parent(inputs):
+    first = turn(inputs[1], "screen_candidate")
+    parent = assemble_candidate(CandidateDesignTurn.model_validate(first), inputs[1])
+    patched = turn(inputs[1], implementation_kind="patch", patch={"parent_bundle_id": parent.bundle_id,
+        "parent_source_sha256": parent.source_sha256, "patches": [{"slot": "postprocessor",
+        "source_code": "def postprocessor(prediction, postprocess_state, context):\n    return prediction + 0.1\n"}]})
+    result, transport, evaluator = run(inputs, [first, patched, turn(inputs[1], "stop_and_promote")],
+                                       screener=lambda *args, **kwargs: screen_report())
+    assert result["status"] == "ready_for_holdout" and len(evaluator.calls) == 2
+    assert transport.contexts[-1]["previous_candidates"][0]["parent_bundle_id"] == parent.bundle_id
+
+
+@pytest.mark.parametrize("bad", [None, {"action": "submit_candidate"}, {"action": ["untrusted"]}])
+def test_invalid_actions_bounded_by_failure_budget(inputs, bad):
+    result, transport, evaluator = run(inputs, [bad] * 5,
+        budget=DesignBudget(max_failed_attempts=2, max_turns=10, max_candidates=1))
+    assert result["failed_attempts"] == 2 and result["candidate_attempts"] == 0
+    assert len(transport.contexts) == 2 and not evaluator.calls
+
+
+def test_invalid_json_charges_failure_budget(inputs):
+    class InvalidTransport(Transport):
+        def send(self, context):
+            return TransportResult("completed", "{invalid json")
+    result = IterativeDesignController(InvalidTransport([]), prompts_dir=PROMPTS,
+        budget=DesignBudget(max_failed_attempts=1)).run(*inputs)
+    assert result["failed_attempts"] == 1 and result["candidate_attempts"] == 0
+    assert DesignJournal(inputs[3]).restore()["feedback"][-1]["code"] == "invalid_json_encoding"
+
+
+def test_expanded_budget_resumes_stopped_search(inputs):
+    original = DesignBudget(max_turns=1, max_candidates=1, max_failed_attempts=1, max_screen_attempts=1,
+                            max_inspect_turns=1, max_library_requests=1, max_runtime_seconds=60)
+    run(inputs, [{"action": "submit_candidate"}], budget=original)
+    expanded = original.model_copy(update={key: getattr(original, key) + 1 for key in (
+        "max_turns", "max_candidates", "max_failed_attempts", "max_screen_attempts", "max_inspect_turns",
+        "max_library_requests", "max_runtime_seconds")})
+    evaluator = Evaluator()
+    result = IterativeDesignController(Transport([turn(inputs[1])]), prompts_dir=PROMPTS,
+        evaluator=evaluator, budget=expanded).run(*inputs, resume=True)
+    assert result["status"] == "ready_for_holdout" and result["candidate_attempts"] == 1
+    assert DesignJournal(inputs[3]).restore()["budget"] == expanded.model_dump(mode="json")
+
+
+@pytest.mark.parametrize("change", ["max_turns", "max_candidates", "max_failed_attempts", "max_screen_attempts",
+                                    "max_inspect_turns", "max_library_requests", "max_runtime_seconds",
+                                    "allow_library_install", "approved_installable_packages"])
+def test_resume_rejects_budget_shrink_or_changed_install_policy(inputs, change):
+    budget = DesignBudget()
+    run(inputs, [turn(inputs[1], "stop_and_promote")], budget=budget)
+    value = (True if change == "allow_library_install" else ("torch",) if change == "approved_installable_packages"
+             else getattr(budget, change) - 1)
+    updated = budget.model_copy(update={change: value})
+    with pytest.raises(ValueError, match="Resume inputs"):
+        IterativeDesignController(Transport([]), prompts_dir=PROMPTS, budget=updated).run(*inputs, resume=True)
+
+
+def test_expanded_resume_still_rejects_changed_contract(inputs):
+    run(inputs, [turn(inputs[1], "stop_and_promote")])
+    contract = build_execution_contract(inputs[0], {**config(), "seed": inputs[1].seed + 1})
+    with pytest.raises(ValueError, match="Resume inputs"):
+        IterativeDesignController(Transport([]), prompts_dir=PROMPTS, budget=DesignBudget(max_turns=100)).run(
+            inputs[0], contract, inputs[2], inputs[3], resume=True)
+
+
+@pytest.mark.parametrize("rebuild_contract", [False, True])
+def test_expanded_resume_rejects_changed_package(inputs, rebuild_contract):
+    run(inputs, [turn(inputs[1], "stop_and_promote")])
+    changed_ontology = ontology().model_copy(update={"service_name": "Changed service"})
+    package = build_design_package(ontology=changed_ontology, design_agreement=agreement())
+    contract = build_execution_contract(package, config()) if rebuild_contract else inputs[1]
+    with pytest.raises(ValueError, match="Resume inputs"):
+        IterativeDesignController(Transport([]), prompts_dir=PROMPTS, budget=DesignBudget(max_turns=100)).run(
+            package, contract, inputs[2], inputs[3], resume=True)
+
+
+def test_recommendation_is_audit_only_and_parent_history_does_not_veto(inputs):
+    first = turn(inputs[1])
+    bundle = assemble_candidate(CandidateDesignTurn.model_validate(first), inputs[1])
+    second = turn(inputs[1], implementation_kind="compose", compose={"estimator_id": "hist_gbdt"})
+    result, _, _ = run(inputs, [first, second, turn(inputs[1], "stop_and_promote", recommended_bundle_id=bundle.bundle_id)])
+    assert result["selected_bundle_id"] != bundle.bundle_id
+    assert DesignJournal(inputs[3]).restore()["llm_recommended_bundle_id"] == bundle.bundle_id
+    candidates = [{"evaluation_status": "completed", "preserves_secondary_gates": False, "search": search_report()}]
+    assert select_final_candidate(candidates, config()) is candidates[0]
+
+
+@pytest.mark.parametrize("failed_gate", ["leakage_check", "reproducibility"])
+def test_selection_still_requires_every_security_gate(failed_gate):
+    report = search_report()
+    report[failed_gate]["passed"] = False
+    assert select_final_candidate([{"evaluation_status": "completed", "search": report}], config()) is None
+
+
+def test_cli_design_budget_defaults_and_explicit_options():
+    from harness.cli import create_parser
+    parser = create_parser()
+    arguments = ["model-lab", "design-run", "--model", "test", "--design-package", "package.json",
+                 "--contract", "contract.json", "--development", "development.csv", "--output-dir", "run"]
+    parsed = parser.parse_args(arguments)
+    for key in ("max_turns", "max_candidates", "max_failed_attempts", "max_screen_attempts", "max_runtime_seconds"):
+        assert getattr(parsed, key) == getattr(DesignBudget(), key)
+    parsed = parser.parse_args(arguments + ["--max-turns", "60", "--max-candidates", "25",
+        "--max-failed-attempts", "40", "--max-screen-attempts", "35", "--max-runtime-seconds", "20000"])
+    assert (parsed.max_turns, parsed.max_candidates, parsed.max_failed_attempts,
+            parsed.max_screen_attempts, parsed.max_runtime_seconds) == (60, 25, 40, 35, 20000.)
+
+
+def test_default_screener_only_fits_single_search_fold(inputs, monkeypatch):
+    import numpy as np
+    import pandas as pd
+    from harness.model_lab import kitchen
+    from harness.model_lab.design_package import execution_contract_to_referee_recipe
+
+    monkeypatch.setenv("HARNESS_REFEREE_LEDGER", str(inputs[3].parent / "test-ledger"))
+    frame = pd.DataFrame({"x": np.arange(60, dtype=float), "outcome": np.arange(60, dtype=float),
+                          "group": np.arange(60) // 3})
+    recipe = referee.parse_recipe(execution_contract_to_referee_recipe(inputs[1]))
+    _, hidden_indices = referee.static_confirmation_indices(frame, recipe)
+    frame.loc[hidden_indices, ["x", "outcome"]] = 987654321.
+    frame.to_csv(inputs[2], index=False)
+    calls = []
+    def fit(source, train, batches, target_col, context, **kwargs):
+        calls.append((train, batches))
+        assert train["x"].max() < 60 and train[target_col].max() < 60
+        assert all(batch["x"].max() < 60 for batch, _ in batches)
+        return kitchen.KitchenBatchResult([batch["x"].to_numpy() for batch, _ in batches], b"model", 0.)
+    monkeypatch.setattr(kitchen, "run_candidate_batches", fit)
+    result, transport, evaluator = run(inputs, [turn(inputs[1], "screen_candidate"), turn(inputs[1], "stop_and_promote")])
+    assert len(calls) == 1 and not evaluator.calls
+    assert result["screen_attempts"] == 1 and result["confirmation_attempts"] == 0
+    assert "987654321" not in json.dumps(transport.contexts)
+
+
+@pytest.mark.parametrize("confirmation_passed", [True, False])
+def test_budget_expansion_never_reopens_confirmation(inputs, confirmation_passed):
+    evaluator = Evaluator(confirmation_passed=confirmation_passed)
+    result, _, _ = run(inputs, [turn(inputs[1]), turn(inputs[1], "stop_and_promote")], evaluator=evaluator)
+    expanded = DesignBudget(max_turns=100, max_candidates=50)
+    resumed = IterativeDesignController(Transport([]), prompts_dir=PROMPTS, budget=expanded,
+                                       evaluator=evaluator).run(*inputs, resume=True)
+    assert resumed == result and len(evaluator.calls) == 2
+    assert DesignJournal(inputs[3]).restore()["budget"] == expanded.model_dump(mode="json")
+
+
+def test_expanded_resume_rejects_changed_instruction(inputs, tmp_path):
+    import shutil
+    prompts = tmp_path / "prompts"
+    shutil.copytree(PROMPTS, prompts)
+    IterativeDesignController(Transport([turn(inputs[1], "stop_and_promote")]), prompts_dir=prompts).run(*inputs)
+    path = prompts / "autonomous_model_design.md"
+    path.write_text(path.read_text(encoding="utf-8") + "\nChanged instruction.\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Resume inputs"):
+        IterativeDesignController(Transport([]), prompts_dir=prompts,
+                                  budget=DesignBudget(max_turns=100)).run(*inputs, resume=True)
+
+
+def test_unknown_patch_parent_charges_only_failure_budget(inputs):
+    bad = turn(inputs[1], implementation_kind="patch", patch={"parent_bundle_id": "unknown",
+        "parent_source_sha256": "a" * 64, "patches": [{"slot": "postprocessor",
+        "source_code": "def postprocessor(prediction, postprocess_state, context):\n    return prediction\n"}]})
+    result, transport, evaluator = run(inputs, [bad, turn(inputs[1]), turn(inputs[1], "stop_and_promote")])
+    assert result["failed_attempts"] == 1 and result["candidate_attempts"] == 1
+    assert len(evaluator.calls) == 2
+    assert transport.contexts[1]["feedback"][-1]["code"] == "unknown_patch_parent_bundle"
+
+
+def test_interrupted_screen_is_not_replayed_on_expanded_resume(inputs):
+    calls = []
+    def screener(*args, **kwargs):
+        calls.append(args)
+        raise KeyboardInterrupt()
+    first = turn(inputs[1], "screen_candidate")
+    with pytest.raises(KeyboardInterrupt):
+        run(inputs, [first], screener=screener)
+    controller = IterativeDesignController(Transport([first, turn(inputs[1], "stop_and_promote")]),
+        prompts_dir=PROMPTS, screener=screener, budget=DesignBudget(max_turns=50))
+    result = controller.run(*inputs, resume=True)
+    assert len(calls) == 1 and result["failed_attempts"] == 1
+    assert result["screen_attempts"] == result["candidate_attempts"] == result["confirmation_attempts"] == 0
+    assert DesignJournal(inputs[3]).restore()["screened_candidates"][0]["evaluation_status"] == "interrupted"
+
+
+def test_selection_rejects_screened_entries_even_if_called_directly():
+    assert select_final_candidate([{"evaluation_status": "completed", "quick_screen": screen_report()}], config()) is None
+    assert select_final_candidate([{"evaluation_status": "completed", "search": screen_report()}], config()) is None
+
+
+def test_inspection_validates_full_source_before_storing(inputs, monkeypatch):
+    import harness.model_lab.orchestration.controller as module
+    first = turn(inputs[1])
+    bundle = assemble_candidate(CandidateDesignTurn.model_validate(first), inputs[1])
+    original = module.load_bundle
+    def contaminated(path):
+        saved = original(path)
+        # Simulate a contaminated host artifact beyond the ordinary memory preview.
+        saved.source_code += "\n# harmless padding\n" * 1100 + "\n# C:/private/secret.csv\n"
+        return saved
+    monkeypatch.setattr(module, "load_bundle", contaminated)
+    result, transport, _ = run(inputs, [first,
+        turn(inputs[1], "inspect_candidate", bundle_ids=[bundle.bundle_id]),
+        turn(inputs[1], "needs_enrichment", missing_signals=["stock"], reason="Missing stock")])
+    assert result["failed_attempts"] == 1
+    assert transport.contexts[-1]["feedback"][-1]["code"] == "output_policy_blocked"
+    assert transport.contexts[-1]["inspected_candidates"] == []
+    assert "C:/private" not in json.dumps(transport.contexts)
 
 
 def test_runtime_budget_stops_before_next_external_effect(inputs, monkeypatch):

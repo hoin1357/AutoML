@@ -167,6 +167,8 @@ def safe_error(error: Exception) -> str:
         return "execution_contract_id_mismatch"
     if text == "Unknown patch parent.":
         return "unknown_patch_parent_bundle"
+    if text == "Unknown saved candidate bundle.":
+        return "unknown_candidate_bundle"
     return "invalid_request_or_execution_failed"
 
 
@@ -215,13 +217,7 @@ def project_search_feedback(report, recipe):
                                 if key in fold_ids}}
     else:
         training = _training_diagnostics(training)
-    baseline_names = set(recipe.rule_baselines) | set(recipe.categorical_rule_baselines) | {
-        'constant', 'mean', 'median', 'prior', 'constant_mean', 'constant_median', 'class_prior', 'constant_prior',
-        'group_mean', 'group_median', 'group_prior', 'majority_class'}
-    baseline_names.update(f'temporal:{name}' for name in recipe.temporal_rule_baselines)
-    baseline_names.update(f'feature:{name}' for name in recipe.rule_baselines)
-    baseline_names.update(f'category_{stat}:{name}' for name in recipe.categorical_rule_baselines
-                          for stat in ('mean', 'median', 'prior'))
+    baseline_names = _baseline_names(recipe)
     return {"stage": "search", "primary_metric": primary, "metrics": metrics,
             "worst_fold": report.get("worst_fold") if report.get("worst_fold") in fold_ids else None,
             "gates": gates, "gate_shortfalls": margins, "search_qualified": all(gates.values()),
@@ -237,6 +233,36 @@ def project_search_feedback(report, recipe):
             'baselines': {key: _metrics(value) for key, value in report.get('baselines', {}).items() if key in baseline_names},
             'ablations': {key: _metrics(value) for key, value in report.get('ablations', {}).items() if key in subset_names},
             'training_diagnostics': training}
+
+
+def _baseline_names(recipe):
+    baseline_names = set(recipe.rule_baselines) | set(recipe.categorical_rule_baselines) | {
+        'constant', 'mean', 'median', 'prior', 'constant_mean', 'constant_median', 'class_prior', 'constant_prior',
+        'group_mean', 'group_median', 'group_prior', 'majority_class'}
+    baseline_names.update(f'temporal:{name}' for name in recipe.temporal_rule_baselines)
+    baseline_names.update(f'feature:{name}' for name in recipe.rule_baselines)
+    baseline_names.update(f'category_{stat}:{name}' for name in recipe.categorical_rule_baselines
+                          for stat in ('mean', 'median', 'prior'))
+    return baseline_names
+
+
+def project_quick_screen_feedback(report, recipe):
+    """Allow only Search screening aggregates, never promotion claims or row arrays."""
+    if isinstance(recipe, dict):
+        recipe = referee.parse_recipe(recipe)
+    if report.get("stage") != "quick_screen":
+        raise ValueError("Only Search quick_screen reports can enter screening feedback.")
+    fold_ids = ({fold.fold_id for fold in recipe.folds} if recipe.chronological
+                else {f"fold-{index}" for index in range(1, recipe.n_splits + 1)})
+    return {
+        "stage": "quick_screen", "primary_metric": referee._primary_metric(recipe),
+        **{name: _number(report.get(name)) for name in
+           ("primary_score", "baseline_score", "gain", "elapsed_seconds")},
+        "strongest_baseline": (report.get("strongest_baseline")
+                               if report.get("strongest_baseline") in _baseline_names(recipe) else None),
+        "metrics": _metrics(report.get("metrics", {})),
+        "error_diagnostics": _diagnostics(report.get("error_diagnostics", {}), fold_ids, recipe.classes or ()),
+    }
 
 
 def build_search_data_profile(development_path, contract):
@@ -313,7 +339,8 @@ def build_search_data_profile(development_path, contract):
 
 def build_model_design_context(design_package, execution_contract, *, extra_allowed_modules=(),
                                inspected_components=(), candidates=(), remaining_budget=None,
-                               feedback=(), system_instruction="", search_data_profile=None) -> dict:
+                               feedback=(), system_instruction="", search_data_profile=None,
+                               screened_candidates=(), inspected_candidates=()) -> dict:
     """Build ModelDesignContext by field allowlists, never by copying artifacts."""
     package, contract = design_package, execution_contract
     ontology = package.ontology
@@ -356,7 +383,12 @@ def build_model_design_context(design_package, execution_contract, *, extra_allo
         "inspected_components": [_pick(c, ("component_id", "source_sha256", "source_code", "example"))
                                  for c in inspected_components],
         "previous_candidates": [],
+        "screened_candidates": [],
+        "inspected_candidates": [_pick(c, ("bundle_id", "source_sha256", "implementation_kind", "family_id",
+                                          "parent_bundle_id", "hypothesis", "target_weakness", "expected_gain_note",
+                                          "design_summary", "source_code")) for c in inspected_candidates],
         "remaining_budget": _pick(remaining_budget or {}, ("turns", "candidates", "inspect_turns",
+                                                           "failed_attempts", "screen_attempts",
                                                            "library_requests", "runtime_seconds")),
         "feedback": [_pick(f, ("action", "status", "code", "error_type", "worker_mode", "traceback", "contract_field")) for f in feedback],
     }
@@ -371,6 +403,13 @@ def build_model_design_context(design_package, execution_contract, *, extra_allo
         if "search" in candidate:
             entry["search"] = project_search_feedback(candidate["search"], recipe)
         context["previous_candidates"].append(entry)
+    for candidate in screened_candidates:
+        entry = _pick(candidate, ("bundle_id", "source_sha256", "evaluation_status", "implementation_kind",
+                                  "family_id", "parent_bundle_id", "hypothesis", "target_weakness",
+                                  "expected_gain_note", "design_summary"))
+        if "quick_screen" in candidate:
+            entry["quick_screen"] = project_quick_screen_feedback(candidate["quick_screen"], recipe)
+        context["screened_candidates"].append(entry)
     if search_data_profile is not None:
         context['search_data_profile'] = search_data_profile
     validate_output(context, system_instruction)

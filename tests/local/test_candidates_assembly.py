@@ -416,6 +416,7 @@ def test_duplicate_patch_slots_rejected(contract):
 
 
 @pytest.mark.parametrize("action", [
+    {"action": "inspect_candidate", "bundle_ids": ["candidate-earlier"]},
     {"action": "inspect_component", "component_ids": ["ModularPipeline"]},
     {"action": "request_library", "package_name": "imbalanced-learn", "import_name": "imblearn",
      "reason": "Rare positives", "expected_gain": "Higher recall"},
@@ -431,6 +432,11 @@ def test_non_submission_turns_validate_but_do_not_assemble(contract, action):
 
 
 @pytest.mark.parametrize("action", [
+    {"action": "inspect_candidate", "bundle_ids": []},
+    {"action": "inspect_candidate", "bundle_ids": ["candidate-earlier"], "reason": "unused"},
+    {"action": "screen_candidate", "implementation_kind": "compose"},
+    {"action": "screen_candidate", "implementation_kind": "custom", "compose": {"estimator_id": "hist_gbdt"}},
+    {"action": "screen_candidate", "implementation_kind": "compose", "compose": {"estimator_id": "hist_gbdt"}, "bundle_ids": ["unused"]},
     {"action": "submit_candidate", "implementation_kind": "compose"},
     {"action": "inspect_component", "component_ids": ["ModularPipeline"], "reason": "unexpected"},
     {"action": "needs_enrichment", "missing_signals": [], "reason": "empty"},
@@ -478,3 +484,23 @@ def test_committed_schema_matches_dto():
     path = Path(__file__).resolve().parents[2] / "schemas/llm/CandidateDesignTurn.schema.json"
     assert json.loads(path.read_text(encoding="utf-8")) == CandidateDesignTurn.model_json_schema()
     assert CandidateDesignTurn.model_json_schema()["additionalProperties"] is False
+
+
+@pytest.mark.parametrize("kind", ["compose", "patch", "custom"])
+def test_screen_assembly_uses_same_validation_and_source_as_submission(contract, kind):
+    parent = compose(contract)
+    payload = {"compose": {"estimator_id": "linear_regularized"},
+               "custom": {"reason": "Different architecture", "source_code": MINIMAL},
+               "patch": {"parent_bundle_id": parent.bundle_id, "parent_source_sha256": parent.source_sha256,
+                         "patches": [{"slot": "postprocessor", "source_code": POSTPROCESSOR}]}}[kind]
+    kwargs = {"implementation_kind": kind, kind: payload}
+    screened = assemble_candidate(turn(contract, action="screen_candidate", **kwargs), contract, parent_bundle=parent)
+    submitted = assemble_candidate(turn(contract, action="submit_candidate", **kwargs), contract, parent_bundle=parent)
+    assert screened.source_code == submitted.source_code
+    assert screened.source_sha256 == submitted.source_sha256
+
+
+def test_screen_custom_cannot_bypass_security(contract):
+    with pytest.raises(kitchen.KitchenSecurityError):
+        assemble_candidate(turn(contract, action="screen_candidate", implementation_kind="custom",
+                                custom={"reason": "test", "source_code": "import os\n" + MINIMAL}), contract)

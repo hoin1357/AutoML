@@ -10,14 +10,18 @@ from .. import referee
 class DesignBudget(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
 
-    max_turns: int = Field(default=8, ge=0)
-    max_candidates: int = Field(default=5, ge=0)
-    max_inspect_turns: int = Field(default=3, ge=0)
-    max_library_requests: int = Field(default=2, ge=0)
-    max_runtime_seconds: float = Field(default=1800.0, gt=0)
+    max_turns: int = Field(default=40, ge=0)
+    max_candidates: int = Field(default=20, ge=0)  # Completed unique full Search evaluations only.
+    max_failed_attempts: int = Field(default=30, ge=0)
+    max_screen_attempts: int = Field(default=30, ge=0)
+    max_inspect_turns: int = Field(default=20, ge=0)
+    max_library_requests: int = Field(default=10, ge=0)
+    max_runtime_seconds: float = Field(default=14400.0, gt=0)
     allow_library_install: bool = False
     approved_installable_packages: tuple[str, ...] = (
         "torch", "imbalanced-learn", "skrub", "prophet", "tabpfn", "neuralforecast", "mlforecast",
+        "pygam", "ngboost", "scikit-optimize", "boruta", "tsfresh", "pyod",
+        "optuna", "statsforecast", "shap", "mapie", "category-encoders",
     )
 
 
@@ -60,7 +64,6 @@ def select_final_candidate(candidates: list[dict], recipe) -> dict | None:
         recipe = referee.parse_recipe(recipe)
     eligible = [candidate for candidate in candidates
                 if candidate.get("evaluation_status") == "completed"
-                and candidate.get("preserves_secondary_gates", True)
-                and all(search_gate_results(candidate["search"], recipe).values())]
+                and all(search_gate_results(candidate.get("search", {}), recipe).values())]
     return min(eligible, key=lambda c: referee._direction(
         recipe.task, c["search"]["metrics"][referee._primary_metric(recipe)]), default=None)

@@ -143,8 +143,8 @@ def assemble_candidate(turn: CandidateDesignTurn, contract: ExecutionContract, *
     contract = ExecutionContract.model_validate(contract.model_dump(mode="json"))
     if turn.execution_contract_id != contract.contract_id:
         raise ValueError("Turn execution_contract_id does not match contract.")
-    if turn.action != "submit_candidate":
-        raise ValueError("Only submit_candidate can be assembled.")
+    if turn.action not in {"submit_candidate", "screen_candidate"}:
+        raise ValueError("Only submit_candidate or screen_candidate can be assembled.")
     contract_digest = canonical_sha256(contract.model_dump(mode="json"))
     design = {"turn": turn.model_dump(mode="json"), "contract_sha256": contract_digest}
     parent_id = None

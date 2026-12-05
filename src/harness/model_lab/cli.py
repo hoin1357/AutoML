@@ -29,8 +29,13 @@ def add_parser(commands):
     _transport_arguments(design_run)
     for name in ("design-package", "contract", "development", "output-dir"):
         design_run.add_argument(f"--{name}", type=Path, required=True)
-    design_run.add_argument("--max-turns", type=int, default=8)
-    design_run.add_argument("--max-candidates", type=int, default=5)
+    from .orchestration import DesignBudget
+
+    defaults = DesignBudget()
+    for name in ("max_turns", "max_candidates", "max_failed_attempts", "max_screen_attempts", "max_runtime_seconds"):
+        design_run.add_argument("--" + name.replace("_", "-"),
+                                type=float if name == "max_runtime_seconds" else int,
+                                default=getattr(defaults, name))
     design_run.add_argument("--allow-library-install", action="store_true")
     design_run.add_argument("--resume", action="store_true")
     build_contract = actions.add_parser("build-contract", help="Compile an agreed ontology into an execution contract and referee recipe")
@@ -130,6 +135,8 @@ def handle(args, root):
         from .orchestration import DesignBudget, IterativeDesignController
 
         budget = DesignBudget(max_turns=args.max_turns, max_candidates=args.max_candidates,
+                              max_failed_attempts=args.max_failed_attempts, max_screen_attempts=args.max_screen_attempts,
+                              max_runtime_seconds=args.max_runtime_seconds,
                               allow_library_install=args.allow_library_install)
         return IterativeDesignController(_make_transport(args, root), prompts_dir=root / "prompts", budget=budget).run(
             args.design_package, args.contract, args.development, args.output_dir, resume=args.resume,

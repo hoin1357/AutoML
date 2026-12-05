@@ -74,6 +74,10 @@ _BRANCHES = {
     ("submit_candidate", "compose"): {"compose"},
     ("submit_candidate", "patch"): {"patch"},
     ("submit_candidate", "custom"): {"custom"},
+    ("screen_candidate", "compose"): {"compose"},
+    ("screen_candidate", "patch"): {"patch"},
+    ("screen_candidate", "custom"): {"custom"},
+    ("inspect_candidate", None): {"bundle_ids"},
     ("inspect_component", None): {"component_ids"},
     ("request_library", None): {"package_name", "import_name", "reason", "expected_gain"},
     ("needs_enrichment", None): {"missing_signals", "reason"},
@@ -96,12 +100,13 @@ def _action_schema(schema):
 class DesignAction(CandidateDTO):
     model_config = ConfigDict(json_schema_extra=_action_schema)
 
-    action: Literal["submit_candidate", "inspect_component", "request_library", "needs_enrichment", "stop_and_promote"]
+    action: Literal["submit_candidate", "screen_candidate", "inspect_candidate", "inspect_component", "request_library", "needs_enrichment", "stop_and_promote"]
     implementation_kind: Literal["compose", "patch", "custom"] | None = None
     compose: PipelineSpec | None = None
     patch: PatchSubmission | None = None
     custom: CustomSubmission | None = None
     component_ids: list[str] | None = Field(default=None, min_length=1)
+    bundle_ids: list[str] | None = Field(default=None, min_length=1)
     package_name: str | None = Field(default=None, min_length=1)
     import_name: str | None = Field(default=None, min_length=1)
     reason: str | None = Field(default=None, min_length=1)
