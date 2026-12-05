@@ -339,6 +339,47 @@ def test_context_injection_guard_blocks_path_metadata(inputs):
         build_model_design_context(package, contract)
 
 
+def test_context_passes_scope_and_allowlisted_observations_through_design_package():
+    from harness.service_ontology.catalog import OntologyObservation, ServiceOntology
+    observation = OntologyObservation(
+        observation_id="quirk", topic="Tiny edge case after a gap",
+        summary="Repeated values", evidence="Grouped exploration found repeated values",
+        kind="quirk", related_properties=["rows.x"],
+    )
+    source = ServiceOntology.model_validate({**ontology().model_dump(), "observations": [observation]})
+    package = build_design_package(ontology=source, design_agreement=agreement())
+    contract = build_execution_contract(package, config())
+    package.ontology["observations"][0]["private_path"] = "C:/private/secret.csv"
+    context = build_model_design_context(package, contract)
+    assert context["ontology"]["scope"] == source.scope
+    assert context["ontology"]["observations"] == [observation.model_dump()]
+    assert "private_path" not in json.dumps(context)
+
+
+def test_context_accepts_legacy_ontology_without_observations(inputs):
+    package, contract = inputs[:2]
+    assert "observations" not in package.ontology
+    context = build_model_design_context(package, contract)
+    assert context["ontology"]["scope"] == package.ontology["scope"]
+    assert context["ontology"]["observations"] == []
+
+
+@pytest.mark.parametrize("field", ["observation_id", "topic", "summary", "evidence", "kind", "related_properties", "scope"])
+@pytest.mark.parametrize("path", ["C:/private/secret.csv", "/home/private/secret.csv"])
+def test_context_injection_guard_blocks_paths_in_observations_and_scope(inputs, field, path):
+    from harness.broker.injection_guard import InjectionBlocked
+    package, contract = inputs[:2]
+    observation = dict(observation_id="note", topic="Minor pattern", summary="Repeated values",
+                       evidence="Grouped counts", kind="observed", related_properties=["rows.x"])
+    package.ontology["observations"] = [observation]
+    if field == "scope":
+        package.ontology["scope"] = path
+    else:
+        observation[field] = [path] if field == "related_properties" else path
+    with pytest.raises(InjectionBlocked):
+        build_model_design_context(package, contract)
+
+
 def test_candidate_memory_and_catalog_contract_visibility(inputs):
     first = turn(inputs[1])
     _, transport, _ = run(inputs, [first, turn(inputs[1], 'stop_and_promote')])

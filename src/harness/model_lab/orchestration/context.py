@@ -1,4 +1,4 @@
-"""Explicit metadata projections: no observations or private evaluation reports."""
+"""Explicit metadata projections, including ontology notes but no raw rows or private reports."""
 
 from functools import lru_cache
 import math
@@ -399,7 +399,10 @@ def build_model_design_context(design_package, execution_contract, *, extra_allo
                                            "availability_basis", "role", "transformation"))
                                for prop in entity["properties"]]
         entities.append(entry)
-    metadata = {"entities": entities,
+    metadata = {"scope": ontology["scope"], "entities": entities,
+                "observations": [_pick(o, ("observation_id", "topic", "summary", "evidence", "kind",
+                                           "related_properties"))
+                                 for o in ontology.get("observations", [])],
                 "relationships": [_pick(r, ("relationship_id", "from_entity", "to_entity", "meaning",
                                              "cardinality", "status", "temporal_condition"))
                                   for r in ontology.get("relationships", [])],

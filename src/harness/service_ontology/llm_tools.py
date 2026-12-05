@@ -15,7 +15,7 @@ from typing import Literal, get_type_hints
 from pydantic import ConfigDict, create_model
 
 from .catalog import (
-    Availability, ExternalReference, OperatorDataCategory, PropertyRef, PublicConnector,
+    Availability, ExternalReference, OntologyObservation, OperatorDataCategory, PropertyRef, PublicConnector,
     PublicParameters, Relationship, ServiceAction, ServiceEntity, ServiceGap,
     ServiceOntology, ServiceProperty, SourceTable,
 )
@@ -39,7 +39,7 @@ class OntologyToolkit:
     _TOOLS = (
         "inspect_sources", "add_or_update_entity", "set_property", "exclude_input",
         "add_relationship", "attach_external_reference", "add_gap", "add_action",
-        "test_join_asof", "validate_and_build",
+        "add_observation", "test_join_asof", "validate_and_build",
     )
 
     def __init__(self, service_id: str | ServiceOntology | None = None,
@@ -264,6 +264,17 @@ class OntologyToolkit:
                          blocks_tasks=list(blocks_tasks))
         return self._put("gaps", "gap_id", gap.model_dump(mode="json"))
 
+    def add_observation(self, observation_id: str, topic: str, summary: str, evidence: str, *,
+                        kind: Literal["observed", "hypothesis", "quirk", "caveat"] = "observed",
+                        related_properties: list[str] | tuple[str, ...] = ()) -> dict:
+        """Upsert an open-ended observation, including quirks, caveats and minor patterns."""
+        observation = OntologyObservation(
+            observation_id=observation_id, topic=topic, summary=summary, evidence=evidence,
+            kind=kind, related_properties=list(related_properties),
+        )
+        self._draft.setdefault("observations", [])
+        return self._put("observations", "observation_id", observation.model_dump(mode="json"))
+
     def add_action(self, action_id: str, entity_id: str, decision_time: str,
                    target_property: str, description: str) -> dict:
         """Upsert a human-approved review action and its declared decision time."""
@@ -382,6 +393,10 @@ class OntologyToolkit:
                 "name": name, "description": inspect.getdoc(getattr(cls, name)), "parameters": schema,
             }})
         return result
+
+    def call_tool(self, tool_name: str, arguments: dict) -> dict:
+        """Execute an advertised tool through the validated dispatch boundary."""
+        return self.dispatch(tool_name, arguments)
 
     def dispatch(self, tool_name: str, arguments: dict) -> dict:
         """Execute only an advertised tool, rejecting extra or mistyped arguments."""

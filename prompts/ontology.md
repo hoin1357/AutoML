@@ -9,6 +9,8 @@
 
 - 열마다 원천에서 확인한 이름·유형·뜻·역할과 `availability`를 기록한다. static·known_in_advance는 고정값·사전 확정값이다. at_event·after_close는 `availability_basis`에 결정 전 조회 증빙이 있을 때만 입력으로 쓴다. after_outcome·unknown, 합의한 결과 열과 제외 입력은 입력에서 뺀다. 각 열의 최초 가용 근거와 제외 목록(`excluded_inputs`)을 보존한다.
 - `special_values`에는 0·음수·결측 등 특수값의 원래 코드와 확인된 뜻만 쓴다. 뜻이 여러 개면 구별 방법을 묻는다.
+- OntologyToolkit 사용 시 `add_observation`으로 자유로운 주제의 `observations`를 기록한다. 계절성·추세뿐 아니라 특이점·예외·사소해 보이는 패턴도 남긴다.
+- 관찰마다 요약·근거·관련 속성을 적고 `kind`로 관측(observed)·가설(hypothesis)·특이점(quirk)·주의점(caveat)을 구분한다.
 - 양쪽 실제 키와 단위·시간대·카디널리티·누락을 대조한다. 효력일과 발행·정정·최초 조회 시각을 구분해 당시 판본 조건을 `temporal_condition`에 쓴다. 두 실측 원장의 물리 조인 증빙과 카디널리티가 확인돼야 validated다. 검증 전에는 candidate, 연결할 수 없으면 unavailable로 둔다.
 
 ## 보강과 운영자 요청

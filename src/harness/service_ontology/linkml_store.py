@@ -64,6 +64,9 @@ def service_ontology_to_linkml_dict(ontology: ServiceOntology) -> dict:
     service_id = payload.pop("service_id")
     service_name = payload.pop("service_name")
     scope = payload.pop("scope")
+    # Observations remain ordered JSON-valued schema annotations, preserving free
+    # text and related properties without introducing nonstandard LinkML fields.
+    # Empty observations are omitted by the catalog to retain legacy digests.
     payload["relationship_order"] = [item["relationship_id"] for item in relationships]
     schema = {
         "id": f"https://w3id.org/service-ontology/{service_id}",

@@ -188,8 +188,17 @@ class ServiceAction(_EnrichmentMetadata):
     target_property: Text | None = None
 
 
+class OntologyObservation(Contract):
+    observation_id: Text
+    topic: Text
+    summary: Text
+    evidence: Text
+    kind: Literal["observed", "hypothesis", "quirk", "caveat"] = "observed"
+    related_properties: list[str] = Field(default_factory=list)
+
+
 class ServiceOntology(_EnrichmentMetadata):
-    _optional_metadata = frozenset({"rejected_sources", "excluded_inputs", "exclusion_reasons"})
+    _optional_metadata = frozenset({"rejected_sources", "excluded_inputs", "exclusion_reasons", "observations"})
     schema_version: Literal["service-ontology.v1"] = "service-ontology.v1"
     service_id: ID
     service_name: Text
@@ -200,6 +209,7 @@ class ServiceOntology(_EnrichmentMetadata):
     external_references: list[ExternalReference] = Field(default_factory=list)
     gaps: list[ServiceGap] = Field(default_factory=list)
     actions: list[ServiceAction] = Field(default_factory=list)
+    observations: list[OntologyObservation] = Field(default_factory=list)
     rejected_sources: list[Text] = Field(default_factory=list)
     excluded_inputs: list[Text] = Field(default_factory=list)
     exclusion_reasons: dict[str, str] | None = None
@@ -212,10 +222,12 @@ class ServiceOntology(_EnrichmentMetadata):
         relationships = {link.relationship_id: link for link in self.relationships}
         gaps = {gap.gap_id: gap for gap in self.gaps}
         actions = {action.action_id: action for action in self.actions}
+        observations = {observation.observation_id: observation for observation in self.observations}
         for record, index in (
             (self.inventory, inventory), (self.entities, entities),
             (self.external_references, references), (self.relationships, relationships),
             (self.gaps, gaps), (self.actions, actions),
+            (self.observations, observations),
         ):
             if len(record) != len(index):
                 raise ValueError("Duplicate ontology identifier")

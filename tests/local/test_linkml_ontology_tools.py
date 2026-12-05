@@ -12,7 +12,7 @@ from linkml_runtime.linkml_model import SchemaDefinition
 from linkml_runtime.utils.schemaview import SchemaView
 
 from harness.cli import main
-from harness.service_ontology.catalog import PropertyRef, ServiceOntology, require_model_catalog
+from harness.service_ontology.catalog import OntologyObservation, PropertyRef, ServiceOntology, require_model_catalog
 from harness.service_ontology.linkml_store import (
     from_linkml_yaml, load_linkml_ontology, save_linkml_ontology,
     service_ontology_to_linkml_dict, to_linkml_yaml, validate_linkml_yaml,
@@ -63,6 +63,9 @@ def test_legacy_catalog_roundtrip_uses_real_linkml_and_preserves_digest(tmp_path
     assert view.get_slot("relationship__sales_holiday_calendar").range == "holidays"
     assert "date" in view.all_types()
     restored = from_linkml_yaml(text)
+    assert restored == ontology
+    assert restored.observations == []
+    assert "observations" not in yaml.safe_load(text)["annotations"]
     assert restored.model_dump(mode="json") == ontology.model_dump(mode="json")
     assert restored.digest() == ontology.digest()
     # Digest captured from the unchanged HEAD catalog, before the optional fields.
@@ -78,6 +81,62 @@ def test_legacy_catalog_roundtrip_uses_real_linkml_and_preserves_digest(tmp_path
     path = tmp_path / "nested" / "ontology.yaml"
     assert save_linkml_ontology(ontology, path) == path
     assert load_linkml_ontology(path) == ontology
+
+
+@pytest.mark.parametrize("topic", ["seasonality", "trend", "끝자리 7인 상품만 화요일에 반품", "tiny edge case: 🐾"])
+def test_observation_topics_are_open_ended_and_ids_are_unique(topic):
+    observation = OntologyObservation(observation_id="free text ID / 1", topic=topic,
+                                      summary="A minor pattern", evidence="Aggregate exploration")
+    assert observation.topic == topic
+    assert observation.kind == "observed"
+    assert observation.related_properties == []
+    graph = {**_graph(), "observations": [observation.model_dump()]}
+    assert ServiceOntology.model_validate(graph).observations == [observation]
+    graph["observations"].append({**observation.model_dump(), "topic": "Another topic"})
+    with pytest.raises(ValueError, match="Duplicate ontology identifier"):
+        ServiceOntology.model_validate(graph)
+
+
+def test_observations_roundtrip_losslessly_through_linkml_and_toolkit():
+    observations = [OntologyObservation(
+        observation_id=f"note {index}", topic=f"작은 발견 {index}: 'odd' / unusual 🐾",
+        summary='Quoted "detail"\nSecond line', evidence="Aggregate: 3 of 17; null is literal text",
+        kind=kind, related_properties=["sales.quantity", "sales.day"] if index else [],
+    ) for index, kind in enumerate(("observed", "hypothesis", "quirk", "caveat"))]
+    original = ServiceOntology.model_validate({**_graph(), "observations": observations})
+    text = to_linkml_yaml(original)
+    view = SchemaView(text)
+    assert json.loads(view.schema.annotations["observations"].value) == [o.model_dump() for o in observations]
+    assert set(view.all_classes()) == {e.entity_id for e in original.entities}
+    assert validate_linkml_yaml(text)["valid"] is True
+    restored = from_linkml_yaml(text)
+    assert restored == original
+    assert restored.digest() == original.digest()
+    assert OntologyToolkit(restored).validate_and_build()[0] == original
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_call_tool_add_observation_defaults_updates_and_rejections(existing):
+    toolkit = OntologyToolkit(ServiceOntology.model_validate(_graph())) if existing else _toolkit()
+    args = dict(observation_id="minor", topic="A quirky corner case",
+                summary="Repeated values after gaps", evidence="Grouped exploratory counts")
+    response = toolkit.call_tool("add_observation", args)
+    assert response == {"ok": True, "result": {**args, "kind": "observed", "related_properties": []}}
+    response = toolkit.call_tool("add_observation", {**args, "kind": "hypothesis",
+                                                     "related_properties": ["sales.quantity"]})
+    assert response["ok"] is True
+    # Like add_gap/add_action, recording the same ID updates the draft in place.
+    built, text = toolkit.validate_and_build()
+    assert len(built.observations) == 1
+    assert built.observations[0].kind == "hypothesis"
+    assert from_linkml_yaml(text) == built
+    response["result"]["related_properties"].clear()
+    assert toolkit.validate_and_build()[0] == built
+    for changes in ({"kind": "invented"}, {"topic": ""}, {"observation_id": ""},
+                    {"summary": ""}, {"evidence": ""}, {"related_properties": "sales.quantity"}):
+        assert toolkit.call_tool("add_observation", {**args, **changes})["ok"] is False
+        assert toolkit.validate_and_build()[0] == built
+    assert toolkit.call_tool("_put", {})["ok"] is False
 
 
 def test_all_tool_operations_and_new_metadata_roundtrip():
@@ -217,6 +276,7 @@ def test_tool_schemas_dispatch_every_tool_and_reject_private_calls(tmp_path):
         "attach_external_reference": {"reference_id": "public", "connector": "public_holidays", "base_entity": "entry", "left_on": ["id"], "right_on": ["date"]},
         "add_gap": {"gap_id": "need", "description": "Need history", "affected_entities": ["entry"], "required_source": "History"},
         "add_action": {"action_id": "review", "entity_id": "entry", "decision_time": "Daily", "target_property": "id", "description": "Review entry"},
+        "add_observation": {"observation_id": "quirk", "topic": "Tiny recurring exception", "summary": "Identifier repeats", "evidence": "Grouped counts", "kind": "quirk", "related_properties": ["entry.id"]},
         "test_join_asof": {"left_csv": left, "right_csv": right, "left_on": ["id"], "right_on": ["id"]},
         "validate_and_build": {},
     }
