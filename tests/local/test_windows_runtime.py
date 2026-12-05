@@ -152,8 +152,8 @@ def test_actual_worker_environment_paths_and_component_files(monkeypatch):
         root = pathlib.Path(sys.path[0])
         names = {p.stem for p in (root / 'harness/model_lab/components').glob('*.py')}
         assert names == {'__init__', 'contracts', 'features', 'preprocessing', 'targets',
-                         'objectives', 'estimators', 'tuning', 'postprocessing', 'pipeline'}
-        assert len(list(root.rglob('*.py'))) == 12
+                         'objectives', 'estimators', 'tuning', 'postprocessing', 'pipeline', 'ensembles'}
+        assert len(list(root.rglob('*.py'))) == 13
         assert pathlib.Path.cwd().name == 'work'
         assert 'OneDrive' not in str(pathlib.Path.cwd())
         for name in ('harness.broker', 'harness.model_lab.referee', 'harness.model_lab.registry',

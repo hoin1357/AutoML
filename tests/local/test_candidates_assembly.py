@@ -376,7 +376,7 @@ def test_compose_history_is_bound_to_contract_and_runs():
 @pytest.mark.parametrize("history", [
     {"target_col": "x"}, {"origin_col": "other"}, {"group_col": None},
     {"available_on_col": None}, {"feature_available_on": {"x": "other"}},
-    {"history_feature_cols": ["unapproved"]}, {"rolling_observed": False}, {"lags": [0]},
+    {"history_feature_cols": ["unapproved"]}, {"rolling_observed": "false"}, {"lags": [0]},
 ])
 def test_history_contract_overrides_fail_at_assembly(history):
     with pytest.raises(ValueError):
@@ -504,3 +504,55 @@ def test_screen_custom_cannot_bypass_security(contract):
     with pytest.raises(kitchen.KitchenSecurityError):
         assemble_candidate(turn(contract, action="screen_candidate", implementation_kind="custom",
                                 custom={"reason": "test", "source_code": "import os\n" + MINIMAL}), contract)
+
+
+@pytest.mark.parametrize('mode', ['anchor_residual', 'anchor_log_ratio'])
+def test_phase3_derived_anchor_and_conservative_history_assembly(mode):
+    contract = history_contract()
+    bundle = compose(contract, target_transform=mode, anchor_col='outcome_same_weekday_mean_4',
+                     history_config={'rolling_observed': False, 'stats': ['median', 'std', 'ewma', 'trend'],
+                                     'same_weekday_stats': ['mean', 'median', 'std']},
+                     postprocess_steps=[{'mode': 'residual_median'}, {'mode': 'clip_bounds', 'lower': 0.}],
+                     recency_decay=.95, selection_metric='mae', split_options={'n_inner_folds': 2})
+    frame, _ = frames()
+    frame['origin'] = pd.date_range('2024-01-01', periods=len(frame))
+    frame['target_on'] = frame.origin
+    frame['released'] = frame.origin
+    namespace = execute(bundle)
+    state = namespace['fit'](frame, 'outcome', {})
+    assert state['config']['history_config']['rolling_observed'] is False
+    assert state['config']['postprocess_steps'][1]['mode'] == 'clip_bounds'
+    evaluation = frame.iloc[::9].drop(columns='outcome')
+    prediction = namespace['predict'](evaluation, state, {})
+    artifact = io.BytesIO()
+    joblib.dump(state, artifact)
+    artifact.seek(0)
+    np.testing.assert_array_equal(prediction, execute(bundle)['predict'](evaluation, joblib.load(artifact), {}))
+
+
+@pytest.mark.parametrize('options', [
+    {'anchor_col': 'outcome'}, {'anchor_col': 'unapproved'},
+    {'anchor_col': 'outcome_rolling_median_99', 'history_config': {'windows': [3], 'stats': ['median']}},
+    {'anchor_col': 'unapproved_rolling_mean_7', 'history_config': {}},
+    {'history_config': {'stats': ['sum']}}, {'history_config': {'same_weekday_stats': ['trend']}},
+    {'history_config': {'stats': ['mean', 'mean']}}, {'split_options': {'n_inner_folds': 0}},
+    {'postprocess_steps': [{'mode': 'sigmoid'}]}, {'recency_decay': 0.},
+])
+def test_phase3_unapproved_anchors_and_invalid_options_rejected(options):
+    with pytest.raises(ValueError):
+        compose(history_contract(), **options)
+
+
+@pytest.mark.parametrize('encoded', ['items', 'list', 'native'])
+def test_phase3_postprocess_steps_wire_decode(contract, encoded):
+    from harness.model_lab.orchestration.schema import candidate_design_schema, decode_candidate_turn
+    steps = [{'mode': 'residual_median'}, {'mode': 'clip_bounds', 'lower': 0.}]
+    payload = json.dumps(steps) if encoded == 'list' else [json.dumps(step) for step in steps] if encoded == 'items' else steps
+    raw = turn(contract, action='submit_candidate', implementation_kind='compose',
+               compose={'estimator_id': 'linear_regularized'}).model_dump()
+    raw['compose']['postprocess_steps'] = payload
+    decoded = CandidateDesignTurn.model_validate(decode_candidate_turn(raw))
+    assert decoded.compose.postprocess_steps == steps
+    run_and_reload(assemble_candidate(decoded, contract))
+    schema = candidate_design_schema()['$defs']['PipelineSpec']['properties']['postprocess_steps']
+    assert next(item for item in schema['anyOf'] if item.get('type') == 'array')['items']['type'] == 'string'

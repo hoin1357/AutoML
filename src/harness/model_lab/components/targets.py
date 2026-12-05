@@ -12,7 +12,7 @@ def _values(values):
 
 def _anchor(values, anchor):
     if anchor is None:
-        raise ValueError('anchor_residual requires anchor values.')
+        raise ValueError('Anchor transforms require anchor values.')
     result = _values(anchor)
     if result.shape not in ((), values.shape):
         raise ValueError('Anchor shape must match values.')
@@ -29,6 +29,15 @@ def apply_target_transform(y, mode, anchor=None):
         return np.log1p(y)
     if mode == 'anchor_residual':
         return _values(y - _anchor(y, anchor))
+    if mode == 'sqrt1p':
+        if np.any(y < 0):
+            raise ValueError('sqrt1p requires nonnegative targets.')
+        return np.sqrt(y + 1)
+    if mode == 'anchor_log_ratio':
+        anchor = _anchor(y, anchor)
+        if np.any(y < 0) or np.any(anchor < 0):
+            raise ValueError('anchor_log_ratio requires nonnegative targets and anchors.')
+        return np.log1p(y) - np.log1p(anchor)
     raise ValueError(f'Unknown target transform: {mode}.')
 
 
@@ -41,4 +50,13 @@ def invert_target_transform(pred, mode, anchor=None):
             return _values(np.expm1(pred))
     if mode == 'anchor_residual':
         return _values(pred + _anchor(pred, anchor))
+    if mode == 'sqrt1p':
+        with np.errstate(over='ignore'):
+            return _values(np.maximum(pred, 0) ** 2 - 1)
+    if mode == 'anchor_log_ratio':
+        anchor = _anchor(pred, anchor)
+        if np.any(anchor < 0):
+            raise ValueError('anchor_log_ratio requires nonnegative anchors.')
+        with np.errstate(over='ignore'):
+            return _values(np.expm1(pred + np.log1p(anchor)))
     raise ValueError(f'Unknown target transform: {mode}.')

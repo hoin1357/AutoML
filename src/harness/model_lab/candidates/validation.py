@@ -77,8 +77,6 @@ def validate_pipeline_spec(spec, contract) -> dict:
     columns = spec.feature_cols if spec.feature_cols is not None else contract.feature_cols
     if not columns or len(set(columns)) != len(columns) or not set(columns) <= set(contract.feature_cols):
         raise ValueError("PipelineSpec feature_cols contain duplicate or unapproved columns.")
-    if spec.anchor_col is not None and spec.anchor_col not in contract.feature_cols:
-        raise ValueError("anchor_col must be an approved feature.")
     reserved = {"task", "target_col", "feature_cols", "execution_contract_id", "contract_id",
                 "origin_col", "target_on_col", "available_on_col", "group_col", "history_feature_cols"}
 
@@ -92,7 +90,7 @@ def validate_pipeline_spec(spec, contract) -> dict:
             for item in value:
                 check_parameters(item)
 
-    for parameters in (spec.params, spec.param_grid, spec.preprocessing, spec.postprocess_params):
+    for parameters in (spec.params, spec.param_grid, spec.preprocessing, spec.postprocess_params, spec.postprocess_steps):
         check_parameters(parameters)
     validate_combination(contract.task, spec.estimator_id, spec.objective, spec.postprocess)
     options = spec.model_dump(exclude={"task", "target_col", "feature_cols"})
@@ -100,19 +98,25 @@ def validate_pipeline_spec(spec, contract) -> dict:
     clocks = {name: getattr(contract, name) for name in
               ("origin_col", "target_on_col", "available_on_col", "group_col")}
     split = dict(spec.split_options)
-    if set(split) - {*clocks, "validation_fraction", "n_splits"}:
+    if set(split) - {*clocks, "validation_fraction", "n_splits", "n_inner_folds", "selection_metric", "capacity"}:
         raise ValueError("Unsupported split_options or contract override.")
     for name, expected in clocks.items():
         if name in split and split[name] != expected:
             raise ValueError(f"split_options cannot override contract {name}.")
     options["split_options"] = {**{key: value for key, value in clocks.items() if value}, **split}
+    for name in ('n_inner_folds', 'n_splits', 'capacity'):
+        if name in split and (type(split[name]) is not int or split[name] < 1):
+            raise ValueError(f'{name} must be a positive integer.')
+    derived = set()
     if spec.history_config is not None:
         if contract.history_feature_cols is None or not contract.origin_col or not contract.target_on_col:
             raise ValueError("History requires an execution contract with approved history and clocks.")
         history = dict(spec.history_config)
         fixed = {**clocks, "target_col": contract.target_col, "feature_available_on": contract.feature_available_on,
-                 "rolling_observed": True}
-        if set(history) - {*fixed, "history_feature_cols", "lags", "windows", "same_weekday_windows"}:
+                 "rolling_observed": history.get('rolling_observed', True)}
+        if type(fixed['rolling_observed']) is not bool:
+            raise ValueError('rolling_observed must be boolean.')
+        if set(history) - {*fixed, "history_feature_cols", "lags", "windows", "same_weekday_windows", "stats", "same_weekday_stats"}:
             raise ValueError("Unsupported history_config or contract override.")
         for name, expected in fixed.items():
             if name == "feature_available_on" and name in history:
@@ -129,6 +133,19 @@ def validate_pipeline_spec(spec, contract) -> dict:
                     or any(type(size) is not int or size <= 0 for size in history[name])):
                 raise ValueError("History windows must contain positive integers.")
         options["history_config"] = {**history, **fixed, "history_feature_cols": features}
+        for name, allowed in [('stats', {'mean', 'median', 'std', 'min', 'max', 'ewma', 'trend'}),
+                              ('same_weekday_stats', {'mean', 'median', 'std'})]:
+            selected = history.get(name, ['mean'])
+            if not isinstance(selected, list) or any(not isinstance(item, str) for item in selected) or not set(selected) <= allowed or len(set(selected)) != len(selected):
+                raise ValueError('Unsupported or duplicate history statistics.')
+        for column in dict.fromkeys([contract.target_col, *features]):
+            derived.update(f'{column}_lag_{n}' for n in history.get('lags', [1, 7]))
+            derived.update(f'{column}_rolling_{stat}_{n}' for n in history.get('windows', [7, 28])
+                           for stat in history.get('stats', ['mean']))
+            derived.update(f'{column}_same_weekday_{stat}_{n}' for n in history.get('same_weekday_windows', [4])
+                           for stat in history.get('same_weekday_stats', ['mean']))
+    if spec.anchor_col is not None and (spec.anchor_col == contract.target_col or spec.anchor_col not in set(contract.feature_cols) | derived):
+        raise ValueError('anchor_col must be an approved feature or configured history feature.')
     # No candidate-created estimators are fitted or candidate code executed here.
     ModularPipeline(**options)
     return options

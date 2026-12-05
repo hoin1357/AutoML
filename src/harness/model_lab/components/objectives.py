@@ -18,7 +18,8 @@ OBJECTIVES = {
 }
 # Brier is a validation score, not a native training loss in these factories.
 DEFAULT_OBJECTIVES = {'regression': 'mse', 'binary': 'logloss', 'multiclass': 'logloss', 'ranking': 'ranking'}
-POSTPROCESSORS = ('none', 'residual_mean', 'residual_median', 'cost_quantile', 'clip_bounds', 'binary_threshold')
+POSTPROCESSORS = ('none', 'residual_mean', 'residual_median', 'cost_quantile', 'clip_bounds',
+                  'binary_threshold', 'linear_affine', 'sigmoid', 'isotonic')
 
 
 def validate_objective(task, estimator_id, objective_id, **params):
@@ -44,13 +45,16 @@ def validate_objective(task, estimator_id, objective_id, **params):
     return objective_id
 
 
-def validate_combination(task, estimator_id, objective_id=None, postprocessor_id=None):
-    validate_objective(task, estimator_id, objective_id)
+def validate_combination(task, estimator_id, objective_id=None, postprocessor_id=None, *, custom_estimator=False):
+    if task not in DEFAULT_OBJECTIVES:
+        raise ValueError('Unsupported task.')
+    if not custom_estimator:
+        validate_objective(task, estimator_id, objective_id)
     mode = postprocessor_id or 'none'
     if mode not in POSTPROCESSORS:
         raise ValueError(f'Unsupported postprocessor: {mode}.')
-    allowed = {'regression': set(POSTPROCESSORS) - {'binary_threshold'},
-               'binary': {'none', 'binary_threshold', 'clip_bounds'},
+    allowed = {'regression': set(POSTPROCESSORS) - {'binary_threshold', 'sigmoid', 'isotonic'},
+               'binary': {'none', 'binary_threshold', 'clip_bounds', 'sigmoid', 'isotonic'},
                'multiclass': {'none'}, 'ranking': {'none', 'clip_bounds'}}
     if mode not in allowed[task]:
         raise ValueError(f'Unsupported postprocessor {mode} for {task}.')

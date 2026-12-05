@@ -14,8 +14,9 @@ COMPONENT_EXPORTS = {
     'targets': ('apply_target_transform', 'invert_target_transform'),
     'objectives': ('validate_objective', 'validate_combination'),
     'estimators': ('make_standard_estimator',),
-    'tuning': ('inner_split', 'tune_estimator', 'fit_estimator', 'predict_estimator'),
+    'tuning': ('inner_split', 'inner_splits', 'tune_estimator', 'fit_estimator', 'predict_estimator'),
     'postprocessing': ('fit_postprocessor', 'apply_postprocessor'),
     'pipeline': ('ModularPipeline', 'fit_modular_pipeline', 'predict_modular_pipeline'),
+    'ensembles': ('ConvexBlendEnsemble', 'TwoStageResidualPipeline'),
 }
 

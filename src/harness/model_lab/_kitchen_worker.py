@@ -150,8 +150,9 @@ def execute(request, request_pipe):
         metadata['training_diagnostics'] = _training_diagnostics(state)
         if isinstance(state, dict) and "blend_weights" in state:
             weights = numpy.asarray(state["blend_weights"], dtype=float)
-            if weights.shape not in {(2,), (3,)} or not numpy.isfinite(weights).all():
-                raise ValueError("Blend weights must contain two or three finite values.")
+            if (weights.ndim != 1 or not 2 <= len(weights) <= 16 or not numpy.isfinite(weights).all()
+                    or (weights < 0).any() or abs(float(weights.sum()) - 1.0) > 1e-12):
+                raise ValueError("Blend weights must contain 2..16 nonnegative finite values summing to 1.")
             metadata["blend_weights"] = weights.tolist()
         return metadata, model
 

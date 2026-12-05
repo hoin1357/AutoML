@@ -1,6 +1,9 @@
 """Calibration primitives. Fit only on held-out predictions inside training data."""
 
 import numpy as np
+from sklearn.isotonic import IsotonicRegression
+from sklearn.linear_model import LogisticRegression
+from threadpoolctl import threadpool_limits
 
 
 def _finite(values):
@@ -11,7 +14,7 @@ def _finite(values):
 
 
 def fit_postprocessor(y_true, y_pred, *, mode, quantile=None, lower=None, upper=None,
-                      miss_cost=None, false_alarm_cost=None):
+                      miss_cost=None, false_alarm_cost=None, ridge=1e-8):
     """Return numeric/dict state; caller must supply inner-validation predictions.
 
     This array-level function cannot infer provenance. ModularPipeline enforces
@@ -34,6 +37,24 @@ def fit_postprocessor(y_true, y_pred, *, mode, quantile=None, lower=None, upper=
     truth, prediction = _finite(y_true), _finite(y_pred)
     if truth.ndim != 1 or truth.shape != prediction.shape or not truth.size:
         raise ValueError('Calibration requires matching nonempty one-dimensional arrays.')
+    if mode == 'linear_affine':
+        if not np.isfinite(ridge) or ridge <= 0:
+            raise ValueError('ridge must be positive and finite.')
+        centered = prediction - prediction.mean()
+        slope = float(np.sum(centered * (truth - truth.mean())) / (np.sum(centered * centered) + ridge))
+        return {'mode': mode, 'slope': slope, 'intercept': float(truth.mean() - slope * prediction.mean())}
+    if mode in {'sigmoid', 'isotonic'}:
+        if not np.isin(truth, [0, 1]).all() or np.any((prediction < 0) | (prediction > 1)):
+            raise ValueError('Probability calibration requires 0/1 labels and probabilities.')
+        if len(np.unique(truth)) < 2:
+            return {'mode': mode, 'constant': float(truth[0])}
+        with threadpool_limits(limits=1):
+            if mode == 'sigmoid':
+                model = LogisticRegression(random_state=0, solver='lbfgs', max_iter=1000)
+                model.fit(_logits(prediction), truth)
+                return {'mode': mode, 'slope': float(model.coef_[0, 0]), 'intercept': float(model.intercept_[0])}
+            model = IsotonicRegression(out_of_bounds='clip').fit(prediction, truth)
+        return {'mode': mode, 'x': model.X_thresholds_.copy(), 'y': model.y_thresholds_.copy()}
     if mode in {'residual_mean', 'residual_median', 'cost_quantile'}:
         residual = truth - prediction
         if mode == 'residual_mean':
@@ -67,11 +88,29 @@ def _costs(miss_cost, false_alarm_cost):
     return costs[0] / scale, costs[1] / scale
 
 
+def _logits(prediction):
+    probability = np.clip(prediction, 1e-12, 1 - 1e-12)
+    return (np.log(probability) - np.log1p(-probability)).reshape(-1, 1)
+
+
 def apply_postprocessor(y_pred, state):
     prediction = _finite(y_pred)
     mode = state['mode']
     if mode == 'none':
         return prediction.copy()
+    if mode == 'chain':
+        for step in state['steps']:
+            prediction = apply_postprocessor(prediction, step)
+        return prediction
+    if mode == 'linear_affine':
+        return _finite(state['slope'] * prediction + state['intercept'])
+    if mode in {'sigmoid', 'isotonic'}:
+        if 'constant' in state:
+            return np.full_like(prediction, state['constant'])
+        if mode == 'isotonic':
+            return np.clip(np.interp(prediction, state['x'], state['y']), 0, 1)
+        logits = state['slope'] * _logits(prediction).ravel() + state['intercept']
+        return np.exp(-np.logaddexp(0, -logits))
     if mode in {'residual_mean', 'residual_median', 'cost_quantile'}:
         return _finite(prediction + state['offset'])
     if mode == 'clip_bounds':

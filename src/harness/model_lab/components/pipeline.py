@@ -10,7 +10,46 @@ from .objectives import validate_combination
 from .postprocessing import apply_postprocessor, fit_postprocessor
 from .preprocessing import TabularPreprocessor
 from .targets import apply_target_transform, invert_target_transform
-from .tuning import fit_estimator, inner_split, predict_estimator, tune_estimator
+from .tuning import fit_estimator, inner_splits, predict_estimator, tune_estimator
+
+
+def _anchor_values(features, frame, column, target=None, fallback=None):
+    if column is None:
+        return None, None
+    values = np.asarray(features[column] if column in features else frame[column], dtype=float).copy()
+    if np.isinf(values).any():
+        raise ValueError('Anchor values cannot be infinite.')
+    if fallback is None:
+        fallback = float(np.nanmedian(values)) if np.isfinite(values).any() else float(np.median(target))
+    return np.where(np.isnan(values), fallback, values), fallback
+
+
+def _recency_weights(frame, decay, origin_col):
+    if decay is None:
+        return None
+    if not origin_col:
+        raise ValueError('recency_decay requires origin_col.')
+    origins = pd.to_datetime(frame[origin_col], utc=True, errors='raise')
+    if origins.isna().any():
+        raise ValueError('Recency origins must not be missing.')
+    # Equal origins receive equal weights, independent of input order.
+    ranks = origins.rank(method='dense').to_numpy()
+    return np.maximum(np.power(decay, ranks.max() - ranks), np.finfo(float).tiny)
+
+
+def _split_config(config, context):
+    clocks = {'origin_col', 'target_on_col', 'available_on_col', 'group_col'}
+    result = {key: context[key] for key in clocks if context.get(key)}
+    result.update({key: value for key, value in (config.get('history_config') or {}).items() if key in clocks})
+    result.update(config.get('split_options') or {})
+    return result
+
+
+def _replay_runner(state, feature_hook=None, postprocess_hook=None):
+    runner = ModularPipeline.__new__(ModularPipeline)
+    runner.config = state['config']
+    runner.feature_hook, runner.postprocess_hook = feature_hook, postprocess_hook
+    return runner
 
 
 def _pack_frame(frame):
@@ -43,14 +82,34 @@ class ModularPipeline:
                  target_transform='identity', postprocess='none', param_grid=None,
                  history_config=None, feature_hook=None, estimator_factory=None,
                  postprocess_hook=None, *, seed=42, params=None, preprocessing=None,
-                 postprocess_params=None, anchor_col=None, split_options=None):
-        validate_combination(task, estimator_id, objective, postprocess)
-        if target_transform not in {'identity', 'log1p', 'anchor_residual'}:
+                 postprocess_params=None, anchor_col=None, split_options=None, postprocess_steps=None,
+                 recency_decay=None, selection_metric=None, early_stopping_rounds=None):
+        validate_combination(task, estimator_id, objective, postprocess, custom_estimator=estimator_factory is not None)
+        if 'mode' in (postprocess_params or {}):
+            raise ValueError('Select the mode with postprocess, not postprocess_params.')
+        if postprocess_steps is not None:
+            if not isinstance(postprocess_steps, list) or any(not isinstance(step, dict) or 'mode' not in step for step in postprocess_steps):
+                raise ValueError('postprocess_steps must be a list of mode dictionaries.')
+            if postprocess != 'none' or postprocess_params:
+                raise ValueError('Use postprocess_steps or the single postprocess options.')
+            for step in postprocess_steps:
+                validate_combination(task, estimator_id, objective, step['mode'], custom_estimator=estimator_factory is not None)
+        if recency_decay is not None and (isinstance(recency_decay, bool) or not np.isfinite(recency_decay) or not 0 < recency_decay <= 1):
+            raise ValueError('recency_decay must be between 0 (exclusive) and 1.')
+        if early_stopping_rounds is not None and (type(early_stopping_rounds) is not int or early_stopping_rounds < 1
+                                                 or estimator_id not in {'lightgbm', 'xgboost', 'catboost'}):
+            raise ValueError('early_stopping_rounds requires a positive integer and a supported boosting model.')
+        metrics = {'regression': {'mae', 'mse', 'huber', 'quantile'}, 'binary': {'brier', 'logloss'},
+                   'multiclass': {'logloss'}, 'ranking': {'ndcg'}}
+        metric = selection_metric or (split_options or {}).get('selection_metric')
+        if metric is not None and metric not in metrics[task]:
+            raise ValueError('Unsupported selection_metric for task.')
+        if target_transform not in {'identity', 'log1p', 'sqrt1p', 'anchor_residual', 'anchor_log_ratio'}:
             raise ValueError('Unknown target transform.')
         if task != 'regression' and target_transform != 'identity':
             raise ValueError('Target transforms apply only to regression.')
-        if target_transform == 'anchor_residual' and not anchor_col:
-            raise ValueError('anchor_residual requires anchor_col.')
+        if target_transform in {'anchor_residual', 'anchor_log_ratio'} and not anchor_col:
+            raise ValueError('Anchor transforms require anchor_col.')
         if not feature_cols or len(set(feature_cols)) != len(feature_cols):
             raise ValueError('feature_cols must be nonempty and unique.')
         self.config = dict(task=task, feature_cols=list(feature_cols), estimator_id=estimator_id,
@@ -58,7 +117,10 @@ class ModularPipeline:
                            history_config=None if history_config is None else dict(history_config), seed=seed,
                            params=dict(params or {}), preprocessing=dict(preprocessing or {}),
                            postprocess_params=dict(postprocess_params or {}), anchor_col=anchor_col,
-                           split_options=dict(split_options or {}))
+                           split_options=dict(split_options or {}),
+                           postprocess_steps=None if postprocess_steps is None else [dict(step) for step in postprocess_steps],
+                           recency_decay=recency_decay, selection_metric=selection_metric,
+                           early_stopping_rounds=early_stopping_rounds)
         self.param_grid = param_grid
         self.feature_hook = feature_hook
         self.estimator_factory = estimator_factory
@@ -98,8 +160,11 @@ class ModularPipeline:
             raise ValueError('The target cannot be a direct feature or anchor.')
         if not len(train_df) or not train_df.columns.is_unique:
             raise ValueError('Training data must be nonempty with unique columns.')
-        history = context.get('history_df', train_df)
+        history = context.get('history_df')
+        if history is None:
+            history = train_df
         features = self._features(train_df, target_col, history, context)
+        anchor, anchor_fallback = _anchor_values(features, train_df, config['anchor_col'], train_df[target_col])
         classes = None
         if config['task'] in {'binary', 'multiclass'}:
             if train_df[target_col].isna().any():
@@ -117,49 +182,73 @@ class ModularPipeline:
                 raise ValueError('Classification task has an invalid number of classes.')
         else:
             y = apply_target_transform(train_df[target_col], config['target_transform'],
-                                       None if not config['anchor_col'] else train_df[config['anchor_col']])
-        split_config = {key: context[key] for key in ('origin_col', 'target_on_col', 'available_on_col', 'group_col') if context.get(key)}
-        split_config.update({key: value for key, value in (config['history_config'] or {}).items()
-                             if key in {'origin_col', 'target_on_col', 'available_on_col', 'group_col'}})
-        split_config.update(config['split_options'])
+                                       anchor)
+        split_config = _split_config(config, context)
+        selection_metric = config['selection_metric'] or split_config.pop('selection_metric', None)
+        split_config.pop('selection_metric', None)
+        capacity = split_config.pop('capacity', None)
         group_col = split_config.get('group_col')
         if config['task'] == 'ranking' and not group_col:
             group_col = split_config.get('origin_col')
         groups = train_df[group_col].to_numpy() if group_col else None
         if config['task'] == 'ranking' and groups is None:
             raise ValueError('Ranking requires group_col for query groups.')
-        needs_validation = self.param_grid is not None or config['postprocess'] not in {'none', 'clip_bounds'}
+        steps = config['postprocess_steps']
+        if steps is None:
+            steps = [{'mode': config['postprocess'], **config['postprocess_params']}]
+        needs_validation = (self.param_grid is not None or config['early_stopping_rounds'] is not None
+                            or any(step['mode'] not in {'none', 'clip_bounds'} for step in steps))
         tuning = None
         best_params = config['params']
         if needs_validation:
-            split = inner_split(train_df, target_col, task=config['task'], seed=config['seed'], **split_config)
+            splits = inner_splits(train_df, target_col, task=config['task'], seed=config['seed'], **split_config)
+            def fold_builder(train, valid):
+                inner_train, inner_valid = train_df.iloc[train], train_df.iloc[valid]
+                # Validation labels never enter history, hooks, fallback statistics or preprocessing.
+                inner_context = {**context, 'history_df': inner_train}
+                train_features = self._features(inner_train, target_col, inner_train, inner_context)
+                valid_features = self._features(inner_valid.drop(columns=target_col), target_col, inner_train, inner_context)
+                train_y, valid_y, invert = y[train], y[valid], None
+                if config['task'] == 'regression':
+                    train_anchor, fallback = _anchor_values(train_features, inner_train, config['anchor_col'], inner_train[target_col])
+                    valid_anchor, _ = _anchor_values(valid_features, inner_valid, config['anchor_col'], fallback=fallback)
+                    train_y = apply_target_transform(inner_train[target_col], config['target_transform'], train_anchor)
+                    valid_y = apply_target_transform(inner_valid[target_col], config['target_transform'], valid_anchor)
+                    invert = lambda values: invert_target_transform(values, config['target_transform'], valid_anchor)
+                weights = _recency_weights(inner_train, config['recency_decay'], split_config.get('origin_col'))
+                return train_features, valid_features, train_y, valid_y, invert, weights
             candidates = [config['params']] if self.param_grid is None else [
                 {**config['params'], **candidate} for candidate in self.param_grid]
             tuning = tune_estimator(features, y, estimator_id=config['estimator_id'], task=config['task'],
-                                    objective=config['objective'], candidates=candidates, split=split, seed=config['seed'],
+                                    objective=config['objective'], candidates=candidates, splits=splits, seed=config['seed'],
                                     preprocessing=config['preprocessing'], groups=groups,
                                     estimator_factory=self.estimator_factory,
-                                    classes=None if classes is None else np.arange(len(classes)))
+                                    classes=None if classes is None else np.arange(len(classes)),
+                                    selection_metric=selection_metric, capacity=capacity, _fold_builder=fold_builder,
+                                    early_stopping_rounds=config['early_stopping_rounds'])
             best_params = tuning['best_params']
-        if config['postprocess'] in {'none', 'clip_bounds'}:
-            postprocessor = fit_postprocessor([], [], mode=config['postprocess'], **config['postprocess_params'])
-        else:
+        truth, prediction = [], []
+        if tuning is not None:
             valid = tuning['validation_indices']
-            prediction = tuning['validation_predictions']
+            prediction = tuning['validation_predictions_original']
             truth = y[valid]
             if config['task'] == 'regression':
-                anchor = None if not config['anchor_col'] else train_df.iloc[valid][config['anchor_col']]
-                prediction = invert_target_transform(prediction, config['target_transform'], anchor)
                 truth = train_df.iloc[valid][target_col].to_numpy(dtype=float)
-            postprocessor = fit_postprocessor(truth, prediction, mode=config['postprocess'], **config['postprocess_params'])
+        fitted_steps = []
+        for step in steps:
+            fitted = fit_postprocessor(truth, prediction, **step)
+            fitted_steps.append(fitted)
+            prediction = apply_postprocessor(prediction, fitted)
+        postprocessor = ({'mode': 'chain', 'steps': fitted_steps} if config['postprocess_steps'] is not None else fitted_steps[0])
         processor = TabularPreprocessor(**config['preprocessing']).fit(features)
         factory = self.estimator_factory or make_standard_estimator
         estimator = factory(config['estimator_id'], task=config['task'], objective=config['objective'],
                             seed=config['seed'], params=best_params)
-        fit_estimator(estimator, processor.transform(features), y, task=config['task'], groups=groups)
+        fit_estimator(estimator, processor.transform(features), y, task=config['task'], groups=groups,
+                      sample_weight=_recency_weights(train_df, config['recency_decay'], split_config.get('origin_col')))
         state = {'config': config.copy(), 'target_col': target_col, 'feature_columns': list(features.columns),
                  'preprocessor': processor.state_, 'estimator': estimator, 'postprocessor': postprocessor,
-                 'classes': classes, 'best_params': dict(best_params), 'tuning': tuning,
+                 'classes': classes, 'best_params': dict(best_params), 'tuning': tuning, 'anchor_fallback': anchor_fallback,
                  'requires_feature_hook': self.feature_hook is not None,
                  'requires_postprocess_hook': self.postprocess_hook is not None,
                  'history': _pack_frame(history) if config['history_config'] is not None else None}
@@ -173,8 +262,7 @@ class ModularPipeline:
         if state['requires_postprocess_hook'] and self.postprocess_hook is None:
             raise ValueError('Replay requires the original postprocess_hook.')
         # Artifact configuration owns replay, including when using the helper.
-        runner = ModularPipeline(**state['config'], feature_hook=self.feature_hook,
-                                 postprocess_hook=self.postprocess_hook)
+        runner = _replay_runner(state, self.feature_hook, self.postprocess_hook)
         config = state['config']
         if not len(eval_df):
             return np.empty((0, len(state['classes']))) if config['task'] == 'multiclass' else np.empty(0)
@@ -188,8 +276,9 @@ class ModularPipeline:
         prediction = predict_estimator(state['estimator'], transformed, task=config['task'],
                                        classes=None if state['classes'] is None else np.arange(len(state['classes'])))
         if config['task'] == 'regression':
+            anchor, _ = _anchor_values(features, eval_df, config['anchor_col'], fallback=state.get('anchor_fallback'))
             prediction = invert_target_transform(prediction, config['target_transform'],
-                                                  None if not config['anchor_col'] else eval_df[config['anchor_col']])
+                                                  anchor)
         prediction = apply_postprocessor(prediction, state['postprocessor'])
         if self.postprocess_hook:
             values = []
@@ -210,5 +299,4 @@ def fit_modular_pipeline(train_df, target_col, context=None, **options):
 
 
 def predict_modular_pipeline(eval_df, state, context=None, *, feature_hook=None, postprocess_hook=None):
-    return ModularPipeline(**state['config'], feature_hook=feature_hook,
-                           postprocess_hook=postprocess_hook).predict(eval_df, state, context)
+    return _replay_runner(state, feature_hook, postprocess_hook).predict(eval_df, state, context)

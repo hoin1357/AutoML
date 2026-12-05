@@ -3,15 +3,18 @@
 import numpy as np
 import pandas as pd
 from scipy import sparse
-from sklearn.preprocessing import OneHotEncoder
+from sklearn.preprocessing import OneHotEncoder, OrdinalEncoder
 
 from .contracts import validate_state
 
 
 class NumericPreprocessor:
-    def __init__(self, *, scale=False, missing_indicators=True):
+    def __init__(self, *, scale=False, missing_indicators=True, impute='median'):
+        if impute not in {'median', 'none'}:
+            raise ValueError('impute must be median or none.')
         self.scale = scale
         self.missing_indicators = missing_indicators
+        self.impute = impute
 
     @staticmethod
     def _array(frame):
@@ -24,16 +27,21 @@ class NumericPreprocessor:
         filled = np.where(np.isnan(values), medians, values)
         means = filled.mean(axis=0) if self.scale else np.zeros(values.shape[1])
         scales = filled.std(axis=0) if self.scale else np.ones(values.shape[1])
+        if self.scale and self.impute == 'none':
+            means = np.array([np.nanmean(col) if np.isfinite(col).any() else 0.0 for col in values.T])
+            scales = np.array([np.nanstd(col) if np.isfinite(col).any() else 1.0 for col in values.T])
         scales[scales == 0] = 1.0
         self.state_ = validate_state({'columns': list(frame.columns), 'medians': medians,
-                                     'means': means, 'scales': scales, 'indicators': self.missing_indicators})
+                                     'means': means, 'scales': scales, 'indicators': self.missing_indicators,
+                                     'impute': self.impute})
         return self
 
     def transform(self, frame):
         state = self.state_
         values = self._array(frame[state['columns']])
         missing = ~np.isfinite(values)
-        filled = (np.where(missing, state['medians'], values) - state['means']) / state['scales']
+        replacement = state['medians'] if state.get('impute', 'median') == 'median' else np.nan
+        filled = (np.where(missing, replacement, values) - state['means']) / state['scales']
         return np.hstack([filled, missing.astype(float)]) if state['indicators'] else filled
 
     def fit_transform(self, frame):
@@ -42,10 +50,10 @@ class NumericPreprocessor:
 
 class CategoricalPreprocessor:
     def __init__(self, *, encoding='onehot', max_categories=64, sparse_output=False):
-        if encoding not in {'onehot', 'frequency'}:
-            raise ValueError('encoding must be onehot or frequency.')
-        if type(max_categories) is not int or max_categories < 2:
-            raise ValueError('max_categories must be an integer >= 2.')
+        if encoding not in {'onehot', 'frequency', 'ordinal'}:
+            raise ValueError('encoding must be onehot, frequency or ordinal.')
+        if max_categories is not None and (type(max_categories) is not int or max_categories < 2):
+            raise ValueError('max_categories must be None or an integer >= 2.')
         self.encoding = encoding
         self.max_categories = max_categories
         self.sparse_output = sparse_output
@@ -63,6 +71,14 @@ class CategoricalPreprocessor:
             if self.encoding == 'onehot':
                 encoder = OneHotEncoder(handle_unknown='ignore', max_categories=self.max_categories,
                                         sparse_output=self.sparse_output, dtype=np.float64).fit(values)
+            elif self.encoding == 'ordinal':
+                values = values.mask(frame.isna(), np.nan)
+                # Include missing in every learned vocabulary, even when training has none.
+                categories = [np.array([*sorted(values[col].dropna().unique()), np.nan], dtype=object)
+                              for col in values]
+                encoder = OrdinalEncoder(categories=categories, handle_unknown='use_encoded_value',
+                                         unknown_value=-1, encoded_missing_value=-2,
+                                         max_categories=self.max_categories).fit(values)
             else:
                 frequencies = {col: values[col].value_counts(normalize=True).to_dict() for col in frame.columns}
         self.state_ = validate_state({'columns': list(frame.columns), 'encoding': self.encoding,
@@ -76,6 +92,9 @@ class CategoricalPreprocessor:
             return sparse.csr_matrix((len(frame), 0)) if state['sparse'] else np.empty((len(frame), 0))
         if state['encoding'] == 'onehot':
             return state['encoder'].transform(values)
+        if state['encoding'] == 'ordinal':
+            result = state['encoder'].transform(values.mask(frame[state['columns']].isna(), np.nan))
+            return sparse.csr_matrix(result) if state['sparse'] else result
         result = np.column_stack([values[col].map(state['frequencies'][col]).fillna(0).to_numpy(dtype=float)
                                   for col in state['columns']])
         return sparse.csr_matrix(result) if state['sparse'] else result
@@ -86,10 +105,11 @@ class CategoricalPreprocessor:
 
 class TabularPreprocessor:
     def __init__(self, *, numeric_cols=None, categorical_cols=None, scale=False,
-                 encoding='onehot', max_categories=64, sparse_output=False):
+                 encoding='onehot', max_categories=64, sparse_output=False, impute='median', missing_indicators=True):
         self.numeric_cols = numeric_cols
         self.categorical_cols = categorical_cols
-        self.options = dict(scale=scale, encoding=encoding, max_categories=max_categories, sparse_output=sparse_output)
+        self.options = dict(scale=scale, encoding=encoding, max_categories=max_categories, sparse_output=sparse_output,
+                            impute=impute, missing_indicators=missing_indicators)
 
     def fit(self, frame):
         if not len(frame) or not frame.columns.is_unique:
@@ -103,8 +123,9 @@ class TabularPreprocessor:
         numeric, categorical = list(numeric), list(categorical)
         if set(numeric) & set(categorical) or len(set(numeric + categorical)) != len(numeric + categorical):
             raise ValueError('Numeric and categorical columns must be distinct.')
-        num = NumericPreprocessor(scale=self.options['scale']).fit(frame[numeric])
-        cat = CategoricalPreprocessor(**{k: v for k, v in self.options.items() if k != 'scale'}).fit(frame[categorical])
+        numeric_options = {'scale', 'impute', 'missing_indicators'}
+        num = NumericPreprocessor(**{k: v for k, v in self.options.items() if k in numeric_options}).fit(frame[numeric])
+        cat = CategoricalPreprocessor(**{k: v for k, v in self.options.items() if k not in numeric_options}).fit(frame[categorical])
         self.state_ = validate_state({'numeric': num.state_, 'categorical': cat.state_, 'sparse': self.options['sparse_output']})
         return self
 

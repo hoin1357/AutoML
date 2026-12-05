@@ -63,7 +63,8 @@ def make_standard_estimator(estimator_id, *, task, objective=None, seed=42, para
                  'force_col_wise', 'force_row_wise', 'data_random_seed', 'feature_fraction_seed',
                  'bagging_seed', 'drop_seed', 'extra_seed', 'train_dir', 'snapshot_file', 'save_snapshot',
                  'output_model', 'output_result', 'input_model', 'log_cout', 'log_cerr', 'callbacks',
-                 'early_stopping', 'early_stopping_rounds', 'validation_fraction'}
+                 'early_stopping', 'early_stopping_rounds', 'validation_fraction',
+                 'od_type', 'od_wait', 'od_pval', 'use_best_model', 'eval_fraction'}
     bad = forbidden & options.keys()
     if bad:
         raise ValueError(f'Factory-controlled parameters cannot be overridden: {sorted(bad)}.')
@@ -85,7 +86,9 @@ def make_standard_estimator(estimator_id, *, task, objective=None, seed=42, para
     if estimator_id == 'lightgbm':
         from lightgbm import LGBMClassifier, LGBMRanker, LGBMRegressor
         cls = LGBMRanker if task == 'ranking' else LGBMClassifier if classifier else LGBMRegressor
-        unknown = options.keys() - cls().get_params().keys()
+        aliases = {'min_data_in_leaf', 'feature_fraction', 'bagging_fraction', 'bagging_freq',
+                   'lambda_l1', 'lambda_l2', 'num_iterations', 'max_bin', 'min_sum_hessian_in_leaf'}
+        unknown = options.keys() - cls().get_params().keys() - aliases
         if unknown:
             raise ValueError(f'Unsupported LightGBM parameters/aliases: {sorted(unknown)}.')
         loss = {'mse': 'regression', 'mae': 'regression_l1', 'huber': 'huber', 'quantile': 'quantile',

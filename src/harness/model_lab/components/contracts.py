@@ -1,6 +1,7 @@
 """Metadata and portable-state contracts for the model component library."""
 
 from dataclasses import dataclass
+from types import BuiltinFunctionType, FunctionType, MethodType
 
 import numpy as np
 from sklearn.base import BaseEstimator
@@ -102,18 +103,19 @@ def validate_state(state):
     def visit(value):
         if value is None or type(value) in (str, int, float, bool):
             return
-        if isinstance(value, np.generic):
+        if isinstance(value, np.generic) and type(value).__module__.split('.')[0] == 'numpy':
             visit(value.item())
             return
-        if isinstance(value, BaseEstimator) and type(value).__module__.split('.')[0] in {
-            'sklearn', 'lightgbm', 'xgboost', 'catboost',
+        if isinstance(value, (type, FunctionType, BuiltinFunctionType, MethodType)):
+            raise ValueError('Unsupported state value: raw callable or class.')
+        if type(value).__module__.split('.')[0] in {
+            'sklearn', 'lightgbm', 'xgboost', 'catboost', 'statsmodels', 'statsforecast',
+            'mapie', 'category_encoders', 'scipy', 'optuna', 'torch',
         }:
             return
         if isinstance(value, BaseEstimator) and type(value).__module__ == 'harness.model_lab.components.estimators':
             return
-        if type(value).__module__.startswith('catboost.') and hasattr(value, 'get_params'):
-            return
-        if isinstance(value, (dict, list, tuple, np.ndarray)):
+        if type(value) in (dict, list, tuple) or (isinstance(value, np.ndarray) and type(value).__module__.split('.')[0] == 'numpy'):
             if id(value) in active:
                 raise ValueError('State contains a cycle.')
             active.add(id(value))
@@ -133,7 +135,7 @@ def validate_state(state):
             return
         raise ValueError(f'Unsupported state value: {type(value).__name__}.')
 
-    if not isinstance(state, dict):
+    if type(state) is not dict:
         raise ValueError('State must be a plain dictionary.')
     visit(state)
     return state

@@ -21,12 +21,16 @@ class PipelineSpec(CandidateDTO):
     feature_cols: list[str] | None = Field(default=None, min_length=1)
     target_col: str | None = None
     objective: str | None = None
-    target_transform: Literal["identity", "log1p", "anchor_residual"] = "identity"
+    target_transform: Literal["identity", "log1p", "sqrt1p", "anchor_residual", "anchor_log_ratio"] = "identity"
     postprocess: str = "none"
     params: dict[str, JsonValue] = Field(default_factory=dict)
     param_grid: list[dict[str, JsonValue]] | None = Field(default=None, min_length=1)
     preprocessing: dict[str, JsonValue] = Field(default_factory=dict)
     postprocess_params: dict[str, JsonValue] = Field(default_factory=dict)
+    postprocess_steps: list[dict[str, JsonValue]] | None = None
+    recency_decay: float | None = Field(default=None, gt=0, le=1)
+    selection_metric: Literal["mae", "mse", "huber", "quantile", "brier", "logloss", "ndcg"] | None = None
+    early_stopping_rounds: int | None = Field(default=None, ge=1)
     history_config: dict[str, JsonValue] | None = None
     anchor_col: str | None = None
     split_options: dict[str, JsonValue] = Field(default_factory=dict)
@@ -41,7 +45,7 @@ class SlotPatch(CandidateDTO):
     feature_transform(frame, context) -> extra feature DataFrame
     estimator_factory(estimator_id, *, task, objective=None, seed=42, params=None)
     objective(task, estimator_id, context) -> supported training loss name
-    target_transform(task, context) -> identity/log1p/anchor_residual
+    target_transform(task, context) -> reversible target transform name
     postprocessor(prediction, postprocess_state, context) -> predictions
 
     Loss and target selectors preserve ModularPipeline's tuning, calibration and

@@ -275,7 +275,7 @@ def _request(payload, timeout):
             )
         weights = metadata.get("blend_weights")
         if weights is not None:
-            if not isinstance(weights, list) or len(weights) not in {2, 3} or any(
+            if not isinstance(weights, list) or not 2 <= len(weights) <= 16 or any(
                 type(value) not in {int, float} or not 0.0 <= value <= 1.0 for value in weights
             ) or not math.isclose(sum(weights), 1.0, abs_tol=PARITY_TOLERANCE, rel_tol=0):
                 raise ValueError("Invalid blend weights.")

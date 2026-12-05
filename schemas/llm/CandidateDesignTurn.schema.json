@@ -139,7 +139,9 @@
           "enum": [
             "identity",
             "log1p",
-            "anchor_residual"
+            "sqrt1p",
+            "anchor_residual",
+            "anchor_log_ratio"
           ],
           "title": "Target Transform",
           "type": "string"
@@ -222,6 +224,72 @@
           },
           "title": "Split Options",
           "type": "object"
+        },
+        "postprocess_steps": {
+          "anyOf": [
+            {
+              "items": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/JsonValue"
+                },
+                "type": "object"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Postprocess Steps"
+        },
+        "recency_decay": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "maximum": 1,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Recency Decay"
+        },
+        "selection_metric": {
+          "anyOf": [
+            {
+              "enum": [
+                "mae",
+                "mse",
+                "huber",
+                "quantile",
+                "brier",
+                "logloss",
+                "ndcg"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Selection Metric"
+        },
+        "early_stopping_rounds": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Early Stopping Rounds"
         }
       },
       "required": [
@@ -232,7 +300,7 @@
     },
     "SlotPatch": {
       "additionalProperties": false,
-      "description": "One function, with imports inside it. No module-level side effects.\n\nfeature_transform(frame, context) -> extra feature DataFrame\nestimator_factory(estimator_id, *, task, objective=None, seed=42, params=None)\nobjective(task, estimator_id, context) -> supported training loss name\ntarget_transform(task, context) -> identity/log1p/anchor_residual\npostprocessor(prediction, postprocess_state, context) -> predictions\n\nLoss and target selectors preserve ModularPipeline's tuning, calibration and\ninverse-transform semantics. Arbitrary loss/transform algorithms use custom.",
+      "description": "One function, with imports inside it. No module-level side effects.\n\nfeature_transform(frame, context) -> extra feature DataFrame\nestimator_factory(estimator_id, *, task, objective=None, seed=42, params=None)\nobjective(task, estimator_id, context) -> supported training loss name\ntarget_transform(task, context) -> reversible target transform name\npostprocessor(prediction, postprocess_state, context) -> predictions\n\nLoss and target selectors preserve ModularPipeline's tuning, calibration and\ninverse-transform semantics. Arbitrary loss/transform algorithms use custom.",
       "properties": {
         "slot": {
           "enum": [

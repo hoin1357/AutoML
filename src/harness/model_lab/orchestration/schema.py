@@ -67,8 +67,10 @@ def decode_candidate_turn(raw: dict) -> dict:
         for field in _MAP_FIELDS:
             if isinstance(compose.get(field), str):
                 compose[field] = json.loads(compose[field])
-        if isinstance(compose.get("param_grid"), list):
-            compose["param_grid"] = [json.loads(value) if isinstance(value, str) else value
-                                     for value in compose["param_grid"]]
+        for field in ('param_grid', 'postprocess_steps'):
+            if isinstance(compose.get(field), str):
+                compose[field] = json.loads(compose[field])
+            if isinstance(compose.get(field), list):
+                compose[field] = [json.loads(value) if isinstance(value, str) else value for value in compose[field]]
         raw = {**raw, "compose": compose}
     return raw

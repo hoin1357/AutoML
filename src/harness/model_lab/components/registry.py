@@ -5,13 +5,13 @@ import hashlib
 import inspect
 from pathlib import Path
 
-from . import contracts, estimators, features, objectives, pipeline, postprocessing, preprocessing, targets, tuning
+from . import contracts, ensembles, estimators, features, objectives, pipeline, postprocessing, preprocessing, targets, tuning
 from .contracts import ComponentSpec
 from .objectives import validate_combination
 
 
 _TASKS = ('regression', 'binary', 'multiclass', 'ranking')
-_MODULES = (contracts, features, preprocessing, targets, objectives, estimators, tuning, postprocessing, pipeline)
+_MODULES = (contracts, features, preprocessing, targets, objectives, estimators, tuning, postprocessing, pipeline, ensembles)
 # Required distributions for each component's implementation, including local
 # dependencies. Optional estimator backends are selected by estimator_id.
 _LIBRARIES = {
@@ -20,8 +20,9 @@ _LIBRARIES = {
     'targets': ('numpy',), 'objectives': (),
     'estimators': ('scikit-learn', 'threadpoolctl'),
     'tuning': ('numpy', 'pandas', 'scipy', 'scikit-learn', 'threadpoolctl'),
-    'postprocessing': ('numpy', 'scikit-learn'),
+    'postprocessing': ('numpy', 'scikit-learn', 'threadpoolctl'),
     'pipeline': ('numpy', 'pandas', 'scipy', 'scikit-learn', 'threadpoolctl'),
+    'ensembles': ('numpy', 'pandas', 'scipy', 'scikit-learn', 'threadpoolctl'),
 }
 _EXAMPLES = {
     'contracts': "validate_state({'weights': [1.0, 2.0]})",
@@ -49,6 +50,9 @@ _CALLS = {
     'validate_combination': "validate_combination('regression', 'hist_gbdt', 'mae', 'residual_median')",
     'make_standard_estimator': _EXAMPLES['estimators'],
     'inner_split': _EXAMPLES['tuning'],
+    'inner_splits': "folds = inner_splits(train_df, 'target', origin_col='origin', target_on_col='target_on', n_inner_folds=3)",
+    'ConvexBlendEnsemble': "specs = [{'feature_cols': ['x'], 'estimator_id': 'linear_regularized', 'params': {'alpha': alpha}} for alpha in [0.01, 1., 10., 100.]]\nmodel = ConvexBlendEnsemble('regression', specs, split_options={'n_inner_folds': 3})\nstate = model.fit(train_df, 'target')\npred = model.predict(eval_df, state)",
+    'TwoStageResidualPipeline': "model = TwoStageResidualPipeline(['x'], {'estimator_id': 'linear_regularized'}, {'estimator_id': 'hist_gbdt'}, split_options={'n_inner_folds': 3})\nstate = model.fit(train_df, 'target')\npred = model.predict(eval_df, state)",
     'tune_estimator': "tune_estimator(train_features, y, estimator_id='hist_gbdt', candidates=[{'max_leaf_nodes': 15}, {'max_leaf_nodes': 31}], split=(inner_train, inner_valid))",
     'fit_estimator': "fit_estimator(estimator, X_train, y_train, task='regression')",
     'predict_estimator': "predict_estimator(estimator, X_eval, task='regression')",
@@ -96,7 +100,7 @@ def get_component(component_id):
         parameters[name] = entry
     return ComponentSpec(
         component_id=component_id, version='1.0.0', category=category,
-        supported_tasks=('regression',) if category == 'targets' else _TASKS,
+        supported_tasks=('regression',) if category == 'targets' or component_id == 'TwoStageResidualPipeline' else _TASKS,
         summary=(inspect.getdoc(item) or module.__doc__).split('\n')[0],
         parameter_schema={'type': 'object', 'properties': parameters, 'required': required},
         required_libraries=_LIBRARIES[category],

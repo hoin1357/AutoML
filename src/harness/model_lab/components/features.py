@@ -4,6 +4,25 @@ import numpy as np
 import pandas as pd
 
 
+_WINDOW_STATS = {'mean', 'median', 'std', 'min', 'max', 'ewma', 'trend'}
+_WEEKDAY_STATS = {'mean', 'median', 'std'}
+
+
+def _stat(values, stat, span):
+    if not len(values):
+        return np.nan
+    if stat == 'ewma':
+        weights = (1 - 2 / (span + 1)) ** np.arange(len(values) - 1, -1, -1)
+        return float(np.sum(values * weights) / weights.sum())
+    if stat == 'trend':
+        if len(values) < 2:
+            return 0.0
+        x = np.arange(len(values), dtype=float)
+        x -= x.mean()
+        return float(np.sum(x * (values - values.mean())) / np.sum(x * x))
+    return float(getattr(np, stat)(values))  # std uses population ddof=0, including singleton windows.
+
+
 def extract_calendar_features(frame, date_col):
     """Return numeric calendar columns, preserving row order and index (UTC)."""
     dates = pd.to_datetime(frame[date_col], utc=True, errors='raise')
@@ -23,7 +42,7 @@ def build_rolling_history_features(
     frame, history_df, *, target_col, origin_col, target_on_col,
     available_on_col=None, group_col=None, feature_available_on=None,
     history_feature_cols=(), lags=(1, 7), windows=(7, 28),
-    same_weekday_windows=(4,), rolling_observed=True,
+    same_weekday_windows=(4,), rolling_observed=True, stats=('mean',), same_weekday_stats=('mean',),
 ):
     """Summarize only matured, published history independently for every row.
 
@@ -35,7 +54,14 @@ def build_rolling_history_features(
     Missing history yields NaN for train-fitted imputation. Extra predictors use
     their own publication column (feature_available_on maps feature to column).
     The caller supplies the permitted history; evaluation targets are never read.
+    std uses ddof=0. ewma uses normalized exponential weights with span=N over
+    the last N observations. trend is slope per observation (zero for a singleton).
     """
+    for selected, allowed in ((stats, _WINDOW_STATS), (same_weekday_stats, _WEEKDAY_STATS)):
+        if not isinstance(selected, (list, tuple)) or not set(selected) <= allowed or len(set(selected)) != len(selected):
+            raise ValueError('Unsupported or duplicate history statistics.')
+    if type(rolling_observed) is not bool:
+        raise ValueError('rolling_observed must be boolean.')
     for sizes in (lags, windows, same_weekday_windows):
         if any(type(size) is not int or size <= 0 for size in sizes):
             raise ValueError('History lags and windows must be positive integers.')
@@ -51,8 +77,8 @@ def build_rolling_history_features(
     columns = list(dict.fromkeys([target_col, *history_feature_cols]))
     names = [name for col in columns for name in (
         *[f'{col}_lag_{n}' for n in lags],
-        *[f'{col}_rolling_mean_{n}' for n in windows],
-        *[f'{col}_same_weekday_mean_{n}' for n in same_weekday_windows],
+        *[f'{col}_rolling_{stat}_{n}' for n in windows for stat in stats],
+        *[f'{col}_same_weekday_{stat}_{n}' for n in same_weekday_windows for stat in same_weekday_stats],
     )]
     pub_times = {
         col: pd.to_datetime(history[publication[col]], utc=True, errors='raise').to_numpy()
@@ -93,7 +119,7 @@ def build_rolling_history_features(
             evts = event_arr[mask]
             valid = ~np.isnan(vals)
             if not valid.any():
-                row.extend([np.nan] * (len(lags) + len(windows) + len(same_weekday_windows)))
+                row.extend([np.nan] * (len(lags) + len(windows) * len(stats) + len(same_weekday_windows) * len(same_weekday_stats)))
                 continue
             vals = vals[valid]
             evts = evts[valid]
@@ -112,8 +138,8 @@ def build_rolling_history_features(
                 series_wds = wds_s[idx]
             n_series = len(series_vals)
             row.extend(float(series_vals[-n]) if n_series >= n else np.nan for n in lags)
-            row.extend(float(series_vals[-n:].mean()) for n in windows)
+            row.extend(_stat(series_vals[-n:], stat, n) for n in windows for stat in stats)
             wd_vals = series_vals[series_wds == target_weekday]
-            row.extend(float(wd_vals[-n:].mean()) if len(wd_vals) else np.nan for n in same_weekday_windows)
+            row.extend(_stat(wd_vals[-n:], stat, n) for n in same_weekday_windows for stat in same_weekday_stats)
         result.append(row)
     return pd.DataFrame(result, columns=names, index=frame.index, dtype=float)

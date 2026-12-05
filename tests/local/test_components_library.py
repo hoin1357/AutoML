@@ -569,3 +569,387 @@ def test_catboost_state_is_byte_deterministic_and_history_predict_handles_hidden
     f_with = build_rolling_history_features(eval_with_target, history, target_col='y', origin_col='origin', target_on_col='target_on', lags=(1,), windows=(7,), same_weekday_windows=(2,))
     f_without = build_rolling_history_features(eval_without_target, history, target_col='y', origin_col='origin', target_on_col='target_on', lags=(1,), windows=(7,), same_weekday_windows=(2,))
     pd.testing.assert_frame_equal(f_with, f_without)
+
+
+# Phase 3: all fixtures below are synthetic and stay inside pytest's temporary paths.
+def _reload(state):
+    stream = io.BytesIO()
+    joblib.dump(state, stream)
+    stream.seek(0)
+    return joblib.load(stream)
+
+
+def _dated_training():
+    frame = training()
+    frame['origin'] = pd.date_range('2024-01-01', periods=len(frame))
+    frame['event'] = frame.origin
+    frame['released'] = frame.origin
+    return frame
+
+
+@pytest.mark.parametrize('mode', ['anchor_residual', 'anchor_log_ratio'])
+def test_derived_anchor_warmup_fold_local_and_exact_replay(mode):
+    frame = _dated_training()
+    history = dict(origin_col='origin', target_on_col='event', available_on_col='released',
+                   lags=[], windows=[], same_weekday_windows=[4])
+    model = ModularPipeline('regression', ['x'], 'linear_regularized', target_transform=mode,
+                            anchor_col='target_same_weekday_mean_4', history_config=history,
+                            postprocess='residual_median', split_options={'n_inner_folds': 3})
+    state = model.fit(frame, 'target')
+    assert np.isfinite(state['anchor_fallback'])
+    values = build_rolling_history_features(frame, frame, target_col='target', **history)
+    assert values.iloc[:7].isna().all().all()
+    assert state['anchor_fallback'] == np.nanmedian(values.to_numpy())
+    evaluation = frame.iloc[::9].drop(columns='target')
+    expected = model.predict(evaluation, state)
+    np.testing.assert_array_equal(expected, predict_modular_pipeline(evaluation, _reload(state)))
+    assert np.max(np.abs(expected - predict_modular_pipeline(evaluation, _reload(state)))) == 0.0
+    np.testing.assert_allclose(expected, np.concatenate([model.predict(evaluation.iloc[[i]], state)
+                                                       for i in range(len(evaluation))]), atol=1e-12, rtol=0)
+    empty = frame.iloc[:5]
+    warmup = ModularPipeline('regression', ['x'], 'linear_regularized', target_transform=mode,
+                              anchor_col='target_same_weekday_mean_4', history_config=history)
+    warm_state = warmup.fit(empty, 'target')
+    assert warm_state['anchor_fallback'] == np.median(empty.target)
+    assert np.isfinite(warmup.predict(evaluation, warm_state)).all()
+
+
+def test_feature_hook_anchor_precedes_raw_column_and_uses_training_fallback():
+    frame = training().assign(anchor=999.)
+    def hook(row, context):
+        return pd.DataFrame({'anchor': [np.nan if row.x.iloc[0] < 10 else 2.]})
+    model = ModularPipeline('regression', ['x'], 'linear_regularized', feature_hook=hook,
+                            anchor_col='anchor', target_transform='anchor_residual')
+    state = model.fit(frame, 'target')
+    assert state['anchor_fallback'] == 2.
+    expected = model.predict(frame.iloc[:5], state)
+    np.testing.assert_array_equal(expected, model.predict(frame.iloc[:5].assign(anchor=-1e20), state))
+
+
+def test_sqrt1p_and_log_ratio_domains_and_roundtrip():
+    y = np.array([0., 3., 99.])
+    np.testing.assert_array_equal(apply_target_transform(y, 'sqrt1p'), [1., 2., 10.])
+    np.testing.assert_array_equal(invert_target_transform([1., 2., 10.], 'sqrt1p'), y)
+    np.testing.assert_array_equal(invert_target_transform([-2.], 'sqrt1p'), [-1.])
+    with pytest.raises(ValueError):
+        apply_target_transform([-1], 'sqrt1p')
+    for y, anchor in [([-1], [1]), ([1], [-1])]:
+        with pytest.raises(ValueError):
+            apply_target_transform(y, 'anchor_log_ratio', anchor)
+
+
+def test_state_accepts_sparse_and_approved_fitted_libraries():
+    from scipy.sparse import csr_matrix
+    import statsmodels.api as sm
+    import category_encoders as ce
+    fitted = sm.OLS(np.arange(8.), sm.add_constant(np.arange(8.))).fit()
+    encoder = ce.OrdinalEncoder().fit(pd.DataFrame({'cat': ['a', 'b']}))
+    state = {'statsmodels': fitted, 'encoder': encoder, 'sparse': csr_matrix(np.eye(3))}
+    assert validate_state(state) is state
+    validate_state(_reload(state))
+    cycle = []
+    cycle.append(cycle)
+    class Custom:
+        pass
+    class CustomDictionary(dict):
+        pass
+    for value in [pd.DataFrame({'raw': [1]}), lambda x: x, Path('secret'), Custom(), CustomDictionary(), cycle, sm.OLS]:
+        with pytest.raises(ValueError):
+            validate_state({'nested': [value]})
+
+
+def test_expanded_history_statistics_are_exact_and_publication_safe():
+    dates = pd.date_range('2024-01-01', periods=5)
+    history = pd.DataFrame({'event': dates, 'released': dates, 'y': [1., 2., 4., 8., 16.]})
+    frame = pd.DataFrame({'origin': [dates[-1]], 'event': [dates[-1]]})
+    options = dict(target_col='y', origin_col='origin', target_on_col='event', available_on_col='released',
+                   lags=[], windows=[3], same_weekday_windows=[],
+                   stats=['mean', 'median', 'std', 'min', 'max', 'ewma', 'trend'], rolling_observed=False)
+    result = build_rolling_history_features(frame, history, **options)
+    values = np.array([2., 4., 8.])
+    expected = [values.mean(), 4., values.std(), 2., 8., np.dot(values, [.25, .5, 1]) / 1.75, 3.]
+    np.testing.assert_array_equal(result.to_numpy()[0], expected)
+    shuffled = history.sample(frac=1, random_state=3)
+    np.testing.assert_array_equal(result, build_rolling_history_features(frame, shuffled, **options))
+    history.loc[3, 'released'] = dates[-1]
+    strict = build_rolling_history_features(frame, history, **options)
+    assert strict.y_rolling_max_3.iloc[0] == 4.
+    assert build_rolling_history_features(frame, history, **{**options, 'rolling_observed': True}).y_rolling_max_3.iloc[0] == 8.
+    with pytest.raises(ValueError):
+        build_rolling_history_features(frame, history, **{**options, 'stats': ['unsafe']})
+
+
+@pytest.mark.parametrize('sparse_output', [False, True])
+def test_native_missing_and_ordinal_preprocessing(sparse_output):
+    frame = pd.DataFrame({'x': [1., np.nan, 5.], 'empty': [np.nan] * 3, 'cat': ['a', 'b', None]})
+    processor = TabularPreprocessor(impute='none', scale=True, encoding='ordinal', max_categories=None,
+                                    sparse_output=sparse_output).fit(frame)
+    result = processor.transform(pd.DataFrame({'x': [np.nan, 3.], 'empty': [np.nan, 2.], 'cat': ['new', None]}))
+    values = result.toarray() if sparse_output else result
+    assert np.isnan(values[0, 0]) and np.isnan(values[0, 1])
+    assert values[1, 0] == 0.
+    np.testing.assert_array_equal(values[:, -1], [-1., -2.])
+    np.testing.assert_array_equal(values[:, 2:4], [[1, 1], [0, 0]])
+    no_missing = CategoricalPreprocessor(encoding='ordinal').fit(pd.DataFrame({'cat': ['a', 'b']}))
+    np.testing.assert_array_equal(no_missing.transform(pd.DataFrame({'cat': [None, 'new']})), [[-2.], [-1.]])
+    state = ModularPipeline('regression', ['x', 'cat'], preprocessing={'impute': 'none', 'encoding': 'ordinal'},
+                            params={'max_iter': 3}).fit(frame.assign(target=[1., 2., 3.]), 'target')
+    assert np.isfinite(predict_modular_pipeline(frame, state)).all()
+
+
+def test_postprocess_chain_and_affine_correct_scale():
+    pred = np.arange(8.)
+    affine = fit_postprocessor(3 * pred + 7, pred, mode='linear_affine')
+    np.testing.assert_allclose(apply_postprocessor(pred, affine), 3 * pred + 7, atol=1e-7)
+    state = fit_modular_pipeline(training(), 'target', task='regression', feature_cols=['x'],
+                                 estimator_id='linear_regularized', postprocess_steps=[
+                                     {'mode': 'residual_median'}, {'mode': 'clip_bounds', 'lower': 15.}])
+    assert state['postprocessor']['mode'] == 'chain'
+    assert len(state['postprocessor']['steps']) == 2
+    prediction = predict_modular_pipeline(training(), state)
+    assert (prediction >= 15).all()
+    np.testing.assert_array_equal(prediction, predict_modular_pipeline(training(), _reload(state)))
+
+
+@pytest.mark.parametrize('mode', ['sigmoid', 'isotonic'])
+def test_binary_calibration_preserves_probabilities_and_exact_replay(mode):
+    frame = training('binary')
+    model = ModularPipeline('binary', ['x'], 'linear_regularized', postprocess=mode,
+                            selection_metric='brier', split_options={'n_inner_folds': 3})
+    state = model.fit(frame, 'target')
+    pred = model.predict(frame, state)
+    assert ((pred >= 0) & (pred <= 1)).all()
+    assert ((pred > 0) & (pred < 1)).any()
+    np.testing.assert_array_equal(pred, predict_modular_pipeline(frame, _reload(state)))
+    calibration = fit_postprocessor([0, 0, 1, 1], [.1, .2, .8, .9], mode=mode)
+    assert apply_postprocessor([0, 1], calibration)[0] <= apply_postprocessor([0, 1], calibration)[1]
+
+
+def test_multifold_splits_purge_maturity_and_preserve_groups():
+    from harness.model_lab.components import inner_splits
+    frame = _dated_training()
+    frame['released'] += pd.Timedelta(days=3)
+    folds = inner_splits(frame, 'target', origin_col='origin', target_on_col='event',
+                         available_on_col='released', n_inner_folds=3)
+    assert len(folds) == 3
+    seen = set()
+    for train, valid in folds:
+        assert frame.iloc[train].released.max() < frame.iloc[valid].origin.min()
+        assert not seen.intersection(valid)
+        seen.update(valid)
+    frame['group'] = np.arange(len(frame)) // 6
+    for train, valid in inner_splits(frame, 'target', group_col='group', n_inner_folds=3):
+        assert not set(frame.iloc[train].group) & set(frame.iloc[valid].group)
+    for train, valid in inner_splits(training('binary'), 'target', task='binary', n_inner_folds=3):
+        assert set(training('binary').iloc[train].target) == set(training('binary').iloc[valid].target) == {0, 1}
+
+
+def test_tuning_failed_trials_original_units_and_multifold():
+    from harness.model_lab.components import inner_splits
+    frame = training()
+    splits = inner_splits(frame, 'target', n_inner_folds=3)
+    result = tune_estimator(frame[['x']], np.log1p(frame.target), estimator_id='linear_regularized',
+                            candidates=[{'alpha': -1.}, {'alpha': .1}], splits=splits,
+                            selection_metric='mae', target_invert=np.expm1)
+    assert result['trials'][0] == {'params': {'alpha': -1.}, 'score': None, 'status': 'failed'}
+    indices = result['validation_indices']
+    assert len(indices) == len(frame)
+    assert result['score'] == pytest.approx(np.mean(np.abs(frame.target.to_numpy()[indices] - result['validation_predictions_original'])))
+    with pytest.raises(ValueError, match='All tuning trials failed'):
+        tune_estimator(frame[['x']], frame.target, estimator_id='linear_regularized', candidates=[{'alpha': -1.}])
+
+
+def test_recency_decay_only_weights_inner_training_rows(monkeypatch):
+    import harness.model_lab.components.tuning as tuning
+    import harness.model_lab.components.pipeline as pipeline
+    frame = _dated_training()
+    calls = []
+    original = tuning.fit_estimator
+    def fitted(model, x, y, **options):
+        calls.append(np.asarray(options['sample_weight']).copy())
+        return original(model, x, y, **options)
+    monkeypatch.setattr(tuning, 'fit_estimator', fitted)
+    monkeypatch.setattr(pipeline, 'fit_estimator', fitted)
+    state = ModularPipeline('regression', ['x'], 'linear_regularized', recency_decay=.9,
+                             param_grid=[{}], split_options={'origin_col': 'origin', 'n_inner_folds': 3}).fit(frame, 'target')
+    assert len(calls) == 4
+    assert all(weights.max() == 1 and np.all(weights > 0) for weights in calls)
+    np.testing.assert_allclose(calls[-1], .9 ** np.arange(len(frame) - 1, -1, -1), atol=0, rtol=0)
+    assert all(len(weights) < len(frame) for weights in calls[:-1])
+    np.testing.assert_array_equal(predict_modular_pipeline(frame, state), predict_modular_pipeline(frame, _reload(state)))
+
+
+@pytest.mark.parametrize('family', ['lightgbm', 'xgboost', 'catboost'])
+def test_internal_early_stopping_refits_fixed_iterations_deterministically(family):
+    params = {'iterations': 16, 'depth': 2} if family == 'catboost' else {'n_estimators': 16, 'max_depth': 2}
+    if family == 'lightgbm':
+        params['min_data_in_leaf'] = 4
+    frame = _dated_training()
+    model = ModularPipeline('regression', ['x'], family, params=params, early_stopping_rounds=3,
+                            split_options={'origin_col': 'origin', 'n_inner_folds': 2}, selection_metric='mae')
+    state = model.fit(frame, 'target')
+    key = 'iterations' if family == 'catboost' else 'n_estimators'
+    assert 1 <= state['best_params'][key] <= 16
+    assert state['estimator'].get_params().get('early_stopping_rounds') is None
+    expected = model.predict(frame, state)
+    np.testing.assert_array_equal(expected, predict_modular_pipeline(frame, _reload(state)))
+    other = model.fit(frame, 'target')
+    np.testing.assert_array_equal(expected, model.predict(frame, other))
+    left, right = io.BytesIO(), io.BytesIO()
+    joblib.dump(state, left)
+    joblib.dump(other, right)
+    assert left.getvalue() == right.getvalue()
+
+
+def test_custom_estimator_factory_bypasses_closed_ids_and_replays():
+    from sklearn.dummy import DummyRegressor
+    model = ModularPipeline('regression', ['x'], 'custom_median', estimator_factory=lambda *a, **k: DummyRegressor(strategy='median'))
+    state = model.fit(training(), 'target')
+    np.testing.assert_array_equal(model.predict(training(), state), predict_modular_pipeline(training(), _reload(state)))
+
+
+@pytest.mark.parametrize('kind', ['blend', 'residual'])
+def test_ensemble_four_models_and_residual_exact_replay(kind):
+    from harness.model_lab.components import ConvexBlendEnsemble, TwoStageResidualPipeline
+    frame = training()
+    if kind == 'blend':
+        specs = [{'feature_cols': ['x'], 'estimator_id': family, 'params': fast_params(family)}
+                 for family in ['linear_regularized', 'hist_gbdt', 'lightgbm', 'xgboost']]
+        model = ConvexBlendEnsemble('regression', specs, split_options={'n_inner_folds': 3})
+    else:
+        model = TwoStageResidualPipeline(['x'], {'estimator_id': 'linear_regularized'},
+                                          {'estimator_id': 'hist_gbdt', 'params': {'max_iter': 5}},
+                                          split_options={'n_inner_folds': 3})
+    state = model.fit(frame, 'target')
+    validate_state(state)
+    if kind == 'blend':
+        assert len(state['blend_weights']) == 4
+        assert min(state['blend_weights']) >= 0
+        assert sum(state['blend_weights']) == pytest.approx(1., abs=1e-12)
+    else:
+        assert state['residual_sample_count'] == len(frame)
+    evaluation = frame.iloc[::8].drop(columns='target')
+    expected = model.predict(evaluation, state)
+    actual = model.predict(evaluation, _reload(state))
+    assert np.max(np.abs(expected - actual)) == 0.0
+    independently = np.concatenate([model.predict(evaluation.iloc[[i]], state) for i in range(len(evaluation))])
+    np.testing.assert_allclose(expected, independently, atol=1e-12, rtol=0)
+    np.testing.assert_array_equal(expected, model.predict(evaluation, model.fit(frame, 'target')))
+    validate_candidate(candidate('from harness.model_lab.components.ensembles import ConvexBlendEnsemble, TwoStageResidualPipeline'))
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows guarded worker integration')
+@pytest.mark.parametrize('kind', ['blend', 'residual'])
+def test_phase3_ensembles_in_native_sandbox_and_frozen_replay(kind, monkeypatch):
+    from harness.model_lab import kitchen
+    monkeypatch.setenv('HARNESS_KITCHEN_BACKEND', 'windows_guarded')
+    expression = ("ConvexBlendEnsemble('regression', [{'feature_cols': ['x'], 'estimator_id': 'linear_regularized', 'params': {'alpha': a}} for a in [.01, 1., 10., 100.]], split_options={'n_inner_folds': 2})"
+                  if kind == 'blend' else
+                  "TwoStageResidualPipeline(['x'], {'estimator_id': 'linear_regularized'}, {'estimator_id': 'hist_gbdt', 'params': {'max_iter': 3}}, split_options={'n_inner_folds': 2})")
+    source = ('from harness.model_lab.components.ensembles import ConvexBlendEnsemble, TwoStageResidualPipeline\n'
+              'def fit(train_df, target_col, context):\n'
+              f'    model = {expression}\n'
+              '    return model.fit(train_df, target_col, context)\n'
+              'def predict(eval_df, model_state, context):\n'
+              f'    model = {expression}\n'
+              '    return model.predict(eval_df, model_state, context)\n')
+    train = training()
+    evaluation = train.iloc[::10].drop(columns='target')
+    result = kitchen.run_candidate_batches(source, train, [(evaluation, {})], 'target', {})
+    assert result.parity_max_error == 0.0
+    replay = kitchen.predict_frozen(source, result.model_bytes, evaluation, 'target', {})
+    np.testing.assert_array_equal(result.predictions[0], replay)
+    if kind == 'blend':
+        assert len(result.blend_weights) == 4
+    assert result.training_diagnostics == {}
+
+
+@pytest.mark.parametrize('weights,valid', [([.5, .5], True), ([.25] * 4, True), ([1 / 16] * 16, True),
+                                         ([1.], False), ([1 / 17] * 17, False),
+                                         ([-.1, 1.1], False), ([.2, .2], False), ([float('nan'), .5], False)])
+def test_blend_weight_bounds_enforced_by_host_and_worker(weights, valid, monkeypatch):
+    import pickle
+    import struct
+    from harness.model_lab import kitchen, _kitchen_worker
+    source = "def fit(train_df, target_col, context):\n    return {'blend_weights': context['weights']}\ndef predict(eval_df, model_state, context):\n    return [0.] * len(eval_df)\n"
+    frame = pd.DataFrame({'x': [0., 1., 2.], 'y': [1., 2., 3.]})
+    request = {'mode': 'fit', 'source': source, 'train': frame, 'target_col': 'y', 'context': {'weights': weights}}
+    batches = io.BytesIO(pickle.dumps([(frame[['x']], {})]))
+    if valid:
+        metadata, _ = _kitchen_worker.execute(request, batches)
+        assert metadata['blend_weights'] == weights
+    else:
+        with pytest.raises(ValueError, match='Blend weights'):
+            _kitchen_worker.execute(request, batches)
+    metadata = json.dumps({'predictions': [[0., 0., 0.]], 'blend_weights': weights}).encode()
+    response = struct.pack('!Q', len(metadata)) + metadata + b'model'
+    monkeypatch.setattr(kitchen, 'run_worker', lambda *args: response)
+    if valid:
+        assert kitchen._request({**request, 'batches': []}, 10)[2] == tuple(weights)
+    else:
+        with pytest.raises(kitchen.KitchenExecutionError, match='invalid response'):
+            kitchen._request({**request, 'batches': []}, 10)
+
+
+def test_history_tuning_validation_labels_never_enter_fold_features_or_anchor_fallback():
+    frame = _dated_training()
+    history = dict(origin_col='origin', target_on_col='event', lags=[], windows=[3], same_weekday_windows=[4])
+    model = ModularPipeline('regression', ['x'], 'linear_regularized', history_config=history,
+                            anchor_col='target_same_weekday_mean_4', target_transform='anchor_residual', param_grid=[{}])
+    before = model.fit(frame, 'target')
+    changed = frame.copy()
+    changed.loc[before['tuning']['validation_indices'], 'target'] = 1e12
+    after = model.fit(changed, 'target')
+    np.testing.assert_array_equal(before['tuning']['validation_predictions_original'], after['tuning']['validation_predictions_original'])
+
+
+def test_two_stage_residual_labels_are_oof_and_calibration_is_nested(monkeypatch):
+    from sklearn.dummy import DummyRegressor
+    from harness.model_lab.components import TwoStageResidualPipeline, inner_splits
+    import harness.model_lab.components.ensembles as ensembles
+    frame = training()
+    seen = []
+    original = ensembles.ModularPipeline.fit
+    def capture(self, data, target_col, context=None):
+        if self.config['estimator_id'] == 'hist_gbdt':
+            seen.append(data[target_col].to_numpy().copy())
+        return original(self, data, target_col, context)
+    monkeypatch.setattr(ensembles.ModularPipeline, 'fit', capture)
+    stage1 = {'estimator_id': 'linear_regularized', 'estimator_factory': lambda *a, **k: DummyRegressor()}
+    model = TwoStageResidualPipeline(['x'], stage1, {'estimator_id': 'hist_gbdt', 'params': {'max_iter': 3}},
+                                     split_options={'n_inner_folds': 3}, postprocess='residual_median')
+    state = model.fit(frame, 'target')
+    expected = np.concatenate([frame.target.to_numpy()[valid] - frame.target.to_numpy()[train].mean()
+                               for train, valid in inner_splits(frame, 'target', n_inner_folds=3)])
+    np.testing.assert_array_equal(seen[-1], expected)
+    assert len(seen) == 4  # three outer calibration fits and the final OOF residual fit
+    assert np.isfinite(model.predict(frame, state)).all()
+
+
+
+def test_same_weekday_statistics_and_singleton_trend():
+    dates = pd.date_range('2024-01-01', periods=5, freq='7D')
+    history = pd.DataFrame({'event': dates, 'y': [1., 3., 5., 7., 99.]})
+    frame = pd.DataFrame({'origin': [dates[-1]], 'event': [dates[-1]]})
+    result = build_rolling_history_features(frame, history, target_col='y', origin_col='origin', target_on_col='event',
+                                            lags=[], windows=[1], stats=['trend'], same_weekday_windows=[4],
+                                            same_weekday_stats=['mean', 'median', 'std'])
+    np.testing.assert_array_equal(result.to_numpy()[0], [0., 4., 4., np.sqrt(5.)])
+
+
+@pytest.mark.parametrize('alias,value', [('min_data_in_leaf', 3), ('feature_fraction', .8), ('bagging_fraction', .8),
+                                        ('bagging_freq', 1), ('lambda_l1', .1), ('lambda_l2', .1),
+                                        ('num_iterations', 3), ('max_bin', 63), ('min_sum_hessian_in_leaf', .01)])
+def test_lightgbm_safe_aliases_preserve_forced_determinism(alias, value):
+    model = make_standard_estimator('lightgbm', task='regression', params={alias: value})
+    params = model.get_params()
+    assert params[alias] == value
+    assert params['random_state'] == 42 and params['n_jobs'] == 1
+    assert params['deterministic'] is True and params['force_col_wise'] is True and params['device_type'] == 'cpu'
+
+
+@pytest.mark.parametrize('family', ['lightgbm', 'xgboost', 'catboost'])
+@pytest.mark.parametrize('override', ['seed', 'n_jobs', 'device', 'objective', 'early_stopping_rounds', 'callbacks', 'train_dir', 'od_wait'])
+def test_phase3_never_allows_factory_safety_overrides(family, override):
+    with pytest.raises(ValueError, match='Factory-controlled'):
+        make_standard_estimator(family, task='regression', params={override: 2})
