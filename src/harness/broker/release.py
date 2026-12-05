@@ -61,6 +61,14 @@ def autonomous_model_design_instruction(prompts_dir: Path) -> str:
     return common.decode("utf-8-sig") + "\n" + autonomous.decode("utf-8-sig")
 
 
+def split_design_instruction(prompts_dir: Path) -> str:
+    """Upstream split design does not alter any registered role fingerprint."""
+    root = prompts_dir.resolve(strict=True)
+    common = _read_prompt(root, _read_manifest(root)["common"])
+    split = _read_prompt(root, "split_design.md")
+    return common.decode("utf-8-sig") + "\n" + split.decode("utf-8-sig")
+
+
 @dataclass(frozen=True)
 class FrozenRole:
     actor: str

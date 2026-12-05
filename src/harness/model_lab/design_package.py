@@ -301,6 +301,7 @@ class ExecutionContract(Contract):
     confirmation_folds: list[dict] = Field(default_factory=list)
     confirmation_fraction: float | None = None
     n_splits: int | None = None
+    screen_fold_ids: list[str] | None = None
     holdout_start: str | None = None
     holdout_sha256: SHA256
     gate: dict
@@ -325,6 +326,13 @@ class ExecutionContract(Contract):
 
     @model_validator(mode="after")
     def check_recipe(self):
+        if self.screen_fold_ids is not None:
+            search_ids = ({fold.get("fold_id") for fold in self.folds}
+                          if self.split_mode == "chronological"
+                          else {f"fold-{i}" for i in range(1, (self.n_splits or 0) + 1)})
+            if (not _names(self.screen_fold_ids, "screen_fold_ids")
+                    or not set(self.screen_fold_ids) <= search_ids):
+                raise ValueError("screen_fold_ids must be a nonempty unique subset of Search fold IDs.")
         if (self.prediction_spec.task != self.task or self.prediction_spec.classes != self.classes
                 or self.prediction_spec.capacity != self.capacity):
             raise ValueError("prediction_spec must agree with execution task, classes and capacity.")
@@ -443,6 +451,7 @@ def build_execution_contract(package: ValidatedDesignPackage, config: dict) -> E
 
 def _recipe_dict(contract):
     document = contract.model_dump(mode="json", exclude_none=True)
+    document.pop("screen_fold_ids", None)
     for name in ("schema_version", "contract_id", "package_sha256", "agreement_sha256", "ontology_sha256",
                  "prediction_spec", "decision_grain", "decision_time"):
         document.pop(name)

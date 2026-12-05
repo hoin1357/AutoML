@@ -14,7 +14,7 @@ from typing import Literal
 
 import numpy as np
 import pandas as pd
-from sklearn.model_selection import GroupKFold, GroupShuffleSplit, StratifiedKFold, StratifiedShuffleSplit
+from sklearn.model_selection import GroupKFold, GroupShuffleSplit, KFold, ShuffleSplit, StratifiedKFold, StratifiedShuffleSplit
 
 from harness.contracts.modeling import FinalFitScope, TaskType
 
@@ -23,7 +23,7 @@ from ._referee_temporal_rules import parse_temporal_rules
 
 
 _TASKS = {"regression", "binary", "multiclass", "ranking"}
-_STATIC_MODES = {"stratified_kfold", "group_kfold"}
+_STATIC_MODES = {"stratified_kfold", "group_kfold", "kfold"}
 _DATE_VALUE = re.compile(
     r"(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}/\d{1,2}/\d{4})(?:[ T].*)?"
 )
@@ -366,7 +366,7 @@ def parse_recipe(document: dict) -> Recipe:
     confirmation_fraction = None
     if "confirmation_fraction" in document:
         if mode not in _STATIC_MODES:
-            raise ValueError("confirmation_fraction requires split_mode='stratified_kfold' or 'group_kfold'.")
+            raise ValueError("confirmation_fraction requires split_mode='stratified_kfold', 'group_kfold' or 'kfold'.")
         confirmation_fraction = _number(document["confirmation_fraction"], "confirmation_fraction")
         if not 0 < confirmation_fraction < 1:
             raise ValueError("confirmation_fraction must be strictly between zero and one.")
@@ -701,6 +701,9 @@ def make_folds(frame: pd.DataFrame, recipe: Recipe, *, fold_id: str | None = Non
             raise ValueError("Every class needs at least n_splits search rows for stratified_kfold.")
         splitter = StratifiedKFold(n_splits=recipe.n_splits, shuffle=True, random_state=recipe.seed)
         indices = splitter.split(frame, labels)
+    elif recipe.split_mode == "kfold":
+        splitter = KFold(n_splits=recipe.n_splits, shuffle=True, random_state=recipe.seed)
+        indices = splitter.split(frame)
     else:
         groups = frame[recipe.group_col]
         if groups.nunique() < recipe.n_splits:
@@ -718,6 +721,10 @@ def make_folds(frame: pd.DataFrame, recipe: Recipe, *, fold_id: str | None = Non
 
 
 def static_confirmation_indices(frame: pd.DataFrame, recipe: Recipe) -> tuple[np.ndarray, np.ndarray]:
+    if recipe.split_mode == "kfold":
+        splitter = ShuffleSplit(n_splits=1, test_size=recipe.confirmation_fraction, random_state=recipe.seed)
+        train, evaluation = next(splitter.split(frame))
+        return np.sort(train), np.sort(evaluation)
     if recipe.split_mode == "group_kfold":
         groups = frame[recipe.group_col].astype("string")
         if groups.isna().any():

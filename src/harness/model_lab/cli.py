@@ -25,6 +25,11 @@ def add_parser(commands):
     lab = commands.add_parser("model-lab", help="Prepare service ontologies, data and model comparisons")
     actions = lab.add_subparsers(dest="action", required=True)
     actions.add_parser("schema")
+    design_splits = actions.add_parser("design-splits", help="Design independent validation splits before Model Design")
+    _transport_arguments(design_splits)
+    for name in ("design-package", "base-config", "data", "output"):
+        design_splits.add_argument(f"--{name}", type=Path, required=True)
+    design_splits.add_argument("--max-attempts", type=int, default=3)
     design_run = actions.add_parser("design-run", help="Iterate candidate designs and confirm one Search winner")
     _transport_arguments(design_run)
     for name in ("design-package", "contract", "development", "output-dir"):
@@ -131,6 +136,30 @@ def add_parser(commands):
 
 def handle(args, root):
     action = args.action
+    if action == "design-splits":
+        import json
+
+        from harness._artifact_io import read_json
+        from .design_package import load_design_package
+        from .split_designer import design_splits_with_llm
+
+        output = args.output.resolve()
+        names = ("split_plan", "execution_contract", "recipe")
+        if any((output / f"{name}.json").exists() for name in names):
+            raise ValueError("design-splits output artifacts already exist.")
+        result = design_splits_with_llm(
+            _make_transport(args, root), package=load_design_package(args.design_package),
+            data_path=args.data, base_config=read_json(args.base_config), prompts_dir=root / "prompts",
+            max_attempts=args.max_attempts,
+        )
+        contract = result["contract"]
+        documents = (result["plan"], contract.model_dump(mode="json"), result["recipe"])
+        output.mkdir(parents=True, exist_ok=True)
+        for name, document in zip(names, documents):
+            (output / f"{name}.json").write_text(json.dumps(document, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        return {"status": "designed", "attempts": result["attempts"], "contract_id": contract.contract_id,
+                "split_mode": contract.split_mode, "screen_fold_ids": contract.screen_fold_ids,
+                "files": {name: str(output / f"{name}.json") for name in names}}
     if action == "design-run":
         from .orchestration import DesignBudget, IterativeDesignController
 
