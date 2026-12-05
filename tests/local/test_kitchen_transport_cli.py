@@ -65,53 +65,42 @@ def test_cli_builds_real_responses_transport_without_network(tmp_path, monkeypat
     assert spec["store"] is False
 
 
-def test_orchestrate_cli_passes_stateless_openai_transport(tmp_path, monkeypatch):
+def test_design_run_cli_passes_stateless_openai_transport(tmp_path, monkeypatch):
     from harness.broker.transport import OpenAIResponsesTransport
-    from harness.model_lab import production_orchestrator
+    from harness.model_lab import orchestration
 
     monkeypatch.setenv("OPENAI_API_KEY", "unused-test-key")
-    documents = {
-        "data-profile": {"tables": []}, "ontology": {"service_id": "synthetic"},
-        "design-agreement": {"action": "Review daily workload"},
-    }
-    metadata_args = []
-    for option, document in documents.items():
-        path = tmp_path / f"{option}.json"
-        path.write_text(json.dumps(document), encoding="utf-8")
-        metadata_args.extend([f"--{option}", str(path)])
-
-    recipe = tmp_path / "recipe.json"
+    package = tmp_path / "design_package.json"
+    contract = tmp_path / "execution_contract.json"
     development = tmp_path / "development.csv"
-    output = tmp_path / "production"
+    output = tmp_path / "design"
     calls = []
 
-    class ObserveOrchestrator:
-        def __init__(self, transport, *, prompts_dir, max_repair_rounds, max_wildcard_calls, retry_runtime_errors,
-                     max_total_design_calls):
+    class ObserveController:
+        def __init__(self, transport, *, prompts_dir, budget):
             assert isinstance(transport, OpenAIResponsesTransport)
             spec = transport.run_spec()
             assert spec["model"] == "test-model"
             assert spec["reasoning_effort"] == "medium"
             assert spec["store"] is False
             assert spec["sdk_max_retries"] == 0
-            assert max_repair_rounds == 5
-            assert max_wildcard_calls == 1
-            assert retry_runtime_errors is True
-            assert max_total_design_calls == 4
+            assert prompts_dir == tmp_path / "prompts"
+            assert budget == orchestration.DesignBudget(
+                max_turns=5, max_candidates=4, max_failed_attempts=2,
+                max_screen_attempts=8, max_runtime_seconds=120, allow_library_install=True,
+            )
 
-        def run(self, selected_recipe, selected_development, output_dir, **metadata):
-            calls.append((selected_recipe, selected_development, output_dir, metadata))
+        def run(self, selected_package, selected_contract, selected_development, output_dir, *, resume):
+            calls.append((selected_package, selected_contract, selected_development, output_dir, resume))
             return {"ready_for_holdout": False}
 
-    monkeypatch.setattr(production_orchestrator, "ProductionOrchestrator", ObserveOrchestrator)
+    monkeypatch.setattr(orchestration, "IterativeDesignController", ObserveController)
     args = create_parser().parse_args([
-        "model-lab", "orchestrate", "--provider", "openai", "--model", "test-model",
-        "--reasoning-effort", "medium", "--recipe", str(recipe), "--development", str(development),
-        "--output-dir", str(output), "--max-repair-rounds", "5", "--max-wildcard-calls", "1",
-        "--retry-runtime-errors", "--max-total-design-calls", "4", *metadata_args,
+        "model-lab", "design-run", "--provider", "openai", "--model", "test-model",
+        "--reasoning-effort", "medium", "--design-package", str(package), "--contract", str(contract),
+        "--development", str(development), "--output-dir", str(output),
+        "--max-turns", "5", "--max-candidates", "4", "--max-failed-attempts", "2",
+        "--max-screen-attempts", "8", "--max-runtime-seconds", "120", "--allow-library-install", "--resume",
     ])
     assert cli.handle(args, tmp_path) == {"ready_for_holdout": False}
-    assert calls == [(recipe, development, output, {
-        "data_profile": documents["data-profile"], "service_ontology": documents["ontology"],
-        "design_agreement": documents["design-agreement"],
-    })]
+    assert calls == [(package, contract, development, output, True)]

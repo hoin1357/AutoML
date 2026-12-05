@@ -177,7 +177,7 @@ $labPython = '.\.venv\Scripts\python.exe'
 
 `folds`에는 개발 구간에 포함할 날짜만 넣습니다. 각 날짜의 모든 상품이나 주문이 같은 쪽에 배정돼야 합니다. `test-size`는 한 검증 구간에 넣을 기준일 개수입니다.
 
-후보 실행은 위의 `referee-run`, `referee-feedback`, `referee-evaluate`를 사용합니다. 표준 모델 비교와 후보 보완은 `orchestrate`, 새로 확정된 실적의 감시는 `monitor-champion`으로 실행합니다. 각 명령의 필수 입력은 `--help`에서 확인합니다.
+후보 실행은 위의 `referee-run`, `referee-feedback`, `referee-evaluate`를 사용합니다. 후보 조립과 반복 설계는 `design-run`, 새로 확정된 실적의 감시는 `monitor-champion`으로 실행합니다. 각 명령의 필수 입력은 `--help`에서 확인합니다.
 
 ## LLM을 연결하는 법
 
@@ -197,7 +197,7 @@ $labPython = '.\.venv\Scripts\python.exe'
 
 ```powershell
 .\.venv\Scripts\python.exe -m harness model-lab validate-design --help
-.\.venv\Scripts\python.exe scripts/run_d35_lifecycle.py --help
+.\.venv\Scripts\python.exe -m harness model-lab design-run --help
 ```
 
-D35 생애주기 실행 코드는 `scripts/d35_data.py`, `scripts/d35_roles.py`, `scripts/run_d35_lifecycle.py`에 있습니다. 정적 혼합 비교는 `scripts/benchmark_static_blend.py`를 사용합니다.
+D35 데이터 준비와 역할 도구는 `scripts/d35_data.py`, `scripts/d35_roles.py`에 있습니다. 모델 실행은 `design-run`의 Iterative Design Controller를 사용하며, 후보는 Components와 Ensembles로 구성합니다.

@@ -425,22 +425,17 @@ def test_declared_advance_calendar_and_independent_grain_date(tmp_path):
 
 
 def test_ranking_empty_origins():
-    from harness.model_lab import decisions
+    from harness.model_lab._referee_metrics import score_fold
 
-    scores = decisions.ranking_metrics(
-        [[0, 1, 2], [3]], [{"target": 0}, {"target": 0}, {"target": 0}, {"target": 4}], 2
-    )
-    assert scores == {"zero_outcome_origins": 1, "false_alerts_on_zero_origins": 2}
+    scores = score_fold('ranking', [0, 0, 0, 4], [0.3, 0.2, 0.1, 0.4], capacity=2, origins=[0, 0, 0, 1])
+    assert scores['error_diagnostics']['zero_outcome_origins'] == 1
+    assert scores['zero_outcome_false_alerts'] == 2
 
 
 def test_threshold_learned_from_training_population():
-    from harness.model_lab import decisions
+    from harness.model_lab._referee_metrics import fit_cost_threshold
 
-    labels = [{"target": 0}, {"target": 0}, {"target": 1}, {"target": 1}]
+    labels = [0, 0, 1, 1]
     scores = [0.1, 0.8, 0.3, 0.9]
-    assert (
-        decisions.threshold(labels, scores, {"threshold": None, "miss_cost": 4, "false_alarm_cost": 1}) == 0.3
-    )
-    assert (
-        decisions.threshold(labels, scores, {"threshold": None, "miss_cost": 1, "false_alarm_cost": 4}) == 0.9
-    )
+    assert fit_cost_threshold(labels, scores, miss_cost=4, false_alarm_cost=1) == 0.3
+    assert fit_cost_threshold(labels, scores, miss_cost=1, false_alarm_cost=4) == 0.9

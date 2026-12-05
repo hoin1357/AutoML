@@ -47,6 +47,8 @@ jobs:
           tests/local/test_components_library.py
           tests/local/test_linkml_ontology_tools.py
           tests/local/test_design_package.py
+          tests/local/test_split_designer.py
+          tests/local/test_search_workspace.py
           tests/local/test_candidates_assembly.py
           tests/local/test_design_controller.py
           tests/local/test_windows_runtime.py

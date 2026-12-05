@@ -222,15 +222,16 @@ def main():
     exec(compile(tree, "workspace_code.py", "exec"), scope, scope)
 
 
-try:
-    main()
-except BaseException as error:
-    # Do not invoke traceback/linecache: those would read runtime source files.
-    trace = error.__traceback__
-    lines = []
-    while trace:
-        if trace.tb_frame.f_code.co_filename == "workspace_code.py":
-            lines.append(f'  File "workspace_code.py", line {trace.tb_lineno}')
-        trace = trace.tb_next
-    print("\n".join([*lines, type(error).__name__ + ": " + str(error)]), file=sys.stderr)
-    sys.exit(1)
+if __name__ == "__main__":
+    try:
+        main()
+    except BaseException as error:
+        # Do not invoke traceback/linecache: those would read runtime source files.
+        trace = error.__traceback__
+        lines = []
+        while trace:
+            if trace.tb_frame.f_code.co_filename == "workspace_code.py":
+                lines.append(f'  File "workspace_code.py", line {trace.tb_lineno}')
+            trace = trace.tb_next
+        print("\n".join([*lines, type(error).__name__ + ": " + str(error)]), file=sys.stderr)
+        sys.exit(1)

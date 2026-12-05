@@ -60,6 +60,8 @@ try {
         'tests/local/test_design_controller.py',
         'tests/local/test_linkml_ontology_tools.py',
         'tests/local/test_design_package.py',
+        'tests/local/test_split_designer.py',
+        'tests/local/test_search_workspace.py',
         '--durations=10'
     )
     Write-Host ("`nWindows smoke passed in {0:N1}s." -f $timer.Elapsed.TotalSeconds)

@@ -14,9 +14,50 @@ from harness._append_ledger import append_jsonl, ledger_lock, read_jsonl
 
 from . import kitchen, referee
 from ._referee_data import ROLLING_OBSERVED, _view, candidate_batches, final_training, prepare_frame, resolve_classes
-from ._referee_metrics import lower_is_better, predict_baselines
+from ._referee_metrics import SECONDARY_GATES, lower_is_better, predict_baselines
 from ._referee_temporal_rules import predict_temporal_rules
-from .production_orchestrator import _gate_gaps, _leakage_and_parity_passed
+
+
+_REQUIRED_PROBES = frozenset({
+    "repeatability_baseline", "future_mutation", "batch_and_other_row_mutation", "training_boundary_mutation",
+})
+
+
+def _gate_gaps(recipe, metrics):
+    primary = referee._primary_metric(recipe)
+    worst = referee._worst_metric(recipe)
+    direction = "max" if lower_is_better(recipe.task) else "min"
+    specs = {
+        f"mean_{direction}": (primary, direction), f"worst_{direction}": (worst, direction),
+        "min_gain": ("baseline_gain", "min"),
+        **{key: SECONDARY_GATES[recipe.task][key] for key in recipe.secondary_gates},
+    }
+    gaps = {}
+    for gate, (metric, direction) in specs.items():
+        limit = recipe.gate[gate] if gate in recipe.gate else recipe.secondary_gates[gate]
+        value = metrics.get(metric)
+        gap = None if value is None else (value - limit if direction == "max" else limit - value)
+        gaps[gate] = {"metric": metric, "value": value, "limit": limit, "gap": gap}
+    return gaps
+
+
+def _within_replay_tolerance(value):
+    return value is not None and 0 <= value <= kitchen.PARITY_TOLERANCE
+
+
+def _leakage_and_parity_passed(report):
+    leakage = report.get("leakage_check", {})
+    replay = report.get("reproducibility", {})
+    if (leakage.get("passed") is not True or not _within_replay_tolerance(leakage.get("max_error"))
+            or replay.get("passed") is not True or not _within_replay_tolerance(replay.get("max_error"))):
+        return False
+    observed = {}
+    for check in leakage.get("checks", ()):
+        if check.get("passed") is not True or not _within_replay_tolerance(check.get("max_error")):
+            return False
+        observed.setdefault(check["fold_id"], set()).add(check["check"])
+    folds = {fold["fold_id"] for fold in report.get("folds", ())}
+    return bool(folds) and all(_REQUIRED_PROBES <= observed.get(fold, set()) for fold in folds)
 
 
 @dataclass(frozen=True)

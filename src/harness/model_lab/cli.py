@@ -118,16 +118,6 @@ def add_parser(commands):
     monitor.add_argument("--history-actuals", type=Path)
     monitor.add_argument("--warning-ratio", type=float, default=1.20)
     monitor.add_argument("--degraded-ratio", type=float, default=1.50)
-    orchestrate = actions.add_parser("orchestrate", help="Benchmark, repair, blend and confirm one production model")
-    _transport_arguments(orchestrate)
-    for name in ("recipe", "development", "output-dir", "data-profile", "ontology", "design-agreement"):
-        orchestrate.add_argument(f"--{name}", type=Path, required=True)
-    orchestrate.add_argument("--max-repair-rounds", type=int, choices=range(6), default=2)
-    orchestrate.add_argument("--max-total-design-calls", type=int,
-                             help="Cap all design calls, including wildcard calls and technical retries")
-    orchestrate.add_argument("--retry-runtime-errors", action="store_true",
-                             help="Allow one extra Stage 3 design call to retry a runtime crash")
-    orchestrate.add_argument("--max-wildcard-calls", type=int, choices=(1, 2), default=2)
     assess = actions.add_parser("customer-assess", help="Assess a customer-facing delivery in a fresh LLM request")
     _transport_arguments(assess)
     for name in ("customer-card", "transcript", "customer-report"):
@@ -203,23 +193,6 @@ def handle(args, root):
         )
     if action == "customer-assess":
         return _customer_assess(args, root)
-    if action == "orchestrate":
-        from ._kitchen_sandbox import SandboxError
-        from .production_orchestrator import ProductionOrchestrator
-        from harness._artifact_io import read_json as _json
-
-        orchestrator = ProductionOrchestrator(
-            _make_transport(args, root), prompts_dir=root / "prompts", max_repair_rounds=args.max_repair_rounds,
-            max_wildcard_calls=args.max_wildcard_calls, retry_runtime_errors=args.retry_runtime_errors,
-            max_total_design_calls=args.max_total_design_calls,
-        )
-        try:
-            return orchestrator.run(
-                args.recipe, args.development, args.output_dir, data_profile=_json(args.data_profile),
-                service_ontology=_json(args.ontology), design_agreement=_json(args.design_agreement),
-            )
-        except (SandboxError, FileExistsError) as exc:
-            raise ValueError(str(exc)) from None
     if action in {"referee-run", "referee-screen", "referee-evaluate", "referee-feedback"}:
         import json
 

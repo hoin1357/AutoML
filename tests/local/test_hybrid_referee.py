@@ -497,7 +497,6 @@ def test_regression_shortfall_guards_compare_fold_mean_frequency_and_magnitude()
 
 def test_target_only_history_does_not_remove_available_current_predictors():
     from harness.model_lab import referee
-    from harness.model_lab._standard_families import build_standard_family_source
 
     development, _, document = _temporal_data()
     development['published'] = development['origin'] - pd.Timedelta(hours=1)
@@ -519,7 +518,32 @@ def test_target_only_history_does_not_remove_available_current_predictors():
         assert 'published' not in context['history_df']
     probe = referee.future_probes(fold.evaluation, frame, recipe, ('x',))
     assert 'x' not in probe.reference[1]['history_df']
-    assert "HISTORY_COLUMNS = ('y',)" in build_standard_family_source('linear_regularized', recipe)
+    source = dedent("""
+        from harness.model_lab.components import ModularPipeline
+
+        def pipeline():
+            return ModularPipeline(
+                'regression', ['x'], 'linear_regularized',
+                history_config={'origin_col': 'origin', 'target_on_col': 'target_on',
+                                'available_on_col': 'available_on', 'history_feature_cols': []},
+            )
+
+        def fit(train_df, target_col, context):
+            state = pipeline().fit(train_df, target_col, context)
+            assert 'x' in state['feature_columns']
+            assert any(name.startswith('y_lag_') for name in state['feature_columns'])
+            assert not any(name.startswith('x_lag_') for name in state['feature_columns'])
+            assert 'x' not in state['history'] and 'published' not in state['history']
+            return state
+
+        def predict(eval_df, model_state, context):
+            assert eval_df['x'].notna().all()
+            assert 'x' not in context['history_df']
+            return pipeline().predict(eval_df, model_state, context)
+    """)
+    fitted = kitchen.run_candidate_batches(source, train, batches, 'y', fit_context)
+    assert fitted.parity_max_error == 0.0
+    assert all(np.isfinite(prediction).all() for prediction in fitted.predictions)
 
 
 def test_row_order_dependent_candidate_is_disqualified(tmp_path):
@@ -1418,10 +1442,10 @@ def test_ranking_peer_mutation_preserves_complete_candidate_lists():
 
 
 @pytest.mark.parametrize('rolling', [False, True])
-def test_temporal_convex_blend_uses_three_causal_oof_blocks_and_mae(rolling):
+def test_temporal_convex_blend_uses_three_causal_oof_blocks_and_mae(rolling, monkeypatch):
     from harness.model_lab import referee
     from harness.model_lab._referee_data import candidate_batches, parse_recipe
-    from harness.model_lab._standard_families import build_convex_blend_source
+    from harness.model_lab.components import ensembles
 
     dates = pd.date_range('2025-06-01', periods=27, tz='UTC')
     frame = pd.DataFrame({
@@ -1444,47 +1468,87 @@ def test_temporal_convex_blend_uses_three_causal_oof_blocks_and_mae(rolling):
     train, context = referee._candidate_fit_inputs(frame.iloc[:24], recipe, ('x',), dates[25])
     batches, _ = candidate_batches(frame.iloc[25:], frame.iloc[:24], recipe, ('x',))
 
-    def component(offset, mutate):
-        return dedent(f'''
-            import numpy as np
+    source = dedent(f"""
+        from sklearn.dummy import DummyRegressor
+        from harness.model_lab.components import ConvexBlendEnsemble
 
-            def fit(train_df, target_col, context):
-                if {rolling}:
-                    cutoff = context['history_cutoff']
-                    assert train_df['origin'].lt(cutoff).all()
-                    assert train_df['available_on'].lt(cutoff).all()
-                    assert train_df['target_on'].lt(cutoff).all()
-                    assert context['history_df']['target_on'].lt(cutoff).all()
-                else:
-                    assert context['history_df'] is None
-                    assert 'history_cutoff' not in context
-                assert train_df['x'].dropna().eq(1.0).all()
-                if {mutate}:
-                    train_df['x'] = -1.0
-                return train_df['target_on'].max()
+        def constant_estimator(estimator_id, *, task, objective, seed, params):
+            return DummyRegressor(strategy='constant', constant=params['constant'])
 
-            def predict(eval_df, model_state, context):
-                assert list(eval_df) == ['x', 'origin']
-                origin = eval_df['origin'].min()
-                assert model_state < origin
-                if origin.day <= 24:
-                    cutoff_day = 13 + 4 * ((origin.day - 13) // 4)
-                    assert model_state.day == cutoff_day - (2 if cutoff_day == 13 else 1)
-                history = context['history_df']
-                assert len(history) <= 6 and history['target_on'].lt(origin).all()
-                assert eval_df['x'].dropna().eq(1.0).all()
-                if {mutate}:
-                    eval_df['x'] = -1.0
-                return np.full(len(eval_df), {offset})
-        ''')
+        def ensemble():
+            return ConvexBlendEnsemble(
+                'regression', [{{'feature_cols': ['x'], 'estimator_id': 'linear_regularized',
+                                'estimator_factory': constant_estimator, 'params': {{'constant': value}}}}
+                               for value in (0.0, 10.0)],
+                split_options={{'origin_col': 'origin', 'target_on_col': 'target_on',
+                               'available_on_col': 'available_on', 'n_inner_folds': 3}},
+                selection_metric='mae',
+            )
 
-    source = build_convex_blend_source([component(0.0, True), component(10.0, False)], recipe)
+        def fit(train_df, target_col, context):
+            if {rolling}:
+                cutoff = context['history_cutoff']
+                assert train_df['origin'].lt(cutoff).all()
+                assert train_df['available_on'].lt(cutoff).all()
+                assert train_df['target_on'].lt(cutoff).all()
+                assert context['history_df']['target_on'].lt(cutoff).all()
+            else:
+                assert context['history_df'] is None
+                assert 'history_cutoff' not in context
+            assert train_df['x'].dropna().eq(1.0).all()
+            state = ensemble().fit(train_df, target_col, dict(context, classes=None))
+            state['last_target_on'] = train_df['target_on'].max().isoformat()
+            train_df['x'] = -1.0  # Candidate mutation must not escape the fit boundary.
+            return state
+
+        def predict(eval_df, model_state, context):
+            assert list(eval_df) == ['x', 'origin']
+            origin = eval_df['origin'].min()
+            assert model_state['last_target_on'] < origin.isoformat()
+            history = context['history_df']
+            assert len(history) <= 6 and history['target_on'].lt(origin).all()
+            assert eval_df['x'].dropna().eq(1.0).all()
+            prediction = ensemble().predict(eval_df, model_state, context)
+            eval_df['x'] = -1.0  # Every replay must receive an independent input frame.
+            return prediction
+    """)
+
+    # Observe the actual component fits: three expanding OOF blocks, then a full refit.
+    # Components divide origins into four blocks; the retired source generator used
+    # the latter half only. Both must purge immature outcomes and publications.
+    fits = []
+    original_fit = ensembles.ModularPipeline.fit
+
+    def observe_fit(model, inner_train, target_col, inner_context):
+        fits.append((inner_train.copy(deep=True), inner_context['history_df']))
+        assert inner_train['x'].dropna().eq(1.0).all()
+        return original_fit(model, inner_train, target_col, inner_context)
+
+    namespace = {}
+    exec(source, namespace)
+    with monkeypatch.context() as patch:
+        patch.setattr(ensembles.ModularPipeline, 'fit', observe_fit)
+        state = namespace['fit'](train.copy(deep=True), 'y', context)
+    assert state['blend_weights'] == [1.0, 0.0]
+    assert len(fits) == 8  # two members, each with three OOF fits and one final fit
+    for member in (fits[:3], fits[3:6]):
+        for (inner_train, history), cutoff in zip(member, dates[[6, 12, 18]], strict=True):
+            assert inner_train['origin'].lt(cutoff).all()
+            assert inner_train['target_on'].lt(cutoff).all()
+            assert inner_train['available_on'].lt(cutoff).all()
+            assert frame.loc[frame['origin'].isin(inner_train['origin']), 'published_on'].lt(cutoff).all()
+            pd.testing.assert_frame_equal(inner_train, history)
+    for final_train, _ in fits[6:]:
+        pd.testing.assert_frame_equal(final_train, train)
+
     fitted = kitchen.run_candidate_batches(source, train, batches, 'y', context)
     repeated = kitchen.run_candidate_batches(source, train, batches, 'y', context)
-    # The lone large outlier would assign 5/6 weight to the second component under squared loss.
+    # The lone large outlier favors a nonzero second weight under squared loss; MAE selects zero.
     assert fitted.blend_weights == repeated.blend_weights == (1.0, 0.0)
     assert fitted.parity_max_error == repeated.parity_max_error == 0.0
     assert all(prediction.tolist() == [0.0] for prediction in fitted.predictions)
+    assert train['x'].dropna().eq(1.0).all()
+    assert all(evaluation['x'].dropna().eq(1.0).all() for evaluation, _ in batches)
 
 
 def test_duckdb_asof_view_uses_latest_publication_and_preserves_base_rows(tmp_path):
