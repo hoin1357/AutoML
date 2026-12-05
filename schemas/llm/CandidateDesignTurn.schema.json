@@ -191,40 +191,6 @@
           "title": "Postprocess Params",
           "type": "object"
         },
-        "history_config": {
-          "anyOf": [
-            {
-              "additionalProperties": {
-                "$ref": "#/$defs/JsonValue"
-              },
-              "type": "object"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "History Config"
-        },
-        "anchor_col": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Anchor Col"
-        },
-        "split_options": {
-          "additionalProperties": {
-            "$ref": "#/$defs/JsonValue"
-          },
-          "title": "Split Options",
-          "type": "object"
-        },
         "postprocess_steps": {
           "anyOf": [
             {
@@ -290,6 +256,40 @@
           ],
           "default": null,
           "title": "Early Stopping Rounds"
+        },
+        "history_config": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "$ref": "#/$defs/JsonValue"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "History Config"
+        },
+        "anchor_col": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Anchor Col"
+        },
+        "split_options": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "title": "Split Options",
+          "type": "object"
         }
       },
       "required": [
@@ -326,6 +326,78 @@
       ],
       "title": "SlotPatch",
       "type": "object"
+    },
+    "WorkspaceAction": {
+      "additionalProperties": false,
+      "properties": {
+        "operation": {
+          "enum": [
+            "list_files",
+            "read_file",
+            "run_python"
+          ],
+          "title": "Operation",
+          "type": "string"
+        },
+        "path": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Path"
+        },
+        "start_line": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Start Line"
+        },
+        "end_line": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "End Line"
+        },
+        "code": {
+          "anyOf": [
+            {
+              "maxLength": 65536,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Code"
+        }
+      },
+      "required": [
+        "operation"
+      ],
+      "title": "WorkspaceAction",
+      "type": "object"
     }
   },
   "additionalProperties": false,
@@ -333,21 +405,33 @@
     {
       "properties": {
         "action": {
-          "const": "submit_candidate"
+          "const": "explore_workspace"
         },
         "implementation_kind": {
-          "const": "compose"
+          "const": null
         },
-        "component_ids": {
-          "type": "null"
-        },
-        "bundle_ids": {
+        "import_name": {
           "type": "null"
         },
         "recommended_bundle_id": {
           "type": "null"
         },
-        "import_name": {
+        "reason": {
+          "type": "null"
+        },
+        "package_name": {
+          "type": "null"
+        },
+        "bundle_ids": {
+          "type": "null"
+        },
+        "custom": {
+          "type": "null"
+        },
+        "patch": {
+          "type": "null"
+        },
+        "compose": {
           "type": "null"
         },
         "missing_signals": {
@@ -356,16 +440,59 @@
         "expected_gain": {
           "type": "null"
         },
-        "custom": {
+        "component_ids": {
+          "type": "null"
+        },
+        "workspace": {
+          "not": {
+            "type": "null"
+          }
+        }
+      },
+      "required": [
+        "action",
+        "workspace"
+      ]
+    },
+    {
+      "properties": {
+        "action": {
+          "const": "submit_candidate"
+        },
+        "implementation_kind": {
+          "const": "compose"
+        },
+        "workspace": {
+          "type": "null"
+        },
+        "import_name": {
+          "type": "null"
+        },
+        "recommended_bundle_id": {
           "type": "null"
         },
         "reason": {
           "type": "null"
         },
+        "package_name": {
+          "type": "null"
+        },
+        "bundle_ids": {
+          "type": "null"
+        },
+        "custom": {
+          "type": "null"
+        },
         "patch": {
           "type": "null"
         },
-        "package_name": {
+        "missing_signals": {
+          "type": "null"
+        },
+        "expected_gain": {
+          "type": "null"
+        },
+        "component_ids": {
           "type": "null"
         },
         "compose": {
@@ -388,16 +515,28 @@
         "implementation_kind": {
           "const": "patch"
         },
-        "component_ids": {
+        "workspace": {
           "type": "null"
         },
-        "bundle_ids": {
+        "import_name": {
           "type": "null"
         },
         "recommended_bundle_id": {
           "type": "null"
         },
-        "import_name": {
+        "reason": {
+          "type": "null"
+        },
+        "package_name": {
+          "type": "null"
+        },
+        "bundle_ids": {
+          "type": "null"
+        },
+        "custom": {
+          "type": "null"
+        },
+        "compose": {
           "type": "null"
         },
         "missing_signals": {
@@ -406,16 +545,7 @@
         "expected_gain": {
           "type": "null"
         },
-        "custom": {
-          "type": "null"
-        },
-        "reason": {
-          "type": "null"
-        },
-        "compose": {
-          "type": "null"
-        },
-        "package_name": {
+        "component_ids": {
           "type": "null"
         },
         "patch": {
@@ -438,25 +568,22 @@
         "implementation_kind": {
           "const": "custom"
         },
-        "component_ids": {
-          "type": "null"
-        },
-        "bundle_ids": {
-          "type": "null"
-        },
-        "recommended_bundle_id": {
+        "workspace": {
           "type": "null"
         },
         "import_name": {
           "type": "null"
         },
-        "missing_signals": {
-          "type": "null"
-        },
-        "expected_gain": {
+        "recommended_bundle_id": {
           "type": "null"
         },
         "reason": {
+          "type": "null"
+        },
+        "package_name": {
+          "type": "null"
+        },
+        "bundle_ids": {
           "type": "null"
         },
         "patch": {
@@ -465,7 +592,13 @@
         "compose": {
           "type": "null"
         },
-        "package_name": {
+        "missing_signals": {
+          "type": "null"
+        },
+        "expected_gain": {
+          "type": "null"
+        },
+        "component_ids": {
           "type": "null"
         },
         "custom": {
@@ -488,16 +621,28 @@
         "implementation_kind": {
           "const": "compose"
         },
-        "component_ids": {
+        "workspace": {
           "type": "null"
         },
-        "bundle_ids": {
+        "import_name": {
           "type": "null"
         },
         "recommended_bundle_id": {
           "type": "null"
         },
-        "import_name": {
+        "reason": {
+          "type": "null"
+        },
+        "package_name": {
+          "type": "null"
+        },
+        "bundle_ids": {
+          "type": "null"
+        },
+        "custom": {
+          "type": "null"
+        },
+        "patch": {
           "type": "null"
         },
         "missing_signals": {
@@ -506,16 +651,7 @@
         "expected_gain": {
           "type": "null"
         },
-        "custom": {
-          "type": "null"
-        },
-        "reason": {
-          "type": "null"
-        },
-        "patch": {
-          "type": "null"
-        },
-        "package_name": {
+        "component_ids": {
           "type": "null"
         },
         "compose": {
@@ -538,16 +674,28 @@
         "implementation_kind": {
           "const": "patch"
         },
-        "component_ids": {
+        "workspace": {
           "type": "null"
         },
-        "bundle_ids": {
+        "import_name": {
           "type": "null"
         },
         "recommended_bundle_id": {
           "type": "null"
         },
-        "import_name": {
+        "reason": {
+          "type": "null"
+        },
+        "package_name": {
+          "type": "null"
+        },
+        "bundle_ids": {
+          "type": "null"
+        },
+        "custom": {
+          "type": "null"
+        },
+        "compose": {
           "type": "null"
         },
         "missing_signals": {
@@ -556,16 +704,7 @@
         "expected_gain": {
           "type": "null"
         },
-        "custom": {
-          "type": "null"
-        },
-        "reason": {
-          "type": "null"
-        },
-        "compose": {
-          "type": "null"
-        },
-        "package_name": {
+        "component_ids": {
           "type": "null"
         },
         "patch": {
@@ -588,25 +727,22 @@
         "implementation_kind": {
           "const": "custom"
         },
-        "component_ids": {
-          "type": "null"
-        },
-        "bundle_ids": {
-          "type": "null"
-        },
-        "recommended_bundle_id": {
+        "workspace": {
           "type": "null"
         },
         "import_name": {
           "type": "null"
         },
-        "missing_signals": {
-          "type": "null"
-        },
-        "expected_gain": {
+        "recommended_bundle_id": {
           "type": "null"
         },
         "reason": {
+          "type": "null"
+        },
+        "package_name": {
+          "type": "null"
+        },
+        "bundle_ids": {
           "type": "null"
         },
         "patch": {
@@ -615,7 +751,13 @@
         "compose": {
           "type": "null"
         },
-        "package_name": {
+        "missing_signals": {
+          "type": "null"
+        },
+        "expected_gain": {
+          "type": "null"
+        },
+        "component_ids": {
           "type": "null"
         },
         "custom": {
@@ -638,25 +780,22 @@
         "implementation_kind": {
           "const": null
         },
-        "component_ids": {
-          "type": "null"
-        },
-        "recommended_bundle_id": {
+        "workspace": {
           "type": "null"
         },
         "import_name": {
           "type": "null"
         },
-        "missing_signals": {
-          "type": "null"
-        },
-        "expected_gain": {
-          "type": "null"
-        },
-        "custom": {
+        "recommended_bundle_id": {
           "type": "null"
         },
         "reason": {
+          "type": "null"
+        },
+        "package_name": {
+          "type": "null"
+        },
+        "custom": {
           "type": "null"
         },
         "patch": {
@@ -665,7 +804,13 @@
         "compose": {
           "type": "null"
         },
-        "package_name": {
+        "missing_signals": {
+          "type": "null"
+        },
+        "expected_gain": {
+          "type": "null"
+        },
+        "component_ids": {
           "type": "null"
         },
         "bundle_ids": {
@@ -687,25 +832,25 @@
         "implementation_kind": {
           "const": null
         },
-        "bundle_ids": {
-          "type": "null"
-        },
-        "recommended_bundle_id": {
+        "workspace": {
           "type": "null"
         },
         "import_name": {
           "type": "null"
         },
-        "missing_signals": {
-          "type": "null"
-        },
-        "expected_gain": {
-          "type": "null"
-        },
-        "custom": {
+        "recommended_bundle_id": {
           "type": "null"
         },
         "reason": {
+          "type": "null"
+        },
+        "package_name": {
+          "type": "null"
+        },
+        "bundle_ids": {
+          "type": "null"
+        },
+        "custom": {
           "type": "null"
         },
         "patch": {
@@ -714,7 +859,10 @@
         "compose": {
           "type": "null"
         },
-        "package_name": {
+        "missing_signals": {
+          "type": "null"
+        },
+        "expected_gain": {
           "type": "null"
         },
         "component_ids": {
@@ -736,19 +884,16 @@
         "implementation_kind": {
           "const": null
         },
-        "component_ids": {
-          "type": "null"
-        },
-        "bundle_ids": {
+        "workspace": {
           "type": "null"
         },
         "recommended_bundle_id": {
           "type": "null"
         },
-        "missing_signals": {
+        "custom": {
           "type": "null"
         },
-        "custom": {
+        "bundle_ids": {
           "type": "null"
         },
         "patch": {
@@ -757,12 +902,18 @@
         "compose": {
           "type": "null"
         },
+        "missing_signals": {
+          "type": "null"
+        },
+        "component_ids": {
+          "type": "null"
+        },
         "reason": {
           "not": {
             "type": "null"
           }
         },
-        "import_name": {
+        "package_name": {
           "not": {
             "type": "null"
           }
@@ -772,7 +923,7 @@
             "type": "null"
           }
         },
-        "package_name": {
+        "import_name": {
           "not": {
             "type": "null"
           }
@@ -794,19 +945,19 @@
         "implementation_kind": {
           "const": null
         },
-        "component_ids": {
-          "type": "null"
-        },
-        "bundle_ids": {
-          "type": "null"
-        },
-        "recommended_bundle_id": {
+        "workspace": {
           "type": "null"
         },
         "import_name": {
           "type": "null"
         },
-        "expected_gain": {
+        "recommended_bundle_id": {
+          "type": "null"
+        },
+        "package_name": {
+          "type": "null"
+        },
+        "bundle_ids": {
           "type": "null"
         },
         "custom": {
@@ -818,7 +969,10 @@
         "compose": {
           "type": "null"
         },
-        "package_name": {
+        "expected_gain": {
+          "type": "null"
+        },
+        "component_ids": {
           "type": "null"
         },
         "missing_signals": {
@@ -846,19 +1000,16 @@
         "implementation_kind": {
           "const": null
         },
-        "component_ids": {
-          "type": "null"
-        },
-        "bundle_ids": {
+        "workspace": {
           "type": "null"
         },
         "import_name": {
           "type": "null"
         },
-        "missing_signals": {
+        "package_name": {
           "type": "null"
         },
-        "expected_gain": {
+        "bundle_ids": {
           "type": "null"
         },
         "custom": {
@@ -870,15 +1021,21 @@
         "compose": {
           "type": "null"
         },
-        "package_name": {
+        "missing_signals": {
           "type": "null"
         },
-        "recommended_bundle_id": {
+        "expected_gain": {
+          "type": "null"
+        },
+        "component_ids": {
+          "type": "null"
+        },
+        "reason": {
           "not": {
             "type": "null"
           }
         },
-        "reason": {
+        "recommended_bundle_id": {
           "not": {
             "type": "null"
           }
@@ -900,10 +1057,22 @@
         "inspect_component",
         "request_library",
         "needs_enrichment",
-        "stop_and_promote"
+        "stop_and_promote",
+        "explore_workspace"
       ],
       "title": "Action",
       "type": "string"
+    },
+    "workspace": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/WorkspaceAction"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
     },
     "implementation_kind": {
       "anyOf": [

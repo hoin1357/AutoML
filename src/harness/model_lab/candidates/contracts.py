@@ -74,7 +74,30 @@ class CustomSubmission(CandidateDTO):
     required_libraries: list[str] = Field(default_factory=list)
 
 
+class WorkspaceAction(CandidateDTO):
+    operation: Literal["list_files", "read_file", "run_python"]
+    path: str | None = Field(default=None, min_length=1)
+    start_line: int | None = Field(default=None, ge=1)
+    end_line: int | None = Field(default=None, ge=1)
+    code: str | None = Field(default=None, min_length=1, max_length=65536)
+
+    @model_validator(mode="after")
+    def check_operation(self):
+        if self.operation == "list_files":
+            valid = all(value is None for value in (self.path, self.start_line, self.end_line, self.code))
+        elif self.operation == "read_file":
+            valid = (self.path is not None and self.code is None
+                     and (self.start_line is None or self.end_line is None or self.end_line >= self.start_line))
+        else:
+            valid = (self.code is not None
+                     and all(value is None for value in (self.path, self.start_line, self.end_line)))
+        if not valid:
+            raise ValueError("Invalid workspace operation payload.")
+        return self
+
+
 _BRANCHES = {
+    ("explore_workspace", None): {"workspace"},
     ("submit_candidate", "compose"): {"compose"},
     ("submit_candidate", "patch"): {"patch"},
     ("submit_candidate", "custom"): {"custom"},
@@ -104,7 +127,8 @@ def _action_schema(schema):
 class DesignAction(CandidateDTO):
     model_config = ConfigDict(json_schema_extra=_action_schema)
 
-    action: Literal["submit_candidate", "screen_candidate", "inspect_candidate", "inspect_component", "request_library", "needs_enrichment", "stop_and_promote"]
+    action: Literal["submit_candidate", "screen_candidate", "inspect_candidate", "inspect_component", "request_library", "needs_enrichment", "stop_and_promote", "explore_workspace"]
+    workspace: WorkspaceAction | None = None
     implementation_kind: Literal["compose", "patch", "custom"] | None = None
     compose: PipelineSpec | None = None
     patch: PatchSubmission | None = None

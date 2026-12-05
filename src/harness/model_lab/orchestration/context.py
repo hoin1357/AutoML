@@ -1,4 +1,4 @@
-"""Explicit metadata projections, including ontology notes but no raw rows or private reports."""
+"""Explicit Search projections and bounded results from the isolated workspace."""
 
 from functools import lru_cache
 import math
@@ -304,6 +304,11 @@ def project_quick_screen_feedback(report, recipe):
                                if report.get("strongest_baseline") in _baseline_names(recipe) else None),
         "metrics": _metrics(report.get("metrics", {})),
         "error_diagnostics": _diagnostics(report.get("error_diagnostics", {}), fold_ids, recipe.classes or ()),
+        "folds": [{"fold_id": fold["fold_id"],
+                   **{name: _number(fold.get(name)) for name in ("primary_score", "gain", "elapsed_seconds")},
+                   "metrics": _metrics(fold.get("metrics", {})),
+                   "error_diagnostics": _diagnostics(fold.get("error_diagnostics", {}), fold_ids, recipe.classes or ())}
+                  for fold in report.get("folds", []) if fold.get("fold_id") in fold_ids],
     }
 
 
@@ -382,7 +387,8 @@ def build_search_data_profile(development_path, contract):
 def build_model_design_context(design_package, execution_contract, *, extra_allowed_modules=(),
                                inspected_components=(), candidates=(), remaining_budget=None,
                                feedback=(), system_instruction="", search_data_profile=None,
-                               screened_candidates=(), inspected_candidates=()) -> dict:
+                               screened_candidates=(), inspected_candidates=(),
+                               workspace_results=(), workspace_files=()) -> dict:
     """Build ModelDesignContext by field allowlists, never by copying artifacts."""
     package, contract = design_package, execution_contract
     ontology = package.ontology
@@ -436,9 +442,11 @@ def build_model_design_context(design_package, execution_contract, *, extra_allo
                                           "parent_bundle_id", "hypothesis", "target_weakness", "expected_gain_note",
                                           "design_summary", "source_code")) for c in inspected_candidates],
         "remaining_budget": _pick(remaining_budget or {}, ("turns", "candidates", "inspect_turns",
-                                                           "failed_attempts", "screen_attempts",
+                                                           "failed_attempts", "screen_attempts", "explore_turns",
                                                            "library_requests", "runtime_seconds")),
         "feedback": [_pick(f, ("action", "status", "code", "error_type", "worker_mode", "traceback", "contract_field")) for f in feedback],
+        "workspace_results": list(workspace_results)[-8:],
+        "workspace_files": list(workspace_files)[:200],
     }
     from ..design_package import execution_contract_to_referee_recipe
     recipe = execution_contract_to_referee_recipe(contract)

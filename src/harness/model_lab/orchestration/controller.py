@@ -25,6 +25,7 @@ from .context import (build_model_design_context, build_search_data_profile, can
 from .journal import DesignJournal, atomic_json
 from .policy import DesignBudget, select_final_candidate
 from .schema import candidate_design_schema, decode_candidate_turn
+from .workspace import SearchWorkspace
 
 
 def _load(value, model):
@@ -69,7 +70,7 @@ class IterativeDesignController:
         self.prompts_dir = Path(prompts_dir)
         self.budget = budget or DesignBudget()
         self.evaluator = evaluator or referee.run_development
-        self.screener = screener or referee.quick_screen_candidate
+        self.screener = screener
         self.library_installer = library_installer or _install
 
     def run(self, design_package, execution_contract, development_path, output_dir, *, resume=False) -> dict:
@@ -100,7 +101,7 @@ class IterativeDesignController:
                 saved_budget = state.get("budget")
                 current_budget = self.budget.model_dump(mode="json")
                 expandable = {"max_turns", "max_candidates", "max_failed_attempts", "max_screen_attempts",
-                              "max_inspect_turns", "max_library_requests", "max_runtime_seconds"}
+                              "max_inspect_turns", "max_explore_turns", "max_library_requests", "max_runtime_seconds"}
                 budget_matches = state["binding"]["budget"] == binding["budget"]
                 if saved_budget is not None:
                     budget_matches = (canonical_sha256(saved_budget) == state["binding"]["budget"]
@@ -113,9 +114,9 @@ class IterativeDesignController:
                     raise ValueError("Resume inputs, instructions or budget differ from the saved run.")
                 expanded = state["binding"]["budget"] != binding["budget"]
                 state.update(binding=binding, budget=current_budget)
-                for key in ("failed_attempts", "screen_attempts"):
+                for key in ("failed_attempts", "screen_attempts", "explore_turns"):
                     state.setdefault(key, 0)
-                for key in ("screened_candidates", "inspected_candidates"):
+                for key in ("screened_candidates", "inspected_candidates", "workspace_results"):
                     state.setdefault(key, [])
                 # Only budget-stopped Search may reopen. Private evaluation locks
                 # and explicit enrichment stops remain terminal even after expansion.
@@ -148,13 +149,19 @@ class IterativeDesignController:
                     raise ValueError("Design output already exists; use resume=True.")
                 state = {"version": 1, "binding": binding, "phase": "VALIDATE_DESIGN", "status": "running",
                          "turns": 0, "candidate_attempts": 0, "inspect_turns": 0, "library_requests": 0,
-                         "failed_attempts": 0, "screen_attempts": 0, "budget": self.budget.model_dump(mode="json"),
+                         "failed_attempts": 0, "screen_attempts": 0, "explore_turns": 0,
+                         "workspace_results": [], "budget": self.budget.model_dump(mode="json"),
                          "elapsed_seconds": 0., "checkpoint_at": time.time(),
                          "extra_allowed_modules": [], "inspected_components": [],
                          "screened_candidates": [], "inspected_candidates": [],
                          "feedback": [], "candidates": [], "confirmation": None, "selected_bundle_id": None}
                 journal.record(state, "validated")
             recipe = execution_contract_to_referee_recipe(contract)
+            workspace = SearchWorkspace(output_dir / "search_workspace", development_path, package, contract)
+            for entry in state["candidates"]:
+                if entry["evaluation_status"] == "completed":
+                    workspace.sync_candidate(load_bundle(output_dir / "bundles" / entry["bundle_id"]),
+                                             entry["search"], recipe, output_dir / "search" / entry["bundle_id"])
             search_data_profile = build_search_data_profile(development_path, contract)
             recipe_path = output_dir / "recipe.json"
             atomic_json(recipe_path, recipe)
@@ -174,6 +181,7 @@ class IterativeDesignController:
                         "failed_attempts": max(0, self.budget.max_failed_attempts - state["failed_attempts"]),
                         "screen_attempts": max(0, self.budget.max_screen_attempts - state["screen_attempts"]),
                         "inspect_turns": max(0, self.budget.max_inspect_turns - state["inspect_turns"]),
+                        "explore_turns": max(0, self.budget.max_explore_turns - state["explore_turns"]),
                         "library_requests": max(0, self.budget.max_library_requests - state["library_requests"]),
                         "runtime_seconds": max(0., self.budget.max_runtime_seconds - elapsed)}
 
@@ -203,6 +211,7 @@ class IterativeDesignController:
                         inspected_candidates=state["inspected_candidates"],
                         remaining_budget=remaining(), feedback=state["feedback"], system_instruction=instruction,
                         search_data_profile=search_data_profile,
+                        workspace_results=state["workspace_results"], workspace_files=workspace.list_files()["files"],
                     )
                     request = RoleContext(messages=(("system", instruction), ("user", canonical_json(context))),
                                           role="model_design", schema_name="CandidateDesignTurn",
@@ -224,7 +233,7 @@ class IterativeDesignController:
                         proposed_action = raw.get("action")
                         if type(proposed_action) is str and proposed_action in {
                             "inspect_component", "inspect_candidate", "request_library", "submit_candidate",
-                            "screen_candidate", "needs_enrichment", "stop_and_promote",
+                            "screen_candidate", "needs_enrichment", "stop_and_promote", "explore_workspace",
                         }:
                             action = proposed_action
                         # Inspection/library requests reserve their own budgets up front.
@@ -233,6 +242,7 @@ class IterativeDesignController:
                             "inspect_component": ("inspect_turns", self.budget.max_inspect_turns),
                             "inspect_candidate": ("inspect_turns", self.budget.max_inspect_turns),
                             "request_library": ("library_requests", self.budget.max_library_requests),
+                            "explore_workspace": ("explore_turns", self.budget.max_explore_turns),
                         }.get(action, (None, None))
                         if counter:
                             if state[counter] >= limit:
@@ -250,7 +260,25 @@ class IterativeDesignController:
                             raise ValueError("Execution contract mismatch.")
                         if not remaining()["runtime_seconds"]:
                             break
-                        if action == "inspect_component":
+                        if action == "explore_workspace":
+                            request = turn.workspace
+                            if request.operation == "list_files":
+                                result = workspace.list_files()
+                            elif request.operation == "read_file":
+                                result = workspace.read_file(request.path, request.start_line, request.end_line)
+                            else:
+                                result = workspace.run_python(request.code, timeout_seconds=min(
+                                    60.0, remaining()["runtime_seconds"]))
+                            result = workspace.sanitize(result)
+                            validate_output(result, instruction)
+                            state["workspace_results"] = [*state["workspace_results"], {
+                                "operation": request.operation, "result": result}][-8:]
+                            if result.get("exit_code", 0) != 0:
+                                state["failed_attempts"] += 1
+                                feedback(action, "rejected", "workspace_execution_failed")
+                            else:
+                                feedback(action, "completed", "workspace_result_available")
+                        elif action == "inspect_component":
                             inspected = [components.inspect_component(name) for name in turn.component_ids]
                             by_id = {item["component_id"]: item for item in state["inspected_components"]}
                             by_id.update({item["component_id"]: item for item in inspected})
@@ -303,7 +331,7 @@ class IterativeDesignController:
                                        "screen_reserved" if screening else "search_reserved")
                             try:
                                 if screening:
-                                    report = self.screener(
+                                    report = self._screen(contract,
                                         bundle_dir / "candidate_pipeline.py", recipe_path, development_path,
                                         include_prediction_errors=False, include_blend_inputs=False,
                                         extra_allowed_modules=tuple(bundle.extra_allowed_modules),
@@ -318,6 +346,7 @@ class IterativeDesignController:
                                         candidate_id=bundle.bundle_id, family_id=bundle.family_id,
                                     )
                                     projected = project_search_feedback(report, recipe)
+                                    workspace.sync_candidate(bundle, projected, recipe, output_dir / "search" / bundle.bundle_id)
                                 validate_output(projected, instruction)
                                 entry["quick_screen" if screening else "search"] = projected
                                 entry["evaluation_status"] = "completed"
@@ -334,7 +363,9 @@ class IterativeDesignController:
                         feedback(action, "denied" if action == "request_library" else "rejected", code,
                                  **safe_error_fields(error))
                 checkpoint("SELECT_FINAL")
-                selected = select_final_candidate(state["candidates"], recipe)
+                selected, state["selection_audit"] = select_final_candidate(
+                    state["candidates"], recipe, recommended_bundle_id=state.get("llm_recommended_bundle_id"),
+                    near_tie_tolerance_ratio=self.budget.near_tie_tolerance_ratio, return_audit=True)
                 if selected is None or not remaining()["runtime_seconds"]:
                     state["status"] = "runtime_exhausted" if not remaining()["runtime_seconds"] else "no_qualified_candidate"
                     checkpoint("STOPPED")
@@ -373,6 +404,24 @@ class IterativeDesignController:
                 raise
             return self._result(state, output_dir)
 
+    def _screen(self, contract, candidate, recipe, development, **kwargs):
+        if self.screener is not None:
+            return self.screener(candidate, recipe, development, **kwargs)
+        ids = ([fold["fold_id"] for fold in contract.folds] if contract.folds
+               else [f"fold-{i + 1}" for i in range(contract.n_splits)])
+        requested = contract.screen_fold_ids or ([ids[0], ids[-1]] if len(contract.folds) >= 2 else [ids[0]])
+        started = time.monotonic()
+        folds = [referee.quick_screen_candidate(candidate, recipe, development,
+                 fold_index=ids.index(fold_id), **kwargs) for fold_id in requested]
+        result = {"stage": "quick_screen", "primary_metric": folds[0]["primary_metric"],
+                  "elapsed_seconds": time.monotonic() - started, "folds": folds,
+                  "error_diagnostics": {"by_fold": {f["fold_id"]: f.get("error_diagnostics", {}) for f in folds}}}
+        for field in ("primary_score", "gain", "baseline_score"):
+            values = [fold.get(field) for fold in folds]
+            result[field] = sum(values) / len(values) if all(type(v) in (int, float) for v in values) else None
+        result["metrics"] = {result["primary_metric"]: result["primary_score"]}
+        return result
+
     def _request_library(self, turn, state, runtime_seconds):
         validate_library_request(turn.package_name, turn.import_name)
         kitchen.validate_extra_allowed_modules((turn.import_name,))
@@ -408,6 +457,8 @@ class IterativeDesignController:
                 "selected_bundle_id": state["selected_bundle_id"],
                 "turns": state["turns"], "candidate_attempts": state["candidate_attempts"],
                 "failed_attempts": state.get("failed_attempts", 0), "screen_attempts": state.get("screen_attempts", 0),
+                "explore_turns": state.get("explore_turns", 0),
+                "selection_audit": state.get("selection_audit"),
                 "confirmation_attempts": int(state["confirmation"] is not None),
                 "extra_allowed_modules": state["extra_allowed_modules"], "output_dir": str(output_dir),
                 **({"enrichment": state["enrichment"]} if "enrichment" in state else {})}

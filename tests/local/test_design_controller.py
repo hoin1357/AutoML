@@ -191,6 +191,163 @@ def test_inspect_passes_actual_source_next_turn(inputs):
     assert result["turns"] == 2 and not evaluator.calls
 
 
+def test_workspace_exploration_has_separate_budget(inputs):
+    contract = inputs[1]
+    result, transport, evaluator = run(inputs, [
+        turn(contract, "explore_workspace", workspace={"operation": "list_files"}),
+        turn(contract, "explore_workspace", workspace={"operation": "read_file", "path": "search_data.csv"}),
+        turn(contract, "explore_workspace", workspace={"operation": "run_python", "code": "print(42)"}),
+        turn(contract, "stop_and_promote"),
+    ])
+    assert result["explore_turns"] == 3 and result["candidate_attempts"] == 0
+    assert result["failed_attempts"] == 0 and not evaluator.calls
+    assert transport.contexts[-1]["workspace_results"][-1]["result"]["stdout"].strip() == "42"
+    assert transport.contexts[-1]["remaining_budget"]["explore_turns"] == 22
+    assert any(
+        f["path"] == "search_data.csv" for f in transport.contexts[-1]["workspace_files"])
+
+
+def test_workspace_failures_and_limit_never_charge_candidates(inputs):
+    contract = inputs[1]
+    result, transport, _ = run(inputs, [
+        turn(contract, "explore_workspace", workspace={"operation": "read_file", "path": "../development.csv"}),
+        turn(contract, "explore_workspace", workspace={"operation": "run_python", "code": "raise ValueError('bad')"}),
+        turn(contract, "explore_workspace", workspace={"operation": "list_files"}),
+        turn(contract, "stop_and_promote"),
+    ], budget=DesignBudget(max_explore_turns=2))
+    assert result["candidate_attempts"] == 0 and result["explore_turns"] == 2
+    assert result["failed_attempts"] == 2
+    assert transport.contexts[-1]["feedback"][-1]["code"] == "action_budget_exhausted"
+
+
+def test_workspace_results_bounded_and_explore_budget_can_expand(inputs):
+    contract = inputs[1]
+    request = turn(contract, "explore_workspace", workspace={"operation": "list_files"})
+    result, _, _ = run(inputs, [request] * 9, budget=DesignBudget(max_turns=9, max_explore_turns=9))
+    assert result["explore_turns"] == 9 and result["candidate_attempts"] == 0
+    assert len(DesignJournal(inputs[3]).restore()["workspace_results"]) == 8
+    transport = Transport([request, turn(contract, "stop_and_promote")])
+    resumed = IterativeDesignController(transport, prompts_dir=PROMPTS, evaluator=Evaluator(),
+        budget=DesignBudget(max_turns=11, max_explore_turns=10)).run(*inputs, resume=True)
+    assert resumed["explore_turns"] == 10 and resumed["candidate_attempts"] == 0
+    assert len(transport.contexts[-1]["workspace_results"]) == 8
+
+
+def test_default_screen_respects_registered_ids(inputs, monkeypatch):
+    package, _, data, output = inputs
+    contract = build_execution_contract(package, {**config(), "screen_fold_ids": ["fold-2", "fold-3"]})
+    calls = []
+    def screen(*args, fold_index, **kwargs):
+        calls.append(fold_index)
+        return {"stage": "quick_screen", "fold_id": f"fold-{fold_index + 1}", "primary_metric": "mae",
+                "primary_score": float(fold_index), "gain": fold_index / 10, "elapsed_seconds": .1,
+                "metrics": {"mae": float(fold_index)}, "error_diagnostics": {"mean_residual": .2}}
+    monkeypatch.setattr(referee, "quick_screen_candidate", screen)
+    result, transport, _ = run((package, contract, data, output), [
+        turn(contract, "screen_candidate"), turn(contract, "stop_and_promote")])
+    assert calls == [1, 2]
+    report = transport.contexts[-1]["screened_candidates"][0]["quick_screen"]
+    assert report["primary_score"] == 1.5 and report["gain"] == pytest.approx(.15)
+    assert [f["fold_id"] for f in report["folds"]] == ["fold-2", "fold-3"]
+    assert result["candidate_attempts"] == 0 and result["screen_attempts"] == 1
+
+
+def test_default_screen_uses_first_and_last_explicit_fold(inputs, monkeypatch):
+    package, _, data, output = inputs
+    settings = config()
+    settings.pop("confirmation_fraction")
+    settings.update(split_mode="chronological", origin_col="origin", target_on_col="target_on",
+        holdout_start="2025-02-01", folds=[
+            dict(fold_id="first", train_end="2025-01-02", validation_start="2025-01-03", validation_end="2025-01-04"),
+            dict(fold_id="middle", train_end="2025-01-05", validation_start="2025-01-06", validation_end="2025-01-07"),
+            dict(fold_id="last", train_end="2025-01-08", validation_start="2025-01-09", validation_end="2025-01-10")],
+        confirmation_folds=[dict(fold_id="confirm", train_end="2025-01-15", validation_start="2025-01-16", validation_end="2025-01-17")])
+    contract = build_execution_contract(package, settings)
+    calls = []
+    def screen(*args, fold_index, **kwargs):
+        calls.append(fold_index)
+        return {"stage": "quick_screen", "fold_id": contract.folds[fold_index]["fold_id"],
+                "primary_metric": "mae", "primary_score": .5, "gain": .2, "metrics": {"mae": .5}}
+    monkeypatch.setattr(referee, "quick_screen_candidate", screen)
+    result, transport, _ = run((package, contract, data, output), [
+        turn(contract, "screen_candidate"), turn(contract, "stop_and_promote")])
+    assert calls == [0, 2] and result["screen_attempts"] == 1
+    report = transport.contexts[-1]["screened_candidates"][0]["quick_screen"]
+    assert [f["fold_id"] for f in report["folds"]] == ["first", "last"]
+
+
+@pytest.mark.parametrize("recommended,expected,reason", [
+    ("stable", "stable", "recommended_within_near_tie_band"),
+    ("outside", "stable", "stability_preferred_within_near_tie_band"),
+    ("failed", "stable", "stability_preferred_within_near_tie_band"),
+    (None, "stable", "stability_preferred_within_near_tie_band"),
+])
+def test_option_b_near_ties(recommended, expected, reason):
+    candidates = []
+    for name, score, worst in (("best", .5, 1.0), ("stable", .507, .8), ("outside", .52, .6), ("failed", .501, .6)):
+        report = search_report(score)
+        report["metrics"]["worst_fold_mae"] = worst
+        if name == "failed":
+            report["leakage_check"]["passed"] = False
+        candidates.append({"bundle_id": name, "evaluation_status": "completed", "search": report})
+    selected, audit = select_final_candidate(candidates, config(), recommended_bundle_id=recommended,
+                                            near_tie_tolerance_ratio=.015, return_audit=True)
+    assert selected["bundle_id"] == expected and audit["reason"] == reason
+    assert audit["near_tie_bundle_ids"] == ["best", "stable"]
+    assert select_final_candidate(candidates, config())["bundle_id"] == "best"
+
+
+def test_option_b_zero_and_stable_ties():
+    candidates = [{"bundle_id": name, "evaluation_status": "completed", "search": search_report(score)}
+                  for name, score in (("first", 0.), ("second", 0.), ("other", .001))]
+    chosen, audit = select_final_candidate(candidates, config(), recommended_bundle_id="other",
+                                         near_tie_tolerance_ratio=.015, return_audit=True)
+    assert chosen is candidates[0] and audit["margin"] == 0.
+    chosen = select_final_candidate(candidates, config(), recommended_bundle_id="second", near_tie_tolerance_ratio=.015)
+    assert chosen is candidates[1]
+
+
+def test_option_b_inclusive_boundary_and_bias_tiebreak():
+    candidates = [{"bundle_id": name, "evaluation_status": "completed", "search": search_report(score)}
+                  for name, score in (("best", .5), ("boundary", .5075))]
+    assert select_final_candidate(candidates, config(), recommended_bundle_id="boundary",
+                                  near_tie_tolerance_ratio=.015) is candidates[1]
+    for candidate, bias in zip(candidates, (.2, .1)):
+        candidate["search"]["metrics"].update(worst_fold_mae=.8, max_prediction_bin_abs_bias=bias)
+    assert select_final_candidate(candidates, config(), near_tie_tolerance_ratio=.015) is candidates[1]
+
+
+def test_option_b_higher_is_better_direction():
+    recipe = referee.parse_recipe(config("ranking"))
+    primary, worst = referee._primary_metric(recipe), referee._worst_metric(recipe)
+    candidates = []
+    for name, score, stability in (("best", .8, .5), ("stable", .79, .7), ("outside", .78, .75)):
+        report = search_report()
+        report["metrics"] = {primary: score, worst: stability, "baseline_gain": .2}
+        candidates.append({"bundle_id": name, "evaluation_status": "completed", "search": report})
+    assert select_final_candidate(candidates, recipe) is candidates[0]
+    assert select_final_candidate(candidates, recipe, recommended_bundle_id="outside",
+                                  near_tie_tolerance_ratio=.015) is candidates[1]
+
+
+def test_controller_honors_near_tie_recommendation_and_syncs(inputs):
+    first = turn(inputs[1])
+    bundle = assemble_candidate(CandidateDesignTurn.model_validate(first), inputs[1])
+    second = turn(inputs[1], implementation_kind="compose", compose={"estimator_id": "hist_gbdt"})
+    evaluator = Evaluator()
+    def evaluate(*args, **kwargs):
+        report = evaluator(*args, **kwargs)
+        if not kwargs["evaluate_confirmation"]:
+            return search_report(.507 if len(evaluator.calls) == 1 else .5)
+        return report
+    result, _, _ = run(inputs, [first, second, turn(inputs[1], "stop_and_promote", recommended_bundle_id=bundle.bundle_id)], evaluator=evaluate)
+    assert result["selected_bundle_id"] == bundle.bundle_id
+    assert result["selection_audit"]["reason"] == "recommended_within_near_tie_band"
+    directory = inputs[3] / "search_workspace" / "candidates" / bundle.bundle_id
+    assert (directory / "candidate_pipeline.py").is_file()
+    assert json.loads((directory / "search_report.json").read_text())["stage"] == "search"
+
+
 def test_request_library_approval_and_dangerous_feedback(inputs):
     contract = inputs[1]
     def request(package):
@@ -920,6 +1077,7 @@ def test_default_screener_only_fits_single_search_fold(inputs, monkeypatch):
     monkeypatch.setattr(kitchen, "run_candidate_batches", fit)
     result, transport, evaluator = run(inputs, [turn(inputs[1], "screen_candidate"), turn(inputs[1], "stop_and_promote")])
     assert len(calls) == 1 and not evaluator.calls
+    assert [f["fold_id"] for f in transport.contexts[1]["screened_candidates"][0]["quick_screen"]["folds"]] == ["fold-1"]
     assert result["screen_attempts"] == 1 and result["confirmation_attempts"] == 0
     assert "987654321" not in json.dumps(transport.contexts)
 

@@ -13,7 +13,8 @@ from ..candidates import CandidateDesignTurn
 
 _MAP_FIELDS = ("params", "preprocessing", "postprocess_params", "history_config", "split_options")
 _ACTION_FIELD_DESCRIPTIONS = {
-    "action": "Choose screen_candidate for fast single-fold Search exploration (never promotion eligible), submit_candidate for full Search, inspect_candidate for full saved candidate source, inspect_component for toolbox source, request_library, needs_enrichment, or stop_and_promote. The host selects the best eligible full Search candidate.",
+    "action": "Choose explore_workspace for Search-only data analysis, screen_candidate for fast multi-fold Search exploration (never promotion eligible), submit_candidate for full Search, inspect_candidate for saved source, inspect_component, request_library, needs_enrichment, or stop_and_promote. The host selects an eligible full Search candidate within the configured near-tie band.",
+    "workspace": "Required ONLY for explore_workspace: list_files, read_file with a relative path and optional line range, or run_python with code. MUST be null otherwise.",
     "implementation_kind": "Required ONLY for submit_candidate or screen_candidate ('compose', 'patch', or 'custom'); MUST be null otherwise.",
     "compose": "Required ONLY for submit_candidate or screen_candidate with implementation_kind='compose'; MUST be null otherwise.",
     "patch": "Required ONLY for submit_candidate or screen_candidate with implementation_kind='patch'; MUST be null otherwise.",

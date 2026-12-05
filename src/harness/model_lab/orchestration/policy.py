@@ -15,6 +15,8 @@ class DesignBudget(BaseModel):
     max_failed_attempts: int = Field(default=30, ge=0)
     max_screen_attempts: int = Field(default=30, ge=0)
     max_inspect_turns: int = Field(default=20, ge=0)
+    max_explore_turns: int = Field(default=25, ge=0)
+    near_tie_tolerance_ratio: float = Field(default=0.015, ge=0.0, le=0.2)
     max_library_requests: int = Field(default=10, ge=0)
     max_runtime_seconds: float = Field(default=14400.0, gt=0)
     allow_library_install: bool = False
@@ -58,12 +60,40 @@ def preserves_secondary_gates(previous: dict, proposed: dict, recipe) -> bool:
                if name.startswith("secondary:") and passed)
 
 
-def select_final_candidate(candidates: list[dict], recipe) -> dict | None:
+def select_final_candidate(candidates: list[dict], recipe, *, recommended_bundle_id=None,
+                           near_tie_tolerance_ratio=0.0, return_audit=False):
     """Return one eligible candidate; stable ties retain the earlier candidate."""
     if isinstance(recipe, dict):
         recipe = referee.parse_recipe(recipe)
     eligible = [candidate for candidate in candidates
                 if candidate.get("evaluation_status") == "completed"
                 and all(search_gate_results(candidate.get("search", {}), recipe).values())]
-    return min(eligible, key=lambda c: referee._direction(
-        recipe.task, c["search"]["metrics"][referee._primary_metric(recipe)]), default=None)
+    if not math.isfinite(near_tie_tolerance_ratio) or not 0 <= near_tie_tolerance_ratio <= .2:
+        raise ValueError("Invalid near tie tolerance.")
+    primary = referee._primary_metric(recipe)
+    direction = lambda c: referee._direction(recipe.task, c["search"]["metrics"][primary])
+    best = min(eligible, key=direction, default=None)
+    best_score = best["search"]["metrics"][primary] if best else None
+    margin = abs(best_score) * near_tie_tolerance_ratio if best else 0.0
+    near_ties = [c for c in eligible if direction(c) - direction(best) <= margin or (
+        margin > 0 and math.isclose(direction(c) - direction(best), margin, rel_tol=1e-12, abs_tol=0.))]
+    selected, reason = best, "best_primary_metric" if best else "no_eligible_candidate"
+    recommended = next((c for c in near_ties if recommended_bundle_id is not None
+                        and c.get("bundle_id") == recommended_bundle_id), None)
+    if recommended is not None:
+        selected, reason = recommended, "recommended_within_near_tie_band"
+    elif len(near_ties) > 1 and near_tie_tolerance_ratio > 0:
+        def stability(candidate):
+            metrics = candidate["search"]["metrics"]
+            bias = metrics.get("max_prediction_bin_abs_bias")
+            if type(bias) not in (int, float) or not math.isfinite(bias):
+                bias = math.inf
+            return (referee._direction(recipe.task, metrics[referee._worst_metric(recipe)]),
+                    bias, direction(candidate))
+        selected, reason = min(near_ties, key=stability), "stability_preferred_within_near_tie_band"
+    audit = {"reason": reason, "primary_metric": primary, "best_score": best_score,
+             "near_tie_tolerance_ratio": near_tie_tolerance_ratio, "margin": margin,
+             "near_tie_bundle_ids": [c.get("bundle_id") for c in near_ties],
+             "recommended_bundle_id": recommended_bundle_id,
+             "selected_bundle_id": selected.get("bundle_id") if selected else None}
+    return (selected, audit) if return_audit else selected

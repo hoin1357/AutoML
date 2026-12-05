@@ -37,6 +37,7 @@ from ._referee_temporal_rules import predict_temporal_rules
 
 TOLERANCE = 1e-12
 _EXTRA_MODULES = ContextVar("referee_extra_allowed_modules", default=())
+_SEARCH_PREDICTIONS = ContextVar("referee_search_predictions", default=None)
 
 
 def _module_scope(function):
@@ -621,6 +622,23 @@ def _candidate_fold(source, full, fold, recipe, features, baseline):
         result["blend_weights"] = list(fitted.blend_weights)
     if recipe.task in {"ranking", "regression"}:
         result["strongest_baseline_metrics"] = baseline
+    collector = _SEARCH_PREDICTIONS.get()
+    if collector is not None:
+        columns = list(dict.fromkeys(c for c in (recipe.row_id_col, recipe.origin_col, *features) if c))
+        rows = fold.evaluation.loc[:, columns].reset_index(drop=True).copy()
+        rows.insert(0, "fold_id", fold.fold_id)
+        rows["actual"] = fold.evaluation[recipe.target_col].to_numpy()
+        if recipe.task == "regression":
+            rows["predicted"] = original
+            rows["residual"] = rows["actual"] - rows["predicted"]
+            rows["abs_error"] = rows["residual"].abs()
+        elif recipe.task == "binary":
+            rows["predicted_prob"] = original
+        elif recipe.task == "multiclass":
+            rows["predicted_class"] = np.asarray(recipe.classes)[np.argmax(original, axis=1)]
+        else:
+            rows["predicted_score"] = original
+        collector.setdefault(tuple(features), []).append(rows)
     return result, checks, parity
 
 
@@ -863,7 +881,7 @@ def summarize_anchor_screens(recipe, screens):
 
 @_module_scope
 def quick_screen_candidate(
-    candidate_path, recipe, development, *, fold_id=None, journal_dir=None,
+    candidate_path, recipe, development, *, fold_id=None, fold_index=None, journal_dir=None,
     candidate_id=None, parent_id=None, hypothesis=None, family_id=None, include_prediction_errors=False,
     include_blend_inputs=False, extra_allowed_modules: Iterable[str] = (),
 ):
@@ -873,6 +891,12 @@ def quick_screen_candidate(
     source = source_bytes.decode("utf-8-sig")
     kitchen.validate_candidate(source, **_module_kwargs())
     recipe, search = prepare_search_development(recipe, development)
+    if fold_index is not None:
+        ids = ([fold.fold_id for fold in recipe.folds] if recipe.chronological
+               else [f"fold-{i + 1}" for i in range(recipe.n_splits)])
+        if type(fold_index) is not int or not 0 <= fold_index < len(ids) or fold_id is not None:
+            raise ValueError("Invalid Search fold index.")
+        fold_id = ids[fold_index]
     requested_fold = fold_id if fold_id is not None else search_anchor_fold_ids(recipe)[0]
     fold, = make_folds(search, recipe, fold_id=requested_fold)
     features = all_feature_subsets(search, recipe)["all_features"]
@@ -1164,7 +1188,12 @@ def run_development(
         subsets = all_feature_subsets(search, recipe)
         if shared_features_only:
             subsets = {"all_features": subsets["all_features"]}
-        report, search_qualified, practical_rule = _full_search(source, search, recipe, subsets)
+        predictions = {} if not evaluate_confirmation else None
+        token = _SEARCH_PREDICTIONS.set(predictions)
+        try:
+            report, search_qualified, practical_rule = _full_search(source, search, recipe, subsets)
+        finally:
+            _SEARCH_PREDICTIONS.reset(token)
         if evaluate_confirmation:
             folds = make_confirmation_folds(frame, recipe)
             snapshots = _finalize_development(
@@ -1172,6 +1201,10 @@ def run_development(
             )
         else:
             stage = "search"
+            parts = predictions.get(tuple(subsets[report["selected_feature_subset"]]), [])
+            if parts:
+                snapshots["search_predictions.csv"] = pd.concat(parts, ignore_index=True).to_csv(
+                    index=False, lineterminator="\n").encode("utf-8")
             report["search_qualified"] = search_qualified
             report["development_sha256"] = development_digest
     if stage is not None:
