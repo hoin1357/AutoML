@@ -4,7 +4,7 @@ import os
 import sys
 from typing import Literal
 
-from .common import SandboxError
+from .common import MAX_RESPONSE_BYTES, SandboxError
 
 
 def select_backend() -> Literal["windows_guarded", "linux_bwrap"]:
@@ -30,10 +30,10 @@ def backend_info() -> dict:
         "protections": (["Job Object: kill-on-close, process/job memory limit, active process limit 1",
                          "environment variable whitelist", "temporary working directory",
                          "minimal component package and isolated sys.path", "AST validation / audit hook",
-                         "128 MiB response pipe limit"] if backend == "windows_guarded" else
+                         f"{MAX_RESPONSE_BYTES // 1024**2} MiB response pipe limit"] if backend == "windows_guarded" else
                         ["Bubblewrap namespaces and read-only mounts", "cleared environment",
                          "temporary working directory", "AST validation / audit hook",
-                         "128 MiB response limit", "Linux resource limits"]),
+                         f"{MAX_RESPONSE_BYTES // 1024**2} MiB response limit", "Linux resource limits"]),
         "security_limitations": (
             "통제된 개인/실험 환경용 보호 실행기이며 OS 계정/컨테이너 수준 멀티테넌트 샌드박스가 아님"
             if backend == "windows_guarded" else

@@ -19,6 +19,52 @@ from harness.model_lab.referee import (
 )
 
 
+def test_engine_digest_covers_all_components_and_runtime_sources(monkeypatch):
+    from pathlib import Path
+    from harness.model_lab import referee
+    documents = []
+    encode = referee._json_bytes
+    monkeypatch.setattr(referee, '_json_bytes', lambda document: documents.append(document) or encode(document))
+    referee._engine_digest()
+    root = Path(referee.__file__).parent
+    for directory in ('components', 'runtime'):
+        expected = {path.relative_to(root).as_posix() for path in (root / directory).glob('*.py')}
+        assert expected and expected <= documents[0]['modules'].keys()
+    assert set(referee._ENGINE_DEPENDENCIES) == documents[0]['scoring_dependencies'].keys()
+
+
+@pytest.mark.parametrize('relative', [
+    'components/_worker_init.py', 'components/tuning.py', 'components/pipeline.py',
+    'runtime/common.py', 'runtime/linux.py', 'runtime/windows.py', 'runtime/windows_job.py',
+])
+def test_engine_digest_changes_when_executed_source_changes(monkeypatch, relative):
+    from pathlib import Path
+    from harness.model_lab import referee
+    before = referee._engine_digest()
+    target = Path(referee.__file__).parent / relative
+    read = Path.read_bytes
+    monkeypatch.setattr(Path, 'read_bytes', lambda path: read(path) + (b'\n# changed\n' if path == target else b''))
+    assert referee._engine_digest() != before
+
+
+@pytest.mark.parametrize('package', [
+    'numpy', 'pandas', 'scipy', 'scikit-learn', 'lightgbm', 'xgboost', 'catboost', 'statsmodels',
+    'optuna', 'statsforecast', 'shap', 'mapie', 'category_encoders',
+])
+def test_engine_digest_tracks_library_versions_and_optional_absence(monkeypatch, package):
+    from harness.model_lab import referee
+    monkeypatch.setattr(referee, 'version', lambda name: '1.0')
+    before = referee._engine_digest()
+    monkeypatch.setattr(referee, 'version', lambda name: '2.0' if name == package else '1.0')
+    assert referee._engine_digest() != before
+    def missing(name):
+        if name == package:
+            raise referee.PackageNotFoundError(name)
+        return '1.0'
+    monkeypatch.setattr(referee, 'version', missing)
+    assert referee._engine_digest() != before
+
+
 
 LINEAR_CANDIDATE = """
     from sklearn.linear_model import LinearRegression

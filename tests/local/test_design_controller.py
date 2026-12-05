@@ -31,6 +31,93 @@ def inputs(tmp_path):
     return package, contract, development, tmp_path / "run"
 
 
+def test_context_reports_worker_inventory_and_detached_limits(inputs, monkeypatch):
+    from harness.model_lab.orchestration import context
+    calls = []
+    def probe(modules):
+        calls.append(tuple(modules))
+        return ('numpy', 'sklearn')
+    monkeypatch.setattr(context.sandbox, 'select_backend', lambda: 'linux_bwrap')
+    monkeypatch.setattr(context.sandbox, 'installed_runtime_modules', probe)
+    monkeypatch.setenv('HARNESS_KITCHEN_PYTHON', '/test/python')
+    context._installed_base_libraries.cache_clear()
+    first = build_model_design_context(*inputs[:2])
+    assert first['runtime_limits'] == {
+        'max_source_bytes': 128 * 1024, 'max_model_bytes': 256 * 1024**2,
+        'default_worker_timeout_seconds': 600, 'backend_name': 'linux_bwrap',
+    }
+    assert first['libraries']['installed'] == ['numpy', 'sklearn']
+    assert first['libraries']['installed_status'] == 'verified'
+    assert first['execution_contract']['timeout'] == inputs[1].timeout
+    first['runtime_limits']['max_model_bytes'] = 1
+    first['libraries']['installed'].append('missing')
+    second = build_model_design_context(*inputs[:2])
+    assert second['runtime_limits']['max_model_bytes'] == 256 * 1024**2
+    assert second['libraries']['installed'] == ['numpy', 'sklearn']
+    assert calls == [context.BASE_ML_LIBRARIES]
+    monkeypatch.setenv('HARNESS_KITCHEN_PYTHON', '/other/python')
+    build_model_design_context(*inputs[:2])
+    assert len(calls) == 2
+    monkeypatch.setenv('HARNESS_KITCHEN_WSL_DISTRO', 'Other')
+    build_model_design_context(*inputs[:2])
+    assert len(calls) == 3
+    monkeypatch.setattr(context.sandbox, 'select_backend', lambda: 'windows_guarded')
+    build_model_design_context(*inputs[:2])
+    assert len(calls) == 4
+    context._installed_base_libraries.cache_clear()
+
+
+def test_context_does_not_claim_host_libraries_when_worker_unavailable(inputs, monkeypatch):
+    from harness.model_lab.orchestration import context
+    calls = []
+    def probe(modules):
+        calls.append(tuple(modules))
+        if len(calls) == 1:
+            raise context.sandbox.SandboxError('private path must not enter context')
+        return ('numpy',)
+    monkeypatch.setattr(context.sandbox, 'select_backend', lambda: 'linux_bwrap')
+    monkeypatch.setattr(context.sandbox, 'installed_runtime_modules', probe)
+    context._installed_base_libraries.cache_clear()
+    unavailable = build_model_design_context(*inputs[:2])
+    assert unavailable['libraries']['installed'] == []
+    assert unavailable['libraries']['installed_status'] == 'unavailable'
+    assert 'private path' not in json.dumps(unavailable)
+    recovered = build_model_design_context(*inputs[:2])
+    assert recovered['libraries']['installed'] == ['numpy']
+    assert recovered['libraries']['installed_status'] == 'verified'
+    context._installed_base_libraries.cache_clear()
+
+
+@pytest.mark.parametrize('failed', [False, True])
+def test_install_invalidates_worker_inventory_even_on_failure(inputs, monkeypatch, failed):
+    from harness.model_lab.orchestration import context, controller
+    inventory = ['numpy']
+    monkeypatch.setattr(context.sandbox, 'select_backend', lambda: 'windows_guarded')
+    monkeypatch.setattr(context.sandbox, 'installed_runtime_modules', lambda modules: tuple(inventory))
+    monkeypatch.setattr(controller, '_import_available', lambda name: 'optuna' in inventory)
+    context.clear_runtime_inventory_cache()
+    assert build_model_design_context(*inputs[:2])['libraries']['installed'] == ['numpy']
+    def install(package, *, timeout_seconds):
+        inventory.append('optuna')
+        if failed:
+            raise RuntimeError('partial install')
+    instance = IterativeDesignController(
+        Transport([]), prompts_dir=PROMPTS, library_installer=install,
+        budget=DesignBudget(allow_library_install=True, approved_installable_packages=('optuna',)),
+    )
+    request = CandidateDesignTurn.model_validate(turn(
+        inputs[1], 'request_library', package_name='optuna', import_name='optuna',
+        reason='Tune model', expected_gain='Lower error',
+    ))
+    if failed:
+        with pytest.raises(RuntimeError, match='partial install'):
+            instance._request_library(request, {'extra_allowed_modules': []}, 10)
+    else:
+        instance._request_library(request, {'extra_allowed_modules': []}, 10)
+    assert build_model_design_context(*inputs[:2])['libraries']['installed'] == ['numpy', 'optuna']
+    context.clear_runtime_inventory_cache()
+
+
 def turn(contract, action="submit_candidate", **kwargs):
     result = dict(execution_contract_id=contract.contract_id, hypothesis="Reduce bias",
                   target_weakness="Search error", expected_gain_note="Improve MAE", action=action)

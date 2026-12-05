@@ -18,12 +18,14 @@ from ._kitchen_sandbox import COMPONENT_EXPORTS, SandboxError, run_worker
 
 PARITY_TOLERANCE = 1e-12
 _MAX_SOURCE_BYTES = 128 * 1024
-_MAX_MODEL_BYTES = 64 * 1024 * 1024
+_MAX_MODEL_BYTES = 256 * 1024 * 1024
+DEFAULT_WORKER_TIMEOUT_SECONDS = 600
 _ALLOWED_MODULES = frozenset({
     "math", "statistics", "datetime", "collections", "itertools", "functools",
     "re", "json", "numbers", "typing", "numpy", "pandas", "scipy", "sklearn",
     "lightgbm", "xgboost", "catboost", "statsmodels",
     "optuna", "statsforecast", "shap", "mapie", "category_encoders",
+    "warnings", "copy", "dataclasses", "enum", "bisect", "heapq", "operator", "decimal", "fractions",
 })
 _BLOCKED_NAMES = frozenset({
     "subprocess", "socket", "urllib", "http", "requests", "ftplib", "smtplib",
@@ -31,6 +33,7 @@ _BLOCKED_NAMES = frozenset({
     "inspect", "builtins", "pickle", "dill", "cloudpickle", "joblib", "marshal",
     "eval", "exec", "compile", "open", "input", "breakpoint", "help", "exit", "quit",
     "globals", "locals", "vars", "dir", "getattr", "setattr", "delattr", "type",
+    "attrgetter", "methodcaller",  # String-based attribute traversal bypasses the AST checks.
     "format", "format_map", "f_globals", "f_locals", "f_back", "gi_frame", "cr_frame", "tb_frame",
     "system", "popen", "spawn", "fork", "mmap", "memmap", "load_library",
     "load", "dump", "save", "savez", "savez_compressed", "loadtxt",
@@ -43,7 +46,9 @@ _BLOCKED_NAMES = frozenset({
 _BLOCKED_MODULE_PARTS = frozenset({
     "examples", "testing", "tests", "compat", "externals", "ctypeslib", "io", "lib",
 })
-_ALLOWED_DUNDER_DEFINITIONS = frozenset({"__init__", "__call__"})
+_ALLOWED_DUNDER_DEFINITIONS = frozenset({
+    "__init__", "__call__", "__len__", "__repr__", "__str__", "__getitem__", "__eq__",
+})
 _HOST_ONLY_COMPONENT_ACCESS = frozenset({
     'registry', 'inspect_component', 'get_component', 'list_components',
     'broker', 'referee', 'kitchen', 'paths',
@@ -297,7 +302,8 @@ def _validate_predictions(predictions, batches):
         raise KitchenExecutionError("The kitchen returned invalid prediction values or dimensions.")
 
 
-def run_candidate_batches(source, train_df, batches, target_col, context, *, timeout=120, verify_parity=True,
+def run_candidate_batches(source, train_df, batches, target_col, context, *,
+                          timeout=DEFAULT_WORKER_TIMEOUT_SECONDS, verify_parity=True,
                           extra_allowed_modules: Iterable[str] = ()):
     """Fit once, predict in memory, then replay each batch in a fresh process."""
     validate_candidate(source, extra_allowed_modules=extra_allowed_modules)
@@ -322,7 +328,8 @@ def run_candidate_batches(source, train_df, batches, target_col, context, *, tim
     return KitchenBatchResult(predictions, model, max_error, weights, diagnostics)
 
 
-def run_candidate(source, train_df, eval_df, target_col, context, *, timeout=120, predict_context=None,
+def run_candidate(source, train_df, eval_df, target_col, context, *,
+                  timeout=DEFAULT_WORKER_TIMEOUT_SECONDS, predict_context=None,
                   extra_allowed_modules: Iterable[str] = ()):
     """Run one evaluation batch and replay it from its serialized model."""
     batch_context = context if predict_context is None else predict_context
@@ -341,7 +348,7 @@ def _predict_prepared(payload, model, timeout):
     return predictions
 
 
-def predict_frozen_batches(source, model_bytes, batches, target_col, *, timeout=120,
+def predict_frozen_batches(source, model_bytes, batches, target_col, *, timeout=DEFAULT_WORKER_TIMEOUT_SECONDS,
                            extra_allowed_modules: Iterable[str] = ()):
     """Load the frozen model only inside the isolated inference process."""
     validate_candidate(source, extra_allowed_modules=extra_allowed_modules)
@@ -349,7 +356,7 @@ def predict_frozen_batches(source, model_bytes, batches, target_col, *, timeout=
     return _predict_prepared({"source": source, "batches": prepared}, model_bytes, timeout)
 
 
-def predict_frozen(source, model_bytes, eval_df, target_col, context, *, timeout=120,
+def predict_frozen(source, model_bytes, eval_df, target_col, context, *, timeout=DEFAULT_WORKER_TIMEOUT_SECONDS,
                    extra_allowed_modules: Iterable[str] = ()):
     """Predict one batch from a frozen artifact."""
     return predict_frozen_batches(source, model_bytes, [(eval_df, context)], target_col,

@@ -1,11 +1,14 @@
 """Explicit metadata projections: no observations or private evaluation reports."""
 
+from functools import lru_cache
 import math
+import os
 import re
+import sys
 
 from harness.broker.injection_guard import validate_output
 
-from .. import components, referee
+from .. import _kitchen_sandbox as sandbox, components, kitchen, referee
 from ..kitchen import validate_extra_allowed_modules
 from .policy import search_gate_results
 
@@ -14,6 +17,45 @@ BASE_ML_LIBRARIES = (
     "numpy", "pandas", "scipy", "sklearn", "lightgbm", "catboost", "xgboost", "statsmodels",
     "optuna", "statsforecast", "shap", "mapie", "category_encoders",
 )
+
+
+@lru_cache(maxsize=8)
+def _installed_base_libraries(backend_name, interpreter, distribution, probe):
+    # Runtime identity is part of the key: switching WSL/Python/backend must not
+    # reuse another worker's inventory. Cache immutable successful results only.
+    return tuple(probe(BASE_ML_LIBRARIES))
+
+
+def clear_runtime_inventory_cache():
+    """Re-probe after a host package install, including a partially failed one."""
+    _installed_base_libraries.cache_clear()
+
+
+def _runtime_context():
+    backend_name = "unavailable"
+    installed, status = (), "unavailable"
+    try:
+        backend_name = sandbox.select_backend()
+        interpreter = (sys.executable if backend_name == "windows_guarded" else
+                       os.environ.get("HARNESS_KITCHEN_PYTHON", "/usr/bin/python3" if sys.platform == "win32"
+                                      else sys.executable))
+        installed = _installed_base_libraries(
+            backend_name, interpreter, os.environ.get("HARNESS_KITCHEN_WSL_DISTRO"),
+            sandbox.installed_runtime_modules,
+        )
+        status = "verified"
+    except (sandbox.SandboxError, OSError):
+        # An unavailable worker is not evidence of installed host libraries.
+        # Do not cache failures, so the next context can retry after recovery.
+        pass
+    return {
+        "max_source_bytes": kitchen._MAX_SOURCE_BYTES,
+        "max_model_bytes": kitchen._MAX_MODEL_BYTES,
+        "default_worker_timeout_seconds": kitchen.DEFAULT_WORKER_TIMEOUT_SECONDS,
+        "backend_name": backend_name,
+    }, list(installed), status
+
+
 _CONTRACT_FIELDS = (
     "contract_id", "package_sha256", "agreement_sha256", "ontology_sha256", "task", "target_col",
     "decision_grain", "decision_time", "feature_cols", "history_feature_cols", "feature_available_on",
@@ -372,10 +414,13 @@ def build_model_design_context(design_package, execution_contract, *, extra_allo
     fixed["secondary_gates"] = _pick(contract.secondary_gates, referee.SECONDARY_GATES[contract.task])
     fixed["folds"] = [_pick(f, ("fold_id", "train_end", "validation_start", "validation_end", "embargo_days"))
                       for f in contract.folds]
+    runtime_limits, installed, installed_status = _runtime_context()
     context = {
         "schema_version": "model-design-context.v1", "consultation_agreement": summary,
         "ontology": metadata, "execution_contract": fixed,
+        "runtime_limits": runtime_limits,
         "libraries": {"base": list(BASE_ML_LIBRARIES),
+                      "installed": installed, "installed_status": installed_status,
                       "extra_allowed_modules": list(validate_extra_allowed_modules(extra_allowed_modules))},
         "components": [_pick(c, ("component_id", "category", "summary", "supported_tasks", "source_sha256",
                                  "parameter_schema", "required_libraries"))

@@ -11,6 +11,9 @@ import sys
 import traceback
 import types
 
+_MAX_MODEL_BYTES = 256 * 1024 * 1024
+MAX_RESPONSE_BYTES = 384 * 1024 * 1024
+
 if sys.platform.startswith("linux"):
     import resource
 
@@ -19,7 +22,7 @@ def restrict_resources():
     if not sys.platform.startswith("linux"):
         return  # Windows resource limits are mandatory in the parent Job Object.
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    resource.setrlimit(resource.RLIMIT_FSIZE, (128 * 1024 * 1024,) * 2)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (MAX_RESPONSE_BYTES,) * 2)
     resource.setrlimit(resource.RLIMIT_AS, (8 * 1024**3,) * 2)
     resource.setrlimit(resource.RLIMIT_NOFILE, (128, 128))
     resource.setrlimit(resource.RLIMIT_NPROC, (256, 256))
@@ -124,7 +127,7 @@ def execute(request, request_pipe):
         artifact = io.BytesIO()
         joblib.dump(state, artifact)
         model = artifact.getvalue()
-        if len(model) > 64 * 1024 * 1024:
+        if len(model) > _MAX_MODEL_BYTES:
             raise ValueError("The candidate model exceeds the kitchen artifact size limit.")
         batches = pickle.load(request_pipe)
         fitted_definitions = {
@@ -185,7 +188,7 @@ def main():
             metadata = _failure_metadata(exc)
             model = b""
         data = json.dumps(metadata, allow_nan=False, separators=(",", ":")).encode("utf-8")
-        if len(data) + len(model) + 8 > 128 * 1024 * 1024:
+        if len(data) + len(model) + 8 > MAX_RESPONSE_BYTES:
             data = b'{"error":"ResponseTooLarge"}'
             model = b""
         result_pipe.write(struct.pack("!Q", len(data)))

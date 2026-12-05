@@ -20,7 +20,8 @@ from ..design_package import (
     ExecutionContract, ValidatedDesignPackage, build_execution_contract, execution_contract_to_referee_recipe,
 )
 from .context import (build_model_design_context, build_search_data_profile, candidate_memory,
-                      project_quick_screen_feedback, project_search_feedback, safe_error, safe_error_fields)
+                      clear_runtime_inventory_cache, project_quick_screen_feedback, project_search_feedback,
+                      safe_error, safe_error_fields)
 from .journal import DesignJournal, atomic_json
 from .policy import DesignBudget, select_final_candidate
 from .schema import candidate_design_schema, decode_candidate_turn
@@ -381,7 +382,10 @@ class IterativeDesignController:
                 raise _LibraryDenied("library_install_disabled")
             if _package_name(turn.package_name) not in allowed:
                 raise _LibraryDenied("package_not_approved_for_install")
-            self.library_installer(turn.package_name, timeout_seconds=runtime_seconds)
+            try:
+                self.library_installer(turn.package_name, timeout_seconds=runtime_seconds)
+            finally:
+                clear_runtime_inventory_cache()
             importlib.invalidate_caches()
             if not _import_available(turn.import_name):
                 raise _LibraryDenied("installed_package_missing_requested_import")

@@ -6,7 +6,7 @@ from collections.abc import Iterable
 from functools import wraps
 from dataclasses import asdict, dataclass, replace
 import hashlib
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
 import json
 import os
 import pickle
@@ -77,9 +77,10 @@ def _restore_modules(run_dir):
 _FAILED_ERROR = float(np.finfo(float).max)
 _FORMAT = 1
 _REQUIRED_SNAPSHOTS = {"candidate_pipeline.py", "recipe.json", "report.json"}
-_ENGINE_MODULES = (
-    "referee.py", "_referee_data.py", "_referee_metrics.py", "_referee_temporal_rules.py", "kitchen.py",
-    "_kitchen_sandbox.py", "_kitchen_worker.py",
+_ENGINE_FILES = ("*.py", "components/*.py", "runtime/*.py")
+_ENGINE_DEPENDENCIES = (
+    "numpy", "pandas", "scipy", "scikit-learn", "lightgbm", "xgboost", "catboost", "statsmodels",
+    "optuna", "statsforecast", "shap", "mapie", "category_encoders",
 )
 
 
@@ -93,9 +94,19 @@ def _digest(content):
 
 def _engine_digest():
     root = Path(__file__).parent
+    # Discover files on each fingerprint so additions/removals also invalidate
+    # frozen runs. Only hash sources; never import optional ML packages here.
+    modules = {path.relative_to(root).as_posix(): _digest(path.read_bytes())
+               for pattern in _ENGINE_FILES for path in sorted(root.glob(pattern))}
+    dependencies = {}
+    for name in _ENGINE_DEPENDENCIES:
+        try:
+            dependencies[name] = version(name)
+        except PackageNotFoundError:
+            dependencies[name] = None
     return _digest(_json_bytes({
-        "modules": {name: _digest((root / name).read_bytes()) for name in _ENGINE_MODULES},
-        "scoring_dependencies": {name: version(name) for name in ("numpy", "pandas", "scipy", "scikit-learn")},
+        "modules": modules,
+        "scoring_dependencies": dependencies,
     }))
 
 

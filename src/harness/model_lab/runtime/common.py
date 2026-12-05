@@ -4,7 +4,7 @@ class SandboxError(RuntimeError):
     """The isolated runtime could not be started or completed."""
 
 
-MAX_RESPONSE_BYTES = 128 * 1024 * 1024
+MAX_RESPONSE_BYTES = 384 * 1024 * 1024
 # Single host-side allowlist shared with the candidate AST validator. registry and
 # the host package initializer must never be mounted in the worker.
 COMPONENT_EXPORTS = {

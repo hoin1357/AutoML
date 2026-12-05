@@ -7,6 +7,69 @@ import pytest
 from harness.model_lab import _kitchen_sandbox as sandbox
 
 
+def _candidate_with(statement):
+    return statement + '\ndef fit(train_df, target_col, context):\n    return {}\n' \
+        'def predict(eval_df, state, context):\n    return [0.] * len(eval_df)\n'
+
+
+def test_resource_ceilings_and_timeout_defaults():
+    import inspect
+    from harness.model_lab import kitchen, _kitchen_worker
+    from harness.model_lab.runtime import common, linux, windows
+    assert kitchen._MAX_MODEL_BYTES == _kitchen_worker._MAX_MODEL_BYTES == 256 * 1024**2
+    assert common.MAX_RESPONSE_BYTES == _kitchen_worker.MAX_RESPONSE_BYTES == 384 * 1024**2
+    assert linux.MAX_RESPONSE_BYTES == windows.MAX_RESPONSE_BYTES == common.MAX_RESPONSE_BYTES
+    assert inspect.signature(windows.run_windows_worker).parameters['memory_limit_bytes'].default == 8 * 1024**3
+    for function in (kitchen.run_candidate, kitchen.run_candidate_batches,
+                     kitchen.predict_frozen, kitchen.predict_frozen_batches):
+        assert inspect.signature(function).parameters['timeout'].default == 600
+
+
+@pytest.mark.parametrize('module', [
+    'warnings', 'copy', 'dataclasses', 'enum', 'bisect', 'heapq', 'operator', 'decimal', 'fractions',
+])
+def test_safe_stdlib_imports(module):
+    from harness.model_lab.kitchen import validate_candidate
+    validate_candidate(_candidate_with(f'import {module}'))
+
+
+@pytest.mark.parametrize('method', ['__init__', '__call__', '__len__', '__repr__', '__str__', '__getitem__', '__eq__'])
+def test_safe_dunder_definitions_and_private_helpers(method):
+    from harness.model_lab.kitchen import validate_candidate
+    validate_candidate(_candidate_with(
+        f'class Model:\n    def {method}(self, *args):\n        return 1\n'
+        'def _helper(value):\n    return value\nvalue = _helper(1)\n'))
+
+
+@pytest.mark.parametrize('statement', [
+    'import os', 'import subprocess', 'import socket',
+    *[f'value = {name}' for name in ('getattr', 'setattr', 'delattr', 'globals', 'locals', 'vars',
+                                   'dir', 'eval', 'exec', 'compile', 'open', '__import__', 'type', 'format')],
+    *[f'value = item.{name}' for name in ('__class__', '__subclasses__', '__dict__', '__globals__')],
+    'import harness.model_lab.components as kit\nvalue = kit._worker_init',
+    'import numpy as np\nvalue = np._private',
+    'import operator\nvalue = operator.attrgetter("__class__")(1)',
+    'from operator import attrgetter as safe',
+    'import operator\nvalue = operator.methodcaller("format", 1)("{0.__class__}")',
+    'from operator import methodcaller as safe',
+    'class Model:\n    def __getattribute__(self, name):\n        return 1',
+    'value = "{0.__class__}".format(1)',
+])
+def test_expanded_imports_preserve_security_blocks(statement):
+    from harness.model_lab.kitchen import KitchenSecurityError, validate_candidate
+    with pytest.raises(KitchenSecurityError):
+        validate_candidate(_candidate_with(statement))
+
+
+def test_windows_memory_override_is_forwarded(monkeypatch):
+    from harness.model_lab.runtime import windows
+    limits = []
+    monkeypatch.setattr(windows, '_run', lambda source, payload, timeout, limit: limits.append(limit) or b'ok')
+    assert windows.run_windows_worker(b'', 1) == b'ok'
+    assert windows.run_windows_worker(b'', 1, memory_limit_bytes=128 * 1024**2) == b'ok'
+    assert limits == [8 * 1024**3, 128 * 1024**2]
+
+
 @pytest.mark.parametrize('error_name', [
     'IndexError', 'KeyError', 'ValueError', 'TypeError', 'AttributeError', 'ZeroDivisionError',
     'RuntimeError', 'ImportError', 'NameError', 'FloatingPointError', 'MemoryError', 'LinAlgError', 'NotFittedError',

@@ -180,7 +180,7 @@ def _run(source, payload, timeout, memory_limit_bytes):
                         process.stdout.close()
 
 
-def run_windows_worker(payload: bytes, timeout: float, *, memory_limit_bytes: int = 4 * 1024**3) -> bytes:
+def run_windows_worker(payload: bytes, timeout: float, *, memory_limit_bytes: int = 8 * 1024**3) -> bytes:
     source = (Path(__file__).parent.parent / "_kitchen_worker.py").read_text(encoding="utf-8")
     return _run(source, payload, timeout, memory_limit_bytes)
 
@@ -210,4 +210,4 @@ with os.fdopen(os.dup(1), "wb") as result:
         installed.append(name)
     result.write(json.dumps(installed).encode("utf-8"))
 '''
-    return tuple(json.loads(_run(source, b"", 45, 4 * 1024**3)))
+    return tuple(json.loads(_run(source, b"", 45, 8 * 1024**3)))
