@@ -633,6 +633,9 @@ class _ProductionRun:
                     and getattr(exc, "candidate_error_type", None) == "BlendValidationSplitUnavailable"):
                 failure.update(status="skipped", reason="independent_validation_split_unavailable")
             if (include_runtime_traceback and isinstance(exc, kitchen.KitchenExecutionError)
+                    # Richer kitchen diagnostics do not authorize additional
+                    # automatic retries in this separate production workflow.
+                    and exc.candidate_error_type in {None, 'IndexError', 'KeyError', 'ValueError'}
                     and exc.candidate_traceback):
                 failure["candidate_traceback"] = exc.candidate_traceback
             return failure

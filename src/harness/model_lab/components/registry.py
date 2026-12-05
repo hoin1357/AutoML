@@ -12,6 +12,17 @@ from .objectives import validate_combination
 
 _TASKS = ('regression', 'binary', 'multiclass', 'ranking')
 _MODULES = (contracts, features, preprocessing, targets, objectives, estimators, tuning, postprocessing, pipeline)
+# Required distributions for each component's implementation, including local
+# dependencies. Optional estimator backends are selected by estimator_id.
+_LIBRARIES = {
+    'contracts': ('numpy', 'scikit-learn'), 'features': ('numpy', 'pandas'),
+    'preprocessing': ('numpy', 'pandas', 'scipy', 'scikit-learn'),
+    'targets': ('numpy',), 'objectives': (),
+    'estimators': ('scikit-learn', 'threadpoolctl'),
+    'tuning': ('numpy', 'pandas', 'scipy', 'scikit-learn', 'threadpoolctl'),
+    'postprocessing': ('numpy', 'scikit-learn'),
+    'pipeline': ('numpy', 'pandas', 'scipy', 'scikit-learn', 'threadpoolctl'),
+}
 _EXAMPLES = {
     'contracts': "validate_state({'weights': [1.0, 2.0]})",
     'features': "extract_calendar_features(frame, 'date')",
@@ -50,6 +61,7 @@ _CALLS = {
 
 
 def _entries():
+    from ..runtime.common import COMPONENT_EXPORTS
     for module in _MODULES:
         category = module.__name__.rsplit('.', 1)[-1]
         for name, item in vars(module).items():
@@ -57,6 +69,8 @@ def _entries():
                 continue
             if item.__module__ != module.__name__:
                 continue
+            if name not in COMPONENT_EXPORTS[category]:
+                raise ValueError('Public catalog component must be exported in the sandbox.')
             yield name, module, item, category
 
 
@@ -85,7 +99,7 @@ def get_component(component_id):
         supported_tasks=('regression',) if category == 'targets' else _TASKS,
         summary=(inspect.getdoc(item) or module.__doc__).split('\n')[0],
         parameter_schema={'type': 'object', 'properties': parameters, 'required': required},
-        required_libraries=('numpy', 'pandas', 'scikit-learn'),
+        required_libraries=_LIBRARIES[category],
         source_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
         source_relpath=f'src/harness/model_lab/components/{path.name}',
     )

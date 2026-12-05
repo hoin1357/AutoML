@@ -28,6 +28,56 @@ from harness.model_lab.components import (
 from harness.model_lab.components.objectives import ESTIMATOR_IDS, OBJECTIVES
 
 
+@pytest.mark.parametrize('classes', [['z', 'a'], ['z', 'a', 'm']])
+@pytest.mark.parametrize('tuned', [False, True])
+def test_contract_class_order_survives_tuning_and_reload(classes, tuned):
+    task = 'binary' if len(classes) == 2 else 'multiclass'
+    labels = np.tile(np.arange(len(classes)), 24)
+    frame = pd.DataFrame({'x': labels.astype(float), 'target': np.asarray(classes)[labels]})
+    model = ModularPipeline(task, ['x'], estimator_id='linear_regularized',
+                            param_grid=[{'C': 1.}, {'C': 2.}] if tuned else None)
+    state = model.fit(frame, 'target', {'classes': classes})
+    assert state['classes'].tolist() == classes
+    predicted = model.predict(frame, state)
+    actual = (predicted >= .5).astype(int) if task == 'binary' else predicted.argmax(axis=1)
+    np.testing.assert_array_equal(actual, labels)
+    stream = io.BytesIO()
+    joblib.dump(state, stream)
+    stream.seek(0)
+    np.testing.assert_array_equal(predict_modular_pipeline(frame, joblib.load(stream)), predicted)
+
+
+def test_predict_estimator_aligns_actual_estimator_columns():
+    from harness.model_lab.components import predict_estimator
+    class Model:
+        classes_ = np.array(['a', 'z'])
+        def predict_proba(self, features):
+            return np.tile([.8, .2], (len(features), 1))
+    np.testing.assert_array_equal(predict_estimator(Model(), [[1]], task='binary', classes=['z', 'a']), [.8])
+    np.testing.assert_array_equal(predict_estimator(Model(), [[1]], task='multiclass', classes=['z', 'a']), [[.2, .8]])
+
+
+def test_ranking_uses_origin_when_group_absent(monkeypatch):
+    import harness.model_lab.components.pipeline as module
+    captured = []
+    monkeypatch.setattr(module, 'validate_state', lambda state: state)
+    monkeypatch.setattr(module, 'fit_estimator', lambda estimator, features, y, **options: captured.append(options['groups']))
+    frame = pd.DataFrame({'x': range(6), 'target': [0, 1, 2] * 2,
+                          'origin': ['2025-01-01'] * 3 + ['2025-01-02'] * 3})
+    model = ModularPipeline('ranking', ['x'], estimator_id='lightgbm', estimator_factory=lambda *a, **k: object())
+    model.fit(frame, 'target', {'origin_col': 'origin'})
+    np.testing.assert_array_equal(captured[0], frame.origin)
+
+
+def test_catalog_and_worker_exports_are_identical():
+    from harness.model_lab.components import _worker_init
+    names = {entry['component_id'] for entry in list_components()}
+    assert names == set(_worker_init.__all__)
+    assert names == {name for exports in sandbox.COMPONENT_EXPORTS.values() for name in exports}
+    for name in names:
+        assert callable(getattr(_worker_init, name))
+
+
 def training(task='regression'):
     x = np.arange(72, dtype=float)
     return pd.DataFrame({'x': x, 'category': np.where(x % 2, 'a', 'b'),

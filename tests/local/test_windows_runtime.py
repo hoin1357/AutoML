@@ -45,6 +45,26 @@ def test_backend_info_and_selection(monkeypatch):
         select_backend()
 
 
+def test_estimator_helpers_import_and_training_telemetry_native_worker():
+    source = '''
+from harness.model_lab.components import fit_estimator, predict_estimator, make_standard_estimator
+def fit(train_df, target_col, context):
+    model = make_standard_estimator('linear_regularized', task='regression')
+    fit_estimator(model, train_df[['x']].to_numpy(), train_df[target_col].to_numpy(), task='regression')
+    return {'model': model, 'best_params': {'alpha': 1.0}, 'feature_columns': ['x'],
+            'tuning': {'trials': [{'params': {'alpha': 1.0}, 'score': 0.2}]},
+            'diagnostics': {'loss': 0.2, 'raw_rows': ['private_category']}}
+def predict(eval_df, model_state, context):
+    return predict_estimator(model_state['model'], eval_df[['x']].to_numpy(), task='regression')
+'''
+    train = pd.DataFrame({'x': [1., 2., 3., 4.], 'y': [2., 4., 6., 8.]})
+    result = kitchen.run_candidate_batches(source, train, [(train.drop(columns='y'), {})], 'y', {})
+    assert result.parity_max_error <= 1e-12
+    assert result.training_diagnostics == {'best_params': {'alpha': 1.}, 'feature_count': 1,
+                                           'tuning': [{'params': {'alpha': 1.}, 'score': .2}],
+                                           'diagnostics': {'loss': .2}}
+
+
 @pytest.mark.parametrize("level", ["compose", "patch", "custom"])
 def test_three_levels_train_predict_and_fresh_process_reload(level):
     contract = build_execution_contract(build_design_package(ontology=ontology(), design_agreement=agreement()), config())

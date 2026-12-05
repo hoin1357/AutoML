@@ -13,6 +13,7 @@ from harness.model_lab.candidates import assemble_candidate, CandidateDesignTurn
 from harness.model_lab.design_package import build_design_package, build_execution_contract
 from harness.model_lab.orchestration import DesignBudget, DesignJournal, IterativeDesignController
 from harness.model_lab.orchestration.context import build_model_design_context
+from harness.model_lab.orchestration.context import build_search_data_profile, project_search_feedback, safe_error_fields
 from harness.model_lab.orchestration.policy import preserves_secondary_gates, select_final_candidate
 from test_design_package import ontology, agreement, config
 
@@ -131,6 +132,9 @@ def test_compose_patch_promote_once_and_resume_terminal(inputs):
     result, transport, evaluator = run(inputs, [first, patched, turn(contract, "stop_and_promote")])
     assert result["status"] == "ready_for_holdout"
     assert [c["evaluate_confirmation"] for c in evaluator.calls] == [False, False, True]
+    memory = transport.contexts[-1]['previous_candidates'][1]
+    assert memory['parent_bundle_id'] == bundle.bundle_id
+    assert memory['design_summary']['patches'] == patched['patch']['patches']
     assert evaluator.calls[-1]["search_run_dir"].name == result["selected_bundle_id"]
     resumed = IterativeDesignController(Transport([]), prompts_dir=PROMPTS, evaluator=evaluator).run(*inputs, resume=True)
     assert resumed == result and len(evaluator.calls) == 3
@@ -244,6 +248,189 @@ def test_context_injection_guard_blocks_path_metadata(inputs):
     package.ontology["entities"][0]["description"] = "C:/private/secret.csv"
     with pytest.raises(ValueError):
         build_model_design_context(package, contract)
+
+
+def test_candidate_memory_and_catalog_contract_visibility(inputs):
+    first = turn(inputs[1])
+    _, transport, _ = run(inputs, [first, turn(inputs[1], 'stop_and_promote')])
+    context = transport.contexts[-1]
+    memory = context['previous_candidates'][0]
+    for key in ('hypothesis', 'target_weakness', 'expected_gain_note', 'implementation_kind'):
+        assert memory[key] == first[key]
+    assert memory['family_id'] == 'linear_regularized' and memory['parent_bundle_id'] is None
+    assert memory['design_summary']['pipeline_spec']['estimator_id'] == 'linear_regularized'
+    assert memory['search']['metrics']['mae'] == .5
+    catalog = {item['component_id']: item for item in context['components']}
+    assert 'task' in catalog['fit_estimator']['parameter_schema']['required']
+    assert 'scikit-learn' in catalog['fit_estimator']['required_libraries']
+    assert set(('timeout', 'history_max_origins', 'history_policy', 'timestamp_trust',
+                'temporal_rule_baselines', 'prediction_spec', 'regression_large_shortfall_threshold')) <= set(context['execution_contract'])
+    assert context['search_data_profile'] == {'status': 'unavailable'}
+
+
+def test_rich_search_projection_is_safe_and_idempotent():
+    report = search_report()
+    report['metrics'].update(rmse=.7, infinite=float('inf'), raw_rows=[123])
+    report.update(folds=[{'fold_id': 'fold-1', 'metrics': {'mae': .5, 'rmse': .7},
+                          'strongest_baseline_metrics': {'mae': .8}, 'row_ids': ['secret']}],
+                  error_diagnostics={'by_fold': {'fold-1': {'mean_residual': -.2,
+                      'target_quantile_bias': [{'interval': 'upper_quartile', 'count': 4, 'mae': .9,
+                                                'raw_rows': ['secret']}],
+                      'upper_quartile_large_shortfall_count': 2, 'row_ids': [123]}},
+                      'confirmation': {'mean_residual': 999}},
+                  strongest_baseline='group_mean', baselines={'group_mean': {'mae': .8}},
+                  ablations={'all_features': {'mae': .5}},
+                  training_diagnostics={'by_fold': {'fold-1': {'best_params': {'alpha': 1.}, 'feature_count': 2},
+                                                    'confirmation-1': {'feature_count': 999}}})
+    report['leakage_check'].update(max_error=.25, checks=[{'passed': False, 'check': 'training_boundary_mutation',
+        'fold_id': 'fold-1', 'feature_subset': 'all_features', 'model_state_equal': False,
+        'failure_context': {'error': 'secret C:/private/file'}}])
+    projected = project_search_feedback(report, config())
+    assert projected['metrics']['rmse'] == .7
+    assert projected['folds'][0]['strongest_baseline_metrics'] == {'mae': .8}
+    assert projected['error_diagnostics']['by_fold']['fold-1']['mean_residual'] == -.2
+    assert projected['strongest_baseline'] == 'group_mean'
+    assert projected['baselines']['group_mean']['mae'] == .8
+    assert projected['leakage_check']['failed_checks'][0]['model_state_equal'] is False
+    assert projected['training_diagnostics']['by_fold']['fold-1']['feature_count'] == 2
+    assert project_search_feedback(projected, config()) == projected
+    encoded = json.dumps(projected, allow_nan=False)
+    for forbidden in ('secret', 'raw_rows', 'row_ids', 'confirmation', '999', 'private', 'infinite'):
+        assert forbidden not in encoded
+    for stage in ('confirmation', 'holdout', None):
+        with pytest.raises(ValueError, match='Only Search'):
+            project_search_feedback({**report, 'stage': stage}, config())
+
+
+def test_search_profile_excludes_confirmation_and_categories(inputs):
+    import numpy as np
+    import pandas as pd
+    from harness.model_lab.design_package import execution_contract_to_referee_recipe
+    package, contract, path, _ = inputs
+    frame = pd.DataFrame({'x': np.arange(60, dtype=float), 'outcome': np.arange(60, dtype=float),
+                          'group': np.arange(60) // 3})
+    recipe = referee.parse_recipe(execution_contract_to_referee_recipe(contract))
+    search_indices, hidden_indices = referee.static_confirmation_indices(frame, recipe)
+    frame.loc[hidden_indices, ['x', 'outcome']] = 123456789.
+    frame.to_csv(path, index=False)
+    profile = build_search_data_profile(path, contract)
+    assert profile['search_rows'] == len(search_indices)
+    assert profile['target_summary']['max'] < 60
+    assert len(profile['fold_row_counts']) == contract.n_splits
+    assert profile['features']['x']['mean'] == pytest.approx(frame.iloc[search_indices].x.mean())
+    frame = frame.astype({'x': object, 'outcome': object})
+    frame.loc[hidden_indices, ['x', 'outcome']] = 'sealed_private_value'
+    frame.to_csv(path, index=False)
+    assert build_search_data_profile(path, contract) == profile
+    frame['x'] = 'private_category_value'
+    frame.to_csv(path, index=False)
+    profile = build_search_data_profile(path, contract)
+    assert profile['features']['x'] == {'kind': 'categorical', 'missing_rate': 0., 'n_unique': 1}
+    assert 'private_category_value' not in json.dumps(profile)
+
+
+def test_search_profile_rejects_registered_holdout_bytes(inputs):
+    import hashlib
+    package, _, path, _ = inputs
+    contract = build_execution_contract(package, {**config(),
+        'holdout_sha256': hashlib.sha256(path.read_bytes()).hexdigest()})
+    assert build_search_data_profile(path, contract) == {'status': 'unavailable'}
+
+
+def test_safe_error_fields_never_trust_traceback_source():
+    from harness.model_lab.kitchen import KitchenExecutionError
+    error = KitchenExecutionError('raw secret C:/private/file', candidate_error_type='ValueError', worker_mode='fit',
+        candidate_traceback='Traceback (most recent call last):\n  File "candidate_pipeline.py", line 2, in fit\n    secret')
+    fields = safe_error_fields(error, 'def fit(train_df, target_col, context):\n    raise ValueError("secret")\n')
+    assert fields['worker_mode'] == 'fit' and fields['error_type'] == 'ValueError'
+    assert 'line 2' in fields['traceback']
+    assert 'secret' not in json.dumps(fields) and 'private' not in json.dumps(fields)
+
+
+def test_schema_error_contract_field_excludes_input():
+    from pydantic import ValidationError
+    with pytest.raises(ValidationError) as caught:
+        CandidateDesignTurn.model_validate({'hypothesis': {'raw': 'secret'}})
+    fields = safe_error_fields(caught.value)
+    assert fields['error_type'] == 'ValidationError'
+    assert fields['contract_field'] in CandidateDesignTurn.model_fields
+    assert 'secret' not in json.dumps(fields)
+
+
+def test_search_training_diagnostics_reach_report_and_feedback(monkeypatch):
+    import numpy as np
+    import pandas as pd
+    from harness.model_lab import kitchen
+    frame = pd.DataFrame({'x': np.arange(60, dtype=float), 'outcome': np.arange(60, dtype=float),
+                          'group': np.arange(60) // 3})
+    recipe = referee.parse_recipe({**config(), 'feature_cols': ['x']})
+    search = referee._search_development(referee.prepare_frame(frame, recipe), recipe)
+    def predict(source, model, batches, target_col, **kwargs):
+        return [data['x'].to_numpy() for data, _ in batches]
+    def fit(source, train, batches, target_col, context, **kwargs):
+        return kitchen.KitchenBatchResult(predict(source, b'model', batches, target_col), b'model', 0.,
+            training_diagnostics={'best_params': {'alpha': 1.}, 'feature_count': 1, 'diagnostics': {'loss': .2}})
+    monkeypatch.setattr(kitchen, 'run_candidate_batches', fit)
+    monkeypatch.setattr(kitchen, 'predict_frozen_batches', predict)
+    report, qualified, _ = referee._full_search('source', search, recipe, {'all_features': ('x',)})
+    report.update(stage='search', search_qualified=qualified)
+    projected = project_search_feedback(report, recipe)
+    assert len(projected['training_diagnostics']['by_fold']) == 3
+    assert projected['training_diagnostics']['by_fold']['fold-1']['diagnostics']['loss'] == .2
+    assert projected['baselines']['group_mean']['mae'] >= 0
+
+
+def test_chronological_profile_excludes_private_origins(inputs):
+    import pandas as pd
+    package, _, path, _ = inputs
+    settings = config()
+    settings.pop('confirmation_fraction')
+    settings.update(split_mode='chronological', origin_col='origin', target_on_col='target_on',
+                    holdout_start='2025-01-10',
+                    folds=[dict(fold_id='search', train_end='2025-01-02', validation_start='2025-01-03', validation_end='2025-01-04')],
+                    confirmation_folds=[dict(fold_id='confirm', train_end='2025-01-05', validation_start='2025-01-06', validation_end='2025-01-07')])
+    contract = build_execution_contract(package, settings)
+    dates = pd.date_range('2025-01-01', periods=9)
+    pd.DataFrame({'origin': dates, 'target_on': dates, 'group': [1] * 9,
+                  'x': [1.] * 5 + [999.] * 4, 'outcome': [2.] * 5 + [999.] * 4}).to_csv(path, index=False)
+    profile = build_search_data_profile(path, contract)
+    assert profile['search_rows'] == 5
+    assert profile['distinct_origins'] == 5 and profile['search_origin_span_days'] == 4.
+    assert profile['target_summary']['max'] == 2.
+    assert '2025' not in json.dumps(profile) and '999' not in json.dumps(profile)
+
+
+def test_classification_profile_and_diagnostics_use_contract_classes(inputs):
+    import pandas as pd
+    package, _, path, _ = inputs
+    contract = build_execution_contract(package, config('binary'))
+    pd.DataFrame({'x': [True, False] * 30, 'outcome': ['no', 'yes'] * 30}).to_csv(path, index=False)
+    profile = build_search_data_profile(path, contract)
+    assert profile['target_summary']['class_proportions'] == {'no': .5, 'yes': .5}
+    assert profile['features']['x']['kind'] == 'boolean'
+    report = {'stage': 'search', 'metrics': {'brier': .1}, 'error_diagnostics': {
+        'confusion_matrix': [[10, 2], [1, 9]],
+        'calibration': {'expected_calibration_error': .1, 'bins': [{'lower': 0., 'upper': .1, 'count': 12,
+            'mean_probability': .05, 'observed_rate': .08, 'raw_values': [123]}]},
+        'classes': [{'class': 'private_category', 'support': 3}, {'class': 'yes', 'support': 10}]}}
+    result = project_search_feedback(report, config('binary'))
+    assert result['error_diagnostics']['confusion_matrix'] == [[10, 2], [1, 9]]
+    assert result['error_diagnostics']['calibration']['bins'][0]['count'] == 12
+    assert 'private_category' not in json.dumps(result) and 'raw_values' not in json.dumps(result)
+
+
+def test_custom_memory_bounded_and_injection_guarded(inputs):
+    from harness.model_lab.orchestration.context import candidate_memory
+    source = TWO_STAGE + '\n# harmless padding\n' * 1100
+    proposal = CandidateDesignTurn.model_validate(turn(inputs[1], implementation_kind='custom',
+        custom={'reason': 'Two stage residuals', 'source_code': source}))
+    bundle = assemble_candidate(proposal, inputs[1])
+    memory = candidate_memory(bundle)
+    assert memory['design_summary']['reason'] == 'Two stage residuals'
+    assert len(memory['design_summary']['source_code']) == 16384
+    bundle.design['turn']['hypothesis'] = 'C:/private/secret.csv'
+    with pytest.raises(ValueError):
+        candidate_memory(bundle)
 
 
 def test_cli_help_and_separate_prompt_release(capsys):

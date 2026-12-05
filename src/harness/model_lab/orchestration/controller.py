@@ -19,7 +19,8 @@ from ..candidates import CandidateDesignTurn, assemble_candidate, load_bundle, s
 from ..design_package import (
     ExecutionContract, ValidatedDesignPackage, build_execution_contract, execution_contract_to_referee_recipe,
 )
-from .context import build_model_design_context, project_search_feedback, safe_error
+from .context import (build_model_design_context, build_search_data_profile, candidate_memory,
+                      project_search_feedback, safe_error, safe_error_fields)
 from .journal import DesignJournal, atomic_json
 from .policy import DesignBudget, preserves_secondary_gates, select_final_candidate
 from .schema import candidate_design_schema, decode_candidate_turn
@@ -119,6 +120,7 @@ class IterativeDesignController:
                          "feedback": [], "candidates": [], "confirmation": None, "selected_bundle_id": None}
                 journal.record(state, "validated")
             recipe = execution_contract_to_referee_recipe(contract)
+            search_data_profile = build_search_data_profile(development_path, contract)
             recipe_path = output_dir / "recipe.json"
             atomic_json(recipe_path, recipe)
             started = time.monotonic()
@@ -138,8 +140,10 @@ class IterativeDesignController:
                         "library_requests": max(0, self.budget.max_library_requests - state["library_requests"]),
                         "runtime_seconds": max(0., self.budget.max_runtime_seconds - elapsed)}
 
-            def feedback(action, status, code):
-                state["feedback"].append({"action": action, "status": status, "code": code})
+            def feedback(action, status, code, **details):
+                item = {"action": action, "status": status, "code": code, **details}
+                validate_output(item, instruction)
+                state["feedback"].append(item)
                 checkpoint("RETURN_FEEDBACK")
 
             try:
@@ -150,6 +154,7 @@ class IterativeDesignController:
                         package, contract, extra_allowed_modules=state["extra_allowed_modules"],
                         inspected_components=state["inspected_components"], candidates=state["candidates"],
                         remaining_budget=remaining(), feedback=state["feedback"], system_instruction=instruction,
+                        search_data_profile=search_data_profile,
                     )
                     request = RoleContext(messages=(("system", instruction), ("user", canonical_json(context))),
                                           role="model_design", schema_name="CandidateDesignTurn",
@@ -223,8 +228,8 @@ class IterativeDesignController:
                                 continue
                             bundle_dir = output_dir / "bundles" / bundle.bundle_id
                             save_bundle(bundle, bundle_dir)
-                            entry = {"bundle_id": bundle.bundle_id, "source_sha256": bundle.source_sha256,
-                                     "evaluation_status": "reserved"}
+                            entry = {**candidate_memory(bundle), "evaluation_status": "reserved"}
+                            validate_output(entry, instruction)
                             state["candidates"].append(entry)
                             checkpoint("SEARCH_EVALUATE", "search_reserved")
                             try:
@@ -241,12 +246,13 @@ class IterativeDesignController:
                                         parent_entry["search"], entry["search"], recipe)
                             except Exception as error:
                                 entry["evaluation_status"] = "failed"
-                                feedback(action, "rejected", safe_error(error))
+                                feedback(action, "rejected", safe_error(error), **safe_error_fields(error, bundle.source_code))
                                 continue
                             feedback(action, "completed", "search_feedback_available")
                     except Exception as error:
                         code = str(error) if isinstance(error, _LibraryDenied) else safe_error(error)
-                        feedback(action, "denied" if action == "request_library" else "rejected", code)
+                        feedback(action, "denied" if action == "request_library" else "rejected", code,
+                                 **safe_error_fields(error))
                 checkpoint("SELECT_FINAL")
                 selected = select_final_candidate(state["candidates"], recipe)
                 if selected is None or not remaining()["runtime_seconds"]:

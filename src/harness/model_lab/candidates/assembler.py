@@ -45,7 +45,7 @@ def _checked_context(context):
         if name in checked and checked[name] != expected:
             raise ValueError("Execution contract override: " + name)
         checked[name] = expected
-    if 'history_df' in checked:
+    if checked.get('history_df') is not None:
         if {contract.history_feature_cols is None!r}:
             raise ValueError("Execution contract does not approve history access.")
         history = checked['history_df']

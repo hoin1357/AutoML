@@ -77,6 +77,7 @@ class KitchenBatchResult:
     model_bytes: bytes
     parity_max_error: float
     blend_weights: tuple[float, ...] | None = None
+    training_diagnostics: dict | None = None
 
 
 def validate_extra_allowed_modules(modules: Iterable[str] = ()) -> tuple[str, ...]:
@@ -180,11 +181,16 @@ def _batches(batches, target_col):
 
 
 def _candidate_traceback(source, error, frames):
-    if error not in {"IndexError", "KeyError", "ValueError"} or frames is None:
+    if error not in {
+        'IndexError', 'KeyError', 'ValueError', 'TypeError', 'AttributeError',
+        'ZeroDivisionError', 'RuntimeError', 'ImportError', 'NameError',
+        'FloatingPointError', 'MemoryError', 'LinAlgError', 'NotFittedError',
+    } or frames is None:
         return None
     if not isinstance(frames, list) or not 0 < len(frames) <= 16:
         raise ValueError("Invalid candidate traceback.")
     source_lines = source.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    safe_lines = _safe_source_lines('\n'.join(source_lines))
     formatted = ["Traceback (most recent call last):"]
     for frame in frames:
         if not isinstance(frame, list) or len(frame) != 2:
@@ -197,9 +203,51 @@ def _candidate_traceback(source, error, frames):
         }):
             raise ValueError("Invalid candidate traceback function.")
         formatted.append(f'  File "candidate_pipeline.py", line {line}, in {name}')
-        formatted.append(f"    {source_lines[line - 1].strip()[:240]}")
+        formatted.append(f"    {safe_lines[line - 1].strip()[:240]}")
     formatted.append(error)
     return "\n".join(formatted)
+
+
+def _safe_source_lines(source):
+    # Strip literal contents/comments: candidate literals can themselves contain
+    # secrets or paths. Never interpolate exception text or evaluated values.
+    import io
+    import tokenize
+    try:
+        lines = source.split('\n')
+        spans = []
+        fstring_start, nesting = None, 0
+        for token in tokenize.generate_tokens(io.StringIO(source).readline):
+            if token.type == getattr(tokenize, 'FSTRING_START', -1):
+                if not nesting:
+                    fstring_start = token.start
+                nesting += 1
+            elif token.type == getattr(tokenize, 'FSTRING_END', -1):
+                nesting -= 1
+                if not nesting:
+                    spans.append((fstring_start, token.end))
+            elif not nesting and token.type in (tokenize.STRING, tokenize.COMMENT):
+                spans.append((token.start, token.end))
+        for (start_row, start_col), (end_row, end_col) in reversed(spans):
+            if start_row == end_row:
+                lines[start_row - 1] = lines[start_row - 1][:start_col] + "'<redacted>'" + lines[end_row - 1][end_col:]
+            else:
+                lines[start_row - 1] = lines[start_row - 1][:start_col] + "'<redacted>'"
+                for row in range(start_row, end_row - 1):
+                    lines[row] = '<source omitted>'
+                lines[end_row - 1] = '<source omitted>' + lines[end_row - 1][end_col:]
+        return lines
+    except (tokenize.TokenError, IndentationError):
+        return ['<source omitted>'] * len(source.split('\n'))
+
+
+class _WorkerResponse(tuple):
+    """Keep legacy three-value unpacking while adding optional host metadata."""
+
+    def __new__(cls, predictions, model, weights, diagnostics):
+        result = super().__new__(cls, (predictions, model, weights))
+        result.training_diagnostics = diagnostics
+        return result
 
 
 def _request(payload, timeout):
@@ -232,7 +280,9 @@ def _request(payload, timeout):
             ) or not math.isclose(sum(weights), 1.0, abs_tol=PARITY_TOLERANCE, rel_tol=0):
                 raise ValueError("Invalid blend weights.")
             weights = tuple(weights)
-        return [np.asarray(values, dtype=float) for values in metadata["predictions"]], answer[8 + size:], weights
+        from .components.contracts import _training_diagnostics
+        return _WorkerResponse([np.asarray(values, dtype=float) for values in metadata["predictions"]],
+                               answer[8 + size:], weights, _training_diagnostics(metadata.get('training_diagnostics')))
     except SandboxError as exc:
         raise KitchenExecutionError(str(exc), worker_mode=payload["mode"]) from exc
     except (IndexError, KeyError, TypeError, ValueError, struct.error) as exc:
@@ -256,18 +306,20 @@ def run_candidate_batches(source, train_df, batches, target_col, context, *, tim
         raise ValueError("The training target is missing from the kitchen input.")
     prepared = _batches(batches, target_col)
     payload = {"source": source, "batches": prepared, "target_col": target_col}
-    predictions, model, weights = _request({
+    response = _request({
         **payload, "mode": "fit", "train": train, "context": dict(context),
     }, timeout)
+    predictions, model, weights = response
+    diagnostics = getattr(response, 'training_diagnostics', {})
     _validate_predictions(predictions, prepared)
     if not verify_parity:
-        return KitchenBatchResult(predictions, model, 0.0, weights)
+        return KitchenBatchResult(predictions, model, 0.0, weights, diagnostics)
     replay = _predict_prepared(payload, model, timeout)
     if any(before.shape != after.shape for before, after in zip(predictions, replay)):
         raise KitchenExecutionError("Serialized model replay changed the prediction shape.")
     with np.errstate(over="ignore"):
         max_error = max(float(np.max(np.abs(before - after))) for before, after in zip(predictions, replay))
-    return KitchenBatchResult(predictions, model, max_error, weights)
+    return KitchenBatchResult(predictions, model, max_error, weights, diagnostics)
 
 
 def run_candidate(source, train_df, eval_df, target_col, context, *, timeout=120, predict_context=None,

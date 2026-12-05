@@ -43,7 +43,11 @@ def prepare_platform():
 def _failure_metadata(exc):
     error = type(exc)
     metadata = {"error": error.__name__}
-    if error in (IndexError, KeyError, ValueError):
+    if error.__name__ in {
+        'IndexError', 'KeyError', 'ValueError', 'TypeError', 'AttributeError',
+        'ZeroDivisionError', 'RuntimeError', 'ImportError', 'NameError',
+        'FloatingPointError', 'MemoryError', 'LinAlgError', 'NotFittedError',
+    }:
         # Exception messages can contain values from training or evaluation rows.
         frames = [
             (line, frame.f_code.co_name)
@@ -142,6 +146,8 @@ def execute(request, request_pipe):
 
         predictions = predict_batches(prepare, batches, numpy)
         metadata = {"predictions": predictions}
+        from harness.model_lab.components.contracts import _training_diagnostics
+        metadata['training_diagnostics'] = _training_diagnostics(state)
         if isinstance(state, dict) and "blend_weights" in state:
             weights = numpy.asarray(state["blend_weights"], dtype=float)
             if weights.shape not in {(2,), (3,)} or not numpy.isfinite(weights).all():

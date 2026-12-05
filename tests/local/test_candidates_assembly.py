@@ -47,6 +47,16 @@ def compose(contract, family="linear_regularized", **options):
                                    compose={"estimator_id": family, **options}), contract)
 
 
+def test_history_none_allowed_but_unapproved_frame_rejected(contract):
+    assert contract.history_feature_cols is None
+    bundle = compose(contract)
+    namespace = {}
+    exec(bundle.source_code, namespace)
+    assert namespace['_checked_context']({'history_df': None})['history_df'] is None
+    with pytest.raises(ValueError, match='Execution contract does not approve history access'):
+        namespace['_checked_context']({'history_df': pd.DataFrame({'x': [1.]})})
+
+
 def patch(contract, parent, *patches, **kwargs):
     proposal = turn(contract, action="submit_candidate", implementation_kind="patch", patch={
         "parent_bundle_id": parent.bundle_id, "parent_source_sha256": parent.source_sha256,

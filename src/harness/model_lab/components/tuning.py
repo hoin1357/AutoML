@@ -83,18 +83,25 @@ def fit_estimator(estimator, features, y, *, task, groups=None):
     return estimator
 
 
-def predict_estimator(estimator, features, *, task):
+def predict_estimator(estimator, features, *, task, classes=None):
     with threadpool_limits(limits=1):
         options = {'thread_count': 1} if type(estimator).__module__.split('.')[0] == 'catboost' else {}
         if task in {'binary', 'multiclass'}:
             prediction = np.asarray(estimator.predict_proba(features, **options), dtype=float)
+            if classes is not None:
+                order = pd.Index(classes).get_indexer(estimator.classes_)
+                if (order < 0).any():
+                    raise ValueError('Estimator classes differ from requested classes.')
+                aligned = np.zeros((len(prediction), len(classes)), dtype=float)
+                aligned[:, order] = prediction
+                prediction = aligned
             return prediction[:, 1] if task == 'binary' else prediction
         return np.asarray(estimator.predict(features, **options), dtype=float).reshape(-1)
 
 
 def tune_estimator(frame, y, *, estimator_id='hist_gbdt', task='regression', objective=None,
                    candidates=None, split=None, seed=42, preprocessing=None, groups=None,
-                   estimator_factory=None):
+                   estimator_factory=None, classes=None):
     """Evaluate explicit parameter dictionaries on an internal split of raw features.
 
     Preprocessing is fitted on inner training only. Returns best_params and held-out
@@ -125,11 +132,11 @@ def tune_estimator(frame, y, *, estimator_id='hist_gbdt', task='regression', obj
     for params in candidates:
         model = factory(estimator_id, task=task, objective=objective, seed=seed, params=dict(params))
         fit_estimator(model, x_train, y[train], task=task, groups=None if groups is None else np.asarray(groups)[train])
-        prediction = predict_estimator(model, x_valid, task=task)
+        prediction = predict_estimator(model, x_valid, task=task, classes=classes)
         if not np.isfinite(prediction).all():
             raise ValueError('Tuning produced nonfinite predictions.')
         if task in {'binary', 'multiclass'}:
-            score = log_loss(y[valid], prediction, labels=model.classes_)
+            score = log_loss(y[valid], prediction, labels=model.classes_ if classes is None else classes)
         elif task == 'ranking':
             if groups is None:
                 raise ValueError('Ranking requires query groups.')

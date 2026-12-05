@@ -6,6 +6,78 @@ import numpy as np
 from sklearn.base import BaseEstimator
 
 
+def _training_diagnostics(state):
+    """Project optional telemetry without serializing arbitrary candidate values.
+
+    Numeric vectors, free text and candidate-defined keys are not telemetry.
+    Use a small static aggregate vocabulary; unknown diagnostics fail closed.
+    This projection never mutates the artifact or invokes candidate methods.
+    """
+    import json
+    import math
+
+    if type(state) is not dict:
+        return {}
+    aggregate_keys = {'loss', 'train_loss', 'validation_loss', 'score', 'best_score',
+                      'iterations', 'epochs', 'best_iteration', 'converged', 'feature_count',
+                      'n_features', 'n_iter', 'epoch', 'duration_seconds', 'fit_seconds', 'sample_count'}
+    parameter_keys = {'alpha', 'l1_ratio', 'C', 'max_iter', 'max_depth', 'max_leaf_nodes',
+                      'learning_rate', 'n_estimators', 'iterations', 'depth', 'random_state',
+                      'seed', 'min_samples_leaf', 'min_samples_split', 'subsample',
+                      'colsample_bytree', 'reg_alpha', 'reg_lambda', 'num_leaves', 'quantile',
+                      'delta', 'tol', 'fit_intercept', 'max_bins', 'l2_regularization',
+                      'min_child_samples', 'min_child_weight', 'max_features', 'gamma', 'n_jobs'}
+    remaining = 32  # Reserve the other entries for containers and list items.
+
+    def scalars(value, keys):
+        nonlocal remaining
+        result = {}
+        if type(value) is dict:
+            for key in sorted(keys):
+                item = value.get(key)
+                try:
+                    finite = type(item) in (int, float, bool) and math.isfinite(item)
+                except OverflowError:
+                    finite = False
+                if remaining > 0 and finite:
+                    result[key] = item
+                    remaining -= 1
+        return result
+
+    result = {}
+    params = scalars(state.get('best_params'), parameter_keys)
+    if params:
+        result['best_params'] = params
+    columns = state.get('feature_columns')
+    if type(columns) in (list, tuple):
+        result['feature_count'] = len(columns)
+        remaining = max(0, remaining - 1)
+    elif type(state.get('feature_count')) is int and 0 <= state['feature_count'] <= 2**31:
+        result['feature_count'] = state['feature_count']
+        remaining = max(0, remaining - 1)
+    tuning = state.get('tuning')
+    trials = tuning.get('trials') if type(tuning) is dict else tuning
+    if type(trials) is list:
+        projected = []
+        for trial in trials[:8]:
+            if type(trial) is dict and remaining > 0:
+                score = scalars(trial, {'score'})
+                if score:
+                    projected.append({'params': scalars(trial.get('params'), parameter_keys), **score})
+        if projected:
+            result['tuning'] = projected
+    diagnostics = scalars(state.get('diagnostics'), aggregate_keys)
+    raw_diagnostics = state.get('diagnostics')
+    if type(raw_diagnostics) is dict and type(raw_diagnostics.get('learning_curve')) is list:
+        curve = [scalars(item, aggregate_keys) for item in raw_diagnostics['learning_curve'][:4]]
+        curve = [item for item in curve if item]
+        if curve:
+            diagnostics['learning_curve'] = curve
+    if diagnostics:
+        result['diagnostics'] = diagnostics
+    return result if len(json.dumps(result, allow_nan=False).encode('utf-8')) <= 8192 else {}
+
+
 @dataclass(frozen=True)
 class ComponentSpec:
     component_id: str

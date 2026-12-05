@@ -104,7 +104,15 @@ class ModularPipeline:
         if config['task'] in {'binary', 'multiclass'}:
             if train_df[target_col].isna().any():
                 raise ValueError('Classification labels must not be missing.')
-            classes, y = np.unique(train_df[target_col].to_numpy(), return_inverse=True)
+            if context.get('classes') is None:
+                classes, y = np.unique(train_df[target_col].to_numpy(), return_inverse=True)
+            else:
+                classes = np.asarray(context['classes'])
+                if classes.ndim != 1 or len(set(classes)) != len(classes):
+                    raise ValueError('Classification classes must be unique.')
+                y = pd.Index(classes).get_indexer(train_df[target_col])
+                if (y < 0).any():
+                    raise ValueError('Training labels must belong to contract classes.')
             if len(classes) < 2 or config['task'] == 'binary' and len(classes) != 2:
                 raise ValueError('Classification task has an invalid number of classes.')
         else:
@@ -114,7 +122,10 @@ class ModularPipeline:
         split_config.update({key: value for key, value in (config['history_config'] or {}).items()
                              if key in {'origin_col', 'target_on_col', 'available_on_col', 'group_col'}})
         split_config.update(config['split_options'])
-        groups = train_df[split_config['group_col']].to_numpy() if split_config.get('group_col') else None
+        group_col = split_config.get('group_col')
+        if config['task'] == 'ranking' and not group_col:
+            group_col = split_config.get('origin_col')
+        groups = train_df[group_col].to_numpy() if group_col else None
         if config['task'] == 'ranking' and groups is None:
             raise ValueError('Ranking requires group_col for query groups.')
         needs_validation = self.param_grid is not None or config['postprocess'] not in {'none', 'clip_bounds'}
@@ -127,7 +138,8 @@ class ModularPipeline:
             tuning = tune_estimator(features, y, estimator_id=config['estimator_id'], task=config['task'],
                                     objective=config['objective'], candidates=candidates, split=split, seed=config['seed'],
                                     preprocessing=config['preprocessing'], groups=groups,
-                                    estimator_factory=self.estimator_factory)
+                                    estimator_factory=self.estimator_factory,
+                                    classes=None if classes is None else np.arange(len(classes)))
             best_params = tuning['best_params']
         if config['postprocess'] in {'none', 'clip_bounds'}:
             postprocessor = fit_postprocessor([], [], mode=config['postprocess'], **config['postprocess_params'])
@@ -173,7 +185,8 @@ class ModularPipeline:
         if list(features.columns) != state['feature_columns']:
             raise ValueError('Prediction feature columns differ from training.')
         transformed = TabularPreprocessor.from_state(state['preprocessor']).transform(features)
-        prediction = predict_estimator(state['estimator'], transformed, task=config['task'])
+        prediction = predict_estimator(state['estimator'], transformed, task=config['task'],
+                                       classes=None if state['classes'] is None else np.arange(len(state['classes'])))
         if config['task'] == 'regression':
             prediction = invert_target_transform(prediction, config['target_transform'],
                                                   None if not config['anchor_col'] else eval_df[config['anchor_col']])

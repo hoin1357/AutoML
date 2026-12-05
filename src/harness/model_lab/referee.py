@@ -600,6 +600,10 @@ def _candidate_fold(source, full, fold, recipe, features, baseline):
     scores.update(_shortfall_gains(recipe, scores, baseline))
     scores["baseline_gain"] = _gain(recipe, baseline, scores)
     result = {"fold_id": fold.fold_id, "metrics": scores}
+    from .components.contracts import _training_diagnostics
+    diagnostics = _training_diagnostics(getattr(fitted, 'training_diagnostics', None))
+    if diagnostics:
+        result['training_diagnostics'] = diagnostics
     if recipe.threshold_policy == EMPIRICAL_CALIBRATION and calibration_targets is None:
         result["threshold_fallback"] = BAYES_COST
     if fitted.blend_weights is not None:
@@ -630,6 +634,8 @@ def _evaluate_subset(source, development, folds, recipe, features, best_rule_fol
     metrics["baseline_gain"] = _gain(recipe, best_rule, metrics)
     return {
         "metrics": metrics, "folds": fold_results, "worst_fold": _worst_fold(recipe, fold_results),
+        'training_diagnostics': {'by_fold': {fold['fold_id']: fold['training_diagnostics']
+                                            for fold in fold_results if fold.get('training_diagnostics')}},
         "error_diagnostics": {"by_fold": {
             fold["fold_id"]: fold["metrics"]["error_diagnostics"] for fold in fold_results
         }},
@@ -943,6 +949,7 @@ def _full_search(source, search, recipe, subsets):
         "deployment_recommendation": "hold_needs_data_or_enrichment", "selected_feature_subset": selected,
         "strongest_baseline": best_rule, "deployed_rule": None,
         "metrics": chosen["metrics"], "folds": chosen["folds"],
+        'training_diagnostics': chosen.get('training_diagnostics', {}),
         "worst_fold": chosen["worst_fold"], "error_diagnostics": chosen["error_diagnostics"],
         "baselines": baselines, "ablations": {name: result["metrics"] for name, result in results.items()},
         "leakage_check": leakage, "reproducibility": {"passed": parity <= TOLERANCE, "max_error": parity},

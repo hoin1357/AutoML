@@ -7,6 +7,83 @@ import pytest
 from harness.model_lab import _kitchen_sandbox as sandbox
 
 
+@pytest.mark.parametrize('error_name', [
+    'IndexError', 'KeyError', 'ValueError', 'TypeError', 'AttributeError', 'ZeroDivisionError',
+    'RuntimeError', 'ImportError', 'NameError', 'FloatingPointError', 'MemoryError', 'LinAlgError', 'NotFittedError',
+])
+def test_common_errors_return_only_sanitized_candidate_frames(error_name):
+    import builtins
+    import numpy as np
+    from sklearn.exceptions import NotFittedError
+    from harness.model_lab import kitchen, _kitchen_worker
+    error_type = {'LinAlgError': np.linalg.LinAlgError, 'NotFittedError': NotFittedError}.get(error_name)
+    error_type = error_type or getattr(builtins, error_name)
+    source = 'def fail(value):\n    raise problem(value)\nfail(secret)\n'
+    try:
+        exec(compile(source, 'candidate_pipeline.py', 'exec'),
+             {'problem': error_type, 'secret': 'raw_category sk-proj-secret C:/private/data'})
+    except Exception as error:
+        metadata = _kitchen_worker._failure_metadata(error)
+    trace = kitchen._candidate_traceback(source, metadata['error'], [list(frame) for frame in metadata['candidate_traceback']])
+    assert trace.endswith(error_name)
+    assert 'candidate_pipeline.py' in trace and 'raise problem(value)' in trace
+    assert 'raw_category' not in trace and 'C:/' not in trace and 'sk-proj' not in trace
+
+
+def test_training_diagnostics_strict_bounds_and_no_state_mutation():
+    import copy
+    import numpy as np
+    from harness.model_lab.components.contracts import _training_diagnostics
+    state = {'best_params': {'alpha': 1., 'password': 'secret', 'bad': float('nan')},
+             'feature_columns': ['private_column'],
+             'tuning': {'trials': [{'params': {'max_depth': 3}, 'score': .2}],
+                        'validation_indices': np.arange(20), 'validation_predictions': np.ones(20)},
+             'diagnostics': {'loss': .2, 'raw_rows': [1, 2], 'path': 'C:/private/data',
+                             'learning_curve': [{'epoch': 1, 'loss': .4}, {'epoch': 2, 'loss': .2}],
+                             'SECRET_CATEGORY': 1, 'score': float('inf')}}
+    before = copy.deepcopy(state)
+    safe = _training_diagnostics(state)
+    assert safe['best_params'] == {'alpha': 1.}
+    assert safe['feature_count'] == 1 and safe['tuning'][0]['score'] == .2
+    assert len(safe['diagnostics']['learning_curve']) == 2
+    assert _training_diagnostics(safe) == safe
+    encoded = json.dumps(safe, allow_nan=False)
+    assert len(encoded.encode()) <= 8192
+    for forbidden in ('private', 'secret', 'SECRET', 'raw_rows', 'validation_indices', 'validation_predictions'):
+        assert forbidden not in encoded
+    np.testing.assert_array_equal(state['tuning']['validation_indices'], before['tuning']['validation_indices'])
+    assert state['feature_columns'] == before['feature_columns']
+
+
+def test_traceback_redacts_multiline_and_formatted_literals():
+    from harness.model_lab.kitchen import _candidate_traceback
+    source = 'def fit(frame):\n    return f"private {frame}"\n\nvalue = """secret\nC:/private/data\n"""\n'
+    trace = _candidate_traceback(source, 'ValueError', [[2, 'fit'], [5, '<module>']])
+    assert 'private' not in trace and 'secret' not in trace and 'C:/' not in trace
+
+
+def test_worker_telemetry_does_not_change_model_bytes(monkeypatch):
+    import io
+    import pickle
+    import pandas as pd
+    from harness.model_lab import _kitchen_worker
+    from harness.model_lab.components import contracts
+    frame = pd.DataFrame({'x': [1., 2., 3.], 'y': [2., 4., 6.]})
+    request = {'mode': 'fit', 'source': '''
+def fit(train_df, target_col, context):
+    return {'best_params': {'alpha': 1.}, 'diagnostics': {'loss': .2}}
+def predict(eval_df, model_state, context):
+    return eval_df['x'].to_numpy()
+''', 'train': frame, 'target_col': 'y', 'context': {}}
+    batches = pickle.dumps([(frame[['x']], {})])
+    metadata, original = _kitchen_worker.execute(request, io.BytesIO(batches))
+    monkeypatch.setattr(contracts, '_training_diagnostics', lambda state: {})
+    without, compared = _kitchen_worker.execute(request, io.BytesIO(batches))
+    assert original == compared
+    assert metadata['training_diagnostics']['diagnostics']['loss'] == .2
+    assert without['training_diagnostics'] == {}
+
+
 @pytest.mark.parametrize(
     ("platform", "python_override", "distribution", "prefix", "interpreter", "bubblewrap"),
     [
