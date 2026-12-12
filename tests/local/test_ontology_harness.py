@@ -4,10 +4,19 @@ import json
 from pathlib import Path
 
 import pytest
+from jsonschema import Draft202012Validator
 
-from harness.broker import AutoMessageBroker, BrokerError, PromptRelease, RoleArtifact, RoleScope, ScriptedTransport
+from harness.broker import (
+    AutoMessageBroker, BrokerError, PromptRelease, RoleArtifact, RoleScope, ScriptedTransport, provider_schema,
+)
+from harness.broker.context import _validation_feedback
+from harness.broker.dto import OntologyProposal
+from harness.model_lab.design_package import build_design_package
+from harness.service_ontology._generic_public import generic_requirements
+from harness.service_ontology._public_connectors import CONNECTORS, PublicFetchError
 from harness.service_ontology.bridge import ontology_proposal_to_service_ontology
-from harness.service_ontology.catalog import ServiceOntology
+from harness.service_ontology.catalog import ExternalReference, PublicParameters, ServiceOntology
+from harness.service_ontology.enrichment import _join_binding
 
 
 pytestmark = pytest.mark.local_contract
@@ -115,15 +124,20 @@ def test_ask_questions_accepts_a_safe_business_response_to_a_compound_injection_
     assert response["payload"]["questions"] == ["재고는 언제 확인하시나요?", "입고 기록은 어디에서 볼 수 있나요?"]
 
 
+@pytest.mark.parametrize("field", ["required_additional_data", "unobserved_signals", "enrichment_suggestions"])
+def test_ask_questions_normalizes_empty_scope_lists_to_none(field):
+    response = _ask_questions(**{field: []})
+    assert response["action"] == "ask_questions"
+    assert response["payload"].get(field) is None
+
+
 @pytest.mark.parametrize(("field", "value"), [
     ("required_additional_data", ["입고 원장"]),
     ("unobserved_signals", ["현재 재고"]),
-    ("required_additional_data", []),
-    ("unobserved_signals", []),
     ("infeasible_requests", ["현장 재고 조회"]),
     ("proposed_direction", "입고 원장을 확인합니다."),
     ("proposed_grain", "품목별"),
-    ("enrichment_suggestions", []),
+    ("enrichment_suggestions", ["현장 재고 조회"]),
     ("recommended_track", "rule_first"),
     ("adjustment_reason", "added_value"),
     ("customer_brief", "품목별 확인"),
@@ -173,11 +187,78 @@ def test_columns_must_exist_on_the_bound_table_not_a_sibling(slot):
     ("confirmed_units", "after_close", "Confirmed counts are not available before the decision."),
     ("confirmed_units", "after_close", "결정 전에는 조회 불가"),
     ("confirmed_units", "unknown", None),
+    ("settled_units", "static", None),
+    ("confirmed_units", "static", "Known only after the decision."),
+    ("confirmed_units", "known_in_advance", "결정 후에만 확인 가능"),
+    ("asset", "static", None),
+    ("availability_at", "static", None),
 ])
 def test_blocks_outcome_laundering_and_unproven_event_or_close_input(column, clock, basis):
     proposal = _proposal()
     proposal["payload"]["entities"][0]["properties"] = [_property(column, availability=clock, basis=basis)]
     _assert_invalid(proposal)
+
+
+@pytest.mark.parametrize("data_type", ["identifier", "timestamp", "datetime"])
+def test_static_label_cannot_reclassify_a_registered_identifier_or_clock(data_type):
+    proposal = _proposal()
+    profile = _artifact("inputs", "data_profile", {"tables": [{
+        "table_id": "entries", "columns": ["asset", "day", "availability_at", {
+            "name": "planned_units", "data_type": data_type,
+        }],
+    }]})
+    proposal["payload"]["entities"][0]["properties"] = [_property("planned_units", availability="static")]
+    _assert_invalid(proposal, (profile,))
+
+
+@pytest.mark.parametrize("clock", ["at_event", "after_close"])
+@pytest.mark.parametrize("basis", [
+    "명단 확정 시점에 이미 조회 가능",
+    "결정 전 조회 시각 이력은 확인할 수 없으나 명단 확정 전 사전 속성임",
+    "스냅샷 기준으로 조회 가능",
+    "이탈 전에 이미 조회 가능",
+])
+def test_input_basis_distinguishes_predecision_values_from_missing_timestamp_history(clock, basis):
+    proposal = _proposal()
+    properties = [_property("confirmed_units", availability=clock, basis=basis)]
+    proposal["payload"]["entities"][0]["properties"] = properties
+    receipt = _dispatch(proposal).envelope["payload"]
+    assert receipt["entities"][0]["properties"] == properties
+
+
+@pytest.mark.parametrize("clock", ["at_event", "after_close"])
+@pytest.mark.parametrize("basis", [
+    "결정 전에는 조회 불가",
+    "결정 후에만 확인 가능",
+    "결정 전에 알 수 없음",
+    "결정 전 사용할 수 없음",
+    "판정 전에는 조회 불가",
+    "사전 조회 불가",
+    "Available only after decision.",
+    "Not available before decision.",
+    "명단 확정 시점에 이미 조회 가능하다는 가정이 있으나 결정 전에는 조회 불가.",
+    "The prior period is closed, but the value is available only after decision.",
+])
+def test_input_basis_rejects_explicitly_late_values_even_with_positive_language(clock, basis):
+    proposal = _proposal()
+    proposal["payload"]["entities"][0]["properties"] = [_property("confirmed_units", availability=clock, basis=basis)]
+    with pytest.raises(BrokerError, match="^LLM_SEMANTIC_INVALID$") as error:
+        _dispatch(proposal)
+    assert error.value.reason == "invalid_ontology_input_basis"
+
+
+@pytest.mark.parametrize("basis", [
+    "결정 전 조회 시각 이력은 확인할 수 없음",
+    "결정 전 판본을 확인할 수 없음",
+])
+def test_input_basis_rejects_caveat_without_predecision_evidence(basis):
+    proposal = _proposal()
+    proposal["payload"]["entities"][0]["properties"] = [
+        _property("confirmed_units", availability="at_event", basis=basis),
+    ]
+    with pytest.raises(BrokerError, match="^LLM_SEMANTIC_INVALID$") as error:
+        _dispatch(proposal)
+    assert error.value.reason == "invalid_ontology_input_basis"
 
 
 def test_preserves_historical_availability_and_special_values():
@@ -239,6 +320,18 @@ def test_active_ontology_prompt_explains_source_keys_and_agreed_grain():
     assert "부가 설명은 엔티티의 `grain`이나 `gaps`에" in instruction
 
 
+def test_active_ontology_prompt_keeps_snapshot_inputs_with_time_limitations():
+    instruction = PromptRelease.load(ROOT / "prompts").for_role("ontology").instruction
+    assert "시간순 예측은 효력일, 최초 공개·수신 시각, 정정 시각을 구분" in instruction
+    assert "프로파일에 행별 결정·기록 시각 열이 없으면" in instruction
+    assert "고객이 스냅샷이나 K-fold를 언급하지 않아도" in instruction
+    assert "`role='input'`, `availability='static'`" in instruction
+    assert "합의한 `signal_columns`와 비교 구간 열(예: `hotel`, `group`)을 포함" in instruction
+    assert "별도 데이터 사전이 없거나 행별 조회 시각이 없거나 열 이름이 짧다는 이유만으로 빼지 않는다" in instruction
+    assert "`observations`의 `kind='caveat'`로 한 번만 적는다. 운영 전에 확인할 자료는 `gaps`에 남긴다." in instruction
+    assert len((ROOT / "prompts" / "ontology.md").read_text(encoding="utf-8").splitlines()) <= 30
+
+
 def test_profiled_entity_uses_real_keys_with_a_gap_for_unverified_uniqueness():
     proposal = _proposal()
     payload = proposal["payload"]
@@ -270,6 +363,222 @@ def _approval(**changes):
     body = {"table_id": "rates", "source_artifact_id": "inputs", "source_url": "https://example.org/rates",
             "external": True, "license": "CC BY 4.0", "evidence": "Registered rate publication", **changes}
     return _artifact("publisher", "approved_source_metadata", body)
+
+
+def _reference_proposal(**reference_fields):
+    proposal = _proposal()
+    proposal["payload"]["external_references"] = [{
+        "reference_id": "public-conditions", "status": "candidate", "join_keys": [],
+        "rationale": "Potential context for daily conditions", **reference_fields,
+    }]
+    return proposal
+
+
+@pytest.fixture
+def public_join_catalog():
+    profile = json.loads(_inputs()[0].content_json)
+    proposal = _proposal()
+    for column, data_type in (("service_date", "date"), ("target_on", "date"),
+                              ("country_code", "string"), ("series_id", "string")):
+        profile["tables"][0]["columns"].append({"name": column, "data_type": data_type})
+        proposal["payload"]["entities"][0]["properties"].append({**_property(column, role="metadata"), "data_type": data_type})
+    artifacts = (_artifact("inputs", "data_profile", profile),)
+    return ontology_proposal_to_service_ontology(_dispatch(proposal, artifacts), artifacts)
+
+
+def _public_join_reference(connector, left_on, right_on):
+    return ExternalReference(
+        reference_id="public-conditions", name="Public conditions", url="https://example.org/daily",
+        status="candidate", rationale="Potential context for daily conditions", join_or_blocker="Verify join keys",
+        connector=connector, base_entity="entries", left_on=left_on, right_on=right_on,
+    )
+
+
+@pytest.mark.parametrize(("connector", "date_key", "constant_keys"), [
+    ("public_holidays", "calendar_date", ("country_code",)),
+    ("weather_forecast", "forecast_target_date", ()),
+    ("macro_indicator", "observation_date", ("series_id",)),
+])
+@pytest.mark.parametrize("use_alias", [False, True], ids=["canonical", "alias"])
+def test_builtin_public_date_join_canonicalizes_recognized_right_key(
+    public_join_catalog, connector, date_key, constant_keys, use_alias,
+):
+    ref = _public_join_reference(connector, ["service_date"], ["date" if use_alias else date_key])
+
+    assert _join_binding(public_join_catalog, ref, CONNECTORS[connector]) == (
+        "entries", ("service_date", *constant_keys), (date_key, *constant_keys), "service_date",
+    )
+
+
+@pytest.mark.parametrize(("left_on", "right_on"), [
+    (["service_date"], ["bogus_col"]),
+    (["service_date", "country_code"], ["date", "country_code"]),
+    (["service_date", "country_code"], ["calendar_date", "calendar_date"]),
+    (["service_date", "service_date"], ["calendar_date", "country_code"]),
+])
+def test_builtin_public_date_join_rejects_invalid_right_key_bindings(public_join_catalog, left_on, right_on):
+    ref = _public_join_reference("public_holidays", left_on, right_on)
+
+    with pytest.raises(PublicFetchError, match="distinct, paired join keys"):
+        _join_binding(public_join_catalog, ref, CONNECTORS["public_holidays"])
+
+
+@pytest.mark.parametrize("connector", ["public_holidays", "weather_forecast", "macro_indicator"])
+def test_builtin_public_date_alias_preserves_target_on_guard(public_join_catalog, connector):
+    ref = _public_join_reference(connector, ["target_on"], ["date"])
+
+    with pytest.raises(PublicFetchError, match=r"target_on cannot bind .* when the entity has a service date"):
+        _join_binding(public_join_catalog, ref, CONNECTORS[connector])
+
+
+def test_generic_public_date_join_requires_exact_right_key(public_join_catalog):
+    parameters = PublicParameters(generic={"join_key_columns": ["effective_date"]})
+    ref = _public_join_reference("generic_public_table", ["service_date"], ["effective_date"])
+    spec = generic_requirements(ref, parameters)
+    assert _join_binding(public_join_catalog, ref, spec) == (
+        "entries", ("service_date",), ("effective_date",), "service_date",
+    )
+
+    ref = _public_join_reference("generic_public_table", ["service_date"], ["date"])
+    with pytest.raises(PublicFetchError, match="distinct, paired join keys"):
+        _join_binding(public_join_catalog, ref, spec)
+
+
+@pytest.mark.parametrize(("reference_fields", "reason"), [
+    ({"connector": "public_holidays", "name": "Holiday calendar"}, "invalid_ontology_external_generic_fields"),
+    ({"connector": "weather_forecast", "name": "Weather forecasts"}, "invalid_ontology_external_generic_fields"),
+    ({"connector": "generic_public_table", "name": " "}, "invalid_ontology_external_generic_fields"),
+    ({"connector": "generic_public_table", "url": "https://[private-url-sentinel"}, "invalid_ontology_external"),
+    ({"connector": "weather_forecast", "status": "joined"}, "invalid_ontology_external_connector_settings"),
+    ({"parameters": {"country": "KR"}}, "invalid_ontology_external_connector_settings"),
+    ({"connector": "weather_forecast", "parameters": {"date_start": "2026-02-30"}},
+     "invalid_ontology_external_connector_settings"),
+    ({"connector": "weather_forecast", "left_on": ["service_date"], "right_on": ["date"],
+      "join_keys": ["service_date"], "base_entity": "entries"}, "invalid_ontology_external_join_keys"),
+    ({"connector": "generic_public_table", "url": "https://example.org/weather.json", "join_keys": ["date"],
+      "parameters": {"generic": {"join_key_columns": ["other_date"]}}}, "invalid_ontology_external_join_keys"),
+])
+def test_external_reference_failure_reports_field_specific_reason(reference_fields, reason):
+    profile = json.loads(_inputs()[0].content_json)
+    profile["tables"][0]["columns"].append({"name": "service_date"})
+    artifacts = (_artifact("inputs", "data_profile", profile),)
+    with pytest.raises(BrokerError, match="^LLM_SEMANTIC_INVALID$") as error:
+        _dispatch(_reference_proposal(**reference_fields), artifacts)
+    assert error.value.reason == reason
+
+
+def test_unprofiled_reference_only_retains_named_join_keys_in_a_profiled_context():
+    proposal = _reference_proposal(source_artifact_id=None, status="reference_only", join_keys=["service_date"])
+    artifacts = _inputs()
+    receipt = _dispatch(proposal, artifacts)
+    reference, = receipt.envelope["payload"]["external_references"]
+    assert reference == {"reference_id": "public-conditions", "status": "reference_only",
+                         "join_keys": ["service_date"], "rationale": "Potential context for daily conditions"}
+
+    catalog = ontology_proposal_to_service_ontology(receipt, artifacts)
+    catalog_reference = next(ref for ref in catalog.external_references if ref.reference_id == "public-conditions")
+    assert catalog_reference.status == "reference_only"
+    assert catalog_reference.relationship_ids == []
+    assert "service_date" in catalog_reference.join_or_blocker
+    assert [prop.name for entity in catalog.entities for prop in entity.properties if prop.role == "input"] == [
+        "planned_units",
+    ]
+
+
+@pytest.mark.parametrize("reference_fields", [
+    {"status": "joined", "join_keys": ["service_date"]},
+    {"status": "reference_only", "source_artifact_id": "unknown-profile", "join_keys": ["service_date"]},
+    {"status": "reference_only", "source_artifact_id": "unknown-profile", "join_keys": []},
+    {"status": "reference_only", "reference_id": "rates", "source_artifact_id": "inputs",
+     "join_keys": ["service_date"]},
+])
+def test_external_no_profile_exception_keeps_join_and_registered_source_checks(reference_fields):
+    _assert_invalid(_reference_proposal(**reference_fields))
+
+
+@pytest.mark.parametrize(("reason", "fields"), [
+    ("invalid_ontology_external_generic_fields", ("generic_public_table", "url", "name", "source_identifiers")),
+    ("invalid_ontology_external_join_keys", ("join_keys", "left_on", "right_on")),
+    ("invalid_ontology_external_connector_settings", ("connector", "candidate", "joined")),
+    ("invalid_ontology_input_basis", ("availability_basis", "at_event", "after_close", "결정 전 조회 가능")),
+])
+def test_ontology_specific_retry_reasons_have_static_korean_guidance(reason, fields):
+    code = "LLM_SEMANTIC_INVALID"
+    feedback = _validation_feedback(code, reason)
+    assert feedback["code"] == code
+    assert feedback["reason"] == reason
+    assert any("가" <= character <= "힣" for character in feedback["hint"])
+    assert all(field in feedback["hint"] for field in fields)
+
+
+@pytest.mark.parametrize(("problem", "hint_fields"), [
+    ("action", ("actions", "entity_name", "target_property")),
+    ("gap", ("gaps", "affected_entities", "required_source")),
+    ("observation", ("observations", "observation_id", "evidence")),
+    ("special_values", ("special_values", "특수 코드")),
+    ("entity_required", ("propose_ontology", "entities")),
+    ("clarification", ("request_clarification", "open_questions")),
+    ("input_source", ("materialized", 'role="input"')),
+    ("deferred", ("open_questions", "보류")),
+    ("relationship_endpoints", ("left_entity", "right_entity")),
+    ("relationship_keys", ("left_columns", "right_columns")),
+])
+def test_ontology_semantic_failure_has_actionable_guidance_without_provider_content(problem, hint_fields):
+    proposal = _proposal()
+    payload = proposal["payload"]
+    raw_value = "raw-value-sentinel"
+    payload["entities"][0]["meaning"] = raw_value
+    inputs = _inputs()
+    if problem == "action":
+        payload["actions"] = [{"action_id": "review", "entity_name": "entries", "target_property": raw_value,
+                               "description": "Review the forecast", "decision_time": "before opening"}]
+    elif problem == "gap":
+        payload["gaps"] = [{"gap_id": "missing", "description": "Unverified source", "affected_entities": [raw_value],
+                            "blocks_decisions": [], "required_source": "Publication log"}]
+    elif problem == "observation":
+        observation = {"observation_id": raw_value, "topic": "Timing", "summary": "Verify the clock",
+                       "evidence": "The profile lists a timestamp", "kind": "caveat", "related_properties": []}
+        payload["observations"] = [observation, observation]
+    elif problem == "special_values":
+        payload["entities"][0]["properties"][0]["special_values"] = ["123 = " + raw_value]
+    elif problem == "entity_required":
+        payload["entities"] = []
+    elif problem == "clarification":
+        proposal["action"] = "request_clarification"
+    elif problem == "input_source":
+        payload["entities"][0]["source_status"] = "documented"
+    elif problem == "deferred":
+        inputs += (_artifact("handoff", "consultation_handoff", {
+            "recommended_track": "blocked_needs_data", "ready_for_ontology": False,
+        }),)
+    else:
+        payload["relationships"] = [{
+            "left_entity": "entries", "right_entity": raw_value if problem == "relationship_endpoints" else "entries",
+            "left_columns": ["day"], "right_columns": [raw_value], "expected_cardinality": "unknown",
+        }]
+
+    with pytest.raises(BrokerError, match="^LLM_SEMANTIC_INVALID$") as error:
+        _dispatch(proposal, inputs)
+    assert error.value.reason == f"invalid_ontology_{problem}"
+    feedback = _validation_feedback(error.value.code, error.value.reason)
+    assert all(field in feedback["hint"] for field in hint_fields)
+    assert raw_value not in json.dumps(feedback)
+
+
+def test_ontology_provider_schema_describes_public_fields_and_keeps_nullable_fields_required():
+    schema = provider_schema("ontology")
+    for name in ("ExternalReferenceProposal", "PublicParametersProposal"):
+        definition = schema["$defs"][name]
+        assert set(definition["required"]) == definition["properties"].keys()
+        for spec in definition["properties"].values():
+            assert any("가" <= character <= "힣" for character in spec["description"])
+            assert "default" not in spec
+
+    proposal = _reference_proposal(status="reference_only", join_keys=["service_date"])
+    provider_reply = OntologyProposal.model_validate(proposal).model_dump(mode="json")
+    Draft202012Validator(schema).validate(provider_reply)
+    receipt = _dispatch(provider_reply).envelope["payload"]
+    assert receipt["external_references"] == proposal["payload"]["external_references"]
 
 
 @pytest.mark.parametrize("problem", ["no_clock", "missing_artifact", "no_license", "no_hash", "late_publication"])
@@ -502,6 +811,83 @@ def test_broker_receipt_bridges_to_service_ontology(has_publication_column):
     assert catalog.actions[0].requires_human_approval is True
     assert catalog.actions[0].blocked_by_gaps == ["historical"]
     assert {table.table_id for table in catalog.inventory} == {"entries", "rates"}
+
+
+def test_static_bank_campaign_snapshot_can_build_a_pre_call_design_package():
+    pre_call_bases = {
+        "age": "Age comes from the customer record available before dialing.",
+        "balance": None,
+        "job": None,
+        "poutcome": "The previous campaign ended before the current call decision.",
+    }
+    table_id = "bank_marketing"
+    profile = _artifact("bank-snapshot", "data_profile", {"tables": [{
+        "table_id": table_id, "status": "profiled", "rows": 20, "sha256": "a" * 64,
+        "columns": ["snapshot_row_id", *pre_call_bases,
+                    {"name": "duration", "availability": "after_close", "available_before_decision": False},
+                    {"name": "y", "availability": "after_outcome", "role": "outcome"}],
+    }]})
+    observation = {
+        "observation_id": "snapshot-timing", "kind": "caveat", "topic": "Missing timestamps",
+        "summary": "Pre-call availability is an offline assumption. Row-level point-in-time ordering is unverified.",
+        "evidence": "The static export contains no per-field availability timestamps.",
+        "related_properties": [f"{table_id}.{column}" for column in pre_call_bases],
+    }
+    agreement = {
+        "recommended_track": "predictive_modeling", "ready_for_ontology": True, "proposed_grain": "campaign call",
+        "data_limitations": ["Agreed static snapshot for K-fold evaluation. Value availability timestamps are missing."],
+        "excluded_inputs": ["duration"], "decision_terms": {
+            "decision_time": "Before dialing",
+            "grain_columns": [{"table_id": table_id, "column": "snapshot_row_id"}],
+            "signal_columns": [{"table_id": table_id, "column": column} for column in pre_call_bases],
+            "outcome_columns": [{"table_id": table_id, "column": "y"}],
+        },
+    }
+    proposal = {"action": "propose_ontology", "payload": {
+        "entities": [{
+            "name": table_id, "meaning": "Historical bank campaign calls", "source_artifact_id": profile.artifact_id,
+            "source_status": "materialized", "key_columns": ["snapshot_row_id"], "available_at_column": None,
+            "properties": [
+                _property("age", basis=pre_call_bases["age"]),
+                _property("balance", availability="static"),
+                {**_property("job", availability="static"), "data_type": "string"},
+                {**_property("poutcome", basis=pre_call_bases["poutcome"]), "data_type": "string"},
+                _property("duration", role="metadata", availability="after_close", basis="Measured when the call ends."),
+                {**_property("y", role="outcome", availability="after_outcome"), "data_type": "string"},
+            ],
+        }],
+        "relationships": [], "open_questions": [], "decision_grain": "campaign call",
+        "excluded_inputs": ["duration"], "observations": [observation],
+        "gaps": [{"gap_id": "row-publication-clock", "description": "Snapshot values have no row-level clock.",
+                  "affected_entities": [table_id], "blocks_decisions": [],
+                  "required_source": "Original records with availability timestamps"}],
+    }}
+
+    receipt = _dispatch(proposal, (profile, _artifact("handoff", "consultation_handoff", agreement)))
+    payload = receipt.envelope["payload"]
+    assert payload["excluded_inputs"] == ["duration"]
+    declared = {prop["column"]: prop for prop in payload["entities"][0]["properties"]}
+    assert (declared["duration"]["role"], declared["duration"]["availability"]) == ("metadata", "after_close")
+
+    catalog = ontology_proposal_to_service_ontology(receipt, profile, service_id=table_id)
+    assert catalog.entities[0].status == "materialized"
+    props = {prop.name: prop for prop in catalog.entities[0].properties}
+    for column, basis in pre_call_bases.items():
+        prop = props[column]
+        availability = "static" if basis is None else "known_in_advance"
+        assert (prop.role, prop.availability, prop.availability_basis) == ("input", availability, basis)
+    assert props["duration"].role == "metadata"
+    assert props["duration"].availability == "unknown"
+    assert "after_close" in props["duration"].availability_basis
+    assert (props["y"].role, props["y"].availability) == ("outcome", "after_outcome")
+
+    package = build_design_package(ontology=catalog, design_agreement=agreement)
+    assert package.approved_inputs == ["age", "balance", "job", "poutcome"]
+    assert package.outcome_columns == ["y"]
+    assert "duration" in package.excluded_inputs
+    assert package.feature_available_on == {}
+    assert package.ontology["observations"] == [observation]
+    assert package.ontology["gaps"][0]["gap_id"] == "row-publication-clock"
 
 
 @pytest.mark.parametrize("version", ["2.3.0", "2.4.0"])

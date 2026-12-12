@@ -1,0 +1,11 @@
+{
+  "task": "regression",
+  "target_col": "log_sale_price",
+  "row_id_col": "Id",
+  "split_mode": "kfold",
+  "conservative_lag_assumption": "정적 과거 주택 매매 표본입니다. 식별자(Id)는 입력에서 제외하고 79개 사전 주택·거래 속성을 모두 활용해 로그 매매가(log_sale_price = log(1 + SalePrice))를 예측하며, RMSE(= RMSLE)를 최소화합니다.",
+  "objective_spec": {
+    "metric_id": "rmse",
+    "params": {}
+  }
+}

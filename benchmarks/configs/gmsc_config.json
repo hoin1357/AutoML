@@ -1,0 +1,11 @@
+{
+  "task": "binary",
+  "target_col": "SeriousDlqin2yrs",
+  "row_id_col": "BorrowerId",
+  "split_mode": "stratified_kfold",
+  "conservative_lag_assumption": "정적 과거 대출 신청·보유자 신용 스냅샷 표본입니다. 식별자(BorrowerId)는 입력에서 제외하고 표에 담긴 10개 사전 신용·소득·부채·연체 이력 속성을 모두 활용해 향후 2년 내 90일 이상 심각한 연체 여부(SeriousDlqin2yrs)를 예측하며, ROC-AUC를 최대화합니다.",
+  "objective_spec": {
+    "metric_id": "roc_auc",
+    "params": {}
+  }
+}

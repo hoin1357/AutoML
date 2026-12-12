@@ -2,14 +2,14 @@
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from harness.contracts.common import Text
 from harness.contracts.consultation import AdjustmentReason, ConsultationTrack, DecisionTerms, ScopeResponse
-from harness.service_ontology.catalog import Availability
+from harness.service_ontology.catalog import Availability, GenericPublicParameters, PublicConnector
 from harness.model_lab.candidates.contracts import CandidateDesignTurn as CandidateDesignTurn
 
 
-PublicConnector = Literal["public_holidays", "weather_forecast", "macro_indicator"]
 OperatorDataCategory = Literal[
     "realtime_stream", "internal_snapshot", "historical_archive", "external_api_credentials",
 ]
@@ -31,37 +31,123 @@ class CustomerTurn(StrictDTO):
     payload: CustomerPayload
 
 
+_QUESTION_EMPTY_SCOPE_LISTS = (
+    "infeasible_requests", "required_additional_data", "enrichment_suggestions", "unobserved_signals",
+    "accepted_terms", "rejected_terms", "rejected_external_tables", "excluded_inputs", "open_hypotheses",
+    "data_limitations",
+)
+
+
 class ConsultationPayload(StrictDTO):
-    source_turn_ids: list[str]
-    questions: list[str] | None
-    customer_brief: str | None
-    ready_for_ontology: bool | None
-    ready_for_training: Literal[False] | None
-    open_questions: list[str]
-    recommended_track: ConsultationTrack | None = None
-    infeasible_requests: list[str] | None = None
-    proposed_direction: str | None = None
-    required_additional_data: list[str] | None = None
-    data_evidence_ids: list[str] | None = None
-    proposed_grain: str | None = None
-    enrichment_suggestions: list[str] | None = None
-    adjustment_reason: AdjustmentReason | None = None
-    unobserved_signals: list[str] | None = None
-    decision_terms: DecisionTerms | None = None
+    """propose_scope_adjustment와 submit_consultation_handoff에는 반드시 이 payload를 씁니다.
+    두 action 모두 decision_terms 객체와 비어 있지 않은 data_evidence_ids(예: ["data-profile"])가 필요합니다.
+    인계할 때는 수락받은 조건과 자료 근거를 그대로 옮깁니다.
+    ask_questions에서 자료를 인용할 때도 이 payload를 쓰며, 범위와 인계 필드는 null로 둡니다.
+    """
+
+    source_turn_ids: list[str] = Field(
+        description=("대화 기록(dialogue 등)에서 role이 customer인 발언의 turn_id만 적습니다. 예시는 [\"customer-1\"]입니다. "
+                     "마지막 고객 발언과 근거로 쓴 고객 발언을 중복 없이 넣고, 인계에는 수락 발언도 포함합니다. "
+                     "data-profile 같은 자료 ID와 consultation-* 상담 발언 ID는 넣지 않습니다."),
+    )
+    questions: list[str] | None = Field(
+        default=None, description="확인하거나 제안에 대한 답을 구할 질문 한두 개입니다. 인계할 때는 null입니다.",
+    )
+    customer_brief: str | None = Field(default=None, description="인계할 때 합의한 내용을 요약합니다. 그 전에는 null입니다.")
+    ready_for_ontology: bool | None = Field(
+        default=None, description="인계할 때 자료 구조를 검토할 수 있는지 표시합니다. 질문과 제안에서는 null입니다.",
+    )
+    ready_for_training: Literal[False] | None = Field(default=None, description="인계할 때 false이며 그 전에는 null입니다.")
+    open_questions: list[str] = Field(description="고객 확인이 남은 질문 목록입니다. 없으면 []입니다.")
+    recommended_track: ConsultationTrack | None = Field(default=None, description="제안·인계에서 선택한 진행 방식입니다.")
+    infeasible_requests: list[str] | None = Field(
+        default=None,
+        description=("현재 자료로 실행할 수 없어 제안 범위에서 빼거나 보류한 고객 요청입니다. "
+                     "feasibility_limit이면 한 개 이상 적고, adjustment_reason이 null이거나 added_value이면 []로 둡니다."),
+    )
+    proposed_direction: str | None = Field(default=None, description="제안할 범위와 조건입니다. 인계할 때 수락받은 제안문을 그대로 씁니다.")
+    required_additional_data: list[str] | None = Field(
+        default=None,
+        description=("좁히거나 보류한 판단을 다시 검토하는 데 필요한 추가 자료를 적습니다. "
+                     "원안을 진행할 수 있으면 별도로 확인할 자료를 기록할 수 있습니다. 없으면 []입니다."),
+    )
+    data_evidence_ids: list[str] | None = Field(
+        default=None,
+        description=("입력의 데이터 프로필 등 데이터 자료의 artifact_id를 중복 없이 적습니다. 예시는 [\"data-profile\"]입니다. "
+                     "propose_scope_adjustment와 submit_consultation_handoff에는 한 개 이상 필수입니다. "
+                     "인계할 때 수락받은 제안의 ID를 그대로 씁니다. 질문에 인용할 자료가 없으면 null입니다."),
+    )
+    proposed_grain: str | None = Field(default=None, description="제안·인계에서 고객이 판단할 단위입니다.")
+    enrichment_suggestions: list[str] | None = Field(default=None, description="제안·인계에서 자료로 뒷받침되는 보조 활용입니다.")
+    adjustment_reason: AdjustmentReason | None = Field(
+        default=None,
+        description=("null은 원안을 그대로 유지할 때 씁니다. decision_terms.keep_original은 true, "
+                     "recommended_track은 predictive_modeling 또는 rule_first, infeasible_requests는 []로 둡니다. "
+                     "원안 실행을 막지 않는 미관찰 신호나 추가 확인 자료는 기록할 수 있습니다. "
+                     "feasibility_limit은 자료가 부족해 범위를 좁히거나 보류할 때 씁니다. "
+                     "infeasible_requests를 채우고 해당 unobserved_signals 또는 required_additional_data를 적습니다. "
+                     "added_value는 원안을 유지하고 근거 있는 보조 활용을 한 가지까지 더할 때 씁니다. "
+                     "decision_terms.keep_original은 true, infeasible_requests는 []로 둡니다. "
+                     "customer_revision은 제안에 대한 고객의 변경 요청을 반영할 때 씁니다."),
+    )
+    unobserved_signals: list[str] | None = Field(
+        default=None,
+        description=("인용한 자료에 미확인(not_identified) 또는 전부 결측(all_missing)으로 표시된 신호 ID를 "
+                     "중복 없이 적습니다. 원안 실행을 막지 않는 미확인 신호도 기록할 수 있습니다. 없으면 []입니다."),
+    )
+    decision_terms: DecisionTerms | None = Field(
+        default=None,
+        description=("propose_scope_adjustment에서는 제안할 조건 객체, submit_consultation_handoff에서는 수락받은 조건 객체입니다. "
+                     "두 action에서는 null을 쓸 수 없습니다. ask_questions에서는 null입니다."),
+    )
+    accepted_terms: list[Text] | None = Field(default=None, description="제안에서 확인할 조건과 인계에서 수락받은 조건입니다.")
+    rejected_terms: list[Text] | None = Field(default=None, description="제안·인계에서 고객이 거절한 조건과 업무입니다.")
+    rejected_external_tables: list[Text] | None = Field(default=None, description="제안·인계에서 사용하지 않기로 한 외부 표 ID입니다.")
+    excluded_inputs: list[Text] | None = Field(default=None, description="제안·인계에서 뺀 입력의 열 이름이나 표.열 이름입니다.")
+    open_hypotheses: list[Text] | None = Field(default=None, description="제안·인계에서 확인과 검증이 남은 가설입니다.")
+    data_limitations: list[Text] | None = Field(default=None, description="제안·인계에서 결정이나 확인을 막는 자료의 한계입니다.")
 
 
 class ConsultationStep(StrictDTO):
-    action: Literal["ask_questions", "propose_scope_adjustment", "submit_consultation_handoff"]
+    action: Literal["ask_questions", "propose_scope_adjustment", "submit_consultation_handoff"] = Field(
+        description=("정보 확인에는 ask_questions를 씁니다. 자료를 인용하지 않으면 ConsultationQuestions, "
+                     "자료를 인용하면 ConsultationPayload를 씁니다. 범위 제안에는 propose_scope_adjustment, "
+                     "수락받은 범위의 인계에는 submit_consultation_handoff를 씁니다. "
+                     "두 action 모두 ConsultationPayload만 사용합니다."),
+    )
     payload: ConsultationPayload
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_question_payload(cls, value: object) -> object:
+        if not isinstance(value, dict) or value.get("action") != "ask_questions":
+            return value
+        payload = value.get("payload")
+        if not isinstance(payload, dict):
+            return value
+        empty_scope = {field: None for field in _QUESTION_EMPTY_SCOPE_LISTS if payload.get(field) == []}
+        open_questions = payload.get("open_questions")
+        return {**value, "payload": {**payload, **empty_scope, "open_questions": [] if open_questions is None else open_questions}}
 
 
 class PropertyProposal(StrictDTO):
     column: str
     data_type: str
     meaning: str
-    availability: Availability
-    availability_basis: str | None = None
-    role: Literal["key", "input", "outcome", "clock", "metadata"]
+    availability: Availability = Field(
+        description=("값을 사용할 수 있게 된 시점입니다. 등록된 시점을 따릅니다. input에는 static, known_in_advance, "
+                     "또는 결정 전에 쓸 수 있다는 근거가 있는 at_event와 after_close를 씁니다. "
+                     "unknown과 after_outcome은 input에 쓸 수 없습니다."),
+    )
+    availability_basis: str | None = Field(
+        default=None,
+        description=("값을 언제부터 쓸 수 있는지 뒷받침하는 자료나 상담 합의입니다. input이 at_event 또는 after_close이면 "
+                     "결정 전 조회 조건을 반드시 적습니다. 예를 들어 전일 마감까지 확정된 값만 사용합니다."),
+    )
+    role: Literal["key", "input", "outcome", "clock", "metadata"] = Field(
+        description=("열의 용도입니다. 결정 전에 쓸 수 있는 값만 input으로 둡니다. 시점 근거가 없는 보조 열은 "
+                     "metadata와 unknown으로 두고, 결과 이후에 확정되는 예측 후보는 excluded_inputs에 적습니다."),
+    )
     special_values: list[str] | None = None
 
 
@@ -88,29 +174,127 @@ class RelationshipProposal(StrictDTO):
     temporal_condition: str | None = None
 
 
+_WEATHER_ARCHIVE_DATES = "예보 아카이브는 open_meteo가 2022-01-01부터, gfs_archive가 2021-05-01부터 자료를 제공합니다."
+
+
 class PublicParametersProposal(StrictDTO):
-    country: str | None = Field(default=None, pattern=r"^[A-Za-z]{2}$")
-    latitude: float | None = Field(default=None, ge=-90, le=90)
-    longitude: float | None = Field(default=None, ge=-180, le=180)
-    date_start: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
-    date_end: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
-    macro_series: str | None = None
-    publication_lag_days: int | None = Field(default=None, ge=1, le=30)
+    country: str | None = Field(
+        default=None, pattern=r"^[A-Za-z]{2}$",
+        description="public_holidays에 쓸 두 글자 ISO 국가 코드입니다. 예를 들어 KR 또는 US를 씁니다.",
+    )
+    latitude: float | None = Field(default=None, ge=-90, le=90, description="weather_forecast 대상 지점의 위도(도)입니다.")
+    longitude: float | None = Field(default=None, ge=-180, le=180, description="weather_forecast 대상 지점의 경도(도)입니다.")
+    date_start: str | None = Field(
+        default=None, pattern=r"^\d{4}-\d{2}-\d{2}$",
+        description="조회 범위의 시작일(포함)입니다. YYYY-MM-DD로 씁니다. " + _WEATHER_ARCHIVE_DATES,
+    )
+    date_end: str | None = Field(
+        default=None, pattern=r"^\d{4}-\d{2}-\d{2}$",
+        description="조회 범위의 종료일(포함)입니다. date_start보다 이르지 않은 날짜를 YYYY-MM-DD로 씁니다.",
+    )
+    macro_series: str | None = Field(
+        default=None,
+        description="macro_indicator에서 지원하는 ECB 일별 유로 기준 환율 계열입니다. 예를 들어 D.USD.EUR.SP00.A를 씁니다.",
+    )
+    publication_lag_days: int | None = Field(
+        default=None, ge=1, le=30,
+        description="macro_indicator에서 관측일 이후 값이 공개됐다고 볼 수 있는 최소 일수입니다. 1~30일로 씁니다.",
+    )
+    timezone: Text | None = Field(
+        default=None, description="서비스 날짜의 기준이 되는 IANA 시간대입니다. 예를 들어 Asia/Seoul 또는 UTC를 씁니다.",
+    )
+    weather_provider: Literal["gfs_archive", "open_meteo"] | None = Field(
+        default=None,
+        description=(
+            "weather_forecast의 예보 출처입니다. GFS 아카이브는 gfs_archive, Open-Meteo는 open_meteo를 씁니다. "
+            + _WEATHER_ARCHIVE_DATES
+        ),
+    )
+    holiday_provider: Literal["nager", "us_opm"] | None = Field(
+        default=None,
+        description="public_holidays의 휴일 출처입니다. Nager.Date는 nager, 미국 연방 휴일은 us_opm을 쓸 수 있습니다.",
+    )
+    generic: GenericPublicParameters | None = Field(
+        default=None,
+        description="generic_public_table의 형식, 출처, 키, 값 열, 가용 시각 설정입니다. 그 외 커넥터는 null로 둡니다.",
+    )
+
+
+_PUBLIC_JOIN_KEY_NAMES = (
+    '외부 날짜 키는 public_holidays가 ["calendar_date"], weather_forecast가 ["forecast_target_date"], '
+    'macro_indicator가 ["observation_date"]입니다. generic_public_table은 외부 표의 실제 키 열 이름을 씁니다.'
+)
+_PUBLIC_AUTOMATIC_DATE_JOIN = (
+    "내장 커넥터는 left_on과 right_on을 모두 null로 두면 엔티티의 서비스 날짜나 이벤트 날짜에 자동으로 연결합니다."
+)
 
 
 class ExternalReferenceProposal(StrictDTO):
-    reference_id: str
-    source_artifact_id: str | None = None
-    status: Literal["candidate", "joined", "reference_only", "blocked"]
-    effective_at_column: str | None = None
-    published_at_column: str | None = None
-    join_keys: list[str]
-    rationale: str
-    connector: PublicConnector | None = None
-    parameters: PublicParametersProposal | None = None
-    base_entity: str | None = None
-    left_on: list[str] | None = None
-    right_on: list[str] | None = None
+    reference_id: str = Field(description="이 외부 자료를 가리키는 고유 ID입니다.")
+    source_artifact_id: str | None = Field(
+        default=None,
+        description="입력으로 제공된 실제 외부 자료의 프로필 artifact_id만 씁니다. 커넥터 후보나 프로필이 없는 자료는 null입니다.",
+    )
+    status: Literal["candidate", "joined", "reference_only", "blocked"] = Field(
+        description="커넥터로 제안하는 후보는 candidate를 씁니다. joined는 실제 조인과 검증을 마친 외부 자료에만 씁니다.",
+    )
+    effective_at_column: str | None = Field(
+        default=None, description="외부 값이 적용되는 날짜나 시각을 담은 열 이름입니다. 열을 모르면 null로 둡니다.",
+    )
+    published_at_column: str | None = Field(
+        default=None, description="그 판본의 값을 처음 공개하거나 수신한 시각을 담은 열 이름입니다. 열을 모르면 null로 둡니다.",
+    )
+    join_keys: list[str] = Field(
+        description=(
+            "외부 자료 쪽 조인 키 목록입니다. " + _PUBLIC_JOIN_KEY_NAMES
+            + " 커넥터 후보는 right_on을 그대로 복사하거나 []로 둡니다. " + _PUBLIC_AUTOMATIC_DATE_JOIN
+        ),
+    )
+    rationale: str = Field(description="이 자료가 어떤 판단에 쓰이는지와 조인 가능 여부의 근거를 적습니다.")
+    connector: PublicConnector | None = Field(
+        default=None,
+        description=(
+            "지원하는 커넥터인 public_holidays, weather_forecast, macro_indicator, generic_public_table 중 하나를 씁니다. "
+            "커넥터를 쓰지 않으면 connector, parameters, base_entity, left_on, right_on은 모두 null입니다."
+        ),
+    )
+    parameters: PublicParametersProposal | None = Field(
+        default=None,
+        description=(
+            "connector를 지정한 경우에만 필요한 조회 설정을 적습니다. 설정이 없으면 null입니다. "
+            "generic은 generic_public_table에만 쓰고 다른 커넥터에서는 null로 둡니다."
+        ),
+    )
+    base_entity: str | None = Field(
+        default=None,
+        description=(
+            "커넥터를 붙일 실제 내부 원장의 엔티티 이름입니다. entities에서 source_status가 materialized인 이름을 씁니다. "
+            "connector가 null이면 null입니다."
+        ),
+    )
+    left_on: list[str] | None = Field(
+        default=None,
+        description=(
+            'base_entity의 조인 열 이름입니다. 예를 들어 ["service_date"]를 씁니다. right_on과 개수와 순서를 맞춥니다. '
+            + _PUBLIC_JOIN_KEY_NAMES + " " + _PUBLIC_AUTOMATIC_DATE_JOIN + " connector가 null이면 null입니다."
+        ),
+    )
+    right_on: list[str] | None = Field(
+        default=None,
+        description=(
+            _PUBLIC_JOIN_KEY_NAMES
+            + " left_on과 개수를 맞추고 같은 위치의 열끼리 연결합니다. join_keys에는 right_on을 그대로 쓰거나 []를 씁니다. "
+            + _PUBLIC_AUTOMATIC_DATE_JOIN + " connector가 null이면 null입니다."
+        ),
+    )
+    url: Text | None = Field(
+        default=None, description="generic_public_table의 공개 파일, API 또는 카탈로그 주소입니다. 그 외에는 null입니다.",
+    )
+    name: Text | None = Field(default=None, description="generic_public_table의 자료 이름입니다. 그 외에는 null입니다.")
+    source_identifiers: list[Text] | None = Field(
+        default=None,
+        description="generic_public_table의 출처를 식별하는 자료 ID나 별칭을 중복 없이 적습니다. 그 외에는 null입니다.",
+    )
 
 
 class ActionProposal(StrictDTO):
@@ -136,6 +320,15 @@ class GapProposal(StrictDTO):
     reference_id: str | None = None
 
 
+class ObservationProposal(StrictDTO):
+    observation_id: Text
+    topic: Text
+    summary: Text
+    evidence: Text
+    kind: Literal["observed", "hypothesis", "quirk", "caveat"]
+    related_properties: list[Text]
+
+
 class OntologyPayload(StrictDTO):
     entities: list[EntityProposal]
     relationships: list[RelationshipProposal]
@@ -145,6 +338,7 @@ class OntologyPayload(StrictDTO):
     actions: list[ActionProposal] | None = None
     gaps: list[GapProposal] | None = None
     excluded_inputs: list[str] | None = None
+    observations: list[ObservationProposal] | None = None
 
 
 class OntologyProposal(StrictDTO):
@@ -239,6 +433,24 @@ _KITCHEN_DTOS = {
 def provider_schema(actor: str, *, extended_ontology: bool = True) -> dict:
     dto = _KITCHEN_DTOS[actor] if actor in _KITCHEN_DTOS else ROLE_DTOS[actor]
     schema = dto.model_json_schema()
+    if actor == "consultation":
+        definitions = schema["$defs"]
+        full_payload = schema["properties"]["payload"]
+        full_fields = definitions["ConsultationPayload"]["properties"]
+        question_fields = {name: full_fields[name].copy() for name in ("source_turn_ids", "questions", "open_questions")}
+        questions = question_fields["questions"]
+        questions.update(questions.pop("anyOf")[0])
+        del questions["default"]
+        questions["description"] = "고객에게 확인할 짧은 질문 한두 개입니다."
+        definitions["ConsultationQuestions"] = {
+            "type": "object",
+            "description": ("자료 ID를 인용하지 않는 ask_questions 전용입니다. "
+                            "propose_scope_adjustment와 submit_consultation_handoff에는 사용할 수 없습니다."),
+            "additionalProperties": False,
+            "properties": question_fields,
+            "required": list(question_fields),
+        }
+        schema["properties"]["payload"] = {"anyOf": [full_payload, {"$ref": "#/$defs/ConsultationQuestions"}]}
     if actor == "ontology" and not extended_ontology:
         legacy_fields = {
             "EntityProposal": {"name", "meaning", "source_artifact_id", "key_columns", "available_at_column"},

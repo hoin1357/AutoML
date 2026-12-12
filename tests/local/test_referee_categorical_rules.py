@@ -37,6 +37,22 @@ def test_categorical_prior_uses_registered_class_order_and_global_fallback():
     ])
 
 
+def test_multiclass_csv_direct_rule_preserves_string_labels():
+    recipe = parse_recipe({
+        "task": "multiclass", "target_col": "target", "classes": ["03", "01", "02"],
+        "split_mode": "stratified_kfold", "holdout_sha256": "a" * 64,
+        "rule_baselines": ["rule"], "gate": {"mean_max": 1, "worst_max": 1, "min_gain": 0},
+    })
+    frame = prepare_frame(b"target,rule\n01,02\n02,03\n03,01\n01,\n", recipe)
+    states = fit_baselines(
+        recipe.task, frame, recipe.target_col, classes=recipe.classes, rule_baselines=recipe.rule_baselines,
+    )
+
+    np.testing.assert_allclose(predict_baselines(states, frame)["feature:rule"], [
+        [0, 0, 1], [1, 0, 0], [0, 1, 0], [0.25, 0.5, 0.25],
+    ])
+
+
 @pytest.mark.parametrize("dtype", ["object", "string", "category", "Int64"])
 def test_regression_category_rules_fit_training_statistics_and_use_matching_fallback(dtype):
     known, other, unseen = (10, 20, 30) if dtype == "Int64" else ("first", "second", "new")

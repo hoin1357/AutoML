@@ -1,9 +1,12 @@
-"""Bounded regular-file reads and canonical artifact hashes for onboarding."""
+"""Bounded reads, canonical hashes, and staged publication for artifacts."""
 
 import hashlib
 import json
+import os
 import stat
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+from time import sleep
 
 
 def json_bytes(value):
@@ -20,6 +23,31 @@ class ArtifactIntegrityError(RuntimeError):
     pass
 
 
+def write_atomic_bytes(path: Path, content: bytes) -> None:
+    """Flush a complete file before replacing its destination."""
+    temporary = None
+    try:
+        with NamedTemporaryFile(dir=path.parent, prefix=".artifact-", delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        delay = 0.025
+        for attempt in range(8):
+            try:
+                os.replace(temporary, path)
+                temporary = None
+                break
+            except PermissionError:
+                if os.name != "nt" or attempt == 7:
+                    raise
+                sleep(delay)
+                delay = min(delay * 2.0, 0.25)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
 def require_plain(path: Path):
     details = path.lstat()
     if stat.S_ISLNK(details.st_mode) or (
@@ -27,6 +55,34 @@ def require_plain(path: Path):
     ):
         raise ArtifactIntegrityError("Artifact storage contains an indirect path.")
     return details
+
+
+def publish_staged_directory(
+    staging: Path, destination: Path, *, retries: int = 12, base_delay: float = 0.05,
+) -> None:
+    """Publish to an unused path, retrying transient locks on the staged directory."""
+    if retries < 0 or base_delay < 0:
+        raise ValueError("Directory publication retries and delay must be nonnegative.")
+    for attempt in range(retries + 1):
+        try:
+            destination.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            raise ValueError(f"Artifact output path already exists: {destination}")
+
+        try:
+            staging.rename(destination)
+        except FileExistsError as error:
+            raise ValueError(f"Artifact output path already exists: {destination}") from error
+        except OSError as error:
+            if attempt == retries or not (
+                isinstance(error, PermissionError) or getattr(error, "winerror", None) in {5, 32}
+            ):
+                raise
+            sleep(min(0.5, base_delay * (attempt + 1)))
+        else:
+            return
 
 
 def read_artifact_bytes(path: Path, *, limit=70_000_000):

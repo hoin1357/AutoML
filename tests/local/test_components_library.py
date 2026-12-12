@@ -405,6 +405,8 @@ def test_kitchen_allows_exact_safe_imports(imports):
     'from harness.model_lab.components.registry import inspect_component',
     'from harness.model_lab.components import inspect_component',
     'from harness.model_lab.components import _worker_init',
+    'from harness.model_lab.components import _importance',
+    'from harness.model_lab.components._importance import native_feature_importance',
     'from harness.model_lab.components.features import pd',
     'import harness.model_lab.components.pipeline.ModularPipeline',
     'from harness.model_lab.components import *',
@@ -422,16 +424,23 @@ def test_kitchen_rejects_attribute_access_bypasses(extra):
 
 
 def test_worker_minimum_file_bindings_and_safe_init():
-    bindings = sandbox._component_bindings()
-    triples = list(zip(bindings[::3], bindings[1::3], bindings[2::3]))
-    assert len(triples) == len(sandbox.COMPONENT_EXPORTS) + 3
-    assert all(flag == '--ro-bind' for flag, _, _ in triples)
-    assert [src for _, src, dst in triples if dst in {'/mlkit/harness/__init__.py', '/mlkit/harness/model_lab/__init__.py'}] == ['/dev/null'] * 2
-    for _, source, target in triples[2:]:
-        assert '/harness/model_lab/components/' in source
-        assert source.endswith('.py') and target.endswith('.py')
-        assert not any(name in source for name in ('registry.py', 'broker', 'referee', 'kitchen.py'))
     from harness.model_lab.components import _worker_init
+
+    component_root = Path(_worker_init.__file__).resolve().parent
+    target_root = '/mlkit/harness/model_lab/components'
+    expected = {
+        '/mlkit/harness/__init__.py': '/dev/null',
+        '/mlkit/harness/model_lab/__init__.py': '/dev/null',
+        '/mlkit/mlkit/__init__.py': sandbox._linux_source_path(component_root.parents[2] / 'mlkit' / '__init__.py'),
+        f'{target_root}/__init__.py': sandbox._linux_source_path(component_root / '_worker_init.py'),
+        **{f'{target_root}/{name}.py': sandbox._linux_source_path(component_root / f'{name}.py')
+           for name in (*sandbox.COMPONENT_EXPORTS, '_calibration', '_importance', '_prediction_view')},
+    }
+    bindings = sandbox._component_bindings()
+    triples = list(zip(bindings[::3], bindings[1::3], bindings[2::3], strict=True))
+    assert len(triples) == len(expected)
+    assert all(flag == '--ro-bind' for flag, _, _ in triples)
+    assert {target: source for _, source, target in triples} == expected
     exported = {name for names in sandbox.COMPONENT_EXPORTS.values() for name in names}
     assert set(_worker_init.__all__) == exported
     assert not hasattr(_worker_init, 'inspect_component')
@@ -460,7 +469,7 @@ def test_sandbox_command_exposes_only_component_files(monkeypatch):
     assert '/mlkit' in command
     destinations = [command[i + 2] for i, arg in enumerate(command) if arg == '--ro-bind']
     component_destinations = [path for path in destinations if path.startswith('/mlkit/')]
-    assert len(component_destinations) == len(sandbox.COMPONENT_EXPORTS) + 3
+    assert component_destinations == sandbox._component_bindings()[2::3]
     assert not any('registry' in path or 'broker' in path or 'referee' in path for path in destinations)
 
 
@@ -490,16 +499,23 @@ def test_safe_package_import_and_fresh_process_joblib_replay(tmp_path):
     package.mkdir(parents=True)
     (package.parent / '__init__.py').write_text('', encoding='utf-8')
     (package.parent.parent / '__init__.py').write_text('', encoding='utf-8')
-    for name in sandbox.COMPONENT_EXPORTS:
+    for name in (*sandbox.COMPONENT_EXPORTS, *sandbox.COMPONENT_INTERNAL_MODULES):
         shutil.copyfile(source / f'{name}.py', package / f'{name}.py')
     shutil.copyfile(source / '_worker_init.py', package / '__init__.py')
+    public_package = tmp_path / 'mlkit'
+    public_package.mkdir()
+    shutil.copyfile(source.parents[2] / 'mlkit' / '__init__.py', public_package / '__init__.py')
     script = '''
 import importlib.util, pathlib, sys
 sys.path.insert(0, sys.argv[1])
 import joblib
+import mlkit
 import numpy as np
 import pandas as pd
-from harness.model_lab.components import ModularPipeline, predict_modular_pipeline
+from harness.model_lab.components import ModularPipeline as legacy_pipeline
+from mlkit import ModularPipeline, predict_modular_pipeline
+assert mlkit.ModularPipeline is ModularPipeline is legacy_pipeline
+assert not hasattr(mlkit, 'inspect_component')
 assert importlib.util.find_spec('harness.model_lab.components.registry') is None
 assert importlib.util.find_spec('harness.broker') is None
 assert importlib.util.find_spec('harness.model_lab.referee') is None

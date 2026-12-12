@@ -348,7 +348,8 @@ def history_contract():
     settings = config()
     settings.pop("confirmation_fraction")
     settings.update(split_mode="chronological", origin_col="origin", target_on_col="target_on",
-                    available_on_col="released", history_feature_cols=["x"], holdout_start="2025-01-10",
+                    available_on_col="released", history_policy="rolling_observed",
+                    history_feature_cols=["x"], holdout_start="2025-01-10",
                     folds=[dict(fold_id="search", train_end="2025-01-02", validation_start="2025-01-03", validation_end="2025-01-04")],
                     confirmation_folds=[dict(fold_id="confirm", train_end="2025-01-05", validation_start="2025-01-06", validation_end="2025-01-07")])
     return build_execution_contract(package, settings)
@@ -554,5 +555,56 @@ def test_phase3_postprocess_steps_wire_decode(contract, encoded):
     decoded = CandidateDesignTurn.model_validate(decode_candidate_turn(raw))
     assert decoded.compose.postprocess_steps == steps
     run_and_reload(assemble_candidate(decoded, contract))
-    schema = candidate_design_schema()['$defs']['PipelineSpec']['properties']['postprocess_steps']
-    assert next(item for item in schema['anyOf'] if item.get('type') == 'array')['items']['type'] == 'string'
+    assert 'compose' not in candidate_design_schema()['properties']
+
+
+@pytest.mark.parametrize('action', ['submit_candidate', 'screen_candidate'])
+def test_free_python_submission_uses_mlkit_and_binds_active_contract(contract, action):
+    from harness.model_lab.orchestration.schema import decode_candidate_turn
+
+    legacy_import = 'from harness.model_lab.components import TabularPreprocessor'
+    if action == 'submit_candidate':
+        source = CUSTOM.replace(legacy_import, 'import mlkit as kit')
+        source = source.replace('TabularPreprocessor', 'kit.TabularPreprocessor')
+    else:
+        source = CUSTOM.replace(legacy_import, 'from mlkit import TabularPreprocessor')
+    raw = {'action': action, 'source_code': source, 'family_id': 'two-stage',
+           'required_libraries': ['scikit-learn']}
+    proposal = CandidateDesignTurn.model_validate(decode_candidate_turn(raw, execution_contract_id=contract.contract_id))
+    bundle = assemble_candidate(proposal, contract)
+    assert proposal.execution_contract_id == bundle.execution_contract_id == contract.contract_id
+    assert bundle.family_id == 'two-stage'
+    assert bundle.component_ids == ['TabularPreprocessor']
+    assert bundle.required_libraries == ['scikit-learn']
+    assert bundle.design['turn']['source_code'] == source
+    run_and_reload(bundle)
+
+
+def test_provider_contract_and_source_bindings():
+    from harness.model_lab.orchestration.schema import candidate_design_schema, decode_candidate_turn
+
+    fields = candidate_design_schema()['properties']
+    assert {'source_code', 'family_id', 'required_libraries'} <= fields.keys()
+    assert not {'compose', 'patch', 'custom', 'implementation_kind', 'execution_contract_id', 'schema_version'} & fields.keys()
+
+    raw = {'action': 'deploy_rule'}
+    decoded = decode_candidate_turn(raw, execution_contract_id='contract-1')
+    assert raw == {'action': 'deploy_rule'}
+    assert CandidateDesignTurn.model_validate(decoded).hypothesis is None
+    with pytest.raises(ValueError, match='Execution contract mismatch'):
+        decode_candidate_turn({**raw, 'execution_contract_id': 'old'}, execution_contract_id='contract-1')
+    with pytest.raises(ValidationError):
+        CandidateDesignTurn.model_validate({**decoded, 'schema_version': 'unsupported'})
+    with pytest.raises(ValidationError):
+        CandidateDesignTurn.model_validate({**decoded, 'source_code': MINIMAL})
+
+
+def test_free_python_dependencies_do_not_grant_import_access(contract):
+    candidate = CandidateDesignTurn(action='submit_candidate', source_code='import torch\n' + MINIMAL,
+                                    required_libraries=['torch'])
+    with pytest.raises(kitchen.KitchenSecurityError):
+        assemble_candidate(candidate, contract)
+    bundle = assemble_candidate(candidate, contract, extra_allowed_modules=('torch',))
+    assert bundle.family_id == 'custom'
+    assert bundle.execution_contract_id == contract.contract_id
+    assert bundle.extra_allowed_modules == ['torch']

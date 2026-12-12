@@ -10,7 +10,9 @@ from harness.broker.release import autonomous_model_design_instruction
 from harness.cli import main
 from harness.model_lab import components, referee
 from harness.model_lab.candidates import assemble_candidate, CandidateDesignTurn
-from harness.model_lab.design_package import build_design_package, build_execution_contract
+from harness.model_lab.design_package import (
+    build_design_package, build_execution_contract, execution_contract_to_referee_recipe,
+)
 from harness.model_lab.orchestration import DesignBudget, DesignJournal, IterativeDesignController
 from harness.model_lab.orchestration.context import build_model_design_context
 from harness.model_lab.orchestration.context import build_search_data_profile, project_search_feedback, safe_error_fields
@@ -40,11 +42,13 @@ def test_context_reports_worker_inventory_and_detached_limits(inputs, monkeypatc
     monkeypatch.setattr(context.sandbox, 'select_backend', lambda: 'linux_bwrap')
     monkeypatch.setattr(context.sandbox, 'installed_runtime_modules', probe)
     monkeypatch.setenv('HARNESS_KITCHEN_PYTHON', '/test/python')
+    monkeypatch.setenv('HARNESS_WORKER_THREADS', '1')
     context._installed_base_libraries.cache_clear()
     first = build_model_design_context(*inputs[:2])
     assert first['runtime_limits'] == {
         'max_source_bytes': 128 * 1024, 'max_model_bytes': 256 * 1024**2,
-        'default_worker_timeout_seconds': 600, 'backend_name': 'linux_bwrap',
+        'default_worker_timeout_seconds': 120., 'worker_timeout_seconds': 120.,
+        'backend_name': 'linux_bwrap', 'worker_threads': 1,
     }
     assert first['libraries']['installed'] == ['numpy', 'sklearn']
     assert first['libraries']['installed_status'] == 'verified'
@@ -54,6 +58,10 @@ def test_context_reports_worker_inventory_and_detached_limits(inputs, monkeypatc
     second = build_model_design_context(*inputs[:2])
     assert second['runtime_limits']['max_model_bytes'] == 256 * 1024**2
     assert second['libraries']['installed'] == ['numpy', 'sklearn']
+    custom_contract = build_execution_contract(inputs[0], dict(config(), timeout=17.5))
+    custom = build_model_design_context(inputs[0], custom_contract)
+    assert custom['runtime_limits']['worker_timeout_seconds'] == custom['execution_contract']['timeout'] == 17.5
+    assert custom['runtime_limits']['default_worker_timeout_seconds'] == 120.
     assert calls == [context.BASE_ML_LIBRARIES]
     monkeypatch.setenv('HARNESS_KITCHEN_PYTHON', '/other/python')
     build_model_design_context(*inputs[:2])
@@ -86,6 +94,51 @@ def test_context_does_not_claim_host_libraries_when_worker_unavailable(inputs, m
     assert recovered['libraries']['installed'] == ['numpy']
     assert recovered['libraries']['installed_status'] == 'verified'
     context._installed_base_libraries.cache_clear()
+
+
+@pytest.mark.parametrize("task", ["regression", "binary", "multiclass", "ranking"])
+def test_mlkit_quick_reference_matches_task_and_factory(inputs, task):
+    import mlkit
+    from harness.model_lab.components.estimators import _FACTORY_CONTROLLED_PARAMS
+    from harness.model_lab.components.objectives import OBJECTIVES
+
+    package = inputs[0]
+    contract = build_execution_contract(package, config(task))
+    quick = build_model_design_context(package, contract)["mlkit_quick_reference"]
+    assert quick["import_path"] == "mlkit"
+    assert set(quick["estimator_ids"]) == set(OBJECTIVES[task])
+    assert {"lightgbm", "catboost", "xgboost"} <= set(quick["estimator_ids"])
+    assert ("hist_gbdt" in quick["estimator_ids"]) == (task != "ranking")
+    assert set(quick["forbidden_params"]) == _FACTORY_CONTROLLED_PARAMS
+    for parameter in ("early_stopping", "random_state", "n_jobs"):
+        assert parameter in quick["forbidden_params"]
+        with pytest.raises(ValueError, match="Factory-controlled parameters"):
+            mlkit.make_standard_estimator(quick["estimator_ids"][0], task=task, params={parameter: False})
+    calls = quick["call_patterns"]
+    assert set(calls) == {
+        "make_standard_estimator", "fit_estimator", "predict_estimator", "tune_with_optuna",
+        "fold_safe_target_encode", "FoldSafeTargetEncoder", "inner_splits", "ConvexBlendEnsemble", "validate_state",
+    }
+    for name, pattern in calls.items():
+        assert name in mlkit.__all__ and name in pattern and "\n" not in pattern
+        compile(pattern, "<mlkit example>", "exec")
+
+
+def test_mlkit_quick_reference_describes_enabled_history(inputs):
+    settings = config()
+    settings.pop("confirmation_fraction")
+    settings.update(
+        split_mode="chronological", origin_col="origin", target_on_col="target_on",
+        history_policy="rolling_observed", history_feature_cols=["x"], holdout_start="2025-01-10",
+        folds=[dict(fold_id="search", train_end="2025-01-02",
+                    validation_start="2025-01-03", validation_end="2025-01-04")],
+        confirmation_folds=[dict(fold_id="confirm", train_end="2025-01-05",
+                                 validation_start="2025-01-06", validation_end="2025-01-07")],
+    )
+    package = inputs[0]
+    contract = build_execution_contract(package, settings)
+    quick = build_model_design_context(package, contract)["mlkit_quick_reference"]
+    assert quick["call_patterns"]["history_df"] == 'history = context.get("history_df")'
 
 
 @pytest.mark.parametrize('failed', [False, True])
@@ -128,6 +181,11 @@ def turn(contract, action="submit_candidate", **kwargs):
     return {**result, **kwargs}
 
 
+def stop_and_confirm(contract, **kwargs):
+    stop = turn(contract, "stop_and_promote", **kwargs)
+    return [stop, stop]
+
+
 class Transport:
     live = False
 
@@ -140,9 +198,14 @@ class Transport:
 
     def send(self, context):
         self.contexts.append(json.loads(context.messages[1][1]))
-        reply = next(self.replies)
+        try:
+            reply = next(self.replies)
+        except StopIteration:
+            pytest.fail("Controller requested an unexpected design turn")
         if isinstance(reply, BaseException):
             raise reply
+        if isinstance(reply, TransportResult):
+            return reply
         return TransportResult("completed", json.dumps(reply))
 
 
@@ -153,10 +216,11 @@ def search_report(score=.5):
 
 
 class Evaluator:
-    def __init__(self, *, confirmation_passed=True, errors=()):
+    def __init__(self, *, confirmation_passed=True, errors=(), search_scores=()):
         self.calls = []
         self.confirmation_passed = confirmation_passed
         self.errors = iter(errors)
+        self.search_scores = iter(search_scores)
 
     def __call__(self, candidate, recipe, development, output, **kwargs):
         self.calls.append({"candidate": candidate, "output": output, **kwargs})
@@ -168,7 +232,7 @@ class Evaluator:
                                      "metrics": {"hidden_secret": 987654321}},
                     "status": "QUALIFIED", "deployment_recommendation": "deploy_ml",
                     "leakage_checks": {"passed": True}, "reproducibility": {"passed": True}}
-        return search_report(.6 - .1 * len(self.calls))
+        return search_report(next(self.search_scores, .6 - .1 * len(self.calls)))
 
 
 def run(inputs, replies, evaluator=None, budget=None, **kwargs):
@@ -179,12 +243,127 @@ def run(inputs, replies, evaluator=None, budget=None, **kwargs):
     return result, transport, evaluator
 
 
+def test_early_stop_requests_review_and_accepts_same_bundle_next_turn(inputs):
+    contract = inputs[1]
+    candidate = turn(contract)
+    bundle = assemble_candidate(CandidateDesignTurn.model_validate(candidate), contract)
+    budget = DesignBudget(max_turns=4, max_candidates=2, max_failed_attempts=1, max_consecutive_failures=1)
+    assert budget.challenge_early_promote is True
+    result, transport, evaluator = run(
+        inputs, [candidate, *stop_and_confirm(contract, recommended_bundle_id=bundle.bundle_id)], budget=budget)
+
+    review = transport.contexts[2]["feedback"][-1]
+    assert review["action"] == "stop_and_promote"
+    assert review["status"] == "review_requested"
+    assert review["code"] == "confirm_convergence_before_promote"
+    assert review["recommended_bundle_id"] == bundle.bundle_id
+    assert review["message"]
+    assert review["exploration_status"] == {
+        "completed_official_count": 1,
+        "distinct_families_tried": [bundle.family_id],
+        "stale_rounds_since_best": 0,
+        "best_official_score": .5,
+    }
+    assert transport.contexts[2]["remaining_budget"]["failed_attempts"] == 1
+    assert transport.contexts[2]["remaining_budget"]["consecutive_failures"] == 1
+    assert result["status"] == "ready_for_holdout" and result["selected_bundle_id"] == bundle.bundle_id
+    assert result["turns"] == 3 and result["candidate_attempts"] == 1
+    assert result["failed_attempts"] == result["consecutive_failures"] == 0
+    assert result["confirmation_attempts"] == 1
+    assert [call["evaluate_confirmation"] for call in evaluator.calls] == [False, True]
+
+
+def test_early_stop_review_runs_more_search_before_promoting_best(inputs):
+    contract = inputs[1]
+    first = turn(contract)
+    better = turn(contract, implementation_kind="compose", compose={"estimator_id": "hist_gbdt"})
+    stale = turn(contract, implementation_kind="compose",
+                 compose={"estimator_id": "linear_regularized", "params": {"alpha": .5}})
+    first_id = assemble_candidate(CandidateDesignTurn.model_validate(first), contract).bundle_id
+    better_id = assemble_candidate(CandidateDesignTurn.model_validate(better), contract).bundle_id
+    result, transport, evaluator = run(inputs, [
+        first,
+        turn(contract, "stop_and_promote", recommended_bundle_id=first_id),
+        turn(contract, "explore_workspace", workspace={"operation": "list_files"}),
+        better,
+        stale,
+        turn(contract, "stop_and_promote", recommended_bundle_id=better_id),
+    ], evaluator=Evaluator(search_scores=(.5, .3, .4)))
+
+    assert transport.contexts[2]["feedback"][-1]["code"] == "confirm_convergence_before_promote"
+    state = DesignJournal(inputs[3]).restore()
+    assert state["promote_challenges"] == 1
+    assert result["status"] == "ready_for_holdout" and result["selected_bundle_id"] == better_id
+    assert result["explore_turns"] == 1 and result["turns"] == 6
+    assert result["candidate_attempts"] == 3 and result["failed_attempts"] == 0
+    assert [call["evaluate_confirmation"] for call in evaluator.calls] == [False, False, False, True]
+
+
+def test_screen_after_an_official_improvement_cannot_skip_convergence_review(inputs):
+    contract = inputs[1]
+    stop = turn(contract, "stop_and_promote")
+    result, transport, _ = run(inputs, [
+        turn(contract), stop,
+        turn(contract, implementation_kind="compose", compose={"estimator_id": "hist_gbdt"}),
+        turn(contract, "screen_candidate"), stop, stop,
+    ], evaluator=Evaluator(search_scores=(.5, .3)), screener=lambda *a, **kw: screen_report())
+
+    status = transport.contexts[4]["exploration_status"]
+    assert status["completed_official_count"] == 2 and status["completed_screen_count"] == 1
+    assert status["stale_rounds_since_best"] == 0
+    assert transport.contexts[5]["feedback"][-1]["code"] == "confirm_convergence_before_promote"
+    assert result["status"] == "ready_for_holdout"
+
+
+def test_early_stop_review_is_limited_to_two_per_run(inputs):
+    contract = inputs[1]
+    candidates = [
+        turn(contract),
+        turn(contract, implementation_kind="compose", compose={"estimator_id": "hist_gbdt"}),
+        turn(contract, implementation_kind="compose", compose={"estimator_id": "catboost"}),
+    ]
+    bundles = [assemble_candidate(CandidateDesignTurn.model_validate(candidate), contract) for candidate in candidates]
+    replies = []
+    for candidate, bundle in zip(candidates, bundles):
+        replies.extend([candidate, turn(contract, "stop_and_promote", recommended_bundle_id=bundle.bundle_id)])
+    result, transport, _ = run(inputs, replies, evaluator=Evaluator(search_scores=(.5, .4, .3)))
+
+    assert result["status"] == "ready_for_holdout" and result["selected_bundle_id"] == bundles[-1].bundle_id
+    assert result["turns"] == 6 and result["failed_attempts"] == 0
+    second_review = transport.contexts[4]["feedback"][-1]
+    assert second_review["status"] == "review_requested"
+    assert second_review["exploration_status"] == {
+        "completed_official_count": 2,
+        "distinct_families_tried": [bundle.family_id for bundle in bundles[:2]],
+        "stale_rounds_since_best": 0,
+        "best_official_score": .4,
+    }
+    assert DesignJournal(inputs[3]).restore()["promote_challenges"] == 2
+
+
+@pytest.mark.parametrize("options", [
+    {"max_turns": 3}, {"max_runtime_seconds": 30}, {"challenge_early_promote": False},
+])
+def test_early_stop_promotes_without_review_when_disabled_or_budget_is_tight(inputs, monkeypatch, options):
+    import harness.model_lab.orchestration.controller as module
+
+    monkeypatch.setattr(module.time, "monotonic", lambda: 0.)
+    contract = inputs[1]
+    result, _, evaluator = run(inputs, [turn(contract), turn(contract, "stop_and_promote")],
+                               budget=DesignBudget(**options))
+
+    assert result["status"] == "ready_for_holdout"
+    assert result["turns"] == 2 and result["confirmation_attempts"] == 1
+    assert result["failed_attempts"] == 0
+    assert [call["evaluate_confirmation"] for call in evaluator.calls] == [False, True]
+
+
 def test_inspect_passes_actual_source_next_turn(inputs):
     contract = inputs[1]
     result, transport, evaluator = run(inputs, [
         turn(contract, "inspect_component", component_ids=["make_standard_estimator"]),
         turn(contract, "stop_and_promote"),
-    ])
+    ], budget=DesignBudget(max_turns=2))
     actual = components.inspect_component("make_standard_estimator")
     assert transport.contexts[1]["inspected_components"][0]["source_code"] == actual["source_code"]
     assert "def make_standard_estimator" in actual["source_code"]
@@ -197,12 +376,12 @@ def test_workspace_exploration_has_separate_budget(inputs):
         turn(contract, "explore_workspace", workspace={"operation": "list_files"}),
         turn(contract, "explore_workspace", workspace={"operation": "read_file", "path": "search_data.csv"}),
         turn(contract, "explore_workspace", workspace={"operation": "run_python", "code": "print(42)"}),
-        turn(contract, "stop_and_promote"),
+        *stop_and_confirm(contract),
     ])
     assert result["explore_turns"] == 3 and result["candidate_attempts"] == 0
     assert result["failed_attempts"] == 0 and not evaluator.calls
     assert transport.contexts[-1]["workspace_results"][-1]["result"]["stdout"].strip() == "42"
-    assert transport.contexts[-1]["remaining_budget"]["explore_turns"] == 22
+    assert transport.contexts[-1]["remaining_budget"]["explore_turns"] is None
     assert any(
         f["path"] == "search_data.csv" for f in transport.contexts[-1]["workspace_files"])
 
@@ -214,10 +393,33 @@ def test_workspace_failures_and_limit_never_charge_candidates(inputs):
         turn(contract, "explore_workspace", workspace={"operation": "run_python", "code": "raise ValueError('bad')"}),
         turn(contract, "explore_workspace", workspace={"operation": "list_files"}),
         turn(contract, "stop_and_promote"),
-    ], budget=DesignBudget(max_explore_turns=2))
+    ], budget=DesignBudget(max_explore_turns=2, max_turns=4))
     assert result["candidate_attempts"] == 0 and result["explore_turns"] == 2
     assert result["failed_attempts"] == 2
     assert transport.contexts[-1]["feedback"][-1]["code"] == "action_budget_exhausted"
+
+
+@pytest.mark.parametrize(("code", "reason_code", "diagnostics"), [
+    ("import os.path", "disallowed_import", {"blocked_module": "os.path"}),
+    ("x.__class__", "unsafe_attribute_access", {"blocked_attribute": "__class__"}),
+    ("getattr(1, 'local_value')", "unsafe_call", {"blocked_symbol": "getattr"}),
+])
+def test_workspace_static_denial_surfaces_in_next_turn(inputs, code, reason_code, diagnostics):
+    from harness.model_lab.orchestration._workspace_worker import ALLOWED
+
+    contract = inputs[1]
+    result, transport, _ = run(inputs, [
+        turn(contract, "explore_workspace", workspace={"operation": "run_python",
+                                                      "code": f"print('private_marker')\n{code}"}),
+        turn(contract, "stop_and_promote"),
+    ], budget=DesignBudget(max_turns=2))
+    expected = {"reason_code": reason_code, "line": 2, "allowed_modules": sorted(ALLOWED), **diagnostics}
+    context = transport.contexts[-1]
+    for item in (context["workspace_results"][-1]["result"], context["feedback"][-1]):
+        assert {name: item[name] for name in expected} == expected
+        assert "private_marker" not in json.dumps(item)
+        assert "local_value" not in json.dumps(item)
+    assert result["failed_attempts"] == 1 and result["candidate_attempts"] == 0
 
 
 def test_workspace_results_bounded_and_explore_budget_can_expand(inputs):
@@ -237,43 +439,66 @@ def test_default_screen_respects_registered_ids(inputs, monkeypatch):
     package, _, data, output = inputs
     contract = build_execution_contract(package, {**config(), "screen_fold_ids": ["fold-2", "fold-3"]})
     calls = []
-    def screen(*args, fold_index, **kwargs):
-        calls.append(fold_index)
-        return {"stage": "quick_screen", "fold_id": f"fold-{fold_index + 1}", "primary_metric": "mae",
-                "primary_score": float(fold_index), "gain": fold_index / 10, "elapsed_seconds": .1,
-                "metrics": {"mae": float(fold_index)}, "error_diagnostics": {"mean_residual": .2}}
+
+    def screen(*args, fold_ids, **kwargs):
+        calls.append(tuple(fold_ids))
+        return {"stage": "quick_screen", "primary_metric": "mae",
+                "primary_score": 1.5, "gain": .15, "elapsed_seconds": .1,
+                "metrics": {"mae": 1.5}, "folds": [{"fold_id": name} for name in fold_ids]}
+
     monkeypatch.setattr(referee, "quick_screen_candidate", screen)
     result, transport, _ = run((package, contract, data, output), [
-        turn(contract, "screen_candidate"), turn(contract, "stop_and_promote")])
-    assert calls == [1, 2]
+        turn(contract, "screen_candidate"), *stop_and_confirm(contract)])
+    assert calls == [("fold-2", "fold-3")]
     report = transport.contexts[-1]["screened_candidates"][0]["quick_screen"]
     assert report["primary_score"] == 1.5 and report["gain"] == pytest.approx(.15)
     assert [f["fold_id"] for f in report["folds"]] == ["fold-2", "fold-3"]
     assert result["candidate_attempts"] == 0 and result["screen_attempts"] == 1
 
 
-def test_default_screen_uses_first_and_last_explicit_fold(inputs, monkeypatch):
+def test_default_screen_uses_first_middle_and_last_static_fold(inputs, monkeypatch):
+    package, _, data, _ = inputs
+    settings = config()
+    settings.update(split_mode="kfold", group_col=None, n_splits=5)
+    contract = build_execution_contract(package, settings)
+    recipe = execution_contract_to_referee_recipe(contract)
+
+    def screen(*args, fold_ids, **kwargs):
+        return {"folds": [{"fold_id": name} for name in fold_ids]}
+
+    monkeypatch.setattr(referee, "quick_screen_candidate", screen)
+    controller = IterativeDesignController(Transport([]), prompts_dir=PROMPTS)
+    report = controller._screen(contract, None, recipe, data)
+    assert [fold["fold_id"] for fold in report["folds"]] == ["fold-1", "fold-3", "fold-5"]
+
+
+@pytest.mark.parametrize(("screen_fold_ids", "expected_folds"), [
+    (None, ["first", "last"]),
+    (["fold-2"], ["fold-2"]),
+])
+def test_screen_uses_parsed_chronological_fold_ids(inputs, monkeypatch, screen_fold_ids, expected_folds):
     package, _, data, output = inputs
     settings = config()
     settings.pop("confirmation_fraction")
     settings.update(split_mode="chronological", origin_col="origin", target_on_col="target_on",
+        screen_fold_ids=screen_fold_ids,
         holdout_start="2025-02-01", folds=[
             dict(fold_id="first", train_end="2025-01-02", validation_start="2025-01-03", validation_end="2025-01-04"),
-            dict(fold_id="middle", train_end="2025-01-05", validation_start="2025-01-06", validation_end="2025-01-07"),
+            dict(train_end="2025-01-05", validation_start="2025-01-06", validation_end="2025-01-07"),
             dict(fold_id="last", train_end="2025-01-08", validation_start="2025-01-09", validation_end="2025-01-10")],
         confirmation_folds=[dict(fold_id="confirm", train_end="2025-01-15", validation_start="2025-01-16", validation_end="2025-01-17")])
     contract = build_execution_contract(package, settings)
     calls = []
-    def screen(*args, fold_index, **kwargs):
-        calls.append(fold_index)
-        return {"stage": "quick_screen", "fold_id": contract.folds[fold_index]["fold_id"],
-                "primary_metric": "mae", "primary_score": .5, "gain": .2, "metrics": {"mae": .5}}
+    def screen(*args, fold_ids, **kwargs):
+        calls.append(list(fold_ids))
+        return {"stage": "quick_screen", "primary_metric": "mae", "primary_score": .5,
+                "gain": .2, "metrics": {"mae": .5}, "folds": [{"fold_id": name} for name in fold_ids]}
     monkeypatch.setattr(referee, "quick_screen_candidate", screen)
     result, transport, _ = run((package, contract, data, output), [
-        turn(contract, "screen_candidate"), turn(contract, "stop_and_promote")])
-    assert calls == [0, 2] and result["screen_attempts"] == 1
+        turn(contract, "screen_candidate"), *stop_and_confirm(contract)])
+    assert calls == [expected_folds] and result["screen_attempts"] == 1
     report = transport.contexts[-1]["screened_candidates"][0]["quick_screen"]
-    assert [f["fold_id"] for f in report["folds"]] == ["first", "last"]
+    assert [f["fold_id"] for f in report["folds"]] == expected_folds
 
 
 @pytest.mark.parametrize("recommended,expected,reason", [
@@ -340,7 +565,8 @@ def test_controller_honors_near_tie_recommendation_and_syncs(inputs):
         if not kwargs["evaluate_confirmation"]:
             return search_report(.507 if len(evaluator.calls) == 1 else .5)
         return report
-    result, _, _ = run(inputs, [first, second, turn(inputs[1], "stop_and_promote", recommended_bundle_id=bundle.bundle_id)], evaluator=evaluate)
+    result, _, _ = run(inputs, [first, second, *stop_and_confirm(inputs[1], recommended_bundle_id=bundle.bundle_id)],
+                       evaluator=evaluate)
     assert result["selected_bundle_id"] == bundle.bundle_id
     assert result["selection_audit"]["reason"] == "recommended_within_near_tie_band"
     directory = inputs[3] / "search_workspace" / "candidates" / bundle.bundle_id
@@ -354,7 +580,7 @@ def test_request_library_approval_and_dangerous_feedback(inputs):
         return turn(contract, "request_library", package_name=package, import_name=package,
                     reason="Model support", expected_gain="Improved fit")
     result, transport, evaluator = run(inputs, [request("numpy"), request("os"), request("subprocess"),
-                                               turn(contract), turn(contract, "stop_and_promote")],
+                                               turn(contract), *stop_and_confirm(contract)],
                                        budget=DesignBudget(max_library_requests=3))
     assert result["status"] == "ready_for_holdout"
     assert result["extra_allowed_modules"] == ["numpy"]
@@ -373,12 +599,12 @@ def test_compose_patch_promote_once_and_resume_terminal(inputs):
         "patches": [{"slot": "postprocessor", "source_code":
                      "def postprocessor(prediction, postprocess_state, context):\n    return prediction + 0.1\n"}],
     })
-    result, transport, evaluator = run(inputs, [first, patched, turn(contract, "stop_and_promote")])
+    result, transport, evaluator = run(inputs, [first, patched, *stop_and_confirm(contract)])
     assert result["status"] == "ready_for_holdout"
     assert [c["evaluate_confirmation"] for c in evaluator.calls] == [False, False, True]
     memory = transport.contexts[-1]['previous_candidates'][1]
     assert memory['parent_bundle_id'] == bundle.bundle_id
-    assert memory['design_summary']['patches'] == patched['patch']['patches']
+    assert memory['design_summary']['patches'] == [{"slot": "postprocessor"}]
     assert evaluator.calls[-1]["search_run_dir"].name == result["selected_bundle_id"]
     resumed = IterativeDesignController(Transport([]), prompts_dir=PROMPTS, evaluator=evaluator).run(*inputs, resume=True)
     assert resumed == result and len(evaluator.calls) == 3
@@ -410,22 +636,72 @@ def predict(eval_df, model_state, context):
 def test_first_candidate_custom_two_stage(inputs):
     contract = inputs[1]
     result, _, evaluator = run(inputs, [turn(contract, implementation_kind="custom", custom={
-        "reason": "Two-stage residual model", "source_code": TWO_STAGE}), turn(contract, "stop_and_promote")])
+        "reason": "Two-stage residual model", "source_code": TWO_STAGE}), *stop_and_confirm(contract)])
     assert result["status"] == "ready_for_holdout"
     assert len(evaluator.calls) == 2
     assert "second_coef" in evaluator.calls[0]["candidate"].read_text()
 
 
-def test_enrichment_stops_without_confirmation(inputs):
-    result, _, evaluator = run(inputs, [turn(inputs[1], "needs_enrichment", missing_signals=["stock"], reason="Missing stock")])
+def test_enrichment_requires_a_measured_official_search_shortfall(inputs):
+    request = turn(inputs[1], "needs_enrichment", missing_signals=["stock"], reason="Missing stock")
+    result, transport, evaluator = run(
+        inputs, [request, turn(inputs[1]), request], evaluator=Evaluator(search_scores=(2.5,)))
+    assert transport.contexts[1]["feedback"][-1]["code"] == "official_search_shortfall_required"
     assert result["status"] == "needs_enrichment" and result["confirmation_attempts"] == 0
-    assert result["enrichment"]["missing_signals"] == ["stock"] and not evaluator.calls
+    assert result["enrichment"]["missing_signals"] == ["stock"]
+    assert len(evaluator.calls) == 1 and not evaluator.calls[0]["evaluate_confirmation"]
+
+
+def test_enrichment_uses_current_engine_report_when_bundle_id_is_reused(inputs):
+    from harness.model_lab.orchestration.controller import _enrichment_exit_denial
+
+    saved = {"bundle_id": "same-bundle", "family_id": "linear"}
+    previous = [
+        {**saved, "evaluation_status": "engine_changed", "search": search_report(.4)},
+        {**saved, "evaluation_status": "completed", "search": search_report(2.5)},
+    ]
+    context = build_model_design_context(*inputs[:2], candidates=previous)
+    assert _enrichment_exit_denial(None, context) is None
+
+
+def _eligible_rule_at(score, path):
+    return {"strongest_baseline": "group_mean", "eligible_rule": "group_mean",
+            "primary_metric": "mae", "strongest_baseline_score": score, "primary_score": score,
+            "development_sha256": referee._digest(path.read_bytes())}
+
+
+@pytest.mark.parametrize("action", ["needs_enrichment", "deploy_rule"])
+def test_terminal_action_cannot_discard_a_qualified_search_model(inputs, monkeypatch, action):
+    contract = inputs[1]
+    monkeypatch.setattr(referee, "evaluate_search_rules", lambda recipe, path: _eligible_rule_at(.8, path))
+    request = (turn(contract, action, missing_signals=["stock"], reason="Missing stock")
+               if action == "needs_enrichment" else turn(contract, action))
+    result, transport, _ = run(inputs, [request, turn(contract), request, *stop_and_confirm(contract)])
+    code = "eligible_search_rule_available" if action == "needs_enrichment" else "official_search_evidence_required"
+    assert transport.contexts[1]["feedback"][-1]["code"] == code
+    assert transport.contexts[3]["feedback"][-1]["code"] == "qualified_search_candidate_available"
+    assert result["status"] == "ready_for_holdout" and result["confirmation_attempts"] == 1
+
+
+def test_rule_can_win_after_safe_official_search_with_insufficient_gain(inputs, monkeypatch):
+    package, _, development, output = inputs
+    contract = build_execution_contract(package, {**config(), "gate": {"min_gain": .1}})
+    monkeypatch.setattr(referee, "evaluate_search_rules", lambda recipe, path: _eligible_rule_at(.8, path))
+
+    def evaluate(*args, **kwargs):
+        report = search_report(.76)
+        report["metrics"]["baseline_gain"] = .04
+        return report
+
+    result, _, _ = run((package, contract, development, output),
+                       [turn(contract), turn(contract, "deploy_rule")], evaluator=evaluate)
+    assert result["status"] == "deploy_rule" and result["confirmation_attempts"] == 0
 
 
 def test_confirmation_failure_never_promotes_runner_up(inputs):
     contract = inputs[1]
     result, _, evaluator = run(inputs, [turn(contract), turn(contract, implementation_kind="compose",
-                                            compose={"estimator_id": "hist_gbdt"}), turn(contract, "stop_and_promote")],
+                                            compose={"estimator_id": "hist_gbdt"}), *stop_and_confirm(contract)],
                                Evaluator(confirmation_passed=False))
     assert result["status"] == "confirmation_failed" and result["confirmation_attempts"] == 1
     IterativeDesignController(Transport([]), prompts_dir=PROMPTS, evaluator=evaluator).run(*inputs, resume=True)
@@ -438,7 +714,7 @@ def test_resume_deduplicates_bundle_and_source_hash(inputs):
     with pytest.raises(KeyboardInterrupt):
         run(inputs, [first, KeyboardInterrupt()], evaluator)
     same_source = {**first, "hypothesis": "Different explanation, same source"}
-    controller = IterativeDesignController(Transport([first, same_source, turn(inputs[1], "stop_and_promote")]),
+    controller = IterativeDesignController(Transport([first, same_source, *stop_and_confirm(inputs[1])]),
                                            prompts_dir=PROMPTS, evaluator=evaluator)
     result = controller.run(*inputs, resume=True)
     assert result["status"] == "ready_for_holdout" and len(evaluator.calls) == 2
@@ -450,8 +726,8 @@ def test_resume_deduplicates_bundle_and_source_hash(inputs):
 def test_interrupted_evaluation_reservations_never_replayed(inputs, interrupt_at):
     evaluator = Evaluator(errors=[None] * interrupt_at + [KeyboardInterrupt()])
     with pytest.raises(KeyboardInterrupt):
-        run(inputs, [turn(inputs[1]), turn(inputs[1], "stop_and_promote")], evaluator)
-    controller = IterativeDesignController(Transport([turn(inputs[1]), turn(inputs[1], "stop_and_promote")]),
+        run(inputs, [turn(inputs[1]), *stop_and_confirm(inputs[1])], evaluator)
+    controller = IterativeDesignController(Transport([turn(inputs[1]), *stop_and_confirm(inputs[1])]),
                                            prompts_dir=PROMPTS, evaluator=evaluator)
     result = controller.run(*inputs, resume=True)
     assert len(evaluator.calls) == interrupt_at + 1
@@ -462,7 +738,8 @@ def test_static_and_runtime_failures_charge_budget_and_redact_errors(inputs):
     contract = inputs[1]
     bad = turn(contract, implementation_kind="custom", custom={"reason": "test", "source_code": "import os"})
     evaluator = Evaluator(errors=[ValueError("raw_row_secret 987654321 C:/private/secret")])
-    result, transport, evaluator = run(inputs, [bad, turn(contract), turn(contract, "stop_and_promote")], evaluator)
+    result, transport, evaluator = run(inputs, [bad, turn(contract), turn(contract, "stop_and_promote")],
+                                       evaluator, budget=DesignBudget(max_turns=3))
     assert result["candidate_attempts"] == 0 and result["turns"] == 3
     assert result["failed_attempts"] == 2
     assert len(evaluator.calls) == 1
@@ -539,7 +816,7 @@ def test_context_injection_guard_blocks_paths_in_observations_and_scope(inputs, 
 
 def test_candidate_memory_and_catalog_contract_visibility(inputs):
     first = turn(inputs[1])
-    _, transport, _ = run(inputs, [first, turn(inputs[1], 'stop_and_promote')])
+    _, transport, _ = run(inputs, [first, *stop_and_confirm(inputs[1])])
     context = transport.contexts[-1]
     memory = context['previous_candidates'][0]
     for key in ('hypothesis', 'target_weakness', 'expected_gain_note', 'implementation_kind'):
@@ -628,10 +905,55 @@ def test_safe_error_fields_never_trust_traceback_source():
     from harness.model_lab.kitchen import KitchenExecutionError
     error = KitchenExecutionError('raw secret C:/private/file', candidate_error_type='ValueError', worker_mode='fit',
         candidate_traceback='Traceback (most recent call last):\n  File "candidate_pipeline.py", line 2, in fit\n    secret')
-    fields = safe_error_fields(error, 'def fit(train_df, target_col, context):\n    raise ValueError("secret")\n')
-    assert fields['worker_mode'] == 'fit' and fields['error_type'] == 'ValueError'
-    assert 'line 2' in fields['traceback']
+    error.failure_context = {'phase': 'official_fit', 'fold_id': 'search-fold', 'error': 'raw secret'}
+    fields = safe_error_fields(
+        error, 'def fit(train_df, target_col, context):\n    raise ValueError("secret")\n', fold_ids={'search-fold'},
+    )
+    assert fields['phase'] == 'official_fit' and fields['fold_id'] == 'search-fold'
+    assert fields['worker_mode'] == 'fit' and fields['error_type'] == fields['candidate_error_type'] == 'ValueError'
+    assert fields['traceback'] == fields['candidate_traceback'] and 'line 2' in fields['candidate_traceback']
     assert 'secret' not in json.dumps(fields) and 'private' not in json.dumps(fields)
+    error.failure_context.update(phase='raw secret', fold_id='unregistered-fold')
+    fields = safe_error_fields(error, fold_ids={'search-fold'})
+    assert 'phase' not in fields and 'fold_id' not in fields
+
+
+def test_structural_message_requires_an_in_range_candidate_frame():
+    from harness.model_lab.kitchen import KitchenExecutionError
+
+    error = KitchenExecutionError(candidate_error_type='ValueError', diagnostic_stage='search',
+        candidate_error_message='Found array with 0 sample(s)',
+        candidate_traceback='  File "candidate_pipeline.py", line 999, in fit')
+    fields = safe_error_fields(error, 'def fit(train_df, target_col, context):\n    return {}\n')
+    assert 'candidate_error_message' not in fields and 'candidate_traceback' not in fields
+
+
+@pytest.mark.parametrize(("action", "phase", "stage"), [
+    ("screen_candidate", "anchor_fit", "quick_screen"), ("submit_candidate", "official_fit", "search"),
+])
+def test_candidate_failure_diagnostics_reach_next_turn(inputs, action, phase, stage):
+    from harness.model_lab.kitchen import KitchenExecutionError
+
+    source = 'def fit(train_df, target_col, context):\n    raise ValueError()\n\ndef predict(eval_df, model_state, context):\n    return []\n'
+
+    def fail(*args, **kwargs):
+        with referee._timed_phase(phase, "fold-1"):
+            raise KitchenExecutionError(
+                "raw_row_secret C:/private/file", candidate_error_type="ValueError", worker_mode="fit",
+                candidate_traceback='  File "candidate_pipeline.py", line 2, in fit\n    raw_row_secret',
+                candidate_error_message='Found array with 0 sample(s) /private/rows.csv', diagnostic_stage=stage,
+            )
+
+    request = turn(inputs[1], action, implementation_kind="custom", custom={"reason": "test", "source_code": source})
+    _, transport, _ = run(inputs, [request, *stop_and_confirm(inputs[1])], evaluator=fail, screener=fail)
+    feedback = transport.contexts[1]["feedback"][-1]
+    assert feedback["action"] == action and feedback["code"] == "candidate_execution_failed"
+    assert feedback["phase"] == phase and feedback["fold_id"] == "fold-1"
+    assert feedback["worker_mode"] == "fit" and feedback["candidate_error_type"] == "ValueError"
+    assert 'line 2, in fit' in feedback["candidate_traceback"]
+    assert feedback["candidate_error_message"] == 'Found array with 0 sample(s)'
+    assert feedback["candidate_traceback"].endswith('ValueError: Found array with 0 sample(s)')
+    assert "raw_row_secret" not in json.dumps(feedback) and "private" not in json.dumps(feedback)
 
 
 def test_schema_error_contract_field_excludes_input():
@@ -741,9 +1063,32 @@ def test_install_requires_approval_and_verified_import(inputs, monkeypatch):
         installed.add("imblearn")
     request = turn(inputs[1], "request_library", package_name="imbalanced-learn", import_name="imblearn",
                    reason="Class imbalance", expected_gain="Recall")
-    result, _, _ = run(inputs, [request, turn(inputs[1], "stop_and_promote")],
+    result, _, _ = run(inputs, [request, *stop_and_confirm(inputs[1])],
                        budget=DesignBudget(allow_library_install=True), library_installer=installer)
     assert installs == ["imbalanced-learn"] and result["extra_allowed_modules"] == ["imblearn"]
+
+
+def test_library_request_checks_the_worker_again_after_host_install(inputs, monkeypatch):
+    from harness.model_lab.orchestration import controller as module
+
+    probes, installs = [], []
+
+    def worker_inventory(modules):
+        probes.append(modules)
+        return ()
+
+    monkeypatch.setattr(module.sandbox, "installed_runtime_modules", worker_inventory)
+    request = CandidateDesignTurn.model_validate(turn(
+        inputs[1], "request_library", package_name="optuna", import_name="optuna",
+        reason="Tune model", expected_gain="Lower error",
+    ))
+    controller = IterativeDesignController(Transport([]), prompts_dir=PROMPTS,
+        library_installer=lambda package, **kwargs: installs.append(package))
+    state = {"extra_allowed_modules": []}
+    with pytest.raises(ValueError, match="installed_package_missing_requested_import"):
+        controller._request_library(request, state, 10)
+    assert probes == [("optuna",), ("optuna",)] and installs == ["optuna"]
+    assert state["extra_allowed_modules"] == []
 
 
 def test_secondary_gate_regression_cannot_replace_passing_candidate(inputs):
@@ -768,7 +1113,7 @@ def test_journal_recovers_committed_event_with_stale_state(tmp_path):
 
 
 def test_resume_rejects_changed_contract_or_development(inputs):
-    run(inputs, [turn(inputs[1], "stop_and_promote")])
+    run(inputs, stop_and_confirm(inputs[1]))
     inputs[2].write_text("changed")
     with pytest.raises(ValueError, match="Resume inputs"):
         IterativeDesignController(Transport([]), prompts_dir=PROMPTS,
@@ -797,7 +1142,7 @@ def test_provider_wire_schema_is_closed_and_decodes_parameter_maps(inputs):
     decoded = CandidateDesignTurn.model_validate(decode_candidate_turn(wire))
     assert decoded.compose.params == {"alpha": .5}
     assert decoded.compose.param_grid == [{"alpha": .5}, {"alpha": 1.}]
-    result, _, _ = run(inputs, [wire, turn(inputs[1], "stop_and_promote")])
+    result, _, _ = run(inputs, [wire, *stop_and_confirm(inputs[1])])
     assert result["status"] == "ready_for_holdout"
 
 
@@ -812,11 +1157,11 @@ def test_denied_install_never_calls_installer(inputs, monkeypatch, allow, packag
     def denied(*args, **kwargs):
         pytest.fail("Installer must not run")
     result, transport, _ = run(inputs, [turn(inputs[1], "request_library", package_name=package,
-        import_name="torch", reason="Need model", expected_gain="Better fit"), turn(inputs[1], "stop_and_promote")],
+        import_name="torch", reason="Need model", expected_gain="Better fit"), *stop_and_confirm(inputs[1])],
         budget=DesignBudget(allow_library_install=allow), library_installer=denied)
     assert result["extra_allowed_modules"] == []
     # Pydantic wraps request validation errors; no untrusted message is exposed.
-    assert transport.contexts[-1]["feedback"][-1]["code"] in {reason, "invalid_request_or_execution_failed"}
+    assert transport.contexts[1]["feedback"][-1]["code"] in {reason, "invalid_request_or_execution_failed"}
 
 
 def test_turn_candidate_and_inspect_budgets(inputs):
@@ -855,7 +1200,7 @@ def test_screen_safe_feedback_separate_budget_and_no_promotion(inputs):
         return screen_report()
     first = turn(inputs[1], "screen_candidate")
     bundle = assemble_candidate(CandidateDesignTurn.model_validate(first), inputs[1])
-    result, transport, evaluator = run(inputs, [first, turn(inputs[1], "stop_and_promote",
+    result, transport, evaluator = run(inputs, [first, *stop_and_confirm(inputs[1],
         recommended_bundle_id=bundle.bundle_id)], screener=screener)
     assert result["screen_attempts"] == 1 and result["candidate_attempts"] == result["failed_attempts"] == 0
     assert result["confirmation_attempts"] == 0 and not evaluator.calls
@@ -869,7 +1214,7 @@ def test_screen_safe_feedback_separate_budget_and_no_promotion(inputs):
     assert projected["metrics"] == {"mae": .3, "rmse": .4}
     assert projected["error_diagnostics"]["mean_residual"] == -.1
     assert projected["strongest_baseline"] == "group_mean"
-    assert transport.contexts[-1]["remaining_budget"]["screen_attempts"] == 29
+    assert transport.contexts[-1]["remaining_budget"]["screen_attempts"] is None
     encoded = json.dumps([transport.contexts, state["screened_candidates"]], allow_nan=False)
     for forbidden in ("prediction_errors", "_blend_inputs", "987654321", "row_secret", "raw_category", '"confirmation"', '"holdout"'):
         assert forbidden not in encoded
@@ -913,7 +1258,7 @@ def test_screen_duplicate_and_cap_do_not_block_full_search(inputs):
         calls.append(args)
         return screen_report()
     first = turn(inputs[1], "screen_candidate")
-    result, transport, evaluator = run(inputs, [first, first, turn(inputs[1]), turn(inputs[1], "stop_and_promote")],
+    result, transport, evaluator = run(inputs, [first, first, turn(inputs[1]), *stop_and_confirm(inputs[1])],
                                        screener=screener, budget=DesignBudget(max_screen_attempts=1))
     assert len(calls) == 1 and len(evaluator.calls) == 2
     assert result["screen_attempts"] == result["candidate_attempts"] == 1
@@ -928,9 +1273,9 @@ def test_inspect_candidate_returns_full_source_from_saved_bundle(inputs, action)
                  custom={"reason": "Two stages", "source_code": source})
     bundle = assemble_candidate(CandidateDesignTurn.model_validate(first), inputs[1])
     result, transport, _ = run(inputs, [first,
-        turn(inputs[1], "inspect_candidate", bundle_ids=[bundle.bundle_id]), turn(inputs[1], "stop_and_promote")],
+        turn(inputs[1], "inspect_candidate", bundle_ids=[bundle.bundle_id]), *stop_and_confirm(inputs[1])],
         screener=lambda *args, **kwargs: screen_report())
-    inspected = transport.contexts[-1]["inspected_candidates"][0]
+    inspected = transport.contexts[2]["inspected_candidates"][0]
     assert inspected["source_code"] == bundle.source_code and len(inspected["source_code"]) > 16384
     assert inspected["hypothesis"] == first["hypothesis"] and inspected["implementation_kind"] == "custom"
     state = DesignJournal(inputs[3]).restore()
@@ -940,7 +1285,7 @@ def test_inspect_candidate_returns_full_source_from_saved_bundle(inputs, action)
 def test_unknown_inspect_id_fails_safely_and_charges_shared_inspection_budget(inputs):
     result, transport, _ = run(inputs, [turn(inputs[1], "inspect_candidate", bundle_ids=["unknown"]),
         turn(inputs[1], "inspect_component", component_ids=["make_standard_estimator"]),
-        turn(inputs[1], "stop_and_promote")], budget=DesignBudget(max_inspect_turns=1))
+        turn(inputs[1], "stop_and_promote")], budget=DesignBudget(max_inspect_turns=1, max_turns=3))
     assert result["candidate_attempts"] == 0 and result["failed_attempts"] == 1
     assert transport.contexts[1]["feedback"][-1]["code"] == "unknown_candidate_bundle"
     assert transport.contexts[-1]["feedback"][-1]["code"] == "action_budget_exhausted"
@@ -953,7 +1298,7 @@ def test_screen_bundle_can_be_full_search_patch_parent(inputs):
     patched = turn(inputs[1], implementation_kind="patch", patch={"parent_bundle_id": parent.bundle_id,
         "parent_source_sha256": parent.source_sha256, "patches": [{"slot": "postprocessor",
         "source_code": "def postprocessor(prediction, postprocess_state, context):\n    return prediction + 0.1\n"}]})
-    result, transport, evaluator = run(inputs, [first, patched, turn(inputs[1], "stop_and_promote")],
+    result, transport, evaluator = run(inputs, [first, patched, *stop_and_confirm(inputs[1])],
                                        screener=lambda *args, **kwargs: screen_report())
     assert result["status"] == "ready_for_holdout" and len(evaluator.calls) == 2
     assert transport.contexts[-1]["previous_candidates"][0]["parent_bundle_id"] == parent.bundle_id
@@ -977,6 +1322,71 @@ def test_invalid_json_charges_failure_budget(inputs):
     assert DesignJournal(inputs[3]).restore()["feedback"][-1]["code"] == "invalid_json_encoding"
 
 
+def test_transient_transport_retry_has_separate_limit_and_safe_feedback(inputs):
+    sleeps = []
+    responses = [
+        TransportResult(status, output="provider_secret", provider_request_id="private_request")
+        for status in ("rate_limited", "unavailable", "rate_limited", "unavailable")
+    ]
+    result, transport, evaluator = run(
+        inputs, responses, budget=DesignBudget(max_failed_attempts=1, max_consecutive_failures=1),
+        sleep=sleeps.append,
+    )
+    assert sleeps == [15, 30, 60]
+    assert result["status"] == "transport_failed"
+    assert result["stop_reason"] == "transport_retry_exhausted"
+    assert result["transport_status"] == "unavailable"
+    assert result["transport_failures"] == 4
+    assert result["failed_attempts"] == result["consecutive_failures"] == 0
+    assert not evaluator.calls
+    state = DesignJournal(inputs[3]).restore()
+    assert [item["transport_status"] for item in state["feedback"]] == [item.status for item in responses]
+    assert [item["code"] for item in state["feedback"]] == [f"transport_{item.status}" for item in responses]
+    assert [context["feedback"][-1]["transport_status"] for context in transport.contexts[1:]] == [
+        item.status for item in responses[:-1]
+    ]
+    assert "provider_secret" not in json.dumps(state)
+    assert "private_request" not in json.dumps(transport.contexts)
+
+
+def test_transport_retry_sleep_is_clamped_to_runtime_budget(inputs, monkeypatch):
+    from harness.model_lab.orchestration import controller
+
+    now = [0.]
+    waits = []
+    monkeypatch.setattr(controller.time, "monotonic", lambda: now[0])
+
+    def wait(seconds):
+        waits.append(seconds)
+        now[0] += seconds
+
+    result, transport, evaluator = run(
+        inputs, [TransportResult("rate_limited")], budget=DesignBudget(max_runtime_seconds=5),
+        sleep=wait,
+    )
+    assert waits == [5]
+    assert len(transport.contexts) == 1 and not evaluator.calls
+    assert result["status"] == "runtime_exhausted"
+    assert result["stop_reason"] == "runtime_seconds"
+    assert result["transport_status"] == "rate_limited"
+
+
+@pytest.mark.parametrize(("reply", "code"), [
+    ({"action": "inspect_component", "component_ids": "private_value"}, "invalid_response_shape"),
+    ({"action": "inspect_component", "reason": "private_value"},
+     "invalid_action_payload_fields_set_unused_to_null"),
+    ({"action": "deploy_rule", "execution_contract_id": "private_value"}, "execution_contract_id_mismatch"),
+])
+def test_design_structural_retry_uses_host_reason_without_provider_values(inputs, reply, code):
+    result, transport, _ = run(inputs, [reply, TransportResult("refusal")])
+    feedback = transport.contexts[1]["feedback"][-1]
+    assert feedback["code"] == code
+    assert feedback["message"]
+    assert "private_value" not in json.dumps(feedback)
+    assert result["transport_status"] == "refusal"
+    assert result["failed_attempts"] == result["consecutive_failures"] == 1
+
+
 def test_expanded_budget_resumes_stopped_search(inputs):
     original = DesignBudget(max_turns=1, max_candidates=1, max_failed_attempts=1, max_screen_attempts=1,
                             max_inspect_turns=1, max_library_requests=1, max_runtime_seconds=60)
@@ -995,9 +1405,10 @@ def test_expanded_budget_resumes_stopped_search(inputs):
                                     "max_inspect_turns", "max_library_requests", "max_runtime_seconds",
                                     "allow_library_install", "approved_installable_packages"])
 def test_resume_rejects_budget_shrink_or_changed_install_policy(inputs, change):
-    budget = DesignBudget()
-    run(inputs, [turn(inputs[1], "stop_and_promote")], budget=budget)
-    value = (True if change == "allow_library_install" else ("torch",) if change == "approved_installable_packages"
+    budget = DesignBudget(max_turns=40, max_candidates=20, max_failed_attempts=30, max_screen_attempts=30,
+                          max_inspect_turns=20, max_library_requests=10, max_runtime_seconds=14400)
+    run(inputs, stop_and_confirm(inputs[1]), budget=budget)
+    value = (False if change == "allow_library_install" else ("torch",) if change == "approved_installable_packages"
              else getattr(budget, change) - 1)
     updated = budget.model_copy(update={change: value})
     with pytest.raises(ValueError, match="Resume inputs"):
@@ -1005,7 +1416,7 @@ def test_resume_rejects_budget_shrink_or_changed_install_policy(inputs, change):
 
 
 def test_expanded_resume_still_rejects_changed_contract(inputs):
-    run(inputs, [turn(inputs[1], "stop_and_promote")])
+    run(inputs, stop_and_confirm(inputs[1]))
     contract = build_execution_contract(inputs[0], {**config(), "seed": inputs[1].seed + 1})
     with pytest.raises(ValueError, match="Resume inputs"):
         IterativeDesignController(Transport([]), prompts_dir=PROMPTS, budget=DesignBudget(max_turns=100)).run(
@@ -1014,7 +1425,7 @@ def test_expanded_resume_still_rejects_changed_contract(inputs):
 
 @pytest.mark.parametrize("rebuild_contract", [False, True])
 def test_expanded_resume_rejects_changed_package(inputs, rebuild_contract):
-    run(inputs, [turn(inputs[1], "stop_and_promote")])
+    run(inputs, stop_and_confirm(inputs[1]))
     changed_ontology = ontology().model_copy(update={"service_name": "Changed service"})
     package = build_design_package(ontology=changed_ontology, design_agreement=agreement())
     contract = build_execution_contract(package, config()) if rebuild_contract else inputs[1]
@@ -1027,7 +1438,7 @@ def test_recommendation_is_audit_only_and_parent_history_does_not_veto(inputs):
     first = turn(inputs[1])
     bundle = assemble_candidate(CandidateDesignTurn.model_validate(first), inputs[1])
     second = turn(inputs[1], implementation_kind="compose", compose={"estimator_id": "hist_gbdt"})
-    result, _, _ = run(inputs, [first, second, turn(inputs[1], "stop_and_promote", recommended_bundle_id=bundle.bundle_id)])
+    result, _, _ = run(inputs, [first, second, *stop_and_confirm(inputs[1], recommended_bundle_id=bundle.bundle_id)])
     assert result["selected_bundle_id"] != bundle.bundle_id
     assert DesignJournal(inputs[3]).restore()["llm_recommended_bundle_id"] == bundle.bundle_id
     candidates = [{"evaluation_status": "completed", "preserves_secondary_gates": False, "search": search_report()}]
@@ -1055,19 +1466,24 @@ def test_cli_design_budget_defaults_and_explicit_options():
             parsed.max_screen_attempts, parsed.max_runtime_seconds) == (60, 25, 40, 35, 20000.)
 
 
-def test_default_screener_only_fits_single_search_fold(inputs, monkeypatch):
+@pytest.mark.parametrize(("screen_fold_ids", "expected_folds"), [
+    (None, ["fold-1", "fold-2", "fold-3"]),
+    (["fold-2"], ["fold-2"]),
+])
+def test_default_screener_only_fits_search_folds(inputs, monkeypatch, screen_fold_ids, expected_folds):
     import numpy as np
     import pandas as pd
     from harness.model_lab import kitchen
-    from harness.model_lab.design_package import execution_contract_to_referee_recipe
 
+    package, _, development, output = inputs
+    contract = build_execution_contract(package, {**config(), "screen_fold_ids": screen_fold_ids})
     monkeypatch.setenv("HARNESS_REFEREE_LEDGER", str(inputs[3].parent / "test-ledger"))
     frame = pd.DataFrame({"x": np.arange(60, dtype=float), "outcome": np.arange(60, dtype=float),
                           "group": np.arange(60) // 3})
-    recipe = referee.parse_recipe(execution_contract_to_referee_recipe(inputs[1]))
+    recipe = referee.parse_recipe(execution_contract_to_referee_recipe(contract))
     _, hidden_indices = referee.static_confirmation_indices(frame, recipe)
     frame.loc[hidden_indices, ["x", "outcome"]] = 987654321.
-    frame.to_csv(inputs[2], index=False)
+    frame.to_csv(development, index=False)
     calls = []
     def fit(source, train, batches, target_col, context, **kwargs):
         calls.append((train, batches))
@@ -1075,17 +1491,108 @@ def test_default_screener_only_fits_single_search_fold(inputs, monkeypatch):
         assert all(batch["x"].max() < 60 for batch, _ in batches)
         return kitchen.KitchenBatchResult([batch["x"].to_numpy() for batch, _ in batches], b"model", 0.)
     monkeypatch.setattr(kitchen, "run_candidate_batches", fit)
-    result, transport, evaluator = run(inputs, [turn(inputs[1], "screen_candidate"), turn(inputs[1], "stop_and_promote")])
-    assert len(calls) == 1 and not evaluator.calls
-    assert [f["fold_id"] for f in transport.contexts[1]["screened_candidates"][0]["quick_screen"]["folds"]] == ["fold-1"]
+    result, transport, evaluator = run(
+        (package, contract, development, output), [turn(contract, "screen_candidate"), *stop_and_confirm(contract)]
+    )
+    assert len(calls) == len(expected_folds) and not evaluator.calls
+    folds = transport.contexts[1]["screened_candidates"][0]["quick_screen"]["folds"]
+    assert [fold["fold_id"] for fold in folds] == expected_folds
     assert result["screen_attempts"] == 1 and result["confirmation_attempts"] == 0
     assert "987654321" not in json.dumps(transport.contexts)
+
+
+def test_screen_ranks_one_rule_across_folds_and_ignores_empty_ranking_queries_for_gain(inputs, monkeypatch):
+    import pandas as pd
+    from harness.model_lab import kitchen
+
+    package, _, development, output = inputs
+    contract = build_execution_contract(package, {
+        **config("ranking"), "rule_baselines": ["x"], "capacity": 1,
+        "objective_spec": {"metric_id": "ndcg", "params": {"k": 1}},
+    })
+    monkeypatch.setenv("HARNESS_REFEREE_LEDGER", str(output.parent / "test-ledger"))
+    document = execution_contract_to_referee_recipe(contract)
+    recipe = referee.parse_recipe(document)
+    frame = pd.DataFrame([
+        {"x": position, "outcome": 0, "group": f"query-{number}"}
+        for number in range(4)
+        for position in range(3)
+    ])
+    search = referee.prepare_frame(frame, recipe, search_only=True)
+    folds = referee.make_folds(search, recipe)
+    # The feature rule wins fold 1, the constant rule wins fold 2, and fold 3 has no positive outcomes.
+    for fold, outcomes in zip(folds, ([0, 4, 4], [4, 4, 2], [0, 0, 0]), strict=True):
+        groups = fold.evaluation["group"]
+        frame.loc[frame["group"].isin(groups), "outcome"] = outcomes
+    frame.to_csv(development, index=False)
+    candidate = output.parent / "candidate.py"
+    candidate.write_text(
+        "def fit(train_df, target_col, context):\n    return 1\n"
+        "def predict(eval_df, model_state, context):\n    return -(eval_df['x'] - model_state)**2\n",
+        encoding="utf-8",
+    )
+
+    def fit(source, train, batches, target_col, context, **kwargs):
+        predictions = [-(batch["x"].to_numpy() - 1)**2 for batch, _ in batches]
+        return kitchen.KitchenBatchResult(predictions, b"model", 0.)
+
+    monkeypatch.setattr(kitchen, "run_candidate_batches", fit)
+    controller = IterativeDesignController(Transport([]), prompts_dir=PROMPTS)
+    report = controller._screen(contract, candidate, document, development)
+    assert report["strongest_baseline"] == "feature:x"
+    assert report["baseline_score"] == pytest.approx(.75)
+    assert report["primary_score"] == pytest.approx(1.)
+    assert report["gain"] == pytest.approx(.25)
+    assert report["metrics"]["zero_outcome_false_alerts"] == 1
+    assert [fold["strongest_baseline"] for fold in report["folds"]] == ["feature:x"] * 3
+    assert [fold["baseline_score"] for fold in report["folds"]] == [1., .5, 0.]
+    assert [fold["gain"] for fold in report["folds"]] == [0., .5, 0.]
+
+
+@pytest.mark.parametrize(("configured_timeout", "expected_timeout"), [(None, 120.), (17.5, 17.5)])
+def test_screen_submit_and_finalization_use_registered_timeouts(inputs, monkeypatch, configured_timeout, expected_timeout):
+    import numpy as np
+    import pandas as pd
+    from harness.model_lab import kitchen
+
+    package, _, development, output = inputs
+    contract = build_execution_contract(package, dict(config(), timeout=configured_timeout))
+    frame = pd.DataFrame({"x": np.arange(60, dtype=float), "outcome": np.arange(60, dtype=float),
+                          "group": np.arange(60) // 3})
+    frame.to_csv(development, index=False)
+    monkeypatch.setenv("HARNESS_REFEREE_LEDGER", str(output.parent / "test-ledger"))
+    fit_calls, predict_timeouts = [], []
+
+    def fit(source, train, batches, target_col, context, *, timeout, execution_profile="official_reproducible",
+            **kwargs):
+        fit_calls.append((execution_profile, timeout))
+        return kitchen.KitchenBatchResult([batch["x"].to_numpy() for batch, _ in batches], b"model", 0.)
+
+    def predict(source, model, batches, target_col, *, timeout, **kwargs):
+        predict_timeouts.append(timeout)
+        return [batch["x"].to_numpy() for batch, _ in batches]
+
+    monkeypatch.setattr(kitchen, "run_candidate_batches", fit)
+    monkeypatch.setattr(kitchen, "predict_frozen_batches", predict)
+    transport = Transport([turn(contract, "screen_candidate"), turn(contract)])
+    controller = IterativeDesignController(transport, prompts_dir=PROMPTS, budget=DesignBudget(max_turns=2))
+    result = controller.run(package, contract, development, output)
+
+    assert result["screen_attempts"] == result["candidate_attempts"] == 1
+    assert result["failed_attempts"] == 0
+    assert set(fit_calls[:-1]) == {("screen_fast", expected_timeout), ("official_reproducible", expected_timeout)}
+    assert fit_calls[-1] == ("official_reproducible", 2.5 * expected_timeout)
+    assert set(predict_timeouts) == {expected_timeout}
+    assert [context["runtime_limits"]["worker_timeout_seconds"] for context in transport.contexts] == [
+        expected_timeout, expected_timeout,
+    ]
 
 
 @pytest.mark.parametrize("confirmation_passed", [True, False])
 def test_budget_expansion_never_reopens_confirmation(inputs, confirmation_passed):
     evaluator = Evaluator(confirmation_passed=confirmation_passed)
-    result, _, _ = run(inputs, [turn(inputs[1]), turn(inputs[1], "stop_and_promote")], evaluator=evaluator)
+    result, _, _ = run(inputs, [turn(inputs[1]), *stop_and_confirm(inputs[1])], evaluator=evaluator,
+                       budget=DesignBudget(max_turns=40, max_candidates=20))
     expanded = DesignBudget(max_turns=100, max_candidates=50)
     resumed = IterativeDesignController(Transport([]), prompts_dir=PROMPTS, budget=expanded,
                                        evaluator=evaluator).run(*inputs, resume=True)
@@ -1097,7 +1604,7 @@ def test_expanded_resume_rejects_changed_instruction(inputs, tmp_path):
     import shutil
     prompts = tmp_path / "prompts"
     shutil.copytree(PROMPTS, prompts)
-    IterativeDesignController(Transport([turn(inputs[1], "stop_and_promote")]), prompts_dir=prompts).run(*inputs)
+    IterativeDesignController(Transport(stop_and_confirm(inputs[1])), prompts_dir=prompts).run(*inputs)
     path = prompts / "autonomous_model_design.md"
     path.write_text(path.read_text(encoding="utf-8") + "\nChanged instruction.\n", encoding="utf-8")
     with pytest.raises(ValueError, match="Resume inputs"):
@@ -1109,7 +1616,7 @@ def test_unknown_patch_parent_charges_only_failure_budget(inputs):
     bad = turn(inputs[1], implementation_kind="patch", patch={"parent_bundle_id": "unknown",
         "parent_source_sha256": "a" * 64, "patches": [{"slot": "postprocessor",
         "source_code": "def postprocessor(prediction, postprocess_state, context):\n    return prediction\n"}]})
-    result, transport, evaluator = run(inputs, [bad, turn(inputs[1]), turn(inputs[1], "stop_and_promote")])
+    result, transport, evaluator = run(inputs, [bad, turn(inputs[1]), *stop_and_confirm(inputs[1])])
     assert result["failed_attempts"] == 1 and result["candidate_attempts"] == 1
     assert len(evaluator.calls) == 2
     assert transport.contexts[1]["feedback"][-1]["code"] == "unknown_patch_parent_bundle"
@@ -1122,8 +1629,8 @@ def test_interrupted_screen_is_not_replayed_on_expanded_resume(inputs):
         raise KeyboardInterrupt()
     first = turn(inputs[1], "screen_candidate")
     with pytest.raises(KeyboardInterrupt):
-        run(inputs, [first], screener=screener)
-    controller = IterativeDesignController(Transport([first, turn(inputs[1], "stop_and_promote")]),
+        run(inputs, [first], screener=screener, budget=DesignBudget(max_turns=40))
+    controller = IterativeDesignController(Transport([first, *stop_and_confirm(inputs[1])]),
         prompts_dir=PROMPTS, screener=screener, budget=DesignBudget(max_turns=50))
     result = controller.run(*inputs, resume=True)
     assert len(calls) == 1 and result["failed_attempts"] == 1
@@ -1149,7 +1656,7 @@ def test_inspection_validates_full_source_before_storing(inputs, monkeypatch):
     monkeypatch.setattr(module, "load_bundle", contaminated)
     result, transport, _ = run(inputs, [first,
         turn(inputs[1], "inspect_candidate", bundle_ids=[bundle.bundle_id]),
-        turn(inputs[1], "needs_enrichment", missing_signals=["stock"], reason="Missing stock")])
+        turn(inputs[1], "stop_and_promote")], budget=DesignBudget(max_turns=3))
     assert result["failed_attempts"] == 1
     assert transport.contexts[-1]["feedback"][-1]["code"] == "output_policy_blocked"
     assert transport.contexts[-1]["inspected_candidates"] == []
@@ -1172,6 +1679,73 @@ def test_runtime_budget_stops_before_next_external_effect(inputs, monkeypatch):
     assert len(transport.contexts) == 1 and len(evaluator.calls) == 1
 
 
+def test_runtime_budget_checks_again_after_context_build(inputs, monkeypatch):
+    from harness.model_lab.orchestration import controller as module
+
+    clock = [0.]
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
+    build = module.build_model_design_context
+
+    def slow_context(*args, **kwargs):
+        result = build(*args, **kwargs)
+        clock[0] += 6.
+        return result
+
+    monkeypatch.setattr(module, "build_model_design_context", slow_context)
+    result, transport, evaluator = run(inputs, [], budget=DesignBudget(max_runtime_seconds=5.))
+    assert result["status"] == "runtime_exhausted" and result["stop_reason"] == "runtime_seconds"
+    assert result["turns"] == 0 and not transport.contexts and not evaluator.calls
+
+
+def test_runtime_budget_checks_between_screen_folds(inputs, monkeypatch):
+    from harness.model_lab.orchestration import controller as module
+
+    _, contract, development, output = inputs
+    development.write_text("x,outcome,group\n" + "\n".join(f"{i},{i},g{i // 3}" for i in range(60)), encoding="utf-8")
+    monkeypatch.setenv("HARNESS_REFEREE_LEDGER", str(output.parent / "ledger"))
+    clock, folds = [0.], []
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
+
+    def screen(source, search, fold, *args, **kwargs):
+        folds.append(fold.fold_id)
+        clock[0] += 6.
+        return {}, {}
+
+    monkeypatch.setattr(referee, "_quick_screen_fold", screen)
+    result, transport, evaluator = run(inputs, [turn(contract, "screen_candidate")],
+                                      budget=DesignBudget(max_runtime_seconds=5.))
+    assert folds == ["fold-1"] and len(transport.contexts) == 1 and not evaluator.calls
+    assert result["status"] == "runtime_exhausted"
+    assert result["screen_attempts"] == result["failed_attempts"] == 0
+
+
+@pytest.mark.parametrize("exit_kind", ["clean", "recorded_interrupt", "unrecorded_interrupt"])
+def test_resume_only_charges_an_unrecorded_runtime_gap(inputs, monkeypatch, exit_kind):
+    from harness.model_lab.orchestration import controller as module
+
+    clock = [100.]
+    monkeypatch.setattr(module.time, "monotonic", lambda: 0.)
+    monkeypatch.setattr(module.time, "time", lambda: clock[0])
+    initial, _, _ = run(inputs, [], budget=DesignBudget(max_turns=0, max_runtime_seconds=5.))
+    assert initial["phase"] == "STOPPED"
+    if exit_kind != "clean":
+        journal = DesignJournal(inputs[3])
+        state = journal.restore()
+        state.update(phase="WAIT_FOR_DESIGN", status="running")
+        if exit_kind == "recorded_interrupt":
+            state["checkpoint_inactive"] = True
+        journal.record(state, "turn_reserved")
+    abnormal = exit_kind == "unrecorded_interrupt"
+    clock[0] += 120.
+    transport = Transport([turn(inputs[1], "stop_and_promote")])
+    controller = IterativeDesignController(transport, prompts_dir=PROMPTS, evaluator=Evaluator(),
+                                           budget=DesignBudget(max_turns=1, max_runtime_seconds=10.))
+    result = controller.run(*inputs, resume=True)
+    assert result["status"] == ("runtime_exhausted" if abnormal else "no_qualified_candidate")
+    assert len(transport.contexts) == int(not abnormal)
+    assert DesignJournal(inputs[3]).restore()["elapsed_seconds"] == (120. if abnormal else 0.)
+
+
 def test_freeze_resume_finishes_without_repeating_confirmation(inputs, monkeypatch):
     original = IterativeDesignController._freeze
     def interrupt(*args):
@@ -1179,7 +1753,7 @@ def test_freeze_resume_finishes_without_repeating_confirmation(inputs, monkeypat
     monkeypatch.setattr(IterativeDesignController, "_freeze", staticmethod(interrupt))
     evaluator = Evaluator()
     with pytest.raises(KeyboardInterrupt):
-        run(inputs, [turn(inputs[1]), turn(inputs[1], "stop_and_promote")], evaluator)
+        run(inputs, [turn(inputs[1]), *stop_and_confirm(inputs[1])], evaluator)
     monkeypatch.setattr(IterativeDesignController, "_freeze", staticmethod(original))
     result = IterativeDesignController(Transport([]), prompts_dir=PROMPTS, evaluator=evaluator).run(*inputs, resume=True)
     assert result["status"] == "ready_for_holdout" and result["phase"] == "DONE"
@@ -1211,7 +1785,8 @@ def test_referee_module_approval_flows_through_probes_manifest_and_holdout(tmp_p
     def predict(source, model, batches, target_col, *, timeout, extra_allowed_modules):
         calls.append(("predict", extra_allowed_modules))
         return [data["x"].to_numpy() * 2 for data, _ in batches]
-    def fit(source, train, batches, target_col, context, *, timeout, extra_allowed_modules, verify_parity=True):
+    def fit(source, train, batches, target_col, context, *, timeout, extra_allowed_modules, verify_parity=True,
+            execution_profile="official_reproducible"):
         calls.append(("fit", extra_allowed_modules))
         predictions = predict(source, b"model", batches, target_col, timeout=timeout,
                               extra_allowed_modules=extra_allowed_modules)
@@ -1239,3 +1814,142 @@ def test_referee_module_approval_flows_through_probes_manifest_and_holdout(tmp_p
     assert official["status"] == "OFFICIAL_HOLDOUT_SCORED"
     assert calls and all(modules == ("torch",) for _, modules in calls)
     assert referee._EXTRA_MODULES.get() == ()
+
+
+@pytest.mark.parametrize("action", ["deploy_rule", "stop_and_promote"])
+def test_v33_recommends_search_rule_without_any_ml_candidate(inputs, action):
+    package, _, development, output = inputs
+    settings = config()
+    del settings["gate"]
+    contract = build_execution_contract(package, settings)
+    rows = [f"{i},10,{i // 3}" for i in range(60)]
+    development.write_text("x,outcome,group\n" + "\n".join(rows), encoding="utf-8")
+
+    reply = {"action": action}
+    if action == "stop_and_promote":
+        reply.update(reason="No improvement", recommended_bundle_id="host-selects")
+    replies = [reply, reply] if action == "stop_and_promote" else [reply]
+    result, transport, evaluator = run((package, contract, development, output), replies)
+
+    assert result["status"] == "deploy_rule" and result["phase"] == "DONE"
+    assert result["turns"] == len(replies)
+    assert result["failed_attempts"] == result["confirmation_attempts"] == 0
+    if action == "stop_and_promote":
+        assert transport.contexts[1]["feedback"][-1]["exploration_status"] == {
+            "completed_official_count": 0,
+            "distinct_families_tried": [],
+            "stale_rounds_since_best": None,
+            "best_official_score": None,
+        }
+    assert not evaluator.calls
+    recommendation = result["rule_recommendation"]
+    assert recommendation["eligible_rule"] == recommendation["strongest_baseline"]
+    assert recommendation["primary_metric"] == "mae" and recommendation["primary_score"] == 0
+    assert next(iter(transport.contexts[0])) == "decision_focus"
+    assert not (output / "ready_for_holdout.json").exists()
+
+
+def test_v33_free_python_and_unlimited_budget_reset_failure_streak(inputs):
+    source = """import mlkit
+from mlkit import ModularPipeline
+
+def fit(train_df, target_col, context):
+    return 1.0
+
+def predict(eval_df, model_state, context):
+    return [model_state] * len(eval_df)
+"""
+    settings = config()
+    del settings["gate"]
+    package, _, development, output = inputs
+    contract = build_execution_contract(package, settings)
+    replies = [None, {"action": "submit_candidate", "source_code": source}, None, *stop_and_confirm(contract)]
+    result, transport, evaluator = run((package, contract, development, output), replies,
+                                       budget=DesignBudget(max_consecutive_failures=2))
+
+    assert result["status"] == "ready_for_holdout"
+    assert result["failed_attempts"] == 2 and result["candidate_attempts"] == 1
+    assert result["consecutive_failures"] == 1 and len(evaluator.calls) == 2
+    assert transport.contexts[1]["remaining_budget"]["consecutive_failures"] == 1
+    assert transport.contexts[2]["remaining_budget"]["consecutive_failures"] == 2
+    assert transport.contexts[4]["remaining_budget"]["consecutive_failures"] == 1
+    for key in ("turns", "candidates", "screen_attempts", "explore_turns", "inspect_turns", "runtime_seconds"):
+        assert transport.contexts[0]["remaining_budget"][key] is None
+
+
+def test_v33_unlimited_budget_stops_after_default_consecutive_failures(inputs):
+    result, transport, evaluator = run(inputs, [None] * 12)
+    assert result["stop_reason"] == "consecutive_failures"
+    assert result["consecutive_failures"] == result["failed_attempts"] == len(transport.contexts) == 8
+    assert not evaluator.calls
+
+
+def test_v33_resume_rejects_a_changed_referee_engine(inputs, monkeypatch):
+    monkeypatch.setattr(referee, "_engine_digest", lambda: "engine-before")
+    run(inputs, stop_and_confirm(inputs[1]))
+    monkeypatch.setattr(referee, "_engine_digest", lambda: "engine-after")
+
+    with pytest.raises(ValueError, match="Resume inputs.*evaluation engine"):
+        IterativeDesignController(Transport([]), prompts_dir=PROMPTS).run(*inputs, resume=True)
+
+
+def test_v33_dependency_change_requires_new_search_before_confirmation(inputs, monkeypatch):
+    from harness.model_lab.orchestration import controller as module
+
+    installed = set()
+    monkeypatch.setattr(referee, "_engine_digest", lambda: "engine-after" if installed else "engine-before")
+    monkeypatch.setattr(module, "_import_available", lambda name: name in installed)
+
+    def install(package, *, timeout_seconds):
+        assert package == "torch" and timeout_seconds > 0
+        installed.add("torch")
+
+    candidate = turn(inputs[1])
+    request = {"action": "request_library", "package_name": "torch", "import_name": "torch",
+               "reason": "Try a neural model", "expected_gain": "Better prediction"}
+    result, transport, evaluator = run(
+        inputs, [candidate, request, candidate, *stop_and_confirm(inputs[1])], library_installer=install)
+    assert DesignBudget().allow_library_install is True
+    assert result["status"] == "ready_for_holdout" and result["extra_allowed_modules"] == ["torch"]
+    assert [entry["evaluation_status"] for entry in transport.contexts[-1]["previous_candidates"]] == [
+        "engine_changed", "completed"]
+    assert "search" not in transport.contexts[-1]["previous_candidates"][0]
+    stale_id = transport.contexts[-1]["previous_candidates"][0]["bundle_id"]
+    assert not any(stale_id in file["path"] for file in transport.contexts[-1]["workspace_files"])
+    assert evaluator.calls[-1]["search_run_dir"] == evaluator.calls[1]["output"]
+    assert evaluator.calls[-1]["search_run_dir"] != evaluator.calls[0]["output"]
+    assert DesignJournal(inputs[3]).restore()["binding"]["engine"] == "engine-after"
+
+
+@pytest.mark.parametrize(("errors", "reason", "confirmation_status"), [
+    ((), "confirmation_rejected", "completed"),
+    ((None, ValueError("hidden_secret")), "invalid_request_or_execution_failed", "failed"),
+])
+def test_selected_confirmation_failure_preserves_candidate_even_with_eligible_rule(
+    inputs, errors, reason, confirmation_status,
+):
+    package, _, development, output = inputs
+    settings = config()
+    settings.pop("gate")
+    contract = build_execution_contract(package, settings)
+    rows = [f"{i},10,{i // 3}" for i in range(60)]
+    development.write_text("x,outcome,group\n" + "\n".join(rows), encoding="utf-8")
+    evaluator = Evaluator(confirmation_passed=False, errors=errors)
+
+    result, transport, _ = run((package, contract, development, output),
+                               [turn(contract), *stop_and_confirm(contract)], evaluator)
+
+    state = DesignJournal(output).restore()
+    assert transport.contexts[-1]["decision_focus"]["strongest_simple_rule"]["eligible_rule"]
+    assert result["status"] == "confirmation_failed" and result["phase"] == "STOPPED"
+    assert result["selected_bundle_id"] == state["candidates"][0]["bundle_id"]
+    assert result["confirmation_attempts"] == 1
+    assert result["confirmation_failure"] == {"stage": "confirmation", "reason": reason}
+    assert state["confirmation"]["status"] == confirmation_status
+    assert state["confirmation"]["failure"] == result["confirmation_failure"]
+    assert "rule_recommendation" not in result and "rule_recommendation" not in state
+    assert not (output / "ready_for_holdout.json").exists()
+    assert "hidden_secret" not in json.dumps([result, transport.contexts, state])
+    resumed = IterativeDesignController(Transport([]), prompts_dir=PROMPTS, evaluator=evaluator)
+    assert resumed.run(package, contract, development, output, resume=True) == result
+    assert len(evaluator.calls) == 2

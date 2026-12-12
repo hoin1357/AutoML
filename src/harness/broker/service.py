@@ -10,12 +10,15 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
+from harness.contracts.consultation import validate_consultation_scope
+
 from . import injection_guard
 from .capabilities import DATA_KINDS
+from .column_eligibility import column_input_exclusion
 from .context import ContextBuilder, RoleArtifact, RoleContext, RoleScope
 from .dto import ROLE_DTOS
 from .release import UNTRUSTED_DATA_CONTEXT_VERSION, PromptRelease, canonical_json, digest
-from .transport import APITransport, TransportResult
+from .transport import APITransport, TransportResult, TransportStatus, normalize_transport_result, send_attempt
 
 
 STATUS_ERRORS = {
@@ -32,8 +35,12 @@ STATUS_ERRORS = {
 
 
 class BrokerError(RuntimeError):
-    def __init__(self, code: str):
+    def __init__(self, code: str, *, reason: str | None = None, detail_code: str | None = None,
+                 transport_status: TransportStatus | None = None):
         self.code = code
+        self.reason = reason
+        self.detail_code = detail_code
+        self.transport_status = transport_status
         super().__init__(code)
 
 
@@ -62,11 +69,14 @@ class Receipt:
         return json.loads(self.response_json)
 
 
+_SCOPE_SELECTION_FIELDS = ("accepted_terms", "rejected_terms", "rejected_external_tables", "excluded_inputs")
+_SCOPE_DETAIL_FIELDS = (*_SCOPE_SELECTION_FIELDS, "open_hypotheses", "data_limitations")
 _SCOPE_FIELDS = (
     "recommended_track", "proposed_direction", "proposed_grain", "enrichment_suggestions",
     "infeasible_requests", "required_additional_data", "data_evidence_ids",
-    "adjustment_reason", "unobserved_signals", "decision_terms",
+    "adjustment_reason", "unobserved_signals", "decision_terms", *_SCOPE_DETAIL_FIELDS,
 )
+_LEGACY_CONSULTATION_FIELDS = {"questions", "customer_brief", "ready_for_ontology", "ready_for_training", "open_questions"}
 
 _REVISION_CONTEXTS = {"5": "5", "6": "6", UNTRUSTED_DATA_CONTEXT_VERSION: "6"}
 
@@ -75,12 +85,28 @@ def _scope_signature(payload: dict) -> str:
     return canonical_json({key: payload.get(key) for key in _SCOPE_FIELDS})
 
 
+def _decision_terms_dump(terms) -> dict:
+    result = terms.model_dump(mode="json", exclude_none=True)
+    # Unknown cost and capacity have been explicit terms since v2.4.0.
+    result.update(capacity=terms.capacity, miss_cost=terms.miss_cost, false_alarm_cost=terms.false_alarm_cost)
+    return result
+
+
 def _payload_dump(payload) -> dict:
     result = payload.model_dump(mode="json", exclude_none=True)
     if getattr(payload, "decision_terms", None) is not None:
-        # An unknown cost/capacity is an explicit part of the signed decision.
-        result["decision_terms"] = payload.decision_terms.model_dump(mode="json")
+        result["decision_terms"] = _decision_terms_dump(payload.decision_terms)
     return result
+
+
+def _changed_terms(payload, previous_scope: dict) -> list[tuple[object, object]]:
+    previous = previous_scope["decision_terms"]
+    current = _decision_terms_dump(payload.decision_terms)
+    changes = [(previous.get(key), current.get(key)) for key in sorted(previous.keys() | current.keys())
+               if previous.get(key) != current.get(key)]
+    changes.extend((previous_scope.get(key), getattr(payload, key)) for key in (*_SCOPE_SELECTION_FIELDS, "data_limitations")
+                   if previous_scope.get(key) != getattr(payload, key))
+    return changes
 
 
 @dataclass(frozen=True)
@@ -174,7 +200,7 @@ class AutoMessageBroker:
         self._builder = ContextBuilder(release)
         self._requests: dict[str, BrokerRequest] = {}
         self._attempts: set[str] = set()
-        self._receipts: dict[str, tuple[TransportResult, str | None, str | None]] = {}
+        self._receipts: dict[str, tuple[TransportResult, str | None, BrokerError | None]] = {}
         self._committed: dict[tuple[RoleScope, str], str] = {}
         self._logical_requests: dict[tuple[RoleScope, str], tuple[str, RoleContext]] = {}
         self._pending_directions: dict[RoleScope, _ScopeAdjustment] = {}
@@ -193,6 +219,8 @@ class AutoMessageBroker:
         if artifact_scope not in {"test_only", "service"}:
             raise ValueError("Unknown broker artifact scope")
         context = self._builder.build(scope, artifacts)
+        if retry_error := state.get("previous_validation_error"):
+            context = context.with_previous_validation_error(retry_error)
         if self.transport.live:
             if artifact_scope != "service":
                 raise BrokerError("LLM_LIVE_FIXTURE_DENIED")
@@ -207,20 +235,30 @@ class AutoMessageBroker:
             if canonical_json(config) != self.release.model_config_json:
                 raise BrokerError("LLM_RUN_SPEC_MISMATCH")
         request_id = request_id or uuid4().hex
-        request = BrokerRequest(
-            request_id=request_id,
-            logical_request_id=logical_request_id or request_id,
-            llm_attempt_id=uuid4().hex,
-            role_session_id=role_session_id or uuid4().hex,
-            scope=scope,
-            artifact_scope=artifact_scope,
-            parent_state_hash=digest(state),
-            prompt_release_id=self.release.release_id,
-            input_artifact_hashes=tuple((ref.artifact_id, ref.sha256) for ref in artifacts),
-            rendered_context_hash=digest(context.messages),
-            context=context,
-        )
         with self._lock:
+            pending = self._pending_directions.get(scope)
+            if pending is not None and pending.scope_signature is not None:
+                fields = json.loads(context.schema_json)["$defs"]["ConsultationPayload"]["properties"]
+                if "accepted_terms" in fields:
+                    inputs = json.loads(context.messages[1][1])["artifacts"]
+                    reply = pending.displayed_reply(_consultation_turns(inputs))
+                    tainted = {turn_id for risk in json.loads(context.input_risks_json)
+                               for turn_id in risk["customer_turn_ids"]}
+                    if reply is not None and reply[1] == "accept" and reply[0] not in tainted:
+                        context = context.with_confirmed_scope(reply[0], json.loads(pending.scope_signature))
+            request = BrokerRequest(
+                request_id=request_id,
+                logical_request_id=logical_request_id or request_id,
+                llm_attempt_id=uuid4().hex,
+                role_session_id=role_session_id or uuid4().hex,
+                scope=scope,
+                artifact_scope=artifact_scope,
+                parent_state_hash=digest(state),
+                prompt_release_id=self.release.release_id,
+                input_artifact_hashes=tuple((ref.artifact_id, ref.sha256) for ref in artifacts),
+                rendered_context_hash=digest(context.messages),
+                context=context,
+            )
             if request_id in self._requests:
                 raise BrokerError("LLM_REQUEST_ID_CONFLICT")
             logical_key = (scope, request.logical_request_id)
@@ -243,7 +281,7 @@ class AutoMessageBroker:
             self._attempts.add(request.request_id)
         if self._authorize_attempt is not None:
             self._authorize_attempt(request)
-        result = self.transport.send(request.context)
+        result = send_attempt(self.transport, request.context)
         if self._record_attempt_result is not None:
             self._record_attempt_result(request, result)
         return result
@@ -253,22 +291,27 @@ class AutoMessageBroker:
         return self.accept(request, self.send(request), current_state=state)
 
     def accept(self, request: BrokerRequest, result: TransportResult, *, current_state: dict) -> Receipt:
+        result = normalize_transport_result(result)
         with self._lock:
             self._assert_issued(request)
             if request.request_id not in self._attempts:
                 raise BrokerError("LLM_ATTEMPT_NOT_SENT")
             previous = self._receipts.get(request.request_id)
             if previous is not None:
-                prior_result, response, reason = previous
+                prior_result, response, failure = previous
                 if prior_result != result:
                     raise BrokerError("LLM_RESPONSE_CONFLICT")
-                if reason is not None:
-                    raise BrokerError(reason)
+                if failure is not None:
+                    raise BrokerError(failure.code, reason=failure.reason, detail_code=failure.detail_code,
+                                      transport_status=failure.transport_status)
                 return Receipt(response, duplicate=True)
             try:
                 envelope = self._validate_result(request, result, current_state)
             except BrokerError as error:
-                self._receipts[request.request_id] = (result, None, error.code)
+                self._receipts[request.request_id] = (result, None, BrokerError(
+                    error.code, reason=error.reason, detail_code=error.detail_code,
+                    transport_status=error.transport_status,
+                ))
                 raise
             response = canonical_json(envelope)
             if request.scope.actor == "consultation":
@@ -300,31 +343,41 @@ class AutoMessageBroker:
         if (request.scope, request.logical_request_id) in self._committed:
             raise BrokerError("LLM_LOGICAL_REQUEST_COMMITTED")
         if result.status != "completed":
-            raise BrokerError(STATUS_ERRORS.get(result.status, "LLM_PROVIDER_REJECTED"))
-        if not result.output:
-            raise BrokerError("LLM_MISSING_OUTPUT")
+            raise BrokerError(STATUS_ERRORS[result.status], transport_status=result.status)
         actor = request.scope.actor
         guard_enabled = (self.release.context_builder_version == UNTRUSTED_DATA_CONTEXT_VERSION
                          and actor in {"consultation", "ontology"})
         risks = json.loads(request.context.input_risks_json)
         try:
             data = json.loads(result.output, object_pairs_hook=_unique_json_object, parse_constant=_reject_constant)
+        except (ValueError, TypeError):
+            raise BrokerError("LLM_SCHEMA_INVALID", reason="invalid_json") from None
+        try:
             if guard_enabled:
                 injection_guard.validate_output(data, request.context.messages[0][1], risk_present=bool(risks))
             proposal = ROLE_DTOS[actor].model_validate(data)
-            schema = json.loads(request.context.schema_json)
-            payload_type = schema["properties"]["payload"]["$ref"].rsplit("/", 1)[1]
-            allowed_payload_fields = schema["$defs"][payload_type]["properties"]
-            _check_pinned_fields(data, schema, schema["$defs"])
         except injection_guard.InjectionBlocked:
             raise BrokerError("LLM_PROMPT_INJECTION_BLOCKED") from None
         except (ValidationError, ValueError, TypeError):
-            raise BrokerError("LLM_SCHEMA_INVALID") from None
+            raise BrokerError("LLM_SCHEMA_INVALID", reason="invalid_response_shape") from None
+        try:
+            schema = json.loads(request.context.schema_json)
+            payload_type = ("ConsultationPayload" if actor == "consultation"
+                            else schema["properties"]["payload"]["$ref"].rsplit("/", 1)[1])
+            allowed_payload_fields = schema["$defs"][payload_type]["properties"]
+            _check_pinned_fields(data, schema, schema["$defs"])
+            extended_consultation = actor == "consultation" and "accepted_terms" in allowed_payload_fields
+            if (actor == "consultation" and not extended_consultation
+                    and not _LEGACY_CONSULTATION_FIELDS <= data["payload"].keys()):
+                raise ValueError("Missing fields in the pinned consultation contract.")
+        except (ValueError, TypeError):
+            raise BrokerError("LLM_SCHEMA_INVALID", reason="invalid_pinned_contract") from None
         _validate_meaning(
             proposal, request.context, self._pending_directions.get(request.scope),
             require_terms=self._require_decision_terms and "decision_terms" in allowed_payload_fields,
             revision_version=_REVISION_CONTEXTS.get(self.release.context_builder_version),
             extended_ontology="decision_grain" in allowed_payload_fields,
+            extended_consultation=extended_consultation,
             strict_question_fields=guard_enabled,
             injection_risks=risks if guard_enabled else [],
         )
@@ -355,12 +408,15 @@ def _reject_constant(_: str) -> None:
 
 
 def _check_pinned_fields(value, schema, definitions):
-    """Reject fields added after this release, including nested proposal fields."""
+    """Reject fields or enum values added after this release, including nested ones."""
     if "$ref" in schema:
         schema = definitions[schema["$ref"].rsplit("/", 1)[1]]
-    if "anyOf" in schema and isinstance(value, (dict, list)):
-        schema = next((option for option in schema["anyOf"] if option.get("type") != "null"), {})
-        _check_pinned_fields(value, schema, definitions)
+    if "anyOf" in schema:
+        options = [option for option in schema["anyOf"] if option.get("type") != "null"]
+        if options and (isinstance(value, (dict, list)) or value is not None and len(options) == 1):
+            _check_pinned_fields(value, options[0], definitions)
+    elif "enum" in schema and value not in schema["enum"]:
+        raise ValueError("Value outside the pinned role contract.")
     elif isinstance(value, dict) and "properties" in schema:
         properties = schema["properties"]
         if not value.keys() <= properties.keys():
@@ -449,8 +505,9 @@ def _claims_missing_observed_column(gaps, visible):
     return False
 
 
-def _check_scope_columns(terms, selected):
+def _check_scope_columns(terms, selected, *, check_input_eligibility):
     by_column = {}
+    grain_refs = {(ref.table_id, ref.column) for ref in terms.grain_columns}
     signal_refs = {(ref.table_id, ref.column) for ref in terms.signal_columns}
     outcome_refs = {(ref.table_id, ref.column) for ref in terms.outcome_columns}
     verified_tables = set()
@@ -468,7 +525,7 @@ def _check_scope_columns(terms, selected):
             name = table["table_id"]
             for column in table["columns"]:
                 if column["missing_rate"] != 1:
-                    by_column.setdefault((name, column["name"]), set()).add(column["availability"])
+                    by_column.setdefault((name, column["name"]), []).append(column)
             used_external = [c for c in table["columns"] if (name, c["name"]) in signal_refs]
             if table["source_status"] == "profiled" and (name in published or used_external and all(
                     c["availability"] in {"static", "known_in_advance"} and c["missing_rate"] != 1
@@ -478,18 +535,29 @@ def _check_scope_columns(terms, selected):
     if (len(accept) != len(terms.accepted_external_tables) or len(reject) != len(terms.rejected_external_tables)
             or any(not value.strip() for value in accept | reject)
             or accept & reject or not accept <= verified_tables):
-        raise BrokerError("LLM_SEMANTIC_INVALID")
+        raise BrokerError("LLM_SEMANTIC_INVALID", reason="invalid_scope_columns")
     for role in ("grain_columns", "signal_columns", "outcome_columns"):
         refs = [(ref.table_id, ref.column) for ref in getattr(terms, role)]
         if len(set(refs)) != len(refs):
-            raise BrokerError("LLM_SEMANTIC_INVALID")
+            raise BrokerError("LLM_SEMANTIC_INVALID", reason="invalid_scope_columns")
         for ref in refs:
             # This admits a *historical* version as a candidate. The design
             # must resolve its vintage and lag at each decision origin.
             historical = role == "signal_columns" and ref in outcome_refs and ref[0] in historic_publications
-            if (ref not in by_column or ref[0] in reject
-                    or (role != "outcome_columns" and not historical and "after_outcome" in by_column[ref])):
-                raise BrokerError("LLM_SEMANTIC_INVALID")
+            records = by_column.get(ref)
+            if not records or ref[0] in reject:
+                raise BrokerError("LLM_SEMANTIC_INVALID", reason="invalid_scope_columns")
+            if check_input_eligibility and role == "signal_columns":
+                invalid_input = ref in grain_refs or (ref in outcome_refs and not historical) or any(
+                    not (historical and exclusion == "after_outcome")
+                    for record in records if (exclusion := column_input_exclusion(ref[1], record))
+                )
+            else:
+                invalid_input = role != "outcome_columns" and not historical and any(
+                    record["availability"] == "after_outcome" for record in records
+                )
+            if invalid_input:
+                raise BrokerError("LLM_SEMANTIC_INVALID", reason="invalid_scope_columns")
 
 
 # A digit followed by 만 denotes ten thousand, not a request to keep only one option.
@@ -503,7 +571,18 @@ _REQUEST = re.compile(r"\b(?:please|send|use|show|keep|remove|drop|replace|chang
                       r"주세요|주십시오|부탁|바랍니다|원합니다|원해요|싶어요|해요|할게요")
 _CONDITIONAL = re.compile(r"\b(?:if|unless|maybe|perhaps|provided|might)\b|만약|경우|(?:라면|다면|으면|되면|하면)")
 _REMOVAL = re.compile(r"\b(?:drop|remove|omit|exclude|skip|without)\b|빼|제외|생략|없애|쓰지 않")
-_STOP = re.compile(r"\b(?:stop|cancel|no thanks|end (?:it|this|here))\b|그만|취소|멈춰|중단|하지 마")
+# In Korean, 취소 can also name the outcome a customer wants to predict.
+_STOP = re.compile(r"\b(?:stop|cancel|no thanks|end (?:it|this|here))\b|그만|멈춰|중단"
+                   r"|취소(?=\s*(?:$|[.!?,;]|해|하(?:세|십|겠|자|고|기로)|할(?:게|래|까요)|합니"
+                   r"|(?:를\s*)?(?:부탁|바랍니다)))"
+                   r"|진행하지\s*않|(?<!제외)(?<!생략)하지\s*마")
+_REVISION_HOLD = re.compile(r"보류(?=\s*(?:$|하|해|할|합|로|상태로))")
+_HOLD_TOPIC = re.compile(r"(.+?)[은는을를](?:\s+(?:일단|우선|계속|그대로))*")
+_WHOLE_SCOPE = re.compile(
+    r"(?:(?:그럼|다만|일단|우선|이|이번|그|해당|현재|전체|모든)\s+)*"
+    r"(?:건|것|일|상담|논의|요청|제안|수정안|범위|진행|작업|시험|테스트|분석|프로젝트|전체|전부|모두|다)"
+    r"(?:\s+(?:전체|전부|모두|자체))?"
+)
 _ADDITIONAL_CHANGE = re.compile(r"\b(?:except|but|also|plus|change|replace)\b|다만|변경|추가|바꿔|바꾸")
 _REQUEST_FILLER = frozenset("""
     i we you me us the a an and for of to it that this our your then just only please send use show keep instead
@@ -523,7 +602,289 @@ def _request_words(value):
     return words
 
 
-def _recorded_revision(payload, pending, turns, old):
+def _revision_sentences(message):
+    return [clause for part in re.split(r"[!?;\n]+|\.(?=\s|\.|$)", message)
+            if (clause := _normalize(part))]
+
+
+def _revision_clauses(message):
+    """Find active clauses in a native revision, or None for a stop."""
+    if _STOP.search(_normalize(message)):
+        return None
+    active, held = [], False
+    for sentence in _revision_sentences(message):
+        if not _REVISION_HOLD.search(sentence):
+            active.append(sentence)
+            continue
+        # A hold needs a named task. Only other clauses can supply an active edit.
+        for clause in re.split(r",(?!\d)\s*|(?<=보류하[고되])\s+", sentence):
+            hold = _REVISION_HOLD.search(clause)
+            if hold:
+                topic = _HOLD_TOPIC.fullmatch(clause[:hold.start()].rstrip())
+                if topic is None or _WHOLE_SCOPE.fullmatch(topic[1]):
+                    return None
+                held = True
+            else:
+                active.append(clause)
+    return None if held and not _revision_focus(active) else active
+
+
+def _revision_focus(clauses):
+    # An explicit request takes precedence over edit vocabulary in an explanation.
+    for pattern in (_REQUEST, _EDIT):
+        for clause in reversed(clauses):
+            if pattern.search(clause):
+                return clause
+    return ""
+
+
+_MULTIPLIER_WORDS = dict(zip("한 두 세 네 다섯 여섯 일곱 여덟 아홉 열".split(), map(str, range(1, 11))))
+_KOREAN_MULTIPLIER = re.compile(
+    rf"(?<!\w)({'|'.join(_MULTIPLIER_WORDS)})\s*(?=배(?:로|가|를|는|의|라고|라는|보다)?(?!\w))"
+)
+_SOURCE_ROW_COUNT = re.compile(
+    r"(?:(?:지금|현재)\s+있는|기존|원본|제공된)\s+\d[\d,]*\s*행(?:짜리)?(?=\s*(?:csv(?![a-z0-9_])|파일|데이터))"
+)
+_NUMERIC_CAVEAT = re.compile(
+    r"(?:아직\s*(?:모르겠어요|모르겠습니다|미정입니다)|(?:뜻|의미)(?:은|는|이|가)\s*(?:아니에요|아닙니다|아니라고요))$"
+)
+
+
+def _revision_numbers(value):
+    return set(re.findall(r"\d+", _KOREAN_MULTIPLIER.sub(lambda match: _MULTIPLIER_WORDS[match[1]], value)))
+
+
+def _requested_numbers(message):
+    return _revision_numbers(" ".join(
+        _SOURCE_ROW_COUNT.sub("", clause)
+        for sentence in _revision_sentences(message)
+        for clause in re.split(r",\s+", sentence)
+        if _REQUEST.search(clause) or not _NUMERIC_CAVEAT.search(clause)
+    ))
+
+
+_INPUT_COMMAND = (
+    r"(?:^|,\s*)(?:(?:please|also|instead|and)\s+)*"
+    r"(?:(?:revise|change|update)\s+(?:the\s+)?(?:proposal|scope)(?:\s+and\s+|:\s*))?"
+    r"(?:(?:i|we)\s+(?:want|would like)\s+to\s+|(?:could|can|would) you\s+(?:please\s+)?)?"
+)
+_KOREAN_REQUEST_AUXILIARY = r"(?:주(?:세|십|셔|셨|시|실|길|면|고|기|어|었|겠)|줘|부탁)"
+# Require a terminal predicate or a continuation that carries the request.
+_KOREAN_PREDICATE_END = (
+    rf"[가-힣]*(?=\s*(?:$|,|(?:{_KOREAN_REQUEST_AUXILIARY}|싶|보고|예측|비교|검증|진행|사용|활용)\w*\b))"
+)
+_KOREAN_INPUT_COMMAND = (
+    r"(?:(?:도|다|함께|같이|다시|그대로|바로|입력으로|입력에|모델에)\s+)*"
+    r"(?:써|쓰(?:세|십|겠|고|며)|쓸게|씁|쓴다|넣(?:어|으세|으십|겠|습)"
+    r"|(?:사용|포함|활용|반영|검증)(?:\s*(?:해|하(?:세|십|여|고|겠|며)|할게|합|한다)|(?=\s*(?:$|,|부탁))))"
+    rf"{_KOREAN_PREDICATE_END}"
+)
+_KOREAN_CHANGE_COMMAND = (
+    rf"(?:바꿔|바꾸(?:세|십|고|겠)|바꿉|(?:변경|수정)(?:해|하(?:세|십|여|겠)|합)){_KOREAN_PREDICATE_END}"
+)
+_KOREAN_NEGATED_EXCLUSION = r"(?:제외|생략)하지\s*(?:않|말|마)"
+_KOREAN_EXCLUSION_REVOCATION = (
+    rf"(?:(?:제외|생략)하지\s*(?:않(?:아|고|습|겠)|말(?:고|아)|마){_KOREAN_PREDICATE_END}"
+    r"|(?:빼는|(?:제외|생략)(?:하는|한)?)\s*(?:조건|제한|방침|규칙|범위)(?:은|는|을|를)?\s*"
+    rf"(?:{_KOREAN_CHANGE_COMMAND}|(?:없애|풀어){_KOREAN_PREDICATE_END}))"
+)
+_INPUT_ATTRIBUTES = r"(?:변수|특성|속성|정보|항목|입력(?:값| 열)?|열|컬럼)"
+_KOREAN_COUNT = r"\d+\s*개"
+_KOREAN_INPUT_OBJECT = rf"{_INPUT_ATTRIBUTES}(?:\s*{_KOREAN_COUNT})?(?:을|를|이|가|은|는|도|과|와|으로|로)?(?!\w)"
+_KOREAN_INPUT_MODIFIER = r"(?![\w·/-]+(?:을|를)\s)[\w·/-]+\s+"
+_KOREAN_ALL_INPUT_SCOPE = (
+    rf"(?<!\w)(?:(?:모든|전체|전부|모두|나머지)\s+(?:{_KOREAN_INPUT_MODIFIER}){{0,3}}{_KOREAN_INPUT_OBJECT}"
+    rf"|{_KOREAN_INPUT_OBJECT}\s+(?:모두|전부|전체|다)(?:을|를|도|로)?(?!\w))"
+)
+_ALL_INPUTS = re.compile(
+    rf"{_INPUT_COMMAND}(?:use|include)\s+(?:(?:all|every)(?:\s+of)?(?:\s+the)?|the(?=\s+remaining\b))"
+    r"(?:(?:\s+(?P<english_count>\d+))?(?:\s+(?:remaining|eligible|available|pre[- ]decision))*"
+    r"\s+(?:inputs?|features?|columns?|attributes?|fields?|variables?|information)|\s+remaining)?"
+    r"(?=\s*(?:$|[,.)]|except\b|excluding\b|without\b|as inputs?\b|please\b))"
+    rf"|(?P<korean_scope>{_KOREAN_ALL_INPUT_SCOPE})\s+"
+    rf"(?:{_KOREAN_INPUT_COMMAND}|{_KOREAN_EXCLUSION_REVOCATION}|(?<=로 ){_KOREAN_CHANGE_COMMAND})"
+    rf"|(?P<korean_remaining>(?<!\w)나머지(?:\s*{_KOREAN_COUNT})?(?:을|를|는|은)?\s+(?:모두|전부|다)?)"
+    rf"\s*{_KOREAN_INPUT_COMMAND}"
+    rf"|(?:^|(?:제외하고|빼고|말고)[,\s]+)(?:모두|전부|다)(?:를)?\s*{_KOREAN_INPUT_COMMAND}"
+)
+_KOREAN_ALL_INPUT_AVAILABILITY = re.compile(
+    rf"(?P<scope>{_KOREAN_ALL_INPUT_SCOPE})\s+(?:볼|확인할|조회할|쓸|사용할|활용할)\s+수\s+있(?:어요|습니다|다|죠|고)?$"
+)
+_KOREAN_SCOPED_INPUT_COMMAND = re.compile(
+    r"(?:(?P<exception>[\w.-]+(?:[\s,·]+[\w.-]+){0,3})\s+(?:제외하고|빼고|말고)[,\s]+)?"
+    rf"{_KOREAN_INPUT_COMMAND}(?:\s+{_KOREAN_REQUEST_AUXILIARY}\w*(?:\s+(?:해\w*|합\w*))?)?"
+)
+_KOREAN_POLITE_WISH = re.compile(r"(?:주셨|주었|줬)으면\s+(?:해|합|좋)")
+_ENGLISH_EXCLUSION_REVOCATION = re.compile(
+    r"\b(?:(?:do not|don't|never)\s+(?:exclude|omit|drop|remove)"
+    r"|(?:lift|remove|drop|revoke)\s+(?:the\s+)?exclusion\s+(?:of|on))\b"
+)
+_INPUT_EXCLUSION_PREFIX = re.compile(
+    r"\b(?:except(?: for)?|excluding|without|exclude|omit|drop|remove|skip|"
+    r"(?:do not|don't|never)\s+(?:include|use|add|train (?:on|with)))\s+"
+)
+_INPUT_EXCLUSION_SUFFIX = (
+    rf"(?!{_KOREAN_NEGATED_EXCLUSION}|{_KOREAN_EXCLUSION_REVOCATION})"
+    r"(?:제외|생략|빼(?:고|줘| 주세요|기|세요)|말고|없이"
+    r"|(?:쓰지|넣지|(?:사용|포함|활용|반영|검증)하지)\s*(?:않|말|마)"
+    r"|(?:must be|should be|is|stays?)\s+(?:excluded|omitted)\b)"
+)
+_INPUT_NEGATION = re.compile(
+    r"\b(?:do not|don't|not|never|cannot|can't|avoid)\b"
+    r"|(?:쓰지|넣지|(?:사용|포함|활용|반영|검증)하지)\s*(?:않|말|마)"
+    r"|(?:포함|사용|활용|반영|검증|쓰|넣)[^.!?]{0,6}지\s*마"
+)
+_INPUT_ALIASES = {
+    "id": ("식별자", "식별 번호", "ids", "identifier", "identifiers", "record id"),
+    "duration": ("통화 시간", "통화 지속 시간", "call duration"),
+    "mosold": ("거래 월", "거래 연월", "매매 연월", "판매 연월", "sale month", "month sold", "sale year and month"),
+    "yrsold": ("거래 연도", "거래 연월", "매매 연월", "판매 연월", "sale year", "year sold", "sale year and month"),
+    "saletype": ("거래 유형", "매매 유형", "판매 유형"),
+    "salecondition": ("거래 조건", "매매 조건", "판매 조건"),
+}
+_COLUMN_LIST = r"(?:[\w.-]+\s*(?:,\s*|and\s+))*"
+_KOREAN_INPUT_LIST = r"(?:\s*(?:[,·]|와|과|랑|및|and)\s*(?:(?:거래|매매|판매)\s+)?[\w.-]+)*"
+_KOREAN_TRANSACTION_LIST = re.compile(r"\b(거래|매매|판매)\s+(연월|유형|조건)((?:\s*·\s*(?:연월|유형|조건))+)")
+
+
+def _input_labels(name):
+    column = name.rsplit(".", 1)[-1]
+    spaced = re.sub(r"(?<=[a-z\d])(?=[A-Z])", " ", column).replace("_", " ")
+    key = _normalize(column)
+    return {_normalize(name), key, _normalize(spaced), *_INPUT_ALIASES.get(key, ())}
+
+
+def _input_mentions(labels):
+    alternatives = "|".join(re.escape(value) for value in sorted(labels, key=lambda value: (-len(value), value)))
+    # Korean particles can attach directly to a physical column name.
+    return rf"(?<![^\W가-힣])(?<!\.)(?:{alternatives})(?![^\W가-힣]|\.\w)"
+
+
+def _input_clauses(text):
+    def expand_transaction(match):
+        prefix, first, rest = match.groups()
+        return "·".join(f"{prefix} {term.strip()}" for term in (first, *rest.split("·")[1:]))
+
+    # Keep question marks as boundaries when linking an availability statement to a request.
+    parts = re.split(r"(\?)|[!;\n]+|\.(?=\s|$)|(?:으니|으니까|지만|다만)\s+", text)
+    clauses = [re.sub(r"""[`'"“‘]([\w.-]+)[`'"”’]""", r"\1", _normalize(part))
+               for part in parts if part and part.strip()]
+    return [_KOREAN_TRANSACTION_LIST.sub(expand_transaction, clause) for clause in clauses]
+
+
+def _korean_input_count(scope):
+    count = re.search(_KOREAN_COUNT, scope)
+    return count[0].removesuffix("개").strip() if count else None
+
+
+def _all_input_counts(clauses):
+    counts = []
+    for clause in clauses:
+        if _INPUT_NEGATION.search(clause):
+            continue
+        for match in _ALL_INPUTS.finditer(clause):
+            scope = match["korean_scope"] or match["korean_remaining"] or ""
+            counts.append(match["english_count"] or _korean_input_count(scope))
+    # An availability statement supplies the object of the next standalone request.
+    # Check any named exception against individual inputs, just as for a single clause.
+    for statement, request in zip(clauses, clauses[1:]):
+        available = _KOREAN_ALL_INPUT_AVAILABILITY.search(statement)
+        if available is None or _INPUT_NEGATION.search(statement) or _INPUT_NEGATION.search(request):
+            continue
+        command = _KOREAN_SCOPED_INPUT_COMMAND.fullmatch(request)
+        if command is None:
+            continue
+        exception = command["exception"] or ""
+        if not (re.search(_KOREAN_ALL_INPUT_SCOPE, exception)
+                or re.match(r"(?:모든|모두|전부|전체|나머지|다(?:\s|$))", exception)):
+            counts.append(_korean_input_count(available["scope"]))
+    return counts
+
+
+def _customer_excluded_input(label, clauses):
+    for clause in clauses:
+        if re.search(
+            rf"{label}(?:은|는|을|를|도|만)?{_KOREAN_INPUT_LIST}"
+            rf"\s*(?:(?:열|컬럼|변수)(?:은|는|을|를)?\s+)?"
+            rf"(?:(?:입력|변수|모델)(?:에(?:는)?|에서|으로)\s+)?{_INPUT_EXCLUSION_SUFFIX}", clause
+        ) or re.search(
+            rf"\bleave\s+(?:the\s+)?{label}(?:\s+(?:column|feature|input))?\s+out\b", clause
+        ):
+            return True
+        # Revoking one exclusion ends the target list of any preceding exclusion.
+        exclusions = _ENGLISH_EXCLUSION_REVOCATION.sub(";", clause)
+        for match in _INPUT_EXCLUSION_PREFIX.finditer(exclusions):
+            if re.search(r"\b(?:do not|don't|never|not)\s+$", exclusions[:match.start()]):
+                continue
+            targets = re.split(
+                r";|\s+\b(?:from|as|for|but|when|instead)\b|[,\s]+\b(?:and\s+)?(?:use|include|keep|add)\b",
+                exclusions[match.end():], maxsplit=1,
+            )[0]
+            if re.search(label, targets):
+                return True
+    return False
+
+
+def _requests_named_input(label, clause):
+    return bool(re.search(
+        rf"{_INPUT_COMMAND}(?:use|include|add|restore|{_ENGLISH_EXCLUSION_REVOCATION.pattern})"
+        rf"\s+(?:the\s+)?{_COLUMN_LIST}{label}"
+        r"(?=\s*(?:$|,|\b(?:and|but|back)\b|\b(?:as|in|among) (?:an? |the )?(?:model|inputs?|features?)\b|please\b))"
+        rf"|{label}(?:은|는|을|를|도)?{_KOREAN_INPUT_LIST}\s*"
+        rf"(?:{_KOREAN_INPUT_COMMAND}|{_KOREAN_EXCLUSION_REVOCATION})",
+        clause,
+    ))
+
+
+def _scope_column_keys(ref):
+    return {_normalize(ref["column"]), _normalize(f'{ref["table_id"]}.{ref["column"]}')}
+
+
+def _removed_scope_values(previous, current, group):
+    before = previous.get(group) or []
+    after = current.get(group) or []
+    if group == "rejected_external_tables":
+        before = [*before, *previous["decision_terms"][group]]
+        after = [*after, *current["decision_terms"][group]]
+    return {_normalize(value) for value in before} - {_normalize(value) for value in after}
+
+
+def _valid_exclusion_revision(previous, current, turns):
+    """Authorize only customer-directed restoration of explicitly listed inputs."""
+    removed = _removed_scope_values(previous, current, "excluded_inputs")
+    signals = current["decision_terms"]["signal_columns"]
+    outcomes = {key for scope in (previous, current) for ref in scope["decision_terms"]["outcome_columns"]
+                for key in _scope_column_keys(ref)}
+    previous_signals = previous["decision_terms"]["signal_columns"]
+    prior_signals = {key for ref in previous_signals for key in _scope_column_keys(ref)}
+    if removed & (outcomes | prior_signals):
+        return False
+    clauses = [clause for turn in turns if turn["role"] == "customer" for clause in _input_clauses(turn["text"])]
+    latest = _normalize(turns[-1]["text"])
+    if _STOP.search(latest) or _CONDITIONAL.search(_KOREAN_POLITE_WISH.sub("", latest)):
+        return False
+    latest_clauses = _input_clauses(turns[-1]["text"])
+    requests = [clause for clause in latest_clauses
+                if not _INPUT_NEGATION.search(_ENGLISH_EXCLUSION_REVOCATION.sub("", clause))]
+    all_inputs = _all_input_counts(latest_clauses)
+    if any(count is not None and count.lstrip("0") != str(len(signals)) for count in all_inputs):
+        return False
+    for ref in signals:
+        if ref not in previous_signals:
+            label = _input_mentions(_input_labels(ref["column"]) | _scope_column_keys(ref))
+            if _customer_excluded_input(label, clauses):
+                return False
+    for value in removed:
+        matches = [ref for ref in signals if value in _scope_column_keys(ref)]
+        if len(matches) != 1:
+            return False
+        label = _input_mentions(_input_labels(matches[0]["column"]) | _scope_column_keys(matches[0]))
+        if not (all_inputs or any(_requests_named_input(label, clause) for clause in requests)):
+            return False
+    return True
+
+
+def _recorded_revision(payload, pending, turns, old, restored_inputs):
     """A customer-owned edit permits a counteroffer. Its terms still need a separate acceptance."""
     proposal_id = turns[pending.prefix_size]["turn_id"]
     following = turns[pending.prefix_size + 1::2]
@@ -534,39 +895,64 @@ def _recorded_revision(payload, pending, turns, old):
             if response["choice"] != "revise" or response["proposal_turn_id"] != proposal_id:
                 return None
             break
-        if _explicit_decline(turn["text"]) or _STOP.search(_normalize(turn["text"])):
+        if _STOP.search(_normalize(turn["text"])):
+            return False
+        if _explicit_decline(turn["text"]):
             return None
     else:
         return None
     messages = [turn["text"] for turn in following[index:]]
-    if any(_STOP.search(_normalize(s)) or _ORIGINAL_CHOICE.search(_normalize(s)) for s in messages):
+    clauses = [_revision_clauses(message) for message in messages]
+    if any(parts is None for parts in clauses):
+        return False
+    if any(_ORIGINAL_CHOICE.search(_normalize(message)) for message in messages):
         return None
-    terms = payload.decision_terms.model_dump(mode="json")
-    changed = [value for key, value in terms.items() if value != old[key]]
+    terms = _decision_terms_dump(payload.decision_terms)
+    changed = [after for _, after in _changed_terms(payload, old)]
     direction = _normalize(payload.proposed_direction or "")
     if not changed or direction == _normalize(pending.direction):
         return False
     change_words = _request_words(canonical_json(changed))
     offer_words = _request_words(direction)
-    numbers = set(re.findall(r"\d+", canonical_json([
-        terms[key] for key in ("action", "decision_time", "comparison", "capacity", "miss_cost", "false_alarm_cost")
-    ])))
-    def focus(message):
-        clauses = [part for part in re.split(r"[.!?;\n]+", message) if _REQUEST.search(_normalize(part))]
-        return _request_words(clauses[-1] if clauses else message)
+    numeric_scope = [terms.get(key) for key in (
+        "action", "decision_time", "comparison", "capacity", "miss_cost", "false_alarm_cost",
+        "prediction_target", "prediction_horizon", "error_importance", "error_asymmetry", "critical_slices",
+    )]
+    numeric_scope.extend((payload.accepted_terms, payload.data_limitations))
+    numbers = _revision_numbers(canonical_json(numeric_scope))
+    all_inputs = []
+    if restored_inputs:
+        # An explicitly requested feature count is represented by the signal list.
+        all_inputs = _all_input_counts(_input_clauses(messages[-1]))
+        requested_counts = {count for count in all_inputs
+                            if count is not None and count.lstrip("0") == str(len(terms["signal_columns"]))}
+        numbers.update(requested_counts)
+        change_words.update(requested_counts)
 
-    if not any(
+    def focus(parts):
+        return _request_words(_revision_focus(parts) or " ".join(parts))
+
+    if not restored_inputs and not any(
         words & change_words and len(words & (change_words | offer_words)) >= min(2, len(words))
-        for words in (focus(messages[0]), focus(messages[-1]))
+        for words in (focus(clauses[0]), focus(clauses[-1]))
     ):
         return False
-    if not any(
+    restored_labels = [_input_mentions(_input_labels(value)) for value in sorted(restored_inputs)]
+    offer_clauses = _input_clauses(direction)
+    restored_in_offer = restored_labels and (
+        all(any(re.search(label, clause) for clause in offer_clauses) for label in restored_labels)
+        or all_inputs and _all_input_counts(offer_clauses)
+    )
+    if not restored_in_offer and not any(
         len(words & offer_words) >= min(2, len(words)) for words in map(_request_words, messages)
         if words
     ):
         return False
     for message in (messages[0], messages[-1]):
-        if not set(re.findall(r"\d+", message)) <= numbers:
+        numeric_message = _normalize(message) if restored_labels else message
+        for label in restored_labels:
+            numeric_message = re.sub(label, "", numeric_message)
+        if not _requested_numbers(numeric_message) <= numbers:
             return False
         # A separately stated prerequisite must survive the counteroffer. A
         # native edit does not turn it into unconditional permission.
@@ -576,7 +962,7 @@ def _recorded_revision(payload, pending, turns, old):
             if condition and len(condition & change_words) < min(2, len(condition)):
                 return False
     if len(messages) > 1 and not _plain_acceptance(messages[-1], turns[-2]["text"]):
-        current = focus(messages[-1])
+        current = focus(clauses[-1])
         answer = _normalize(messages[-1]).rstrip(".!? ")
         if (not current or (not _REQUEST.search(answer) and answer not in direction
                             and answer not in _normalize(canonical_json(changed)))
@@ -585,24 +971,29 @@ def _recorded_revision(payload, pending, turns, old):
     return True
 
 
-def _requested_revision(payload, pending, turns, revision_version):
+def _requested_revision(payload, pending, turns, revision_version, restored_inputs):
     reply = pending.latest_revision_reply(turns) if pending is not None and pending.scope_signature else None
     if reply is None or reply[1] == "accept":
         return False
     latest = turns[-1]
     text = _normalize(latest["text"])
     native = latest.get("scope_response")
-    old = json.loads(pending.scope_signature)["decision_terms"]
+    old = json.loads(pending.scope_signature)
     if revision_version == "6":
-        result = _recorded_revision(payload, pending, turns, old)
+        result = _recorded_revision(payload, pending, turns, old, restored_inputs)
         if result is not None:
             return result
+    if reply[1] == "revise":
+        revision_clauses = _revision_clauses(latest["text"])
+        if revision_clauses is None:
+            return False
     if _CONDITIONAL.search(text) or (native is None and not (
             _EDIT.search(text) or _ORIGINAL_CHOICE.search(text) or _explicit_decline(text))):
         return False
     proposed = _normalize(payload.proposed_direction or "")
     terms = payload.decision_terms
-    if terms.model_dump(mode="json") == old or proposed == _normalize(pending.direction):
+    changes = _changed_terms(payload, old)
+    if not changes or proposed == _normalize(pending.direction):
         return False
     if reply[1] == "keep_original" or (_ORIGINAL_CHOICE.search(text) and not _ADDITIONAL_CHANGE.search(text)):
         if _ADDITIONAL_CHANGE.search(text) or _STOP.search(text):
@@ -611,141 +1002,179 @@ def _requested_revision(payload, pending, turns, revision_version):
             bool(_ORIGINAL_CHOICE.search(proposed)) or _normalize(terms.original_option) in proposed)
     # A bare refusal, a requested change with no subject, or a new adviser idea
     # cannot identify the replacement. Ask the customer to specify it.
-    clauses = [s.strip() for s in re.split(r"[.,;!?\n]+|(?:말고|대신)\s+", text) if s.strip()]
-    if not clauses or _STOP.search(clauses[-1]):
-        return False
-    focus = clauses[-1]
-    if not _REQUEST.search(focus) and not (reply[1] == "revise" and _EDIT.search(focus)):
+    if reply[1] == "revise":
+        focus = _revision_focus(revision_clauses)
+    else:
+        clauses = [s.strip() for s in re.split(r"[.,;!?\n]+|(?:말고|대신)\s+", text) if s.strip()]
+        focus = clauses[-1] if clauses and not _STOP.search(clauses[-1]) else ""
+    if not focus or not (_REQUEST.search(focus) or reply[1] == "revise" and _EDIT.search(focus)):
         return False
     wanted = _request_words(focus)
     offered = _request_words(proposed)
     stated_numbers = set(re.findall(r"\d+", focus))
-    changed_terms = {k: v for k, v in terms.model_dump(mode="json").items() if v != old[k]}
-    structured_numbers = set(re.findall(r"\d+", canonical_json(changed_terms)))
+    changed_content = [after for _, after in changes]
+    structured_numbers = _revision_numbers(canonical_json(changed_content))
     if (not wanted or not stated_numbers <= set(re.findall(r"\d+", proposed)) & structured_numbers
+            or reply[1] == "revise" and not _revision_numbers(focus) <= structured_numbers
             or _REMOVAL.search(focus) and not _REMOVAL.search(proposed)):
         return False
-    changed_content = list(changed_terms.values())
     if _REMOVAL.search(focus):
-        changed_content.extend(old[k] for k in changed_terms)
+        changed_content.extend(before for before, _ in changes)
     return bool(wanted & _request_words(canonical_json(changed_content))) and len(wanted & offered) >= min(2, len(wanted))
 
 
-def _validate_scope_terms(payload, inputs, turns, pending, action, revision_version):
+def _validate_scope_terms(payload, inputs, turns, pending, action, revision_version, *, extended_consultation,
+                          check_input_eligibility):
     terms, reason, missing = payload.decision_terms, payload.adjustment_reason, payload.unobserved_signals
-    if terms is None or reason is None or missing is None or not payload.data_evidence_ids:
-        raise BrokerError("LLM_SEMANTIC_INVALID")
+    if (terms is None or not payload.data_evidence_ids
+            or not extended_consultation and (reason is None or missing is None)):
+        raise BrokerError("LLM_SEMANTIC_INVALID", reason="incomplete_scope_terms")
     if (not all(value and value.strip() for value in (terms.original_option, terms.action, terms.decision_time,
                                                        terms.comparison, payload.proposed_grain))
             or not any(_normalize(terms.original_option) in _normalize(turn["text"])
                        for turn in turns if turn["role"] == "customer")
             or any(value is not None and value < 0 for value in (terms.capacity, terms.miss_cost, terms.false_alarm_cost))):
-        raise BrokerError("LLM_SEMANTIC_INVALID")
+        raise BrokerError("LLM_SEMANTIC_INVALID", reason="invalid_scope_terms")
     evidence = set(payload.data_evidence_ids)
     metadata = [item for item in inputs if item["kind"] in DATA_KINDS]
     visible = [item["content"] for item in metadata]
     selected = [item["content"] for item in metadata if item["artifact_id"] in evidence]
+    missing = missing or []
     if len(missing) != len(set(missing)):
-        raise BrokerError("LLM_SEMANTIC_INVALID")
+        raise BrokerError("LLM_SEMANTIC_INVALID", reason="invalid_unobserved_signals")
     for signal in missing:
         if (not any(signal in source["signals"] for source in selected)
                 or any(source["signals"][signal].get("status") not in {"not_identified", "all_missing"}
                        for source in visible if signal in source["signals"])):
-            raise BrokerError("LLM_SEMANTIC_INVALID")
+            raise BrokerError("LLM_SEMANTIC_INVALID", reason="invalid_unobserved_signals")
     gaps = payload.infeasible_requests or []
-    if (reason == "added_value" and (
+    # The extended contract can note optional data without changing the original scope.
+    if (reason is None and (
+                not terms.keep_original or gaps
+                or payload.recommended_track in {"reframed_prediction", "blocked_needs_data"})
+            or reason == "added_value" and (
                 not terms.keep_original or gaps or payload.recommended_track == "blocked_needs_data"
-                or not terms.grain_columns or not (terms.signal_columns or terms.outcome_columns))
+                or not terms.grain_columns or not (terms.signal_columns or terms.outcome_columns)
+                or extended_consultation and len(payload.enrichment_suggestions or []) > 1)
             or reason == "feasibility_limit" and (not gaps or not (missing or payload.required_additional_data))
-            or _claims_missing_observed_column(gaps, visible)):
-        raise BrokerError("LLM_SEMANTIC_INVALID")
-    _check_scope_columns(terms, selected)
-    if (revision_version and action == "propose_scope_adjustment" and reason == "customer_revision"
-            and not _requested_revision(payload, pending, turns, revision_version)):
-        raise BrokerError("LLM_SEMANTIC_INVALID")
+            or _claims_missing_observed_column([*gaps, *(payload.data_limitations or [])], visible)):
+        raise BrokerError("LLM_SEMANTIC_INVALID", reason="inconsistent_scope_reason")
+    if extended_consultation:
+        try:
+            validate_consultation_scope(
+                terms, **{field: getattr(payload, field) for field in (*_SCOPE_SELECTION_FIELDS, "open_hypotheses")},
+            )
+        except ValueError:
+            raise BrokerError("LLM_SEMANTIC_INVALID", reason="invalid_scope_terms") from None
+    restored_inputs = set()
     if action == "propose_scope_adjustment" and pending is not None and pending.scope_signature:
         reply = (pending.latest_revision_reply(turns) if revision_version and reason == "customer_revision"
                  else pending.displayed_reply(turns, latest=False))
-        original = json.loads(pending.scope_signature)["decision_terms"]
-        if (reply is None or _normalize(terms.original_option) != _normalize(original["original_option"])
-                or (reply[1] in {"revise", "keep_original", "decline"} and
-                    (terms.model_dump(mode="json") == original or (payload.proposed_direction or "").strip() == pending.direction))
+        original = json.loads(pending.scope_signature)
+        if (reply is not None
+                and _normalize(terms.original_option) != _normalize(original["decision_terms"]["original_option"])):
+            raise BrokerError("LLM_SEMANTIC_INVALID", reason="invalid_scope_revision",
+                              detail_code="invalid_scope_revision_original_option")
+        if (reply is None or (reply[1] in {"revise", "keep_original", "decline"} and
+                    (not _changed_terms(payload, original) or (payload.proposed_direction or "").strip() == pending.direction
+                     or extended_consultation and reason is None))
                 or (reply[1] == "keep_original" and not terms.keep_original)):
-            raise BrokerError("LLM_SEMANTIC_INVALID")
+            raise BrokerError("LLM_SEMANTIC_INVALID", reason="invalid_scope_revision",
+                              detail_code="invalid_scope_revision_displayed_reply")
+        if extended_consultation:
+            current = _payload_dump(payload)
+            if any(_removed_scope_values(original, current, group)
+                   for group in ("rejected_terms", "rejected_external_tables")):
+                raise BrokerError("LLM_SEMANTIC_INVALID", reason="invalid_scope_revision",
+                                  detail_code="invalid_scope_revision_rejected_drop")
+            restored_inputs = _removed_scope_values(original, current, "excluded_inputs")
+            if restored_inputs and (reason != "customer_revision" or reply[1] != "revise"
+                                    or not _valid_exclusion_revision(original, current, turns)):
+                raise BrokerError("LLM_SEMANTIC_INVALID", reason="invalid_scope_revision",
+                                  detail_code="invalid_scope_revision_excluded_restore")
+    if (revision_version and action == "propose_scope_adjustment" and reason == "customer_revision"
+            and not _requested_revision(payload, pending, turns, revision_version, restored_inputs)):
+        raise BrokerError("LLM_SEMANTIC_INVALID", reason="invalid_scope_revision",
+                          detail_code="invalid_scope_revision_unmatched")
+    _check_scope_columns(terms, selected, check_input_eligibility=check_input_eligibility)
 
 
 def _validate_consultation(action, payload, inputs, pending, require_terms, revision_version, *,
-                           strict_question_fields=False):
+                           extended_consultation=False, strict_question_fields=False):
     turns = _consultation_turns(inputs)
     customers = {turn["turn_id"] for turn in turns if turn["role"] == "customer"}
     refs = set(payload.source_turn_ids)
     if not refs or len(refs) != len(payload.source_turn_ids) or not refs <= customers:
-        raise BrokerError("LLM_SEMANTIC_INVALID")
+        raise BrokerError("LLM_SEMANTIC_INVALID", reason="invalid_source_turn_ids")
     uses_terms = any(getattr(payload, key, None) is not None for key in (
-        "decision_terms", "adjustment_reason", "unobserved_signals",
+        "decision_terms", "adjustment_reason", "unobserved_signals", *_SCOPE_DETAIL_FIELDS,
     ))
     structured = (require_terms or uses_terms or (pending is not None and pending.scope_signature is not None)
                   or any(turn.get("scope_response") is not None for turn in turns))
     if structured:
         if (not turns or len(turns) % 2 != 1 or len({turn["turn_id"] for turn in turns}) != len(turns)
-                or any(turn["role"] != ("consultation" if i % 2 else "customer") for i, turn in enumerate(turns))
-                or turns[-1]["turn_id"] not in refs):
-            raise BrokerError("LLM_SEMANTIC_INVALID")
+                or any(turn["role"] != ("consultation" if i % 2 else "customer") for i, turn in enumerate(turns))):
+            raise BrokerError("LLM_SEMANTIC_INVALID", reason="invalid_consultation_transcript")
+        if turns[-1]["turn_id"] not in refs:
+            raise BrokerError("LLM_SEMANTIC_INVALID", reason="invalid_source_turn_ids")
         if action == "ask_questions":
             if uses_terms:
-                raise BrokerError("LLM_SEMANTIC_INVALID")
+                raise BrokerError("LLM_SEMANTIC_INVALID", reason="question_contains_scope")
         else:
-            _validate_scope_terms(payload, inputs, turns, pending, action, revision_version)
+            _validate_scope_terms(payload, inputs, turns, pending, action, revision_version,
+                                  extended_consultation=extended_consultation,
+                                  check_input_eligibility=strict_question_fields)
     track = payload.recommended_track
     direction = (payload.proposed_direction or "").strip()
     suggestions = payload.enrichment_suggestions
     if payload.proposed_grain is not None and not payload.proposed_grain.strip():
-        raise BrokerError("LLM_SEMANTIC_INVALID")
+        raise BrokerError("LLM_SEMANTIC_INVALID", reason="invalid_scope_terms")
     if suggestions is not None:
         normalized = [" ".join(unicodedata.normalize("NFKC", value).casefold().split()) for value in suggestions]
         if any(not value for value in normalized) or len(normalized) != len(set(normalized)):
-            raise BrokerError("LLM_SEMANTIC_INVALID")
+            raise BrokerError("LLM_SEMANTIC_INVALID", reason="invalid_scope_terms")
     data_ids = {item["artifact_id"] for item in inputs if item["kind"] in DATA_KINDS}
     evidence = payload.data_evidence_ids or []
     if len(evidence) != len(set(evidence)) or not set(evidence) <= data_ids:
-        raise BrokerError("LLM_SEMANTIC_INVALID")
-    if any(not value.strip() for group in (payload.infeasible_requests, payload.required_additional_data)
+        raise BrokerError("LLM_SEMANTIC_INVALID", reason="invalid_data_evidence_ids")
+    if any(not value.strip() for group in (payload.infeasible_requests, payload.required_additional_data,
+                                           *(getattr(payload, field) for field in _SCOPE_DETAIL_FIELDS))
            for value in (group or [])):
-        raise BrokerError("LLM_SEMANTIC_INVALID")
+        raise BrokerError("LLM_SEMANTIC_INVALID", reason="invalid_scope_terms")
     if action in {"ask_questions", "propose_scope_adjustment"}:
         questions = payload.questions or []
         parts = [part for question in questions for part in _question_parts(question)]
         previous = {part for turn in turns if turn["role"] == "consultation" for part in _question_parts(turn["text"])}
         if (not 1 <= len(questions) <= 2 or any(not _question_parts(q) for q in questions)
-                or not 1 <= len(parts) <= 2 or len(set(parts)) != len(parts) or previous.intersection(parts)
-                or payload.customer_brief is not None or payload.ready_for_ontology is not None
-                or payload.ready_for_training is not None):
-            raise BrokerError("LLM_SEMANTIC_INVALID")
+                or not 1 <= len(parts) <= 2 or len(set(parts)) != len(parts) or previous.intersection(parts)):
+            raise BrokerError("LLM_SEMANTIC_INVALID", reason="invalid_questions")
+        if any(value is not None for value in (payload.customer_brief, payload.ready_for_ontology, payload.ready_for_training)):
+            raise BrokerError("LLM_SEMANTIC_INVALID", reason="premature_handoff_fields")
         if action == "propose_scope_adjustment" and (
             not track or not direction or (not structured and not payload.infeasible_requests) or not evidence
             or (track == "blocked_needs_data" and not payload.required_additional_data)
         ):
-            raise BrokerError("LLM_SEMANTIC_INVALID")
+            raise BrokerError("LLM_SEMANTIC_INVALID", reason="incomplete_scope_proposal")
         if action == "ask_questions" and (
             any(value is not None for value in (
                 track, payload.infeasible_requests, payload.proposed_direction, payload.required_additional_data,
             )) or (strict_question_fields and (payload.proposed_grain is not None or suggestions is not None))
         ):
-            raise BrokerError("LLM_SEMANTIC_INVALID")
+            raise BrokerError("LLM_SEMANTIC_INVALID", reason="question_contains_scope")
         return
 
     if payload.questions is not None or not (payload.customer_brief or "").strip() or payload.ready_for_training is not False:
-        raise BrokerError("LLM_SEMANTIC_INVALID")
+        raise BrokerError("LLM_SEMANTIC_INVALID", reason="invalid_handoff")
     if structured:
         if pending is None or pending.scope_signature != _scope_signature(_payload_dump(payload)):
-            raise BrokerError("LLM_SEMANTIC_INVALID")
+            raise BrokerError("LLM_SEMANTIC_INVALID", reason="handoff_scope_mismatch")
         approved = pending.displayed_reply(turns)
         if approved is None or approved[0] not in refs or approved[1] != "accept":
-            raise BrokerError("LLM_SEMANTIC_INVALID")
+            raise BrokerError("LLM_SEMANTIC_INVALID", reason="handoff_not_accepted")
     elif pending is not None:
         if (track != pending.track or direction != pending.direction or not pending.has_legacy_reply(turns, refs)
                 or payload.proposed_grain != pending.grain or tuple(suggestions or []) != pending.enrichment):
-            raise BrokerError("LLM_SEMANTIC_INVALID")
+            raise BrokerError("LLM_SEMANTIC_INVALID", reason="handoff_scope_mismatch")
     if track == "blocked_needs_data":
         valid = payload.ready_for_ontology is False and bool(payload.required_additional_data)
     elif track == "rule_first":
@@ -757,11 +1186,12 @@ def _validate_consultation(action, payload, inputs, pending, require_terms, revi
             payload.infeasible_requests, payload.proposed_direction, payload.required_additional_data,
         ))
     if not valid:
-        raise BrokerError("LLM_SEMANTIC_INVALID")
+        raise BrokerError("LLM_SEMANTIC_INVALID", reason="invalid_handoff")
 
 
 def _validate_meaning(proposal, context: RoleContext, pending=None, *, require_terms=False, revision_version=None,
-                      extended_ontology=False, strict_question_fields=False, injection_risks=()) -> None:
+                      extended_ontology=False, extended_consultation=False, strict_question_fields=False,
+                      injection_risks=()) -> None:
     inputs = json.loads(context.messages[1][1])["artifacts"]
     input_ids = {item["artifact_id"] for item in inputs}
     actor = context.role
@@ -776,10 +1206,10 @@ def _validate_meaning(proposal, context: RoleContext, pending=None, *, require_t
             except injection_guard.InjectionBlocked:
                 raise BrokerError("LLM_PROMPT_INJECTION_BLOCKED") from None
         _validate_consultation(proposal.action, payload, inputs, pending, require_terms, revision_version,
-                               strict_question_fields=strict_question_fields)
+                               extended_consultation=extended_consultation, strict_question_fields=strict_question_fields)
     elif actor == "customer_simulator":
         if not payload.utterance.strip():
-            raise BrokerError("LLM_SEMANTIC_INVALID")
+            raise BrokerError("LLM_SEMANTIC_INVALID", reason="empty_customer_utterance")
         response = getattr(payload, "scope_response", None)
         if response is not None:
             turns = _consultation_turns(inputs)
@@ -788,37 +1218,39 @@ def _validate_meaning(proposal, context: RoleContext, pending=None, *, require_t
                     or not any(t["role"] == "consultation" and t["turn_id"] == response.proposal_turn_id
                                for t in adviser_turns)
                     or (response.choice == "accept" and _explicit_decline(payload.utterance))):
-                raise BrokerError("LLM_SEMANTIC_INVALID")
+                raise BrokerError("LLM_SEMANTIC_INVALID", reason="invalid_customer_scope_response")
     elif actor == "ontology":
-        from .ontology_validation import validate_ontology
+        from .ontology_validation import OntologyValidationError, validate_ontology
 
         try:
             validate_ontology(proposal.action, payload, inputs, extended=extended_ontology)
+        except OntologyValidationError as error:
+            raise BrokerError("LLM_SEMANTIC_INVALID", reason=error.reason) from None
         except (ValueError, TypeError, KeyError):
-            raise BrokerError("LLM_SEMANTIC_INVALID") from None
+            raise BrokerError("LLM_SEMANTIC_INVALID", reason="invalid_ontology") from None
     elif actor == "model_design":
         _validate_model_design(proposal.action, payload, inputs, input_ids)
         from harness.model_lab.design_agreement import validate_broker_agreement
         try:
             validate_broker_agreement(proposal.action, payload, inputs)
         except (ValueError, TypeError, KeyError):
-            raise BrokerError("LLM_SEMANTIC_INVALID") from None
+            raise BrokerError("LLM_SEMANTIC_INVALID", reason="model_design_agreement_mismatch") from None
     elif actor == "evaluator":
         if not payload.criteria or len({item.criterion_id for item in payload.criteria}) != len(payload.criteria):
-            raise BrokerError("LLM_SEMANTIC_INVALID")
+            raise BrokerError("LLM_SEMANTIC_INVALID", reason="invalid_evaluation_criteria")
         if any(not set(item.evidence_ids) <= input_ids for item in payload.criteria):
-            raise BrokerError("LLM_SEMANTIC_INVALID")
+            raise BrokerError("LLM_SEMANTIC_INVALID", reason="invalid_evaluation_evidence")
 
 
 def _validate_model_design(action: str, payload, inputs: list[dict], input_ids: set[str]) -> None:
     if not set(payload.evidence_ids) <= input_ids:
-        raise BrokerError("LLM_SEMANTIC_INVALID")
+        raise BrokerError("LLM_SEMANTIC_INVALID", reason="invalid_model_design_evidence")
     if action != "propose_plan":
         if payload.blocks:
-            raise BrokerError("LLM_SEMANTIC_INVALID")
+            raise BrokerError("LLM_SEMANTIC_INVALID", reason="unexpected_model_design_blocks")
         return
     if not (payload.target and payload.grain and payload.horizon and payload.blocks):
-        raise BrokerError("LLM_SEMANTIC_INVALID")
+        raise BrokerError("LLM_SEMANTIC_INVALID", reason="incomplete_model_design_plan")
     registry = {
         item["block_id"]: set(item["allowed_setting_names"])
         for source in inputs if source["kind"] == "core_registry"
@@ -833,5 +1265,5 @@ def _validate_model_design(action: str, payload, inputs: list[dict], input_ids: 
             or not settings <= registry[block.block_id]
             or not set(block.input_block_ids) <= available
         ):
-            raise BrokerError("LLM_SEMANTIC_INVALID")
+            raise BrokerError("LLM_SEMANTIC_INVALID", reason="invalid_model_design_blocks")
         available.add(block.block_id)

@@ -2,12 +2,14 @@
 
 import json
 import math
+import re
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from importlib.metadata import PackageNotFoundError, version
-from typing import Literal, Protocol
+from typing import Literal, Protocol, get_args
 
 from .context import RoleContext
+from .injection_guard import InjectionBlocked, validate_output
 from .release import canonical_json
 
 
@@ -15,6 +17,16 @@ TransportStatus = Literal[
     "completed", "refusal", "incomplete", "missing_output", "unsupported",
     "not_configured", "timeout", "rate_limited", "unavailable", "rejected",
 ]
+TRANSPORT_STATUSES = frozenset(get_args(TransportStatus))
+TRANSIENT_TRANSPORT_STATUSES = frozenset({"timeout", "rate_limited", "unavailable"})
+TRANSPORT_RETRY_DELAYS = (15, 30, 60)
+_PROVIDER_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z")
+
+
+class TransportFailure(ValueError):
+    def __init__(self, stage: str, status: TransportStatus):
+        self.transport_status = status
+        super().__init__(f"{stage} transport failed ({status}).")
 
 
 @dataclass(frozen=True)
@@ -33,6 +45,52 @@ class APITransport(Protocol):
     def run_spec(self) -> dict: ...
 
     def send(self, context: RoleContext) -> TransportResult: ...
+
+
+def normalize_transport_result(result: TransportResult) -> TransportResult:
+    """Keep only known statuses and require text for a completed attempt."""
+    if not isinstance(result, TransportResult):
+        return TransportResult("rejected")
+    status = result.status
+    if type(status) is not str or status not in TRANSPORT_STATUSES:
+        return TransportResult("rejected")
+    metadata = {}
+    for field in ("provider_request_id", "actual_model"):
+        value = getattr(result, field)
+        if value is None:
+            continue
+        if type(value) is not str or not _PROVIDER_ID.fullmatch(value):
+            metadata[field] = None
+            continue
+        try:
+            validate_output({field: value}, "")
+        except InjectionBlocked:
+            metadata[field] = None
+    for field in ("input_tokens", "output_tokens"):
+        value = getattr(result, field)
+        if value is not None and (type(value) is not int or not 0 <= value <= 2**31 - 1):
+            metadata[field] = None
+    if status == "completed" and (not isinstance(result.output, str) or not result.output.strip()):
+        metadata.update(status="missing_output", output=None)
+    return replace(result, **metadata) if metadata else result
+
+
+def send_attempt(transport: APITransport, context: RoleContext) -> TransportResult:
+    """Make one attempt and normalize its status before handling or recording it."""
+    try:
+        result = transport.send(context)
+    except TimeoutError:
+        return TransportResult("timeout")
+    except OSError:
+        return TransportResult("unavailable")
+    return normalize_transport_result(result)
+
+
+def transport_retry_delay(status: TransportStatus, failures: int) -> int | None:
+    """Give the delay for a transient streak, or None when no retry remains."""
+    if status not in TRANSIENT_TRANSPORT_STATUSES or not 1 <= failures <= len(TRANSPORT_RETRY_DELAYS):
+        return None
+    return 0 if status == "timeout" else TRANSPORT_RETRY_DELAYS[failures - 1]
 
 
 class ScriptedTransport:
@@ -135,13 +193,15 @@ class OpenAIResponsesTransport:
             )
         except Exception as error:
             code = getattr(error, "status_code", None)
+            if type(code) is not int:
+                code = None
             request_id = getattr(error, "request_id", None)
             error_type = type(error).__name__
             if code == 429:
                 return TransportResult("rate_limited", provider_request_id=request_id)
             if error_type == "APITimeoutError" or isinstance(error, TimeoutError) or code == 408:
                 return TransportResult("timeout", provider_request_id=request_id)
-            if error_type == "APIConnectionError" or (isinstance(code, int) and code >= 500):
+            if error_type == "APIConnectionError" or (code is not None and code >= 500):
                 return TransportResult("unavailable", provider_request_id=request_id)
             if code in {400, 404, 422} or isinstance(error, TypeError):
                 return TransportResult("unsupported", provider_request_id=request_id)
@@ -161,20 +221,28 @@ class OpenAIResponsesTransport:
             return TransportResult("incomplete", **metadata)
         if status != "completed":
             return TransportResult("rejected", **metadata)
+        output = getattr(response, "output", None)
+        if not isinstance(output, (list, tuple)):
+            return TransportResult("missing_output", **metadata)
         output_parts = []
-        for item in getattr(response, "output", ()):
-            if item.type == "reasoning":
+        for item in output:
+            item_type = getattr(item, "type", None)
+            if item_type == "reasoning":
                 continue
-            if item.type != "message":
+            if item_type != "message":
                 return TransportResult("missing_output", **metadata)
-            if item.status != "completed":
+            if getattr(item, "status", None) != "completed":
                 return TransportResult("incomplete", **metadata)
-            for part in item.content:
-                if part.type == "refusal":
+            content = getattr(item, "content", None)
+            if not isinstance(content, (list, tuple)):
+                return TransportResult("missing_output", **metadata)
+            for part in content:
+                part_type = getattr(part, "type", None)
+                if part_type == "refusal":
                     return TransportResult("refusal", **metadata)
-                if part.type != "output_text":
+                if part_type != "output_text":
                     return TransportResult("missing_output", **metadata)
-                output_parts.append(part.text)
-        if len(output_parts) != 1 or not output_parts[0]:
+                output_parts.append(getattr(part, "text", None))
+        if len(output_parts) != 1 or not isinstance(output_parts[0], str) or not output_parts[0].strip():
             return TransportResult("missing_output", **metadata)
         return TransportResult("completed", output_parts[0], **metadata)

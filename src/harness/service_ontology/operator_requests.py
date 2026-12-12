@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Annotated, Literal, Self
 
-from pydantic import Field, StringConstraints, model_validator
+from pydantic import Field, StringConstraints, model_serializer, model_validator
 
 from harness.contracts.common import Contract, ID, canonical_sha256
 
@@ -31,6 +31,14 @@ class OperatorDataRequest(Contract):
     expected_cadence: _Text
     operator_action: _Text
     interim_behavior: _Text
+    failure_cause: _Text | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        data = handler(self)
+        if self.failure_cause is None:
+            data.pop("failure_cause", None)
+        return data
 
     @model_validator(mode="after")
     def check_data_requirements(self) -> Self:
@@ -128,16 +136,16 @@ def _operator_action(category: OperatorDataCategory, source: str, timestamp: str
     if category == "external_api_credentials":
         return (
             f"{source}에 대한 읽기 권한을 발급하고 운영 환경의 비밀 저장소에 등록해 주세요. "
-            f"연결 후 응답에 {timestamp} 열과 필요한 연결 키가 있는지 확인해 주세요.{join_instruction}"
+            f"연결 후 응답에 시간대가 포함된 {timestamp} 열과 필요한 연결 키가 있는지 확인해 주세요.{join_instruction}"
         )
     connection = {
         "realtime_stream": "이벤트 피드나 읽기 전용 API를 연결해 주세요",
         "internal_snapshot": "원본 스냅샷 테이블이나 읽기 전용 파일을 연결해 주세요",
-        "historical_archive": "대상 기간을 포함하는 발행 시각이 있는 원본 보관본을 연결해 주세요",
+        "historical_archive": "대상 기간의 원본 보관본을 연결하고, 값이 수정됐다면 발행 시각과 버전별 값도 제공해 주세요",
     }[category]
     return (
         f"{source}의 {connection}. 필요한 열과 {timestamp} 열을 제공해 주세요. "
-        f"시간대와 실제 조회 가능 시각의 기준도 함께 알려 주세요.{join_instruction}"
+        f"{timestamp}은 시간대를 포함한 ISO 8601 형식으로 제공하고, 실제 조회 가능 시각의 기준도 알려 주세요.{join_instruction}"
     )
 
 
@@ -156,12 +164,17 @@ def build_operator_requests(ontology: ServiceOntology) -> OperatorDataRequestBun
         blocked = sorted({*gap.blocks_tasks, *(
             action.action_id for action in ontology.actions if gap.gap_id in action.blocked_by_gaps
         )})
-        keys = list(dict.fromkeys(gap.join_keys or _entity_join_keys(ontology, gap)))
+        reference = references.get(gap.reference_id)
+        params = reference.parameters if reference is not None else None
+        explicitly_global = params is not None and params.generic is not None and params.generic.join_key_columns == []
+        keys = list(dict.fromkeys(gap.join_keys or ([] if explicitly_global else _entity_join_keys(ontology, gap))))
         timestamp = gap.required_timestamp_column or _TIME_COLUMNS[category]
         columns = list(dict.fromkeys([*keys, *gap.required_columns, timestamp]))
-        reference = references.get(gap.reference_id)
         source = gap.required_source or (reference.name if reference else None)
         source = source or (", ".join(gap.affected_entities) if gap.affected_entities else gap.gap_id)
+        operator_action = _operator_action(category, source, timestamp, keys)
+        if gap.failure_cause and params and params.date_start and params.date_end:
+            operator_action += f" 요청 기간은 {params.date_start} ~ {params.date_end}입니다."
         requests.append(OperatorDataRequest(
             request_id=f"operator-{canonical_sha256([ontology.service_id, gap.gap_id])[:24]}",
             source_gap_id=gap.gap_id,
@@ -174,8 +187,9 @@ def build_operator_requests(ontology: ServiceOntology) -> OperatorDataRequestBun
             required_columns=columns,
             required_timestamp_column=timestamp,
             expected_cadence=gap.expected_cadence or _CADENCES[category],
-            operator_action=_operator_action(category, source, timestamp, keys),
+            operator_action=operator_action,
             interim_behavior=(f"데이터가 준비될 때까지 해당 작업({', '.join(blocked)})을 보류합니다." if blocked else _PROCEED),
+            failure_cause=gap.failure_cause,
         ))
     requests.sort(key=lambda request: request.priority != "blocking")
     if any(request.priority == "blocking" for request in requests):
@@ -221,10 +235,12 @@ def render_operator_requests(bundle: OperatorDataRequestBundle) -> str:
             trace_items.append(f"부족 항목 `{request.source_gap_id}`")
         if request.reference_id:
             trace_items.append(f"외부 출처 `{request.reference_id}`")
+        failure = [f"- **자동 연결 실패 원인** {_markdown_text(request.failure_cause)}"] if request.failure_cause else []
         lines.extend([
             f"### {_markdown_text(request.title)}", "",
             f"- [ ] **{priority}** {_markdown_text(request.operator_action)}",
             f"- **필요한 이유** {_markdown_text(request.why_needed)}",
+            *failure,
             f"- **연결 키** {keys}",
             f"- **필수 열** {', '.join(map(_markdown_code, request.required_columns))}",
             f"- **필수 시각 열** {_markdown_code(request.required_timestamp_column)}",

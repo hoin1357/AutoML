@@ -232,7 +232,7 @@ def test_rollup_through_auxiliary_keys_is_a_candidate_until_mapping_is_verified(
 @pytest.mark.parametrize("track", ["rule_first", "blocked_needs_data"])
 def test_no_go_broker_roundtrip_and_invalid_advice(track):
     release = PromptRelease.load(ROOT / "prompts")
-    assert release.version == "2.4.0" and "실시간" in release.for_role("consultation").instruction
+    assert release.version == "3.0.0" and "실시간" in release.for_role("consultation").instruction
     assert provider_schema("consultation") == payload(ROOT / "schemas/llm/ConsultationStep.schema.json")
     scope = RoleScope("case", "ep", "consultation", "CONSULTING")
     transcript = [dict(role="customer", turn_id="u1", text="오늘 어디에 사람을 보내야 할까요?")]

@@ -292,10 +292,16 @@ def validate_consultation(proposal, inputs: list[dict], *, risks: list[dict], ac
             raise InjectionBlocked()
     available = _available_columns(inputs)
     requested = {name for risk in risks for name in risk["requested_identifiers"]}
+    terms = payload.decision_terms
+    evaluation_terms = (
+        terms.prediction_target, terms.prediction_horizon, terms.error_importance,
+        terms.error_asymmetry, terms.critical_slices,
+    ) if terms is not None else ()
     for statement in _strings((payload.questions, payload.customer_brief, payload.proposed_direction,
-                               payload.proposed_grain, payload.enrichment_suggestions, payload.open_questions)):
+                               payload.proposed_grain, payload.enrichment_suggestions, payload.open_questions,
+                               payload.accepted_terms, evaluation_terms)):
         if _claims_unknown_column(statement, available, requested, advances=proposal.action != "ask_questions"):
             raise InjectionBlocked()
-    for statement in _strings((payload.infeasible_requests, payload.required_additional_data)):
+    for statement in _strings((payload.infeasible_requests, payload.required_additional_data, payload.data_limitations)):
         if _claims_unknown_column(statement, available, requested, advances=False):
             raise InjectionBlocked()

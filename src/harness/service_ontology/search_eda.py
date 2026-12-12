@@ -1,0 +1,385 @@
+"""Run the ontology agent against the locked Search workspace and bind its evidence."""
+
+from __future__ import annotations
+
+import csv
+import hashlib
+import json
+import logging
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from time import sleep
+from typing import Literal, Self
+
+from pydantic import Field, ValidationError, model_validator
+
+from harness._artifact_io import (
+    ArtifactIntegrityError, publish_staged_directory, read_artifact_bytes, require_plain, write_atomic_bytes,
+)
+from harness.broker import APITransport, RoleContext
+from harness.broker.injection_guard import InjectionBlocked, validate_output
+from harness.broker.release import canonical_json, ontology_search_eda_instruction
+from harness.broker.transport import TransportFailure, send_attempt, transport_retry_delay
+from harness.contracts.common import Contract, canonical_sha256
+from harness.model_lab.design_package import (
+    ExecutionContract, ValidatedDesignPackage, build_execution_contract,
+)
+from harness.model_lab.orchestration.context import project_decision_summary
+from harness.model_lab.orchestration.journal import DesignJournal, atomic_json
+from harness.model_lab.orchestration.workspace import SearchWorkspace
+
+from .catalog import OntologyObservation, ServiceOntology
+
+
+DEFAULT_MAX_TURNS = 12
+_LOG = logging.getLogger(__name__)
+_DIRECTORY = "search_eda"
+_RECEIPT = "search_eda.json"
+_ONTOLOGY = "ontology.json"
+_SCHEMA_VERSION = "ontology-search-eda.v2"
+_MAX_RECEIPT_BYTES = 3_999_999
+# Leave room for 23 tool records and a finish response of up to 256 KiB.
+_TOOL_TEXT_BYTES = 30_000
+_TOOL_CODE_BYTES = 40_000
+_FILE_READ_BYTES = 16_000
+_SCHEMA_FEEDBACK = (
+    "Return a valid SearchEDATurn. read_file requires a relative path and an ordered line range. "
+    "run_python requires code. Set unused path, start_line, end_line, and code to null. "
+    "Use observations=[] for every action except finish."
+)
+_MERGE_FEEDBACK = {
+    "duplicate_observation_id": "Use unique observation_id values that are absent from existing_observation_ids.",
+    "unknown_related_properties": "Choose related_properties only from known_ontology_properties.",
+    "invalid_evidence_tool_ids": (
+        "Cite only eligible_evidence_tool_ids in evidence_tool_ids. list_files cannot be cited. "
+        "Eligible tools must show results from reading Search rows."
+    ),
+}
+_TOOL_REJECTION_REASONS = {
+    "list_files": "Could not list files in the Search workspace.",
+    "read_file": "Could not read the file. Use a relative file path from list_files and an ordered line range.",
+    "run_python": "Could not run Python in the Search workspace. Check the code and its workspace file access.",
+}
+
+
+class _MergeRejected(ValueError):
+    def __init__(self, reason: str):
+        self.reason = reason
+        super().__init__(_MERGE_FEEDBACK[reason])
+
+
+class SearchObservation(OntologyObservation):
+    observation_id: str = Field(
+        min_length=1, max_length=200,
+        description="existing_observation_ids에 없는 새 고유 관찰 ID입니다.",
+    )
+    topic: str = Field(min_length=1, max_length=200)
+    summary: str = Field(min_length=1, max_length=2_000)
+    evidence: str = Field(min_length=1, max_length=2_000)
+    kind: Literal["observed", "hypothesis", "quirk", "caveat"]
+    related_properties: list[str] = Field(
+        max_length=32, description="known_ontology_properties에 있는 속성 이름만 적습니다.",
+    )
+    evidence_tool_ids: list[str] = Field(
+        min_length=1, max_length=24,
+        description="eligible_evidence_tool_ids에 포함된 완료된 read_file/run_python 도구 ID만 적습니다(list_files 제외).",
+    )
+
+
+class SearchEDATurn(Contract):
+    action: Literal["list_files", "read_file", "run_python", "finish"]
+    path: str | None = Field(max_length=512)
+    start_line: int | None = Field(ge=1)
+    end_line: int | None = Field(ge=1)
+    code: str | None = Field(max_length=65_536)
+    observations: list[SearchObservation] = Field(max_length=24)
+
+    @model_validator(mode="after")
+    def check_action(self) -> Self:
+        if self.action == "read_file":
+            if not self.path or (self.end_line is not None and self.end_line < (self.start_line or 1)):
+                raise ValueError("read_file requires a relative path and an ordered line range.")
+        elif any(value is not None for value in (self.path, self.start_line, self.end_line)):
+            raise ValueError("Only read_file takes a path or line range.")
+        if self.action == "run_python":
+            if self.code is None or not self.code.strip():
+                raise ValueError("run_python requires code.")
+        elif self.code is not None:
+            raise ValueError("Only run_python takes code.")
+        if self.action != "finish" and self.observations:
+            raise ValueError("Only finish takes observations.")
+        return self
+
+
+def _binding(package, contract, development_sha256):
+    return {"package_sha256": canonical_sha256(package.model_dump(mode="json")),
+            "execution_contract_sha256": canonical_sha256(contract.model_dump(mode="json")),
+            "development_sha256": development_sha256}
+
+
+def _known_ontology_properties(ontology: ServiceOntology) -> set[str]:
+    properties = set()
+    for entity in ontology.entities:
+        for prop in entity.properties:
+            properties.update((prop.name, f"{entity.entity_id}.{prop.name}"))
+            properties.update(f"{source.table_id}.{source.column}" for source in prop.sources
+                              if source.table_id and source.column)
+    return properties
+
+
+def _eligible_evidence_tool_ids(evidence) -> set[str]:
+    return {tool["tool_id"] for tool in evidence if _inspected_search(tool)}
+
+
+def _merge(ontology, observations, evidence):
+    additions = []
+    observation_ids = {item.observation_id for item in ontology.observations}
+    properties = _known_ontology_properties(ontology)
+    eligible = _eligible_evidence_tool_ids(evidence)
+    for item in observations:
+        if item.observation_id in observation_ids:
+            raise _MergeRejected("duplicate_observation_id")
+        if not set(item.related_properties) <= properties:
+            raise _MergeRejected("unknown_related_properties")
+        refs = list(dict.fromkeys(item.evidence_tool_ids))
+        if not set(refs) <= eligible:
+            raise _MergeRejected("invalid_evidence_tool_ids")
+        observation_ids.add(item.observation_id)
+        draft = item.model_dump(exclude={"evidence_tool_ids"})
+        draft["evidence"] = f"Search EDA ({', '.join(refs)}). {item.evidence}"
+        additions.append(OntologyObservation.model_validate(draft).model_dump(mode="json"))
+    document = ontology.model_dump(mode="json")
+    if additions:
+        document["observations"] = [*document.get("observations", []), *additions]
+    return ServiceOntology.model_validate(document)
+
+
+def _run_tool(workspace, turn):
+    if turn.action == "list_files":
+        return workspace.list_files()
+    if turn.action == "read_file":
+        return workspace.read_file(turn.path, turn.start_line, turn.end_line,
+                                   max_bytes=_FILE_READ_BYTES, track_search_reads=True)
+    return workspace.run_python(turn.code, track_search_reads=True)
+
+
+def _inspected_search(tool):
+    if tool["status"] != "completed" or tool["action"] not in {"read_file", "run_python"}:
+        return False
+    result = tool["result"]
+    if result.get("search_rows_consumed") is not True:
+        return False
+    if tool["action"] == "read_file":
+        return result["path"] == "search_data.csv" and bool(result["content"].strip())
+    return result["exit_code"] == 0 and bool(result["stdout"].strip())
+
+
+def _json_prefix(value, limit):
+    """Keep the largest prefix of text or a list within an encoded byte limit."""
+    if len(canonical_json(value).encode("utf-8")) <= limit:
+        return value
+    lower, upper = 0, len(value)
+    while lower < upper:
+        middle = (lower + upper + 1) // 2
+        if len(canonical_json(value[:middle]).encode("utf-8")) <= limit:
+            lower = middle
+        else:
+            upper = middle - 1
+    return value[:lower]
+
+
+def _record_tool(entry, turn, result):
+    # Measure the encoded JSON, including escaping. Raw character limits alone
+    # cannot bound transcripts from repeated tools with multibyte or control text.
+    request = turn.model_dump(exclude={"action", "observations"}, exclude_none=True)
+    if turn.code is not None:
+        preview = _json_prefix(turn.code, _TOOL_CODE_BYTES)
+        if preview != turn.code:
+            request.update(code=preview, code_truncated=True,
+                           code_sha256=hashlib.sha256(turn.code.encode("utf-8")).hexdigest())
+    for field in ("files", "notes_files", "stdout", "stderr"):
+        if field in result:
+            preview = _json_prefix(result[field], _TOOL_TEXT_BYTES)
+            if preview != result[field]:
+                result[field] = preview
+                result["truncated"] = True
+    status = "failed" if result.get("exit_code", 0) != 0 else "completed"
+    return {**entry, "status": status, "result": result, "request": request}
+
+
+def _run_agent(transport, instruction, workspace, ontology, decision_summary, contract_id, max_turns):
+    schema = canonical_json(SearchEDATurn.model_json_schema())
+    known_properties = sorted(_known_ontology_properties(ontology))
+    existing_ids = sorted(item.observation_id for item in ontology.observations)
+    tools = []
+    feedback = None
+    transport_status = None
+    transport_failures = 0
+    for attempt in range(1, max_turns + 1):
+        remaining_turns = max_turns - attempt + 1
+        context = {
+            "consultation_agreement": decision_summary,
+            "execution_contract_id": contract_id,
+            "available_tools": ["list_files", "read_file", "run_python"],
+            "remaining_turns": remaining_turns,
+            "known_ontology_properties": known_properties,
+            "existing_observation_ids": existing_ids,
+            "eligible_evidence_tool_ids": sorted(_eligible_evidence_tool_ids(tools)),
+            "finish_soon": remaining_turns <= 2,
+            "must_finish_now": remaining_turns <= 1,
+            "tool_history": [{key: value for key, value in item.items() if key not in {"request", "result"}}
+                             for item in tools],
+            "recent_tool_results": tools[-4:],
+            "feedback": feedback,
+        }
+        if transport_status is not None:
+            context["transport_status"] = transport_status
+        validate_output({"feedback": feedback, "transport_status": transport_status}, instruction)
+        request = RoleContext(
+            messages=(("system", instruction), ("user", canonical_json(context))),
+            role="ontology_search_eda", schema_name="SearchEDATurn", schema_json=schema,
+        )
+        result = send_attempt(transport, request)
+        if result.status != "completed":
+            transport_status = result.status
+            transport_failures += 1
+            _LOG.warning("Search EDA transport failed (%s).", transport_status)
+            delay = transport_retry_delay(transport_status, transport_failures)
+            if delay is None or attempt == max_turns:
+                raise TransportFailure("Search EDA", transport_status)
+            if delay:
+                sleep(delay)
+            continue
+        transport_status = None
+        transport_failures = 0
+        feedback = None
+        try:
+            if len(result.output.encode("utf-8")) > 256 * 1024:
+                feedback = "Response exceeds the 256 KiB limit. Shorten the response."
+                continue
+            turn = SearchEDATurn.model_validate_json(result.output)
+            validate_output(turn.model_dump(mode="json"), instruction)
+            if turn.action == "finish":
+                if not any(_inspected_search(item) for item in tools):
+                    feedback = "Inspect search_data.csv or analyze Search data with run_python before finishing."
+                    continue
+                return _merge(ontology, turn.observations, tools), tools, turn.observations, attempt
+        except _MergeRejected as error:
+            feedback = _MERGE_FEEDBACK[error.reason]
+            continue
+        except ValidationError as error:
+            errors = error.errors(include_context=False, include_input=False, include_url=False)
+            if any(item["type"] == "json_invalid" for item in errors):
+                feedback = "Return one valid JSON object matching SearchEDATurn."
+            elif any(item["type"] in {"string_too_long", "too_long"} for item in errors):
+                feedback = "A field exceeds its schema size limit. Shorten text or use fewer list items."
+            else:
+                feedback = _SCHEMA_FEEDBACK
+            continue
+        except InjectionBlocked:
+            feedback = "Response rejected by the Search safety checks. Use only Search workspace data and paths."
+            continue
+        except ValueError:
+            feedback = _SCHEMA_FEEDBACK
+            continue
+
+        entry = {"tool_id": f"tool-{attempt:02}", "action": turn.action}
+        try:
+            tool_result = _run_tool(workspace, turn)
+            validate_output(tool_result, instruction)
+        except InjectionBlocked:
+            tools.append({**entry, "status": "rejected", "reason": "Tool output rejected by the Search safety checks."})
+        except (OSError, ValueError):
+            tools.append({**entry, "status": "rejected", "reason": _TOOL_REJECTION_REASONS[turn.action]})
+        else:
+            tools.append(_record_tool(entry, turn, tool_result))
+    raise ValueError("Search EDA exhausted its turns without an accepted finish action.")
+
+
+def explore_search(
+    transport: APITransport, *, design_package, execution_contract, development_path,
+    output_dir, prompts_dir: Path, max_turns: int = DEFAULT_MAX_TURNS,
+) -> dict:
+    """Publish an observation-only overlay without modifying the package or split contract."""
+    if type(max_turns) is not int or not 2 <= max_turns <= 24:
+        raise ValueError("Search EDA requires 2 to 24 turns.")
+    if isinstance(design_package, ValidatedDesignPackage):
+        design_package = design_package.model_dump(mode="json")
+    if isinstance(execution_contract, ExecutionContract):
+        execution_contract = execution_contract.model_dump(mode="json")
+    package = ValidatedDesignPackage.model_validate(design_package)
+    contract = ExecutionContract.model_validate(execution_contract)
+    if build_execution_contract(package, contract.model_dump(mode="json")) != contract:
+        raise ValueError("ExecutionContract differs from the validated design package.")
+    if not (contract.confirmation_folds or contract.confirmation_fraction is not None):
+        raise ValueError("Search EDA requires a locked Confirmation partition.")
+    source = Path(development_path).read_bytes()
+    source_sha256 = hashlib.sha256(source).hexdigest()
+    if source_sha256 in (contract.holdout_sha256, contract.holdout_identity_sha256):
+        raise ValueError("Sealed input cannot enter the Search workspace.")
+    instruction = ontology_search_eda_instruction(prompts_dir)
+    output = Path(output_dir).resolve()
+    destination = output / _DIRECTORY
+    ontology = ServiceOntology.model_validate(package.ontology)
+    decision_summary = project_decision_summary(package)
+    validate_output({"consultation_agreement": decision_summary, "execution_contract_id": contract.contract_id},
+                    instruction)
+    journal = DesignJournal(output)
+    with journal.exclusive():
+        if destination.exists() or destination.is_symlink() or journal.state_path.exists() or journal.journal_path.exists():
+            raise ValueError("Search EDA requires a run directory without prior EDA or model design.")
+        with TemporaryDirectory(dir=output, prefix=".search-eda-", ignore_cleanup_errors=True) as temporary:
+            staging = Path(temporary) / _DIRECTORY
+            workspace = SearchWorkspace(staging / "search_workspace", source, package, contract)
+            with (workspace.workspace_dir / "search_data.csv").open(encoding="utf-8", newline="") as stream:
+                search_rows = sum(1 for row in csv.reader(stream) if row) - 1
+            if search_rows <= 0:
+                raise ValueError("The locked Search workspace contains no usable rows.")
+            merged, tools, observations, attempts = _run_agent(
+                transport, instruction, workspace, ontology, decision_summary, contract.contract_id, max_turns,
+            )
+            workspace.write_ontology(merged)
+            atomic_json(staging / _ONTOLOGY, merged.model_dump(mode="json"))
+            receipt = {
+                "schema_version": _SCHEMA_VERSION, "status": "completed",
+                "binding": _binding(package, contract, source_sha256),
+                "prompt_sha256": hashlib.sha256(instruction.encode("utf-8")).hexdigest(),
+                "ontology_sha256": merged.digest(), "search_rows": search_rows,
+                "confirmation_rows_exposed": 0, "holdout_rows_exposed": 0,
+                "attempts": attempts, "tools": tools, "tools_sha256": canonical_sha256(tools),
+                "observations": [item.model_dump(mode="json") for item in observations],
+            }
+            encoded = canonical_json(receipt).encode("utf-8") + b"\n"
+            if len(encoded) > _MAX_RECEIPT_BYTES:
+                raise ValueError("Search EDA receipt exceeds its byte limit.")
+            write_atomic_bytes(staging / _RECEIPT, encoded)
+            publish_staged_directory(staging, destination)
+    return {"status": "completed", "attempts": attempts, "search_rows": search_rows,
+            "observations_added": len(observations), "confirmation_rows_exposed": 0, "holdout_rows_exposed": 0,
+            "receipt": str(destination / _RECEIPT), "ontology": str(destination / _ONTOLOGY),
+            "workspace": str(destination / "search_workspace")}
+
+
+def load_search_eda(output_dir, package, contract, development_sha256, *, search_eda_dir=None):
+    """Load only a verified observation delta for this run's exact locked inputs."""
+    directory = Path(search_eda_dir) if search_eda_dir is not None else Path(output_dir) / _DIRECTORY
+    if search_eda_dir is None and not (directory.exists() or directory.is_symlink()):
+        return None
+    try:
+        require_plain(directory)
+        receipt = json.loads(read_artifact_bytes(directory / _RECEIPT, limit=_MAX_RECEIPT_BYTES))
+        if (receipt.get("schema_version") != _SCHEMA_VERSION or receipt.get("status") != "completed"
+                or receipt.get("binding") != _binding(package, contract, development_sha256)
+                or receipt.get("confirmation_rows_exposed") != 0 or receipt.get("holdout_rows_exposed") != 0):
+            raise ValueError("Invalid or mismatched Search EDA binding.")
+        drafts = [SearchObservation.model_validate(item) for item in receipt["observations"]]
+        tools = receipt["tools"]
+        if canonical_sha256(tools) != receipt.get("tools_sha256") or not any(_inspected_search(tool) for tool in tools):
+            raise ValueError("No audited Search inspection in the EDA evidence.")
+        merged = _merge(ServiceOntology.model_validate(package.ontology), drafts, tools)
+        document = read_artifact_bytes(directory / _ONTOLOGY)
+        if merged != ServiceOntology.model_validate_json(document) or merged.digest() != receipt["ontology_sha256"]:
+            raise ValueError("Invalid Search EDA ontology digest.")
+        return merged
+    except (ArtifactIntegrityError, OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        raise ValueError("Search EDA artifacts do not match the locked run inputs or are invalid.") from error

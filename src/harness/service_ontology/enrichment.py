@@ -19,19 +19,64 @@ from typing import TYPE_CHECKING, Literal
 from unicodedata import normalize
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from harness.contracts.common import Contract, SHA256, Text, Timestamp, canonical_sha256, parse_timestamp
-from harness.model_lab.rows import MAX_BYTES
+from harness.model_lab.rows import MAX_BYTES, ROW_ID
 
 from ._public_connectors import CONNECTORS, EnrichmentInputs, HTTPFetcher, PublicFetchError, connector_spec, fetch_https
-from .catalog import ExternalReference, PublicParameters, ServiceGap, ServiceOntology
+from ._public_http import PublicHTTPError, check_public_url, fetch_pinned_https
+from .catalog import ExternalReference, GenericPublicParameters, PublicParameters, ServiceGap, ServiceOntology
 from .operator_requests import build_operator_requests, write_operator_requests
 
 if TYPE_CHECKING:
     import pandas as pd
 
-    from harness.model_lab.data_access import AsOfView
+    from harness.model_lab.data_access import AsOfSource, AsOfView
+
+
+class ApprovedLocalTable(Contract):
+    """Operator-supplied scope for one local CSV snapshot."""
+
+    table_id: Text
+    path: Text
+    expected_sha256: SHA256
+    left_on: list[Text] = Field(min_length=1)
+    right_on: list[Text] = Field(min_length=1)
+    left_effective_day_col: Text
+    right_effective_day_col: Text
+    published_at_col: Text | None = None
+    received_at_col: Text | None = None
+    columns: list[Text] = Field(min_length=1)
+    text_columns: list[Text] = Field(default_factory=list)
+    timezone: Text = "UTC"
+    source_identifiers: list[Text] = Field(default_factory=list)
+    base_entity: Text | None = None
+
+    @model_validator(mode="after")
+    def validate_binding(self):
+        path = Path(self.path)
+        if (not ROW_ID.fullmatch(self.table_id) or path.suffix.casefold() != ".csv" or "://" in self.path
+                or self.path.startswith(("\\\\", "//"))):
+            raise ValueError("An approved source requires a valid table identifier and a local CSV path.")
+        if len(self.left_on) != len(self.right_on) or any(
+            len({name.casefold() for name in names}) != len(names)
+            for names in (self.left_on, self.right_on, self.columns)
+        ):
+            raise ValueError("An approved source requires distinct paired join keys and a unique column allowlist.")
+        if self.published_at_col is None and self.received_at_col is None:
+            raise ValueError("An approved source requires a publication or receipt timestamp column.")
+        if (self.published_at_col is not None and self.received_at_col is not None
+                and self.published_at_col.casefold() == self.received_at_col.casefold()):
+            raise ValueError("An approved source requires distinct publication and receipt timestamp columns.")
+        if len(set(self.text_columns)) != len(self.text_columns) or set(self.text_columns) - set(self.columns):
+            raise ValueError("Approved source text columns must be unique and included in the column allowlist.")
+        if any(not column.strip() or not column.isprintable() for column in (
+            *self.left_on, *self.right_on, *self.columns, self.left_effective_day_col,
+            self.right_effective_day_col, self.published_at_col, self.received_at_col,
+        ) if column is not None):
+            raise ValueError("Approved source columns require nonempty printable names.")
+        return self
 
 
 class _ResponseReceipt(Contract):
@@ -53,16 +98,29 @@ class _Provenance(Contract):
     responses: list[_ResponseReceipt] = Field(min_length=1)
 
 
+_SERVICE_DATE_ALIASES = (
+    "service_date", "event_date", "business_date", "order_date", "trip_date", "visit_date", "operating_date",
+)
 _DATE_ALIASES = {
-    "calendar_date": ("calendar_date", "target_date", "forecast_target_date", "target_on", "date", "day"),
-    "forecast_target_date": ("forecast_target_date", "target_date", "target_on", "calendar_date", "date", "day"),
-    "observation_date": ("observation_date", "date", "calendar_date", "day"),
+    "calendar_date": (
+        *_SERVICE_DATE_ALIASES, "calendar_date", "target_date", "forecast_target_date", "date", "day", "target_on",
+    ),
+    "forecast_target_date": (
+        *_SERVICE_DATE_ALIASES, "forecast_target_date", "target_date", "calendar_date", "date", "day", "target_on",
+    ),
+    "observation_date": (*_SERVICE_DATE_ALIASES, "observation_date", "date", "calendar_date", "day", "target_on"),
+}
+_PUBLIC_RIGHT_DATE_ALIASES = {
+    "date", "day", "calendar_date", "forecast_date", "service_date", "event_date", "target_date", "observation_date",
 }
 _ORIGIN_ALIASES = ("origin", "origin_at", "origin_time", "decision_at", "decision_time", "as_of", "timestamp")
 _CONSTANT_KEYS = {"country_code", "series_id"}
 _SAFE_ASSET = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
 _DEVICE = re.compile(r"(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])\Z", re.I)
 _MAX_PROVENANCE_BYTES = 8_000_000
+_NON_PUBLIC_ACCESS = {
+    "external_api_credentials": "credentials", "internal_snapshot": "internal", "realtime_stream": "stream",
+}
 
 
 def _asset_stem(reference_id: str) -> str:
@@ -95,16 +153,15 @@ def _rejection_names(value):
     if value is None:
         return set()
     if not isinstance(value, Mapping):
-        names = _rejection_names(value.decision.terms)
+        names = _rejection_names(value.decision.handoff)
         for table_id, table in value.register.physical_sources.items():
             if table_id in names and table.source_url:
                 names.add(table.source_url)
         return names
     names = set()
-    for key in ("rejected_external_tables", "rejected_sources"):
-        if key not in value:
+    for key in ("rejected_external_tables", "rejected_sources", "rejected_terms"):
+        if (entries := value.get(key)) is None:
             continue
-        entries = value[key]
         if not isinstance(entries, (list, tuple)) or any(not isinstance(item, str) or not item.strip() for item in entries):
             raise ValueError(f"{key} must list nonempty source identifiers.")
         names.update(entries)
@@ -112,6 +169,12 @@ def _rejection_names(value):
         if isinstance(nested := value.get(key), Mapping):
             names.update(_rejection_names(nested))
     return names
+
+
+def _denied_names(ontology, design_agreement, rejected_sources, rejected_external_tables):
+    return set(ontology.rejected_sources) | _rejection_names(design_agreement) | _rejection_names({
+        "rejected_sources": rejected_sources, "rejected_external_tables": rejected_external_tables,
+    })
 
 
 def _alias(value: str) -> str:
@@ -133,13 +196,43 @@ def _source_aliases(reference, spec, parameters):
     return {_alias(name) for name in (
         reference.reference_id, _asset_stem(reference.reference_id), reference.name, reference.url,
         hostname, reference.connector, parameters.macro_series, *reference.source_identifiers,
-        *spec.source_aliases, *provider_aliases,
+        *(spec.source_aliases if spec else ()), *provider_aliases,
     ) if name}
 
 
 def _denied_url(url: str, denied) -> bool:
     canonical = _alias(url)
-    return canonical in denied or canonical.partition("?")[0] in denied
+    if canonical in denied or canonical.partition("?")[0] in denied:
+        return True
+    try:
+        hostname = urlsplit(url).hostname
+    except ValueError:
+        return False
+    if hostname is None:
+        return False
+    labels = hostname.split(".")
+    return any(
+        _alias(host) in denied or _alias(f"https://{host}") in denied
+        for index in range(max(1, len(labels) - 1)) if (host := ".".join(labels[index:]))
+    )
+
+
+def _reject_named_sources(names, denied):
+    if any(_denied_url(name, denied) for name in names if name):
+        raise _RejectedSource("Customer explicitly rejected this source.")
+
+
+def _reference_rejected(ontology, reference, spec, params, denied):
+    aliases = _source_aliases(reference, spec, params)
+    for table in ontology.inventory:
+        if table.external_reference_id == reference.reference_id:
+            aliases.update(_alias(name) for name in (table.table_id, table.asset, table.sha256) if name)
+            if table.source_url and _denied_url(table.source_url, denied):
+                return True
+    catalog_url = params.generic.catalog_url if params.generic else None
+    return bool(aliases & denied) or any(
+        _denied_url(url, denied) for url in (reference.url, catalog_url) if url
+    )
 
 
 class _RejectedSource(PublicFetchError):
@@ -148,8 +241,11 @@ class _RejectedSource(PublicFetchError):
 
 def _guarded_fetch(fetcher, denied):
     def fetch(url, **kwargs):
-        if _denied_url(url, denied):
-            raise _RejectedSource("Customer explicitly rejected this source.")
+        _reject_named_sources((url,), denied)
+        try:
+            check_public_url(url)
+        except PublicHTTPError as error:
+            raise PublicFetchError(str(error), data_category=error.data_category) from error
         return fetcher(url, **kwargs)
 
     return fetch
@@ -168,7 +264,7 @@ def _parameters(reference: ExternalReference, defaults: PublicParameters) -> Pub
 
 
 def _inputs(parameters: PublicParameters) -> EnrichmentInputs:
-    fields = parameters.model_dump(exclude_none=True)
+    fields = parameters.model_dump(exclude_none=True, include=set(EnrichmentInputs.__dataclass_fields__))
     for key in ("date_start", "date_end"):
         if key in fields:
             fields[key] = date.fromisoformat(fields[key])
@@ -194,11 +290,27 @@ def _candidate_refs(ontology, defaults):
     return refs
 
 
-def _check_left_key_availability(ontology, entity_id, keys):
-    entity = next(entity for entity in ontology.entities if entity.entity_id == entity_id)
+def _check_left_key_availability(entity, keys):
     for prop in entity.properties:
         if prop.name in keys and prop.availability == "after_outcome":
-            raise PublicFetchError(f"Left join key {entity_id}.{prop.name} is available only after_outcome.")
+            raise PublicFetchError(f"Left join key {entity.entity_id}.{prop.name} is available only after_outcome.")
+
+
+def _check_public_join_keys(entity, pairs, *, connector):
+    _check_left_key_availability(entity, {left for left, _ in pairs})
+    date_keys = {"calendar_date", "forecast_target_date"}
+    if connector == "macro_indicator":
+        date_keys.add("observation_date")
+    for left, right in pairs:
+        if left != "target_on" or right not in date_keys:
+            continue
+        if any(
+            prop.name in _DATE_ALIASES[right] and prop.name != left and prop.availability != "after_outcome"
+            for prop in entity.properties
+        ):
+            raise PublicFetchError(
+                f"Left join key {entity.entity_id}.target_on cannot bind {right} when the entity has a service date."
+            )
 
 
 def _join_binding(ontology, reference, spec):
@@ -209,6 +321,10 @@ def _join_binding(ontology, reference, spec):
     )
     right = tuple(reference.right_on)
     left = tuple(reference.left_on)
+    if (reference.connector in {"public_holidays", "weather_forecast", "macro_indicator"}
+            and len(right) == 1 and right[0] not in spec.join_key_cols
+            and right[0].casefold() in _PUBLIC_RIGHT_DATE_ALIASES):
+        right = (spec.effective_at_col,)
     if (len(left) != len(right) or len(set(left)) != len(left) or len(set(right)) != len(right)
             or set(right) - set(spec.join_key_cols)):
         raise PublicFetchError("The source needs distinct, paired join keys from the connector schema.")
@@ -216,7 +332,13 @@ def _join_binding(ontology, reference, spec):
     if right and not required.issubset(right):
         raise PublicFetchError("The join omits required target keys from the connector schema.")
 
+    date_aliases = _DATE_ALIASES
+    if reference.connector == "generic_public_table":
+        date_aliases = {**date_aliases, spec.effective_at_col: tuple(dict.fromkeys((
+            spec.effective_at_col, "decision_day", *_DATE_ALIASES["calendar_date"],
+        )))}
     matches = []
+    unavailable_date = None
     for entity in ontology.entities:
         if entity.status != "materialized" or reference.base_entity not in (None, entity.entity_id):
             continue
@@ -233,11 +355,21 @@ def _join_binding(ontology, reference, spec):
                               and key not in left and key not in right)
                 matches.append((entity.entity_id, (*left, *extra), (*right, *extra), left[0]))
             continue
-        if any(key not in _DATE_ALIASES and key not in props for key in required):
+        if any(key not in date_aliases and key not in props for key in required):
             continue
+        eligible_dates = {p.name for p in entity.properties if p.name in props and p.availability != "after_outcome"}
         pairs = []
         for key in spec.join_key_cols:
-            candidates = [name for name in _DATE_ALIASES.get(key, (key,)) if name in props]
+            if key in date_aliases:
+                candidates = [name for name in date_aliases[key] if name in eligible_dates]
+                # Legacy inputs may use target_on as their only service date.
+                if len(candidates) > 1 and "target_on" in candidates:
+                    candidates.remove("target_on")
+                if not candidates and key in required:
+                    if unavailable := next((name for name in date_aliases[key] if name in props), None):
+                        unavailable_date = (entity, unavailable)
+            else:
+                candidates = [key] if key in props else []
             if len(candidates) > 1:
                 raise PublicFetchError(f"Ambiguous left date key for {key}. Declare explicit left_on and right_on.")
             if candidates:
@@ -252,10 +384,15 @@ def _join_binding(ontology, reference, spec):
             origin = date_properties[0] if len(date_properties) == 1 else None
         if pairs or origin:
             matches.append((entity.entity_id, tuple(a for a, _ in pairs), tuple(b for _, b in pairs), origin))
+    if not matches and unavailable_date:
+        entity, key = unavailable_date
+        _check_left_key_availability(entity, {key})
     if len(matches) != 1:
         raise PublicFetchError("No unique first-party join binding. Declare base_entity, left_on and right_on.")
-    entity_id, left, _, temporal_left = matches[0]
-    _check_left_key_availability(ontology, entity_id, left or (temporal_left,))
+    entity_id, left, right, temporal_left = matches[0]
+    entity = next(entity for entity in ontology.entities if entity.entity_id == entity_id)
+    pairs = list(zip(left, right, strict=True)) or [(temporal_left, spec.published_at_col)]
+    _check_public_join_keys(entity, pairs, connector=reference.connector)
     return matches[0]
 
 
@@ -271,11 +408,14 @@ def _checked_csv(dataset, spec, keys):
     seen = set()
     for row in dataset.rows:
         try:
-            instant = parse_timestamp(row[spec.published_at_col])
+            release = row[spec.published_at_col]
+            instant = parse_timestamp(release)
+            fraction = re.search(r"\d{2}:\d{2}:\d{2}\.(\d{1,9})", release)
+            submicrosecond = fraction[1].ljust(9, "0")[6:] if fraction else "000"
             if (set(row) != set(columns) or row["availability_basis"] != spec.availability_basis
                     or any(row[key] in (None, "") for key in keys)):
                 raise ValueError("Invalid schema or keys")
-            edition = (*[row[key] for key in keys], instant)
+            edition = (*[row[key] for key in keys], instant, submicrosecond)
         except (KeyError, TypeError, ValueError) as error:
             raise PublicFetchError("Public rows require the declared keys, a verified timezone-aware clock and availability basis.") from error
         if edition in seen:
@@ -312,7 +452,7 @@ def _materialize(reference, parameters, spec, binding, fetcher):
     entity_id, link_id = f"{stem}-public-entity", f"{stem}-public-asof"
     source_columns = [dict(
         name=col, data_type=_column_type(col, dataset.rows, spec), meaning=col.replace("_", " "),
-        nullable=any(row[col] is None for row in dataset.rows),
+        nullable=any(row[col] in (None, "") for row in dataset.rows),
     ) for col in columns]
     table = dict(table_id=stem, source_url=receipt.url, asset=f"{stem}.csv", table=reference.name,
                  status="profiled", grain="One public edition per lookup key and release instant.",
@@ -327,26 +467,32 @@ def _materialize(reference, parameters, spec, binding, fetcher):
         ) for col in source_columns],
     )
     keys = list(zip(left, right, strict=True)) or [(temporal_left, clock)]
+    inclusive = reference.connector == "public_holidays"
+    cutoff = "<=" if inclusive else "<"
     relationship = dict(
         relationship_id=link_id, from_entity=entity, to_entity=entity_id, meaning=f"Lookup from {reference.name}",
         status="validated", cardinality="N:1", evidence=(
             f"Unique lookup editions with local CSV SHA-256 {table_hash}. "
-            f"DuckDB chooses the latest {clock} strictly before each decision origin."
+            f"DuckDB chooses the latest edition when {clock} {cutoff} decision origin."
         ), keys=[dict(from_property=a, to_property=b) for a, b in keys],
     )
     result = reference.model_copy(update=dict(
-        url=receipt.url, status="joined", join_or_blocker=f"ASOF {clock} < decision origin.",
+        url=receipt.url, status="joined", join_or_blocker=f"ASOF {clock} {cutoff} decision origin.",
         evidence=receipt.publication_evidence, license=receipt.license, relationship_ids=[link_id],
         parameters=parameters, base_entity=entity, left_on=list(left), right_on=list(right),
         availability_basis=spec.availability_basis, published_at_column=clock,
         provenance_sha256=_digest(receipt_bytes),
     ))
+    if reference.connector == "generic_public_table":
+        result.source_identifiers = list(dict.fromkeys((*reference.source_identifiers, *spec.source_aliases)))
     return result, table, public_entity, relationship, {f"{stem}.csv": table_bytes, f"{stem}.provenance.json": receipt_bytes}
 
 
 def _local_receipt(ontology, reference, directory):
     link = next(link for link in ontology.relationships if link.relationship_id == reference.relationship_ids[0])
-    _check_left_key_availability(ontology, link.from_entity, {key.from_property for key in link.keys})
+    entity = next(entity for entity in ontology.entities if entity.entity_id == link.from_entity)
+    _check_public_join_keys(entity, [(key.from_property, key.to_property) for key in link.keys],
+                            connector=reference.connector)
     stem = _asset_stem(reference.reference_id)
     receipt_path = directory / f"{stem}.provenance.json"
     table_path = directory / f"{stem}.csv"
@@ -369,24 +515,33 @@ def _local_receipt(ontology, reference, directory):
     return table_path, table, receipt
 
 
-def _failure_gap(ref, spec, description, old, category, entity_ids):
-    gap_id = f"public-data-{canonical_sha256(ref.reference_id)[:24]}"
+def _failure_gap(ref, spec, failure_cause, previous, category, entity_ids):
+    if previous is None:
+        previous = ServiceGap(
+            gap_id=f"public-data-{canonical_sha256(ref.reference_id)[:24]}",
+            description=ref.rationale, resolution="service_operator", reference_id=ref.reference_id,
+        )
     params = ref.parameters
-    if params and params.date_start and params.date_end:
-        description = f"요청 기간은 {params.date_start} ~ {params.date_end}입니다. {description}"
-    return ServiceGap(
-        gap_id=gap_id, description=description,
-        affected_entities=list(dict.fromkeys([entity for gap in old for entity in gap.affected_entities]
-                                             + ([ref.base_entity] if ref.base_entity in entity_ids else []))),
-        blocks_tasks=list(dict.fromkeys(task for gap in old for task in gap.blocks_tasks)),
-        resolution="service_operator", data_category=category, reference_id=ref.reference_id,
-        required_source=ref.name, join_keys=ref.right_on or list(spec.join_key_cols),
-        required_columns=list(dict.fromkeys((spec.effective_at_col, *spec.join_key_cols, *spec.feature_cols,
-                                             spec.published_at_col))),
-        required_timestamp_column=spec.published_at_col,
-        expected_cadence=("요청 기간 전체의 원본 발행 주기와 발행 시각을 보존"
-                          if category == "historical_archive" else None),
-    )
+    generic = params.generic if params else None
+    default_keys = [] if generic and generic.join_key_columns == [] else ref.right_on or list(spec.join_key_cols)
+    keys = previous.join_keys or default_keys
+    timestamp = previous.required_timestamp_column or spec.published_at_col
+    columns = previous.required_columns or [spec.effective_at_col, *spec.join_key_cols, *spec.feature_cols]
+    category = previous.data_category or category
+    entities = previous.affected_entities or ([ref.base_entity] if ref.base_entity in entity_ids else [])
+    return previous.model_copy(update={
+        "affected_entities": entities,
+        "resolution": "service_operator",
+        "data_category": category,
+        "required_source": previous.required_source or ref.name,
+        "join_keys": keys,
+        "required_columns": list(dict.fromkeys([*columns, *keys, timestamp])),
+        "required_timestamp_column": timestamp,
+        "expected_cadence": previous.expected_cadence or (
+            "요청 기간 전체의 원본 발행 주기와 발행 시각을 보존" if category == "historical_archive" else None
+        ),
+        "failure_cause": failure_cause,
+    })
 
 
 def _remove_public_graph(graph, ref):
@@ -444,11 +599,14 @@ def enrich_ontology(
     weather_provider: str | None = None,
     holiday_provider: str | None = None,
     rejected_sources: Sequence[str] = (),
+    rejected_external_tables: Sequence[str] = (),
     design_agreement=None,
     offline: bool = False,
     fetcher: HTTPFetcher | None = None,
 ) -> ServiceOntology:
     """Resolve declared public candidates and emit both operator artifacts in one stage."""
+    from ._generic_public import generic_requirements, generic_spec, is_generic_candidate, resolve_generic
+
     ontology = ServiceOntology.model_validate(ontology.model_dump())
     defaults = PublicParameters(
         country=country, latitude=latitude, longitude=longitude, date_start=str(date_start) if date_start else None,
@@ -458,10 +616,10 @@ def enrich_ontology(
     )
     if defaults.date_start and defaults.date_end and defaults.date_start > defaults.date_end:
         raise ValueError("date_start must be on or before date_end.")
-    denied = sorted(set(ontology.rejected_sources) | _rejection_names(design_agreement)
-                    | _rejection_names({"rejected_sources": rejected_sources}))
+    denied = sorted(_denied_names(ontology, design_agreement, rejected_sources, rejected_external_tables))
     denied_aliases = {_alias(name) for name in denied}
     guarded_fetch = _guarded_fetch(fetcher or fetch_https, denied_aliases)
+    generic_fetch = _guarded_fetch(fetcher or fetch_pinned_https, denied_aliases)
     directory = Path(output_dir).resolve()
     refs = _candidate_refs(ontology, defaults)
     if len({ref.reference_id.casefold() for ref in refs}) != len(refs):
@@ -477,18 +635,25 @@ def enrich_ontology(
     for ref in refs:
         if ref.connector is None and ref.reference_id in CONNECTORS and ref.status == "candidate":
             ref = ref.model_copy(update={"connector": ref.reference_id})
-        spec = CONNECTORS.get(ref.connector)
-        if spec is None:
-            resolved.append(ref)
-            continue
+        elif ref.connector is None and is_generic_candidate(ref):
+            ref = ref.model_copy(update={"connector": "generic_public_table"})
         old_gaps = [gap for gap in gaps if gap.reference_id == ref.reference_id]
         params = _parameters(ref, defaults)
-        spec = connector_spec(ref.connector, holiday_provider=params.holiday_provider)
-        rejected = bool(denied_aliases & _source_aliases(ref, spec, params))
+        generic = ref.connector == "generic_public_table"
+        if generic and (params.generic is None or params.generic.access is None):
+            access = next((_NON_PUBLIC_ACCESS[gap.data_category] for gap in old_gaps
+                           if gap.data_category in _NON_PUBLIC_ACCESS), None)
+            if access:
+                config = params.generic or GenericPublicParameters()
+                params = params.model_copy(update={"generic": config.model_copy(update={"access": access})})
+        spec = (generic_requirements(ref, params) if generic else
+                connector_spec(ref.connector, holiday_provider=params.holiday_provider) if ref.connector in CONNECTORS
+                else None)
+        rejected = _reference_rejected(ontology, ref, spec, params, denied_aliases)
         materialized = None
         if rejected:
             result = _blocked_by_customer(ref)
-        elif ref.status in {"reference_only", "blocked"} and not old_gaps:
+        elif spec is None or (ref.status in {"reference_only", "blocked"} and not old_gaps):
             resolved.append(ref)
             continue
         elif ref.status == "joined" and ref.provenance_sha256 is None:
@@ -499,21 +664,30 @@ def enrich_ontology(
                 if ref.provenance_sha256 and params == ref.parameters:
                     try:
                         path, table, receipt = _local_receipt(ontology, ref, directory)
+                        _reject_named_sources((response.url for response in receipt.responses), denied_aliases)
                         file_hash = _file_digest(path, MAX_BYTES)
+                        stored_spec = generic_spec(ref, params) if generic else spec
                     except PublicFetchError:
                         raise
                     except (OSError, ValueError):
                         pass
                     else:
-                        if any(_denied_url(response.url, denied_aliases) for response in receipt.responses):
-                            raise _RejectedSource("Customer explicitly rejected this source.")
-                        if file_hash == table.sha256:
+                        has_features = set(stored_spec.feature_cols) <= {column.name for column in table.columns}
+                        if file_hash == table.sha256 and (has_features or offline):
                             reused[path] = file_hash
                             reused[path.with_suffix(".provenance.json")] = ref.provenance_sha256
                             resolved.append(ref)
                             continue
                 if offline:
-                    raise PublicFetchError("Offline enrichment has no verified local copy for these parameters.")
+                    category = next((gap.data_category for gap in old_gaps if gap.data_category in _NON_PUBLIC_ACCESS),
+                                    None)
+                    raise PublicFetchError("Offline enrichment has no verified local copy for these parameters.",
+                                           data_category=category)
+                if generic:
+                    params, spec = resolve_generic(
+                        ref, params, generic_fetch,
+                        reject_source=lambda names: _reject_named_sources(names, denied_aliases),
+                    )
                 binding = _join_binding(ontology, ref, spec)
                 materialized = _materialize(ref, params, spec, binding, guarded_fetch)
                 result = materialized[0]
@@ -521,11 +695,12 @@ def enrich_ontology(
                 rejected = True
                 result = _blocked_by_customer(ref)
             except PublicFetchError as error:
-                result = ref.model_copy(update={"status": "blocked", "parameters": params, "join_or_blocker": str(error),
+                failure_cause = str(error)
+                result = ref.model_copy(update={"status": "blocked", "parameters": params, "join_or_blocker": failure_cause,
                                                 "relationship_ids": [], "provenance_sha256": None})
-                gap = _failure_gap(result, spec, str(error), old_gaps, error.data_category, entity_ids)
-                gaps.append(gap)
-                gap_remap.update({old.gap_id: gap.gap_id for old in old_gaps})
+                gaps.extend(_failure_gap(result, spec, failure_cause, old, error.data_category, entity_ids)
+                            for old in old_gaps or [None])
+                gap_remap.update({old.gap_id: old.gap_id for old in old_gaps})
         if ref.provenance_sha256 or (rejected and ref.status == "joined"):
             _remove_public_graph(graph, ref)
         if materialized:
@@ -551,34 +726,122 @@ def enrich_ontology(
     return enriched
 
 
-def _verified_asof_sources(ontology, directory, base_entity):
+def _approved_local_sources(ontology, approvals, base_entity, denied):
+    from harness.model_lab.data_access import AsOfSource
+
+    sources = []
+    entities = set()
+    for approval in approvals:
+        approval = ApprovedLocalTable.model_validate(
+            approval.model_dump() if isinstance(approval, ApprovedLocalTable) else approval,
+        )
+        if base_entity and approval.base_entity not in (None, base_entity):
+            continue
+        path = Path(approval.path)
+        absolute_path = path.resolve()
+        names = [
+            approval.table_id, approval.path, str(absolute_path), path.name, path.stem,
+            approval.expected_sha256, *approval.source_identifiers,
+        ]
+        aliases = {_alias(name) for name in names}
+        for table in ontology.inventory:
+            identities = {_alias(name) for name in (
+                table.table_id, table.asset, table.source_url, table.external_reference_id, table.sha256,
+            ) if name}
+            if aliases & identities:
+                aliases.update(identities)
+                names.append(table.source_url)
+        for ref in ontology.external_references:
+            params = ref.parameters or PublicParameters()
+            ref_aliases = _source_aliases(ref, None, params)
+            if aliases & ref_aliases:
+                aliases.update(ref_aliases)
+                names.append(ref.url)
+                if _reference_rejected(ontology, ref, None, params, denied):
+                    raise ValueError(f"Approved local table {approval.table_id} is explicitly rejected.")
+        if denied & aliases or any(_denied_url(name, denied) for name in names):
+            raise ValueError(f"Approved local table {approval.table_id} is explicitly rejected.")
+        target_entity = approval.base_entity or base_entity
+        local_keys = {*approval.left_on, approval.left_effective_day_col}
+        for entity in ontology.entities:
+            if entity.entity_id == target_entity or (
+                target_entity is None and local_keys <= {prop.name for prop in entity.properties}
+            ):
+                _check_left_key_availability(entity, local_keys)
+        if target_entity and not any(entity.entity_id == target_entity for entity in ontology.entities):
+            raise ValueError(f"Approved local table {approval.table_id} has an unknown base entity.")
+        if target_entity:
+            entities.add(target_entity)
+        clock = approval.published_at_col or approval.received_at_col
+        sources.append(AsOfSource(
+            table_id=approval.table_id, path=absolute_path,
+            left_on=tuple(approval.left_on), right_on=tuple(approval.right_on),
+            columns=tuple(approval.columns), available_on_col=clock,
+            received_at_col=approval.received_at_col if approval.published_at_col else None,
+            effective_on=(approval.left_effective_day_col, approval.right_effective_day_col),
+            effective_timezone=approval.timezone, expected_sha256=approval.expected_sha256,
+            text_columns=tuple(approval.text_columns), track_versions=True, require_offset=True,
+            clock_kind="publication" if approval.published_at_col else "receipt",
+        ))
+    return sources, entities
+
+
+def _public_connector_spec(reference):
+    params = reference.parameters or PublicParameters()
+    if reference.connector == "generic_public_table":
+        from ._generic_public import generic_spec
+
+        return generic_spec(reference, params)
+    return connector_spec(reference.connector, holiday_provider=params.holiday_provider)
+
+
+def _verified_asof_sources(
+    ontology, directory, base_entity, approved_local_tables=(),
+    rejected_sources=(), rejected_external_tables=(), design_agreement=None, *, skip_rejected_public=False,
+):
     from harness.model_lab.data_access import AsOfSource
 
     ontology = ServiceOntology.model_validate(ontology.model_dump())
     refs = [ref for ref in ontology.external_references if ref.provenance_sha256 and ref.status == "joined"
             and (base_entity is None or ref.base_entity == base_entity)]
-    if len({ref.base_entity for ref in refs}) > 1:
-        raise ValueError("Select a base_entity when public joins apply to different entities.")
-    sources = []
-    verified = {}
-    identifiers = set()
-    denied = {_alias(name) for name in ontology.rejected_sources}
+    denied = {_alias(name) for name in _denied_names(
+        ontology, design_agreement, rejected_sources, rejected_external_tables,
+    )}
+    sources, entities = _approved_local_sources(ontology, approved_local_tables, base_entity, denied)
+    if not skip_rejected_public and len(entities | {ref.base_entity for ref in refs}) > 1:
+        raise ValueError("Select a base_entity when joins apply to different entities.")
+    verified = {Path(source.path): source.expected_sha256 for source in sources}
+    identifiers = {source.table_id for source in sources}
     for ref in refs:
         params = ref.parameters or PublicParameters()
-        spec = connector_spec(ref.connector, holiday_provider=params.holiday_provider)
-        if denied & _source_aliases(ref, spec, params):
+        spec = _public_connector_spec(ref)
+        if _reference_rejected(ontology, ref, spec, params, denied):
+            if skip_rejected_public:
+                continue
             raise ValueError(f"Public reference {ref.reference_id} is explicitly rejected.")
         path, table, receipt = _local_receipt(ontology, ref, directory)
         if any(_denied_url(response.url, denied) for response in receipt.responses):
+            if skip_rejected_public:
+                continue
             raise ValueError(f"Public reference {ref.reference_id} includes an explicitly rejected source.")
+        entities.add(ref.base_entity)
+        table_columns = {column.name: column.data_type.casefold() for column in table.columns}
+        columns = tuple(column for column in spec.feature_cols if column in table_columns)
+        holiday = ref.connector == "public_holidays"
+        use_service_day = ref.connector in {"public_holidays", "weather_forecast", "generic_public_table"}
+        effective_on = next(((left, right) for left, right in zip(ref.left_on, ref.right_on, strict=True)
+                             if right == spec.effective_at_col), None) if use_service_day else None
         sources.append(AsOfSource(
             table_id=table.table_id, path=path, left_on=tuple(ref.left_on), right_on=tuple(ref.right_on),
-            columns=spec.feature_cols, available_on_col=receipt.published_at_col, strict_before=True,
-            expected_sha256=receipt.sha256,
+            columns=columns, available_on_col=receipt.published_at_col, strict_before=not holiday,
+            expected_sha256=receipt.sha256, effective_on=effective_on, effective_timezone=params.timezone or "UTC",
+            text_columns=tuple(column for column in columns if table_columns[column] in {"string", "text"}),
         ))
         verified[path] = receipt.sha256
         verified[path.with_suffix(".provenance.json")] = ref.provenance_sha256
         identifiers.update((ref.reference_id, ref.connector))
+    if skip_rejected_public and len(entities) > 1:
+        raise ValueError("Select a base_entity when joins apply to different entities.")
     return sources, verified, identifiers
 
 
@@ -590,11 +853,18 @@ def build_enriched_asof_frame(
     origin_column: str = "origin",
     base_entity: str | None = None,
     base_table_id: str = "base",
+    approved_local_tables: Sequence[ApprovedLocalTable] = (),
+    rejected_sources: Sequence[str] = (),
+    rejected_external_tables: Sequence[str] = (),
+    design_agreement=None,
 ) -> AsOfView:
     """Delegate strict point-in-time joins to the isolated DuckDB data access layer."""
     from harness.model_lab.data_access import AsOfView, build_asof_view
 
-    sources, _, _ = _verified_asof_sources(ontology, Path(enrichment_dir).resolve(), base_entity)
+    sources, _, _ = _verified_asof_sources(
+        ontology, Path(enrichment_dir).resolve(), base_entity, approved_local_tables,
+        rejected_sources, rejected_external_tables, design_agreement,
+    )
     if not sources:
         return AsOfView(base_df.copy(), {}, ())
     with TemporaryDirectory(prefix="harness-asof-") as folder:
@@ -618,30 +888,40 @@ def export_enriched_asof_csv(
     base_table_id: str = "base",
     require_full_coverage: bool = False,
     required_sources: Sequence[str] = (),
+    approved_local_tables: Sequence[ApprovedLocalTable] = (),
+    rejected_sources: Sequence[str] = (),
+    rejected_external_tables: Sequence[str] = (),
+    design_agreement=None,
 ) -> dict:
-    """Attach verified public data to a label-free CSV and publish the join receipt."""
+    """Attach verified external data to a label-free CSV and publish the join receipt."""
     from harness.model_lab.data_access import build_asof_view
 
     directory = Path(enrichment_dir).resolve()
-    sources, verified, identifiers = _verified_asof_sources(ontology, directory, base_entity)
+    sources, verified, identifiers = _verified_asof_sources(
+        ontology, directory, base_entity, approved_local_tables,
+        rejected_sources, rejected_external_tables, design_agreement,
+    )
+    local_attachment = any(source.track_versions for source in sources)
+    scope = "" if local_attachment else " public"
     if missing := sorted(set(required_sources) - identifiers):
-        raise ValueError(f"Required public sources could not be attached: {', '.join(missing)}.")
+        raise ValueError(f"Required{scope} sources could not be attached: {', '.join(missing)}.")
     if not sources:
-        raise ValueError("The selected base entity has no verified public sources to attach.")
+        raise ValueError(f"The selected base entity has no verified{scope} sources to attach.")
     view = build_asof_view(base_path, sources, origin_col=origin_column, base_table_id=base_table_id,
                            preserve_base_text=True)
     if require_full_coverage:
         incomplete = {item["table_id"]: item["unmatched_rows"] for item in view.join_lineage
                       if item["unmatched_rows"]}
         if incomplete:
-            raise ValueError(f"Full public ASOF coverage required. Unmatched base rows by source: {incomplete}.")
+            raise ValueError(f"Full{scope} ASOF coverage required. Unmatched base rows by source: {incomplete}.")
 
     features_path = directory / "enriched_features.csv"
     receipt_path = directory / "asof_receipt.json"
     features = view.frame.to_csv(index=False, lineterminator="\n").encode("utf-8")
     ontology_hash = _digest(_json_bytes(ontology))
     receipt = {
-        "schema_version": "public-asof-attachment.v1",
+        "schema_version": ("external-asof-attachment.v2" if local_attachment
+                           else "public-asof-attachment.v1"),
         "row_count": len(view.frame),
         "origin_column": origin_column,
         "source_hashes": view.source_hashes,
@@ -652,6 +932,7 @@ def export_enriched_asof_csv(
         "future_leakage_rows": sum(item["future_leakage_rows"] for item in view.join_lineage),
         "join_lineage": view.join_lineage,
     }
+    verified[Path(base_path).resolve()] = view.source_hashes[base_table_id]
     _publish_outputs(directory, {
         features_path.name: features,
         receipt_path.name: (json.dumps(receipt, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),

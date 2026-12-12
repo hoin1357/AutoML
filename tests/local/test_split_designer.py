@@ -1,6 +1,7 @@
 """Outcome-blind split design and compilation, without live provider requests."""
 
 from copy import deepcopy
+from hashlib import sha256
 import json
 from pathlib import Path
 
@@ -10,6 +11,7 @@ import pytest
 from harness.broker.release import PromptRelease, split_design_instruction
 from harness.broker.transport import ScriptedTransport
 from harness.cli import main
+from harness.contracts.modeling import ObjectiveSpec
 from harness.model_lab import _referee_data, referee
 from harness.model_lab.design_package import (
     ExecutionContract, build_design_package, build_execution_contract,
@@ -40,7 +42,7 @@ def frame():
 
 def chronological_config():
     result = config()
-    result.update(origin_col="origin", target_on_col="target_on", feature_cols=["x"], seed=19,
+    result.update(split_mode="chronological", origin_col="origin", target_on_col="target_on", feature_cols=["x"], seed=19,
                   secondary_gates={"rmse_max": 1.0}, final_fit_scope="search_only")
     return result
 
@@ -65,6 +67,8 @@ def chronological_plan():
 def wire(plan):
     result = plan.model_dump(mode="json")
     result["temporal_rule_baselines"] = json.dumps(result["temporal_rule_baselines"])
+    if result["objective_spec"] is not None:
+        result["objective_spec"] = json.dumps(result["objective_spec"])
     return result
 
 
@@ -84,6 +88,7 @@ def test_wire_schema_is_closed_and_roundtrips():
     check(schema)
     assert schema["properties"]["temporal_rule_baselines"]["type"] == "string"
     plan = chronological_plan()
+    plan.slice_specs = [{"slice_id": "known-x", "column": "x", "op": "is_missing", "value": None}]
     assert decode_split_plan(wire(plan)) == plan.model_dump(mode="json")
 
 
@@ -97,9 +102,11 @@ def test_wire_decode_rejects_invalid_map(encoded):
 
 def test_wire_requires_all_fields_and_rejects_extras():
     raw = wire(chronological_plan())
-    for name in raw:
+    for name in raw.keys() - {"slice_specs"}:
         with pytest.raises(ValueError):
             decode_split_plan({key: value for key, value in raw.items() if key != name})
+    raw.pop("slice_specs")
+    assert decode_split_plan(raw)["slice_specs"] is None
     raw["folds"][0].pop("embargo_days")
     with pytest.raises(ValueError):
         decode_split_plan(raw)
@@ -119,17 +126,93 @@ def test_multiseason_contract_and_immutable_config(package, frame):
     assert contract.confirmation_fraction is None
 
 
+def test_proposal_cannot_change_registered_split_mode(package, frame):
+    settings = {**chronological_config(), "split_mode": "group_kfold"}
+    with pytest.raises(ValueError, match="fixed_split_mode_mismatch"):
+        validate_split_plan(chronological_plan(), frame, package, settings)
+
+
+def test_original_holdout_digest_stays_in_the_host_recipe(package, frame, tmp_path):
+    original_holdout = tmp_path / "original.csv"
+    original_holdout.write_bytes(b"origin,target_on,x,outcome\n2025-01-01,2025-01-01,1,2\n")
+    identity = sha256(original_holdout.read_bytes()).hexdigest()
+    settings = {**chronological_config(), "holdout_identity_sha256": identity}
+    development = tmp_path / "development.csv"
+    frame.loc[frame.origin < "2025-01-01"].to_csv(development, index=False)
+    transport = RecordingTransport([wire(chronological_plan())])
+    result = design_splits_with_llm(transport, package=package, data_path=development, base_config=settings,
+                                    prompts_dir=PROMPTS)
+    document = result["recipe"]
+    assert document["holdout_identity_sha256"] == identity
+    assert referee.parse_recipe(document).holdout_digests == (settings["holdout_sha256"], identity)
+    assert identity not in transport.contexts[0].messages[-1][1]
+
+    with pytest.raises(ValueError, match="matches the sealed holdout"):
+        design_splits_with_llm(None, package=package, data_path=original_holdout, base_config=settings,
+                               prompts_dir=PROMPTS)
+
+
+def test_referee_locks_original_holdout_and_exact_evaluation_bytes(tmp_path, monkeypatch):
+    monkeypatch.setenv("HARNESS_REFEREE_LEDGER", str(tmp_path))
+    original, materialized, alternative, unrelated = "b" * 64, "c" * 64, "a" * 64, "d" * 64
+    document = {"task": "regression", "target_col": "target", "split_mode": "kfold",
+                "holdout_sha256": materialized, "holdout_identity_sha256": original}
+    parsed = referee.parse_recipe(document)
+    referee._register_recipe(parsed, document, "development")
+    referee._register_recipe(parsed, document, "development")
+    variant = {**document, "holdout_sha256": alternative}
+    with pytest.raises(ValueError, match="already has a different preregistered referee recipe"):
+        referee._register_recipe(referee.parse_recipe(variant), variant, "development")
+    assert not (tmp_path / "preregistrations" / f"{alternative}.json").exists()
+
+    referee._claim_confirmation(parsed)
+    assert referee._confirmation_is_claimed(referee.parse_recipe(variant))
+
+    def ticket(content, identity=None):
+        return referee.HoldoutTicket("manifest", content, None, "recipe", "model", identity)
+
+    seal = ticket(materialized, original).claim()
+    assert seal["holdout_identity_sha256"] == original
+    for repeated in (ticket(alternative, original), ticket(materialized, unrelated), ticket(original)):
+        with pytest.raises(ValueError, match="already been claimed"):
+            repeated.claim()
+    assert not (tmp_path / "holdouts" / f"{alternative}.json").exists()
+    assert "holdout_identity_sha256" not in ticket(alternative).claim()
+
+
 def test_history_clocks_preserved_and_holdout_rows_excluded(frame):
     agreed = {**agreement(), "feature_available_on": {"x": "published"}}
     package = build_design_package(ontology=ontology(), design_agreement=agreed)
-    settings = {**chronological_config(), "history_feature_cols": ["x"],
+    settings = {**chronological_config(), "history_policy": "rolling_observed", "history_feature_cols": ["x"],
                 "feature_available_on": {"x": "published"}}
     frame["published"] = frame["origin"]
     frame["outcome"] = frame["outcome"].astype(object)
     frame.loc[frame.origin >= "2025-01-01", "outcome"] = "sealed-invalid-target"
     contract = validate_split_plan(chronological_plan(), frame, package, settings)
+    assert referee.parse_recipe(execution_contract_to_referee_recipe(contract)).history_enabled
     assert contract.history_feature_cols == ["x"]
     assert contract.feature_available_on == {"x": "published"}
+
+
+def test_explicit_history_opt_out_reaches_the_referee(package, frame):
+    settings = {**chronological_config(), "history_policy": None}
+    contract = validate_split_plan(chronological_plan(), frame, package, settings)
+    recipe = referee.parse_recipe(execution_contract_to_referee_recipe(contract))
+    assert contract.history_policy is None
+    assert not recipe.history_enabled
+
+
+def test_split_uses_registered_cohort_boundary(package, frame):
+    plan = chronological_plan()
+    for fold in [*plan.folds, *plan.confirmation_folds]:
+        fold.embargo_days = 2
+    frame["cohort"] = frame["target_on"] = frame["origin"] + pd.Timedelta(days=1)
+    frame["outcome"] = frame["outcome"].astype(object)
+    frame.loc[frame["cohort"] >= plan.holdout_start, "outcome"] = "sealed-target"
+    contract = validate_split_plan(plan, frame, package, {**chronological_config(),
+                                   "cohort_on_col": "cohort", "cohort_max_lead_days": 1})
+    recipe = referee.parse_recipe(execution_contract_to_referee_recipe(contract))
+    assert recipe.cohort_column == "cohort" and recipe.cohort_max_lead_days == 1
 
 
 def test_utc_order_and_no_seasonal_requirement(package, frame):
@@ -143,25 +226,31 @@ def test_utc_order_and_no_seasonal_requirement(package, frame):
         validate_split_plan(plan, frame, package, chronological_config())
 
 
-def test_missing_agreed_gate_cannot_be_filled_by_plan(package, frame):
+def test_missing_agreed_gate_remains_empty(package, frame):
     settings = chronological_config()
     settings.pop("gate")
-    with pytest.raises(ValueError, match="contract_validation_failed"):
-        validate_split_plan(chronological_plan(), frame, package, settings)
+    contract = validate_split_plan(chronological_plan(), frame, package, settings)
+    assert contract.gate == {}
 
 
 @pytest.mark.parametrize("task,mode", [("regression", "group_kfold"), ("binary", "stratified_kfold"),
-                                       ("regression", "kfold")])
+                                       ("regression", "kfold"), ("multiclass", "stratified_kfold"),
+                                       ("ranking", "group_kfold")])
 def test_nonchronological_compiles_and_splits(package, task, mode):
     plan = SplitPlanProposal(split_mode=mode, n_splits=3, confirmation_fraction=.2,
-                             screen_fold_ids=["fold-1", "fold-3"], rationale="Independent units.")
-    settings = config(task)
+                             screen_fold_ids=["fold-1", "fold-3"], rule_baselines=["x"],
+                             rationale="Independent units.")
+    settings = {**config(task), "split_mode": mode}
     if mode == "kfold":
         settings["group_col"] = None
-    data = pd.DataFrame({"x": range(200), "group": [i % 20 for i in range(200)],
-                         "outcome": ["no", "yes"] * 100 if task == "binary" else range(200)})
+    labels = settings.get("classes", range(200))
+    rule_values = [0.1, 0.9] if task == "binary" else labels
+    data = pd.DataFrame({"x": [rule_values[i % len(rule_values)] for i in range(200)],
+                         "group": [i % 20 for i in range(200)],
+                         "outcome": [labels[i % len(labels)] for i in range(200)]})
     contract = validate_split_plan(plan, data, package, settings)
     recipe = referee.parse_recipe(execution_contract_to_referee_recipe(contract))
+    assert recipe.rule_baselines == ("x",)
     prepared = _referee_data.prepare_frame(data, recipe)
     confirmation = _referee_data.make_confirmation_folds(prepared, recipe)[0]
     search = _referee_data.make_folds(confirmation.train, recipe)
@@ -169,6 +258,78 @@ def test_nonchronological_compiles_and_splits(package, task, mode):
     for fold in search:
         assert set(fold.train.index).isdisjoint(fold.evaluation.index)
         assert set(fold.evaluation.index).isdisjoint(confirmation.evaluation.index)
+
+
+def test_static_group_count_is_checked_after_confirmation(package):
+    plan = SplitPlanProposal(split_mode="group_kfold", n_splits=3, confirmation_fraction=.2,
+                             screen_fold_ids=["fold-1"], rationale="Independent groups.")
+    data = pd.DataFrame({"x": range(120), "group": [i % 3 for i in range(120)], "outcome": range(120)})
+    with pytest.raises(ValueError, match="insufficient_fold_rows"):
+        validate_split_plan(plan, data, package, config())
+
+
+def test_static_split_ignores_excluded_post_outcome_date():
+    catalog = ontology()
+    catalog.excluded_inputs.append("reservation_status_date")
+    package = build_design_package(ontology=catalog, design_agreement=agreement())
+    assert "reservation_status_date" in package.excluded_inputs
+    settings = {**config("binary"), "feature_cols": ["x"]}
+    plan = SplitPlanProposal(split_mode="stratified_kfold", n_splits=3, confirmation_fraction=.2,
+                             screen_fold_ids=["fold-1"], rationale="Independent bookings.")
+    csv_data = ("x,outcome,reservation_status_date\n" + "1,no,2015-07-01\n2,yes,2015-07-02\n" * 60).encode()
+
+    contract = validate_split_plan(plan, csv_data, package, settings)
+    recipe = referee.parse_recipe(execution_contract_to_referee_recipe(contract))
+    prepared = _referee_data.prepare_frame(csv_data, recipe)
+    assert len(prepared) == 120
+    assert _referee_data.all_feature_subsets(prepared, recipe)["all_features"] == ("x",)
+
+
+@pytest.mark.parametrize("split_mode", ["kfold", "stratified_kfold"])
+@pytest.mark.parametrize("registration", [
+    pytest.param(None, id="omitted"),
+    pytest.param({"feature_cols": []}, id="empty"),
+    pytest.param({"feature_cols": ["x", "booking_date"]}, id="feature"),
+    pytest.param({"feature_subsets": {"dated": ["booking_date"]}}, id="subset"),
+    pytest.param({"rule_baselines": ["booking_date"]}, id="rule"),
+    pytest.param({"categorical_rule_baselines": ["booking_date"]}, id="categorical_rule"),
+    pytest.param({"group_col": "booking_date"}, id="group"),
+    pytest.param({"row_id_col": "booking_date"}, id="row_id"),
+])
+def test_static_split_rejects_active_dates(split_mode, registration):
+    data = pd.DataFrame({"x": [1, 2], "outcome": ["no", "yes"], "booking_date": ["2015-07-01", "2015-07-02"]})
+    settings = {**config("binary"), "split_mode": split_mode}
+    if registration is not None:
+        settings = {**settings, "feature_cols": ["x"], **registration}
+
+    recipe = referee.parse_recipe(settings)
+    with pytest.raises(ValueError, match=r"^Dated tables require split_mode='chronological'\.$"):
+        _referee_data.prepare_frame(data, recipe)
+
+
+def test_static_rejects_folds_below_row_minimum(package):
+    plan = SplitPlanProposal(split_mode="kfold", n_splits=3, confirmation_fraction=.2,
+                             screen_fold_ids=["fold-1"], rationale="Independent rows.")
+    data = pd.DataFrame({"x": range(30), "outcome": range(30)})
+    with pytest.raises(ValueError, match="insufficient_fold_rows"):
+        validate_split_plan(plan, data, package, {**config(), "split_mode": "kfold", "group_col": None})
+
+
+def test_static_classification_requires_classes_in_each_partition(package):
+    plan = SplitPlanProposal(split_mode="kfold", n_splits=3, confirmation_fraction=.2,
+                             screen_fold_ids=["fold-1"], rationale="Independent rows.")
+    data = pd.DataFrame({"x": range(120), "outcome": ["yes"] + ["no"] * 119})
+    with pytest.raises(ValueError, match="insufficient_fold_classes"):
+        validate_split_plan(plan, data, package, {**config("binary"), "split_mode": "kfold"})
+
+
+def test_static_split_uses_the_referees_csv_types(package):
+    plan = SplitPlanProposal(split_mode="stratified_kfold", n_splits=3, confirmation_fraction=.2,
+                             screen_fold_ids=["fold-1"], rationale="Stratified rows.")
+    data = pd.DataFrame({"x": range(120), "outcome": ["001", "1"] * 60})
+    settings = {**config("binary"), "classes": ["001", "1"]}
+    contract = validate_split_plan(plan, data.to_csv(index=False).encode(), package, settings)
+    assert contract.classes == ["001", "1"]
 
 
 @pytest.mark.parametrize("change,reason", [
@@ -227,6 +388,16 @@ def test_embargo_and_maturity_affect_actual_train_counts(package, frame):
 def test_contract_itself_rejects_invalid_screens(package, screen):
     with pytest.raises(ValueError):
         build_execution_contract(package, {**config(), "screen_fold_ids": screen})
+
+
+def test_static_contract_and_split_designer_reject_explicit_windows(package):
+    settings = {**config(), "folds": [{"fold_id": "legacy-window"}]}
+    plan = SplitPlanProposal(split_mode="group_kfold", n_splits=3, confirmation_fraction=.2,
+                             screen_fold_ids=["fold-2"], rationale="Independent groups.")
+    with pytest.raises(ValueError, match="folds requires split_mode='chronological'"):
+        build_execution_contract(package, settings)
+    with pytest.raises(ValueError, match="contract_validation_failed"):
+        validate_split_plan(plan, pd.DataFrame(), package, settings)
 
 
 @pytest.mark.parametrize("field,value", [("gate", {}), ("secondary_gates", {}), ("target_col", "x"),
@@ -288,6 +459,132 @@ class RecordingTransport(ScriptedTransport):
         return super().send(context)
 
 
+def test_split_metadata_preserves_lexical_query_ids(package, tmp_path):
+    plan = SplitPlanProposal(split_mode="group_kfold", n_splits=2, confirmation_fraction=.25,
+                             screen_fold_ids=["fold-2"], rationale="Keep full query lists.")
+    data = tmp_path / "ranking.csv"
+    groups = ["NA", "NULL", "N/A", "001"]
+    pd.DataFrame({"x": range(12), "group": groups * 3, "outcome": range(12)}).to_csv(data, index=False)
+    transport = RecordingTransport([wire(plan)])
+
+    result = design_splits_with_llm(transport, package=package, data_path=data, base_config=config("ranking"),
+                                    prompts_dir=PROMPTS, min_train_rows=1, min_val_rows=1)
+
+    assert result["metadata"]["n_groups"] == 4
+    assert result["metadata"]["min_group_rows"] == result["metadata"]["max_group_rows"] == 3
+
+
+def test_split_metadata_accepts_mixed_iso_origins(package):
+    frame = pd.DataFrame({"origin": ["2025-01-01", "2025-01-02T12:00:00Z"]})
+    metadata = build_split_metadata(frame, package, origin_col="origin")
+    assert metadata["distinct_origins"] == 2
+    assert metadata["span_days"] == 1.5
+
+
+def test_regression_terms_reach_split_and_lock_weighted_cost_rules_and_slices(frame, tmp_path):
+    frame["day_kind"] = frame.origin.dt.dayofweek.ge(5).map({True: "weekend", False: "weekday"})
+    frame["service_date"] = frame.origin.dt.strftime("%Y-%m-%d")
+    catalog = ontology().model_dump(mode="json")
+    for column in (dict(name="day_kind", data_type="string", meaning="Weekend or weekday"),
+                   dict(name="service_date", data_type="date", meaning="Known scheduled service date")):
+        catalog["inventory"][0]["columns"].append(column)
+        catalog["entities"][0]["properties"].append(dict(
+            column, availability="static", role="input", sources=[{"table_id": "source", "column": column["name"]}],
+        ))
+    decision = {
+        "comparison": "Use the last week and same weekday averages, with a weekday/weekend lookup.",
+        "error_importance": "Too few staff leave visitors waiting.",
+        "error_asymmetry": "Underpredicting costs three times as much as overpredicting (3:1).",
+        "critical_slices": ["Weekends"],
+    }
+    handoff = {
+        "customer_brief": "Estimate daily demand before opening to schedule staff.",
+        "recommended_track": "predictive_modeling",
+        "proposed_direction": "Predict how many visitors to prepare for.",
+        "proposed_grain": "row",
+        "accepted_terms": ["Check weekend demand separately."],
+        "decision_terms": {**decision, "internal_note": "private-annotation"},
+    }
+    features = ["x", "day_kind", "service_date"]
+    package = build_design_package(ontology=json.dumps(catalog), design_agreement={
+        **agreement(), "approved_inputs": features, "handoff": handoff,
+    })
+    plan = chronological_plan()
+    plan.slice_specs = [{"slice_id": "weekends", "column": "day_kind", "op": "eq", "value": "weekend"}]
+    plan.categorical_rule_baselines = ["day_kind"]
+    plan.temporal_rule_baselines = {"last_week": {"operation": "lag", "periods": 7},
+                                    "same_weekday": {"operation": "same_weekday_mean", "periods": 4}}
+    plan.objective_spec = ObjectiveSpec(metric_id="asymmetric_cost", params={"under_cost": 3, "over_cost": 1})
+    transport = RecordingTransport([wire(plan)])
+    path = tmp_path / "split.csv"
+    frame.to_csv(path, index=False)
+
+    result = design_splits_with_llm(
+        transport, package=package, data_path=path, prompts_dir=PROMPTS,
+        base_config={**chronological_config(), "feature_cols": features, "history_policy": "rolling_observed"},
+    )
+
+    payload = json.loads(transport.contexts[0].messages[-1][1])
+    assert payload["consultation"] == {**handoff, "decision_terms": decision}
+    assert payload["base_config"]["feature_cols"] == result["recipe"]["feature_cols"] == features
+    assert "private-annotation" not in json.dumps(payload)
+    assert "918273645" not in json.dumps(payload)
+    for key in ("slice_specs", "categorical_rule_baselines", "temporal_rule_baselines", "objective_spec"):
+        assert result["plan"][key] == result["recipe"][key] == plan.model_dump(mode="json")[key]
+    assert result["recipe"]["history_policy"] == "rolling_observed"
+
+
+def test_binary_customer_cost_cannot_be_changed_by_split_designer(frame, tmp_path):
+    frame = frame.loc[:, ["x", "outcome"]].copy()
+    frame["outcome"] = ["no", "yes"] * (len(frame) // 2) + ["no"] * (len(frame) % 2)
+    terms = {"comparison": "Prioritize cases by the approved group rule.", "error_asymmetry": "A miss costs five times more.",
+             "miss_cost": 5, "false_alarm_cost": 1}
+    package = build_design_package(ontology=ontology(), design_agreement={**agreement(), "decision_terms": terms})
+    plan = SplitPlanProposal(
+        split_mode="stratified_kfold", n_splits=3, confirmation_fraction=.2, screen_fold_ids=["fold-1"],
+        categorical_rule_baselines=["x"], rationale="Score the current rule by decision cost.",
+        objective_spec=ObjectiveSpec(metric_id="avg_decision_cost", params={"miss_cost": 5, "false_alarm_cost": 1}),
+    )
+    bad = plan.model_copy(update={"objective_spec": ObjectiveSpec(metric_id="avg_decision_cost",
+                                                                   params={"miss_cost": 1, "false_alarm_cost": 1})})
+    transport = RecordingTransport([wire(bad), wire(plan)])
+    path = tmp_path / "split.csv"
+    frame.to_csv(path, index=False)
+
+    result = design_splits_with_llm(transport, package=package, data_path=path, prompts_dir=PROMPTS,
+                                    base_config=config("binary"), max_attempts=2)
+
+    request, retry = (json.loads(context.messages[-1][1]) for context in transport.contexts)
+    assert request["consultation"]["decision_terms"] == terms
+    assert request["base_config"]["miss_cost"] == 5 and request["base_config"]["false_alarm_cost"] == 1
+    assert retry["validation_error"] == "contract_validation_failed: miss_cost must agree with objective_spec."
+    assert result["recipe"]["objective_spec"] == plan.objective_spec.model_dump(mode="json")
+    assert result["recipe"]["miss_cost"] == 5 and result["recipe"]["false_alarm_cost"] == 1
+    assert result["recipe"]["categorical_rule_baselines"] == ["x"]
+
+
+def test_split_cannot_select_a_target_column_for_slice(package, frame):
+    plan = chronological_plan()
+    plan.slice_specs = [{"slice_id": "high_demand", "column": "outcome", "op": "gt", "value": 1}]
+    with pytest.raises(ValueError, match="contract_validation_failed"):
+        validate_split_plan(plan, frame, package, chronological_config())
+
+
+@pytest.mark.parametrize("lock_source", ["config", "agreement"])
+def test_split_cannot_override_registered_slice_specs(package, frame, lock_source):
+    locked = [{"slice_id": "registered", "column": "x", "op": "eq", "value": 1}]
+    settings = chronological_config()
+    if lock_source == "config":
+        settings["slice_specs"] = locked
+    else:
+        package = build_design_package(ontology=ontology(), design_agreement={
+            **agreement(), "decision_terms": {"slice_specs": locked},
+        })
+    plan = chronological_plan()
+    plan.slice_specs = []
+    assert validate_split_plan(plan, frame, package, settings).slice_specs == locked
+
+
 def test_retry_is_safe_and_second_attempt_succeeds(package, frame, tmp_path):
     bad = chronological_plan()
     bad.folds[0].train_end = "private-target-value-not-a-date"
@@ -303,6 +600,115 @@ def test_retry_is_safe_and_second_attempt_succeeds(package, frame, tmp_path):
     assert "private-target-value" not in retry and "private-data" not in retry and "918273645" not in retry
     assert "holdout_sha256" not in retry
     assert json.loads(transport.contexts[0].schema_json) == split_plan_wire_schema()
+
+
+def test_retry_reports_unapproved_slice_without_private_values(package, frame, tmp_path):
+    bad = chronological_plan()
+    bad.slice_specs = [{"slice_id": "unapproved", "column": "outcome", "op": "eq", "value": "private-operand"}]
+    repaired = chronological_plan()
+    repaired.slice_specs = [{"slice_id": "approved", "column": "x", "op": "eq", "value": 1}]
+    transport = RecordingTransport([wire(bad), wire(repaired)])
+    data = tmp_path / "private-slice-data.csv"
+    frame.to_csv(data, index=False)
+
+    result = design_splits_with_llm(transport, package=package, data_path=data,
+                                    base_config=chronological_config(), prompts_dir=PROMPTS)
+
+    retry = transport.contexts[1].messages[-1][1]
+    assert json.loads(retry)["validation_error"] == (
+        "contract_validation_failed: Search slices require approved predictor columns."
+    )
+    for private in ("private-operand", "918273645", "private-group", data.name):
+        assert private not in retry
+    assert result["attempts"] == 2
+    assert result["recipe"]["slice_specs"] == repaired.slice_specs
+
+
+def test_retry_projects_schema_field_without_dynamic_error_location(package, frame, tmp_path):
+    proposal = wire(chronological_plan())
+    invalid = {**proposal, "objective_spec": json.dumps({
+        "metric_id": "asymmetric_cost", "params": {"private-parameter-key": "private-parameter-value"},
+    })}
+    transport = RecordingTransport([invalid, proposal])
+    data = tmp_path / "development.csv"
+    frame.to_csv(data, index=False)
+
+    design_splits_with_llm(transport, package=package, data_path=data,
+                           base_config=chronological_config(), prompts_dir=PROMPTS)
+
+    retry = transport.contexts[1].messages[-1][1]
+    assert json.loads(retry)["validation_error"] == "contract_validation_failed: Invalid field objective_spec."
+    assert "private-parameter" not in retry
+
+
+def test_retry_reports_frame_error_without_raw_csv_target(package, frame, tmp_path):
+    frame["outcome"] = "private-nonnumeric-target"
+    data = tmp_path / "development.csv"
+    frame.to_csv(data, index=False)
+    transport = RecordingTransport([wire(chronological_plan())] * 2)
+
+    with pytest.raises(ValueError, match="Regression and ranking targets must be numerical"):
+        design_splits_with_llm(transport, package=package, data_path=data, base_config=chronological_config(),
+                               prompts_dir=PROMPTS, max_attempts=2)
+
+    retry = transport.contexts[1].messages[-1][1]
+    assert json.loads(retry)["validation_error"] == (
+        "contract_validation_failed: Regression and ranking targets must be numerical."
+    )
+    assert "private-nonnumeric-target" not in retry
+
+
+@pytest.mark.parametrize("categorical_rules", [[], ["age"]], ids=["omit-raw-rule", "use-categorical-rule"])
+def test_retry_rejects_binary_raw_age_rule(tmp_path, categorical_rules):
+    catalog = ontology().model_dump(mode="json")
+    age = dict(name="age", data_type="number", meaning="Age in years")
+    catalog["inventory"][0]["columns"].append(age)
+    catalog["entities"][0]["properties"].append({
+        **age, "availability": "static", "role": "input", "sources": [{"table_id": "source", "column": "age"}],
+    })
+    package = build_design_package(ontology=json.dumps(catalog),
+                                   design_agreement={**agreement(), "approved_inputs": ["age"]})
+    data = tmp_path / "data.csv"
+    pd.DataFrame({"age": [29, 47, 58, 74] * 30, "outcome": ["no", "yes"] * 60}).to_csv(data, index=False)
+    bad = SplitPlanProposal(split_mode="stratified_kfold", n_splits=3, confirmation_fraction=.2,
+                            screen_fold_ids=["fold-1"], rule_baselines=["age"], rationale="Stratified rows.")
+    repaired = bad.model_copy(update={"rule_baselines": [], "categorical_rule_baselines": categorical_rules})
+    transport = RecordingTransport([wire(bad), wire(repaired)])
+
+    result = design_splits_with_llm(transport, package=package, data_path=data,
+                                    base_config=config("binary"), prompts_dir=PROMPTS, max_attempts=2)
+
+    assert result["attempts"] == 2
+    initial, retry = [json.loads(context.messages[-1][1]) for context in transport.contexts]
+    assert "validation_error" in retry
+    feedback = json.dumps({key: value for key, value in retry.items() if key not in initial})
+    for hint in ("age", "rule_baselines", "[0, 1]", "categorical_rule_baselines", "rule_baselines: []"):
+        assert hint in feedback
+    for document in (result["plan"], result["recipe"]):
+        assert document["rule_baselines"] == []
+        assert document["categorical_rule_baselines"] == categorical_rules
+
+
+@pytest.mark.parametrize("task,labels,rule_values", [
+    ("binary", ["no", "yes"], [0.0, 1.0]),
+    ("multiclass", [1, 2, 3], [1, 2, 3]),
+])
+def test_raw_rule_validation_excludes_confirmation_and_holdout(package, frame, tmp_path, task, labels, rule_values):
+    plan = chronological_plan()
+    plan.temporal_rule_baselines = {}
+    frame["outcome"] = [labels[i % len(labels)] for i in range(len(frame))]
+    frame["x"] = pd.Series([rule_values[i % len(rule_values)] for i in range(len(frame))], dtype=object)
+    frame.loc[frame.origin >= plan.confirmation_folds[0].validation_start, "x"] = "reserved-confirmation-value"
+    frame.loc[frame.origin >= plan.holdout_start, "x"] = "reserved-holdout-value"
+    data = tmp_path / "data.csv"
+    frame.to_csv(data, index=False)
+    settings = {**chronological_config(), "task": task, "classes": labels, "secondary_gates": {}}
+
+    result = design_splits_with_llm(RecordingTransport([wire(plan)]), package=package, data_path=data,
+                                    base_config=settings, prompts_dir=PROMPTS, max_attempts=1)
+
+    assert result["attempts"] == 1
+    assert result["recipe"]["rule_baselines"] == ["x"]
 
 
 def test_retry_budget_exhausts_without_echoing_provider_text(package, frame, tmp_path):
@@ -324,7 +730,8 @@ def test_cli_help_and_release_unchanged(capsys):
     for argument in ("--provider", "--model", "--reasoning-effort", "--timeout-seconds", "--codex-executable",
                      "--design-package", "--base-config", "--data", "--output", "--max-attempts"):
         assert argument in help_text
-    assert PromptRelease.load(PROMPTS).release_id == RELEASE_ID
+    archived = PromptRelease.load(PROMPTS, version="2.4.0", revision="prompt-compression.1")
+    assert archived.release_id == RELEASE_ID
     assert "split_designer" in split_design_instruction(PROMPTS)
 
 

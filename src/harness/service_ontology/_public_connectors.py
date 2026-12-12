@@ -8,7 +8,6 @@ import io
 import json
 import math
 import re
-import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
@@ -16,11 +15,13 @@ from datetime import UTC, date, datetime, timedelta
 from http.client import HTTPException
 from urllib.error import HTTPError
 from urllib.parse import urlencode, urlsplit
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 from xml.etree import ElementTree
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from ._us_holiday_calendar import OPM_HOST, OPM_PATH, OPM_URL, US_HOLIDAY_LAW, statutory_proximity, verify_opm_schedules
+from ._public_http import PublicHTTPError, check_public_url, fetch_pinned_https
+from ._us_holiday_calendar import (
+    OPM_HOST, OPM_PATH, OPM_URL, US_HOLIDAY_LAW, holiday_features, statutory_proximity, verify_opm_schedules,
+)
 
 
 _NAGER_HOST = "date.nager.at"
@@ -41,28 +42,17 @@ _ALLOWED_PATHS = {
 _HTTP_TIMEOUT_SECONDS = 15
 _MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 _FORECAST_ARCHIVE_START = date(2022, 1, 1)
+_FORECAST_REQUEST_DAYS = 366
+_FORECAST_MAX_TARGET_DAYS = 1_830
 _ECB_FRAMEWORK_START = date(2016, 7, 1)
 _ONE_DAY = timedelta(days=1)
 _ONE_HOUR = timedelta(hours=1)
 
 
-class PublicFetchError(ValueError):
+class PublicFetchError(PublicHTTPError):
     """Public data has no verified, usable result for the requested scope."""
 
     status = "needs_operator_data"
-
-    def __init__(self, message: str, *, status_code: int | None = None, retry_after: str | None = None) -> None:
-        super().__init__(message)
-        self.status_code = status_code
-        self.retry_after = retry_after
-        self.data_category = ("external_api_credentials" if status_code in (401, 403)
-                              else "historical_archive")
-
-
-class _NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, request, fp, code, message, headers, new_url):
-        return None
-
 
 HTTPFetcher = Callable[..., bytes]
 
@@ -78,54 +68,26 @@ def _check_url(url: str) -> str:
         raise PublicFetchError("Invalid public data URL.") from error
     if not valid:
         raise PublicFetchError("Public data URL is outside the HTTPS host and path allowlist.")
+    try:
+        check_public_url(url)
+    except PublicHTTPError as error:
+        raise PublicFetchError(str(error), data_category=error.data_category) from error
     return parsed.hostname
 
 
 def fetch_https(url: str, *, post_data: bytes | None = None) -> bytes:
     """Fetch one bounded HTTPS response without redirects or ambient proxy settings."""
     host = _check_url(url)
-    headers = {"User-Agent": "OntologyEnrichment/1.0", "Accept-Encoding": "identity"}
     timeout = _HTTP_TIMEOUT_SECONDS
     if post_data is not None:
         if host != _GFS_POINT_HOST or len(post_data) > 16_384:
             raise PublicFetchError("Public JSON POST is outside the allowlist or exceeds the request byte limit.")
-        headers["Content-Type"] = "application/json"
         timeout = 60
-    deadline = time.monotonic() + timeout
-    request = Request(url, data=post_data, headers=headers)
-    opener = build_opener(ProxyHandler({}), _NoRedirect())
     try:
-        with opener.open(request, timeout=timeout) as response:
-            if response.status != 200:
-                raise PublicFetchError(f"{host} returned HTTP {response.status}.", status_code=response.status)
-            length = response.headers.get("Content-Length")
-            advertised_length = int(length) if length is not None else None
-            if advertised_length is not None and not 0 < advertised_length <= _MAX_RESPONSE_BYTES:
-                raise PublicFetchError(f"Public response from {host} exceeds the byte limit.")
-            if response.headers.get("Content-Encoding", "identity").lower() != "identity":
-                raise PublicFetchError(f"Unexpected response encoding from {host}.")
-            chunks = bytearray()
-            while len(chunks) <= _MAX_RESPONSE_BYTES and time.monotonic() <= deadline:
-                chunk = response.read1(min(65_536, _MAX_RESPONSE_BYTES + 1 - len(chunks)))
-                if not chunk:
-                    if time.monotonic() > deadline:
-                        break
-                    if advertised_length is not None and advertised_length != len(chunks):
-                        raise PublicFetchError(f"Incomplete public response from {host}.")
-                    return bytes(chunks)
-                chunks.extend(chunk)
-            if len(chunks) > _MAX_RESPONSE_BYTES:
-                raise PublicFetchError(f"Public response from {host} exceeds the byte limit.")
-            raise PublicFetchError(f"Timed out fetching public data from {host}.")
-    except HTTPError as error:
-        retry_after = error.headers.get("Retry-After") if error.headers is not None else None
-        error.close()
-        raise PublicFetchError(f"{host} returned HTTP {error.code}.", status_code=error.code,
-                               retry_after=retry_after) from error
-    except PublicFetchError:
-        raise
-    except (HTTPException, OSError, ValueError) as error:
-        raise PublicFetchError(f"Public data fetch from {host} failed ({type(error).__name__}).") from error
+        return fetch_pinned_https(url, post_data=post_data, timeout=timeout, max_bytes=_MAX_RESPONSE_BYTES)
+    except PublicHTTPError as error:
+        raise PublicFetchError(str(error), status_code=error.status_code, retry_after=error.retry_after,
+                               data_category=error.data_category) from error
 
 
 @dataclass(frozen=True)
@@ -287,6 +249,41 @@ def _nager_year(year: int, country: str, fetch: HTTPFetcher) -> tuple[list[dict]
     return payload, response
 
 
+def _holiday_row(day, country, cutoff, features):
+    return {
+        "calendar_date": day.isoformat(), "country_code": country, **features,
+        "published_at": _iso(cutoff), "availability_basis": "known_in_advance",
+    }
+
+
+def _federal_editions(start, end, names, *, preyear_day, legacy_distances=False):
+    first_juneteenth = {date(2021, 6, 18), date(2021, 6, 19)} & names.keys()
+    pre_juneteenth = {day: name for day, name in names.items() if day not in first_juneteenth}
+    earlier_editions = {
+        day: holiday_features(day, before, after, pre_juneteenth)
+        for day, before, after in statutory_proximity(
+            (day for day in _dates(start, end) if day.year == 2021), pre_juneteenth,
+        )
+    }
+    law_available = _midnight(date(2021, 6, 18), ZoneInfo("America/New_York"))
+    rows = []
+    for day, before, after in statutory_proximity(_dates(start, end), names):
+        features = holiday_features(day, before, after, names)
+        cutoff = _midnight(date(day.year - 1, 12, preyear_day))
+        editions = [(cutoff, features)]
+        if day in earlier_editions and features != earlier_editions[day]:
+            editions = [(cutoff, earlier_editions[day]), (law_available, features)]
+        for published, edition in editions:
+            if legacy_distances:
+                edition = {
+                    **edition,
+                    "days_since_public_holiday": 0 if edition["is_public_holiday"] else edition["days_since_prev_holiday"],
+                    "days_until_public_holiday": 0 if edition["is_public_holiday"] else edition["days_until_next_holiday"],
+                }
+            rows.append(_holiday_row(day, "US", published, edition))
+    return rows
+
+
 def _opm_holidays(start: date, end: date, fetch: HTTPFetcher) -> PublicDataset:
     years = range(start.year - 1, end.year + 2)
     observed = {year: _us_statutory_days(year) for year in years}
@@ -295,20 +292,7 @@ def _opm_holidays(start: date, end: date, fetch: HTTPFetcher) -> PublicDataset:
         verify_opm_schedules(body, observed)
         actual = {day: name for year in years for day, name in _us_statutory_days(year, observed=False).items()}
         names = actual | {day: name for schedule in observed.values() for day, name in schedule.items()}
-        # Juneteenth first became a federal holiday during 2021, so only that first
-        # holiday and its proximity features need a later availability clock.
-        first_juneteenth = {date(2021, 6, 18), date(2021, 6, 19)}
-        rows = []
-        for day, before, after in statutory_proximity(_dates(start, end), names):
-            cutoff = _midnight(date(day.year - 1, 12, 30))
-            if {before, after} & first_juneteenth:
-                cutoff = max(cutoff, _midnight(date(2021, 6, 18)))
-            rows.append({
-                "calendar_date": day.isoformat(), "country_code": "US", "holiday_name": names.get(day, ""),
-                "is_public_holiday": day in names, "days_since_public_holiday": (day - before).days,
-                "days_until_public_holiday": (after - day).days, "published_at": _iso(cutoff),
-                "availability_basis": "known_in_advance",
-            })
+        rows = _federal_editions(start, end, names, preyear_day=30, legacy_distances=True)
     except (UnicodeError, ValueError) as error:
         raise PublicFetchError(str(error)) from error
     return PublicDataset(
@@ -316,9 +300,9 @@ def _opm_holidays(start: date, end: date, fetch: HTTPFetcher) -> PublicDataset:
         "Nationwide recurring federal holidays from 5 U.S.C. § 6103(a)-(b), with actual dates and weekday "
         "observance verified against the live U.S. Office of Personnel Management schedule. `published_at` "
         "is a conservative pre-year cutoff for long-established statutory rules, not page metadata. "
-        "Proximity uses the preceding and following holiday, including across calendar-year boundaries. "
-        "Ad hoc declarations and regional closures are excluded. First Juneteenth proximity is gated by "
-        f"the federal law's 2021 enactment. {OPM_URL}",
+        "The preceding and following holidays are distinct from the target day and can be in adjacent calendar years. "
+        "Ad hoc declarations and regional closures are excluded. Editions affected by the first "
+        f"Juneteenth preserve the calendar before and after the law's 2021 enactment. {OPM_URL}",
     )
 
 
@@ -327,24 +311,25 @@ def _public_holidays(inputs: EnrichmentInputs, fetch: HTTPFetcher) -> PublicData
     country = (inputs.country or "").strip().upper()
     if not re.fullmatch(r"[A-Z]{2}", country):
         raise PublicFetchError("A two-letter ISO country is required for public holiday data.")
+    try:
+        zone = ZoneInfo(inputs.timezone)
+    except (ValueError, ZoneInfoNotFoundError) as error:
+        raise PublicFetchError("The holiday connector requires a valid IANA service timezone.") from error
     if inputs.holiday_provider == "us_opm":
         if country != "US" or start.year < 1987:
             raise PublicFetchError("The OPM provider requires US dates in the recurring modern federal calendar.")
         return _opm_holidays(start, end, fetch)
     is_us_statutory = country == "US" and start.year >= 1987
-    if not is_us_statutory and start.year <= datetime.now(UTC).year:
-        raise PublicFetchError(f"Nager.Date has no verified prior-year publication clock for {country} in this range.")
-    years = range(start.year, end.year + 1)
+    if not is_us_statutory and start <= datetime.now(zone).date():
+        raise PublicFetchError(f"Nager.Date has no verified historical publication clock for {country} in this range.")
+    years = list(range(start.year, end.year + 1))
     statutory = {}
     if is_us_statutory:
         # Next year's January holiday can be observed in the current December.
-        years = range(start.year, end.year + 1 + int(
-            end >= _observed_weekday(date(end.year + 1, 1, 1))))
-        for year in years:
+        if end >= _observed_weekday(date(end.year + 1, 1, 1)):
+            years.append(end.year + 1)
+        for year in range(start.year - 1, end.year + 2):
             statutory.update(_us_statutory_days(year))
-        # The actual law was signed on June 17, 2021, after the pre-year clock.
-        if start <= date(2021, 6, 18) <= end:
-            raise PublicFetchError("The first Juneteenth federal holiday was enacted during 2021, after the pre-year clock.")
     provider_rows, sources = [], []
     for year in years:
         payload, response = _nager_year(year, country, fetch)
@@ -355,40 +340,62 @@ def _public_holidays(inputs: EnrichmentInputs, fetch: HTTPFetcher) -> PublicData
         if row.get("global", row.get("nationalHoliday")) and set(row["types"]) & {"Public", "Bank"}
     }
     if is_us_statutory:
-        if any(start <= day <= end and day not in national_dates for day in statutory):
+        actual = {day: name for year in range(start.year - 1, end.year + 2)
+                  for day, name in _us_statutory_days(year, observed=False).items()}
+        if any(start <= day <= end and day not in national_dates and not any(
+            candidate in national_dates and actual[candidate] == title
+            for candidate in (day - _ONE_DAY, day + _ONE_DAY) if candidate in actual
+        ) for day, title in statutory.items()):
             raise PublicFetchError("Nager.Date is missing a verified nationwide statutory holiday in this range.")
-        names = statutory
+        names = actual | statutory
         clock_evidence = (
             "Deterministic pre-year cutoff (December 31 00:00 UTC before the target calendar year); "
             "recurring statutory U.S. federal calendar verified against Nager.Date. U.S. Code §6103(a)-(b) "
             "https://uscode.house.gov/us/usc/t5/s6103/ and OPM published calendar "
             "https://www.opm.gov/policy-data-oversight/pay-leave/federal-holidays/. "
-            "The date-based field excludes ad hoc and regional closures; 2021's same-year June 18 change is not backdated."
+            "The date-based field excludes ad hoc and regional closures. Editions affected by the first "
+            "Juneteenth preserve the calendar before and after the law's 2021 enactment."
         )
         license_text = ("U.S. statutory calendar facts (5 U.S.C. §6103); Nager.Date used for matching calendar dates. "
                         "https://github.com/nager/Nager.Date/blob/main/LICENSE")
-    else:
-        names = {}
-        for row in provider_rows:
-            day = _calendar_date(row["date"])
+        return PublicDataset(_federal_editions(start, end, names, preyear_day=31),
+                             tuple(sources), license_text, clock_evidence)
+    named_dates = {}
+
+    def add_names(rows):
+        for row in rows:
             name = row.get("localName") or row.get("name")
             if (row.get("global", row.get("nationalHoliday")) and "Public" in row["types"]
                     and isinstance(name, str) and name.strip()):
-                names[day] = " / ".join(sorted({names.get(day, name), name}))
-        clock_evidence = ("Observed at the public Nager.Date response before the target calendar year. "
-                          "Provider lists national public holidays as of the captured response.")
-        license_text = ("Public calendar facts from Nager.Date; API source project MIT license. "
-                        "https://github.com/nager/Nager.Date/blob/main/LICENSE")
+                named_dates.setdefault(_calendar_date(row["date"]), set()).add(name.strip())
+
+    add_names(provider_rows)
+    adjacent_years = []
+    if not any(day < start for day in named_dates):
+        adjacent_years.append(start.year - 1)
+    if not any(day > end for day in named_dates):
+        adjacent_years.append(end.year + 1)
+    for year in adjacent_years:
+        rows, source = _nager_year(year, country, fetch)
+        add_names(rows)
+        sources.append(source)
     fetched_at = datetime.now(UTC)
-    if not is_us_statutory and fetched_at >= _midnight(date(start.year, 1, 1)):
-        raise PublicFetchError("The public calendar could not be verified ahead of the requested year.")
-    return PublicDataset([
-        {"calendar_date": day.isoformat(), "country_code": country, "holiday_name": names.get(day, ""),
-         "is_public_holiday": day in names, "published_at": _iso(
-             _midnight(date(day.year, 1, 1)) - _ONE_DAY if is_us_statutory else fetched_at),
-         "availability_basis": "known_in_advance"}
-        for day in _dates(start, end)
-    ], tuple(sources), license_text, clock_evidence)
+    if fetched_at >= _midnight(start, zone):
+        raise PublicFetchError("The public calendar could not be verified ahead of the requested service day.")
+    names = {day: " / ".join(sorted(titles)) for day, titles in named_dates.items()}
+    try:
+        rows = [
+            _holiday_row(day, country, fetched_at, holiday_features(day, before, after, names))
+            for day, before, after in statutory_proximity(_dates(start, end), names)
+        ]
+    except ValueError as error:
+        raise PublicFetchError(str(error)) from error
+    return PublicDataset(
+        rows, tuple(sources), "Public calendar facts from Nager.Date; API source project MIT license. "
+        "https://github.com/nager/Nager.Date/blob/main/LICENSE",
+        "National public holidays from Nager.Date. Publication is anchored to capture of all needed "
+        "responses, including adjacent years. The preceding and following holidays are distinct from the target day.",
+    )
 
 
 _WEATHER_FIELDS = {
@@ -479,7 +486,7 @@ def _weather_forecast(inputs: EnrichmentInputs, fetch: HTTPFetcher) -> PublicDat
         return archived_gfs_forecast(inputs, fetch)
     if type(inputs.date_start) is date and inputs.date_start < _FORECAST_ARCHIVE_START:
         raise PublicFetchError(f"Requested dates predate the verified forecast archive cutoff ({_FORECAST_ARCHIVE_START}).")
-    start, end = _range(inputs, 366)
+    start, end = _range(inputs, _FORECAST_MAX_TARGET_DAYS)
     if any(type(value) not in (float, int) or not -limit <= value <= limit
            for value, limit in ((inputs.latitude, 90), (inputs.longitude, 180))):
         raise PublicFetchError("Verified latitude and longitude are required for an archived weather forecast.")
@@ -498,11 +505,21 @@ def _weather_forecast(inputs: EnrichmentInputs, fetch: HTTPFetcher) -> PublicDat
             raise PublicFetchError("Weather forecast day does not contain an expected number of hourly intervals.")
         intervals[day] = [left + hour * _ONE_HOUR for hour in range(hours + 1)]
     needed = {clock for interval in intervals.values() for clock in interval}
-    url = _url(_WEATHER_HOST, "/v1/forecast", latitude=inputs.latitude, longitude=inputs.longitude,
-               hourly=",".join(_WEATHER_FIELDS), start_date=min(needed).date(), end_date=max(needed).date(),
-               timezone="GMT", models="ncep_gfs013", cell_selection="nearest", elevation="nan")
-    body, forecast_source = _get(url, fetch)
-    hourly = _weather_values(body, needed)
+    utc_start = min(needed).date()
+    needed_by_chunk: dict[int, set[datetime]] = {}
+    for clock in needed:
+        chunk = (clock.date() - utc_start).days // _FORECAST_REQUEST_DAYS
+        needed_by_chunk.setdefault(chunk, set()).add(clock)
+    hourly = {}
+    forecast_sources = []
+    for chunk, hours in sorted(needed_by_chunk.items()):
+        chunk_start = utc_start + timedelta(days=chunk * _FORECAST_REQUEST_DAYS)
+        url = _url(_WEATHER_HOST, "/v1/forecast", latitude=inputs.latitude, longitude=inputs.longitude,
+                   hourly=",".join(_WEATHER_FIELDS), start_date=chunk_start, end_date=max(hours).date(),
+                   timezone="GMT", models="ncep_gfs013", cell_selection="nearest", elevation="nan")
+        body, forecast_source = _get(url, fetch)
+        hourly.update(_weather_values(body, hours))
+        forecast_sources.append(forecast_source)
     runs = sorted({_noaa_cycle(valid) for valid in needed})
     with ThreadPoolExecutor(max_workers=8) as pool:
         receipts = list(pool.map(lambda run: _noaa_publication(run, fetch), runs))
@@ -523,7 +540,7 @@ def _weather_forecast(inputs: EnrichmentInputs, fetch: HTTPFetcher) -> PublicDat
             "availability_basis": "known_in_advance",
         })
     return PublicDataset(
-        rows, (forecast_source, *(receipt for _, receipt in receipts)),
+        rows, (*forecast_sources, *(receipt for _, receipt in receipts)),
         "Open-Meteo data CC BY 4.0 https://open-meteo.com/en/licence, sourced from the NOAA/NCEP GFS public archive. "
         "The unauthenticated hosted API is for non-commercial use under https://open-meteo.com/en/pricing.",
         "NOAA's public GFS mirror object clocks verify the latest upstream inputs for the archived Open-Meteo "
@@ -598,7 +615,9 @@ def _macro_indicator(inputs: EnrichmentInputs, fetch: HTTPFetcher) -> PublicData
 CONNECTORS: dict[str, ConnectorSpec] = {
     "public_holidays": ConnectorSpec(
         ("Nager.Date", "Nager Date", _NAGER_HOST, _NAGER_V4_HOST, "5 U.S.C. §6103", "U.S. statutory federal holidays"),
-        ("calendar_date", "country_code"), "published_at", ("holiday_name", "is_public_holiday"),
+        ("calendar_date", "country_code"), "published_at",
+        ("holiday_name", "is_public_holiday", "prev_holiday_name", "days_since_prev_holiday",
+         "next_holiday_name", "days_until_next_holiday"),
         "known_in_advance", "calendar_date", _public_holidays,
     ),
     "weather_forecast": ConnectorSpec(

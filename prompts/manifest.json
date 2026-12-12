@@ -1,8 +1,8 @@
 {
-  "schema_version": "2.2",
-  "version": "2.4.0",
-  "revision": "prompt-compression.1",
-  "change_reason": "공통 보안 규칙과 역할별 지침을 압축하고 공개 보강, 후보 수정 및 최종 승격 조건을 명시한다.",
+  "schema_version": "3.0",
+  "version": "3.0.0",
+  "revision": "v3.3-ontology-clock.8",
+  "change_reason": "단순 규칙 통과를 최소 기준으로 두고, 서로 다른 가설을 시험해 전체 Search 최고 점수와 최악 폴드 성능을 개선하며 추가 탐색의 이득이 작을 때 종료한다.",
   "common": "common_rules.md",
   "context_builder_version": "7",
   "roles": {
@@ -22,11 +22,6 @@
       "schema": "OntologyProposal",
       "tools": []
     },
-    "model_design": {
-      "prompt": "model_design.md",
-      "schema": "ModelDesignProposal",
-      "tools": []
-    },
     "customer_assessment": {
       "prompt": "customer_assessment.md",
       "schema": "CustomerAssessment",
@@ -36,6 +31,20 @@
       "prompt": "evaluator.md",
       "schema": "EvaluationProposal",
       "tools": []
+    }
+  },
+  "workflows": {
+    "ontology_search_eda": {
+      "prompt": "ontology_search_eda.md",
+      "tools": ["list_files", "read_file", "run_python"]
+    },
+    "split_designer": {
+      "prompt": "split_design.md",
+      "tools": []
+    },
+    "autonomous_model_design": {
+      "prompt": "autonomous_model_design.md",
+      "tools": ["explore_workspace", "inspect_component", "inspect_candidate", "request_library"]
     }
   }
 }

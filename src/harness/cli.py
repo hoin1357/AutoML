@@ -4,6 +4,7 @@ import json
 import sys
 from pathlib import Path
 
+from .broker import BrokerError
 from .paths import project_root
 
 
@@ -16,14 +17,53 @@ def create_parser():
     setup.add_parser("questions").add_argument("--format", choices=("json",), default="json")
     setup.add_parser("openai-check").add_argument("--model", required=True)
 
+    from .model_lab.cli import _transport_arguments
+
+    pipeline = commands.add_parser("run-pipeline", help="Run consultation, model design and the customer report")
+    _transport_arguments(pipeline)
+    inputs = pipeline.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--data", type=Path, help="One UTF-8 source CSV")
+    inputs.add_argument("--sources", type=Path, help="JSON mapping source table IDs to CSV paths")
+    customer = pipeline.add_mutually_exclusive_group(required=True)
+    customer.add_argument("--customer-card", type=Path, help="Customer simulation input JSON")
+    customer.add_argument("--agreement", type=Path, help="Previously accepted agreement with original receipt and transcript")
+    pipeline.add_argument("--customer-provider", choices=("openai", "codex-cli"),
+                          help="Transport for the customer simulation (default: service provider)")
+    pipeline.add_argument("--customer-model", help="Required with --customer-card")
+    pipeline.add_argument("--customer-reasoning-effort")
+    pipeline.add_argument("--output-dir", type=Path, required=True, help="New or empty output directory")
+    pipeline.add_argument("--config", type=Path, help="JSON with execution settings such as task and time columns")
+    pipeline.add_argument("--primary-table", help="Modeling table ID when --sources contains multiple tables")
+    pipeline.add_argument("--holdout", type=Path, help="Existing sealed Holdout CSV, paired with development input")
+    pipeline.add_argument("--holdout-start", help="Registered chronological cutover (default inferred from date column)")
+    pipeline.add_argument("--holdout-sha256", help="Expected SHA-256 of an existing sealed Holdout CSV")
+    pipeline.add_argument("--skip-holdout", action="store_true", help="Leave the one-time Holdout score unclaimed")
+    pipeline.add_argument("--max-attempts", type=int, default=3, help="Maximum split proposal attempts (default 3)")
+    pipeline.add_argument("--intake-max-attempts", type=int, default=4,
+                          help="Maximum attempts per customer, consultation or first ontology turn (default 4)")
+    pipeline.add_argument("--search-eda-max-turns", type=int, default=12, help="Maximum Search EDA turns (default 12)")
+    pipeline.add_argument("--max-turns", type=int, help="Optional cap on model design turns")
+    pipeline.add_argument("--offline", action="store_true", help="Skip public data HTTP; model calls use the selected provider")
+    pipeline.add_argument("--pdf", action="store_true", help="Also export a print-ready PDF")
+    pipeline.add_argument("--country")
+    pipeline.add_argument("--lat", type=float)
+    pipeline.add_argument("--lon", type=float)
+    pipeline.add_argument("--timezone")
+    pipeline.add_argument("--date-start")
+    pipeline.add_argument("--date-end")
+    pipeline.add_argument("--approved-local-tables", type=Path, help="JSON array of approved local ASOF table bindings")
+    pipeline.add_argument("--approved-source-metadata", type=Path,
+                          help="JSON object with approved source identities and licenses")
+
     customer_report = commands.add_parser(
         "customer-report",
-        help="Render a domain-agnostic customer feedback report to standalone HTML and print-ready PDF",
+        help="Export a customer feedback report as Markdown, HTML, PDF, or JSON",
     )
     source_group = customer_report.add_mutually_exclusive_group(required=True)
     source_group.add_argument("--from-lifecycle", type=Path, help="Living-ontology lifecycle root directory")
-    source_group.add_argument("--from-run", type=Path, help="Single-run replay or confirmation directory")
+    source_group.add_argument("--from-run", type=Path, help="Model design or referee output directory")
     source_group.add_argument("--input", type=Path, help="CustomerFeedbackReport JSON payload")
+    customer_report.add_argument("--md", type=Path, help="Output Korean Markdown path")
     customer_report.add_argument("--html", type=Path, help="Output standalone HTML path")
     customer_report.add_argument("--pdf", type=Path, help="Output print-ready PDF path")
     customer_report.add_argument("--json-out", type=Path, help="Optional normalized report JSON output path")
@@ -43,7 +83,12 @@ def create_parser():
     export_linkml.add_argument("--output", type=Path, required=True)
     validate_linkml = ontology.add_parser("validate-linkml", help="Validate LinkML schema and restored service ontology")
     validate_linkml.add_argument("--input", type=Path, required=True)
-    enrich = ontology.add_parser("enrich", help="Materialize public data and write the service operator worklist")
+    explore = ontology.add_parser("explore-search", help="Run Search-only EDA and attach provenanced ontology observations")
+    _transport_arguments(explore)
+    for name in ("design-package", "contract", "development", "output-dir"):
+        explore.add_argument(f"--{name}", type=Path, required=True)
+    explore.add_argument("--max-turns", type=int, help="Maximum agent turns (default 12)")
+    enrich = ontology.add_parser("enrich", help="Resolve public data, attach approved tables, and write the operator worklist")
     enrich.add_argument("--ontology", type=Path, required=True)
     enrich.add_argument("--output-dir", type=Path, required=True)
     enrich.add_argument("--country")
@@ -51,22 +96,24 @@ def create_parser():
     enrich.add_argument("--lon", type=float)
     enrich.add_argument("--date-start")
     enrich.add_argument("--date-end")
-    enrich.add_argument("--timezone", help="IANA timezone for weather target dates (default UTC)")
+    enrich.add_argument("--timezone", help="Service IANA timezone for holiday and weather target dates (default UTC)")
     enrich.add_argument("--weather-provider", choices=("gfs_archive", "open_meteo"),
                         help="Weather archive provider (default open_meteo)")
-    enrich.add_argument("--holiday-provider", choices=("us_opm",), help="Official holiday calendar provider")
+    enrich.add_argument("--holiday-provider", choices=("nager", "us_opm"), help="Public holiday calendar provider")
     enrich.add_argument("--macro-series")
     enrich.add_argument("--publication-lag-days", type=int)
     enrich.add_argument("--design-agreement", type=Path, help="JSON with the customer's explicit source rejections")
     enrich.add_argument("--rejected-sources", nargs="+", action="extend", default=[], metavar="SOURCE")
     enrich.add_argument("--offline", action="store_true", help="Reuse verified local files and skip HTTP")
-    enrich.add_argument("--base-csv", type=Path, help="Label-free decision ledger for strict public ASOF attachment")
+    enrich.add_argument("--base-csv", type=Path, help="Label-free decision ledger for external ASOF attachment")
+    enrich.add_argument("--approved-local-tables", type=Path,
+                        help="JSON array of approved local ASOF table bindings; relative paths use its directory")
     enrich.add_argument("--origin-column", default="origin", help="Decision timestamp column in --base-csv")
     enrich.add_argument("--base-entity", help="Base ontology entity when public joins cover multiple entities")
     enrich.add_argument("--base-table-id", default="base", help="Base ledger identifier in the ASOF receipt")
-    enrich.add_argument("--require-full-coverage", action="store_true", help="Require a public match for every base row and source")
-    enrich.add_argument("--require-public-source", action="append", default=[], metavar="SOURCE",
-                        help="Require a verified attached reference ID or connector name (repeatable)")
+    enrich.add_argument("--require-full-coverage", action="store_true", help="Require a match for every base row and source")
+    enrich.add_argument("--require-public-source", "--require-source", action="append", default=[], metavar="SOURCE",
+                        help="Require a verified reference, connector, or approved table ID (repeatable)")
     events = ontology.add_parser("attach-events", help="Attach events published before each decision origin")
     events.add_argument("--base-csv", type=Path, required=True, help="Decision rows in output order")
     events.add_argument("--events-csv", type=Path, required=True, help="Operator calendar with one row per event")
@@ -103,6 +150,8 @@ def execute(args, root):
         from harness.broker import PromptRelease
 
         return {"prompt_release_id": PromptRelease.load(root / "prompts").release_id}
+    if args.command == "run-pipeline":
+        return _run_pipeline(args, root)
     if args.command == "ontology":
         if args.action == "export-linkml":
             from .service_ontology.catalog import ServiceOntology
@@ -115,6 +164,17 @@ def execute(args, root):
             from .service_ontology.linkml_store import validate_linkml_yaml
 
             return validate_linkml_yaml(args.input.read_text(encoding="utf-8-sig"))
+        if args.action == "explore-search":
+            from .model_lab.cli import _make_transport
+            from .model_lab.design_package import ExecutionContract, load_design_package
+            from .service_ontology.search_eda import DEFAULT_MAX_TURNS, explore_search
+
+            return explore_search(
+                _make_transport(args, root), design_package=load_design_package(args.design_package),
+                execution_contract=ExecutionContract.model_validate_json(args.contract.read_bytes()),
+                development_path=args.development, output_dir=args.output_dir, prompts_dir=root / "prompts",
+                max_turns=DEFAULT_MAX_TURNS if args.max_turns is None else args.max_turns,
+            )
         if args.action == "attach-events":
             from .service_ontology.enrichment import attach_scheduled_events_asof
 
@@ -138,7 +198,8 @@ def execute(args, root):
         from .service_ontology.operator_requests import build_operator_requests
 
         if args.base_csv is None and (args.require_full_coverage or args.require_public_source or args.base_entity or
-                                      args.origin_column != "origin" or args.base_table_id != "base"):
+                                      args.origin_column != "origin" or args.base_table_id != "base" or
+                                      args.approved_local_tables):
             raise ValueError("ASOF attachment options require --base-csv.")
         if args.base_csv is not None and not args.base_csv.is_file():
             raise ValueError(f"The ASOF base CSV does not exist: {args.base_csv}")
@@ -146,6 +207,17 @@ def execute(args, root):
         agreement = json.loads(args.design_agreement.read_text(encoding="utf-8-sig")) if args.design_agreement else None
         if args.design_agreement and not isinstance(agreement, dict):
             raise ValueError("The design agreement must be a JSON object.")
+        approved_tables = []
+        if args.approved_local_tables is not None:
+            from .service_ontology.enrichment import ApprovedLocalTable
+
+            entries = json.loads(args.approved_local_tables.read_text(encoding="utf-8-sig"))
+            if not isinstance(entries, list):
+                raise ValueError("Approved local tables must be a JSON array.")
+            directory = args.approved_local_tables.resolve().parent
+            for entry in entries:
+                table = ApprovedLocalTable.model_validate(entry)
+                approved_tables.append(table.model_copy(update={"path": str(directory / table.path)}))
         enriched = enrich_ontology(
             ontology, args.output_dir, country=args.country, latitude=args.lat, longitude=args.lon,
             date_start=args.date_start, date_end=args.date_end, timezone=args.timezone,
@@ -164,6 +236,7 @@ def execute(args, root):
                 args.base_csv, enriched, args.output_dir, origin_column=args.origin_column,
                 base_entity=args.base_entity, base_table_id=args.base_table_id,
                 require_full_coverage=args.require_full_coverage, required_sources=args.require_public_source,
+                approved_local_tables=approved_tables,
             )
         return output
     if args.command == "model-lab":
@@ -178,8 +251,8 @@ def execute(args, root):
             render_and_export_customer_report,
         )
 
-        if args.html is None and args.pdf is None and args.json_out is None:
-            raise ValueError("At least one of --html, --pdf, or --json-out must be provided.")
+        if all(path is None for path in (args.md, args.html, args.pdf, args.json_out)):
+            raise ValueError("At least one of --md, --html, --pdf, or --json-out must be provided.")
         if args.from_lifecycle is not None:
             payload = build_report_from_lifecycle(
                 args.from_lifecycle, report_title=args.title, service_name=args.service_name, metric_unit=args.unit,
@@ -192,8 +265,40 @@ def execute(args, root):
         else:
             payload = CustomerFeedbackReport.model_validate_json(args.input.read_bytes())
         return render_and_export_customer_report(
-            payload, html_path=args.html, pdf_path=args.pdf, json_path=args.json_out, browser_path=args.browser,
+            payload, md_path=args.md, html_path=args.html, pdf_path=args.pdf, json_path=args.json_out,
+            browser_path=args.browser,
         )
+
+
+def _run_pipeline(args, root):
+    from .model_lab.cli import _make_transport
+    from .model_lab.orchestration import DesignBudget
+    from .pipeline import run_pipeline
+
+    customer = None
+    if args.customer_card is not None:
+        if args.customer_model is None:
+            raise ValueError("--customer-card requires --customer-model.")
+        customer_args = argparse.Namespace(**vars(args))
+        customer_args.provider = args.customer_provider or args.provider
+        customer_args.model = args.customer_model
+        customer_args.reasoning_effort = args.customer_reasoning_effort
+        customer = _make_transport(customer_args, root)
+    options = {
+        "country": args.country, "latitude": args.lat, "longitude": args.lon,
+        "timezone": args.timezone, "date_start": args.date_start, "date_end": args.date_end,
+        "approved_local_tables": args.approved_local_tables,
+        "approved_source_metadata": args.approved_source_metadata,
+    }
+    return run_pipeline(
+        data=args.data, sources=args.sources, agreement=args.agreement, customer_card=args.customer_card,
+        service_client=_make_transport(args, root), customer_client=customer, output_dir=args.output_dir,
+        config=args.config, primary_table=args.primary_table, holdout=args.holdout, holdout_start=args.holdout_start,
+        holdout_sha256=args.holdout_sha256, offline=args.offline, pdf=args.pdf, evaluate_holdout=not args.skip_holdout,
+        ontology_options={name: value for name, value in options.items() if value is not None},
+        design_budget=DesignBudget(max_turns=args.max_turns), max_attempts=args.max_attempts,
+        intake_max_attempts=args.intake_max_attempts, search_eda_max_turns=args.search_eda_max_turns, root=root,
+    )
 
 
 def main(argv=None):
@@ -203,7 +308,7 @@ def main(argv=None):
         sys.stdout.reconfigure(encoding="utf-8")
     try:
         output = execute(args, project_root())
-    except (KeyError, ValueError, FileNotFoundError) as error:
+    except (BrokerError, KeyError, ValueError, FileNotFoundError) as error:
         print(f"harness: {error}", file=sys.stderr)
         return 2
     if output is None:

@@ -10,8 +10,14 @@ from .dto import ROLE_DTOS, provider_schema
 
 
 UNTRUSTED_DATA_CONTEXT_VERSION = "7"
+_REVISION_ARCHIVES = {("2.4.0", "prompt-compression.1"): "2.4.0-prompt-compression.1"}
+_ACTIVE_MANIFEST_SCHEMA = "3.0"
+_WORKFLOW_TOOLS = {
+    "ontology_search_eda": ["list_files", "read_file", "run_python"],
+    "split_designer": [],
+    "autonomous_model_design": ["explore_workspace", "inspect_component", "inspect_candidate", "request_library"],
+}
 _KITCHEN_PROMPT_SECTION = re.compile(rb"\r?\n<!-- Open Kitchen candidate instructions -->\r?\n")
-_PRODUCTION_PROMPT_SECTION = re.compile(rb"\r?\n<!-- Production model design instructions -->\r?\n")
 
 
 def canonical_json(value: object) -> str:
@@ -29,7 +35,10 @@ def _read_prompt(root: Path, filename: str) -> bytes:
     path = (root / leaf).resolve(strict=True)
     if path.parent != root:
         raise ValueError("Prompt path escaped prompt directory")
-    return path.read_bytes()
+    prompt = path.read_bytes()
+    if not prompt.decode("utf-8-sig").strip():
+        raise ValueError(f"Prompt is empty: {filename}")
+    return prompt
 
 
 def _read_manifest(root: Path) -> dict:
@@ -39,34 +48,37 @@ def _read_manifest(root: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8-sig"))
 
 
-def kitchen_model_design_instruction(root: Path, *, production: bool = False) -> str:
-    root = root.resolve(strict=True)
-    manifest = _read_manifest(root)
-    common = _read_prompt(root, manifest["common"])
-    prompt = _read_prompt(root, manifest["roles"]["model_design"]["prompt"])
-    sections = _KITCHEN_PROMPT_SECTION.split(prompt, maxsplit=1)
-    kitchen = sections[1] if len(sections) == 2 else b""
-    legacy, *sections = _PRODUCTION_PROMPT_SECTION.split(kitchen, maxsplit=1)
-    selected = next(iter(sections), b"") if production else legacy
-    if not selected.strip():
-        raise ValueError("The prompt release does not contain the requested model design instructions.")
-    return common.decode("utf-8-sig") + "\n" + selected.decode("utf-8")
-
-
 def autonomous_model_design_instruction(prompts_dir: Path) -> str:
-    """Independent instructions leave archived and current role hashes unchanged."""
-    root = prompts_dir.resolve(strict=True)
-    common = _read_prompt(root, _read_manifest(root)["common"])
-    autonomous = _read_prompt(root, "autonomous_model_design.md")
-    return common.decode("utf-8-sig") + "\n" + autonomous.decode("utf-8-sig")
+    return _workflow_instruction(prompts_dir, "autonomous_model_design")
 
 
 def split_design_instruction(prompts_dir: Path) -> str:
-    """Upstream split design does not alter any registered role fingerprint."""
+    return _workflow_instruction(prompts_dir, "split_designer")
+
+
+def _read_workflow_prompt(root: Path, manifest: dict, name: str) -> bytes:
+    workflows = manifest.get("workflows")
+    if not isinstance(workflows, dict) or workflows.keys() != _WORKFLOW_TOOLS.keys():
+        raise ValueError("Prompt manifest does not match active workflows")
+    entry = workflows[name]
+    if (not isinstance(entry, dict) or set(entry) != {"prompt", "tools"}
+            or not isinstance(entry["prompt"], str) or entry["tools"] != _WORKFLOW_TOOLS[name]):
+        raise ValueError(f"Unsupported workflow contract in prompt manifest for {name}")
+    return _read_prompt(root, entry["prompt"])
+
+
+def _workflow_instruction(prompts_dir: Path, name: str) -> str:
     root = prompts_dir.resolve(strict=True)
-    common = _read_prompt(root, _read_manifest(root)["common"])
-    split = _read_prompt(root, "split_design.md")
-    return common.decode("utf-8-sig") + "\n" + split.decode("utf-8-sig")
+    manifest = _read_manifest(root)
+    if manifest.get("schema_version") != _ACTIVE_MANIFEST_SCHEMA:
+        raise ValueError("Workflow instructions require the active prompt manifest")
+    common = _read_prompt(root, manifest["common"])
+    prompt = _read_workflow_prompt(root, manifest, name)
+    return common.decode("utf-8-sig") + "\n" + prompt.decode("utf-8-sig")
+
+
+def ontology_search_eda_instruction(prompts_dir: Path) -> str:
+    return _workflow_instruction(prompts_dir, "ontology_search_eda")
 
 
 @dataclass(frozen=True)
@@ -102,7 +114,10 @@ class PromptRelease:
         manifest = _read_manifest(root)
         archived = False
         if version is not None:
-            archive = root / "releases" / version if version in {"2.3.0", "2.4.0"} else None
+            archive_name = _REVISION_ARCHIVES.get((version, revision))
+            if archive_name is None and version in {"2.3.0", "2.4.0"}:
+                archive_name = version
+            archive = root / "releases" / archive_name if archive_name is not None else None
             matches_current = manifest["version"] == version and (
                 revision is None or revision == manifest.get("revision")
             )
@@ -120,22 +135,29 @@ class PromptRelease:
                 raise ValueError("Unknown archived prompt release")
         if revision is not None and manifest.get("revision") != revision:
             raise ValueError("Unknown prompt release revision")
-        if manifest["schema_version"] != "2.2" or set(manifest["roles"]) != ROLE_DTOS.keys():
-            raise ValueError("Prompt manifest does not match v2.2 role contracts")
+        manifest_schema = manifest["schema_version"]
+        if manifest_schema not in {"2.2", _ACTIVE_MANIFEST_SCHEMA}:
+            raise ValueError("Unsupported prompt manifest schema")
+        role_dtos = ROLE_DTOS
+        if manifest_schema == _ACTIVE_MANIFEST_SCHEMA:
+            role_dtos = {actor: dto for actor, dto in ROLE_DTOS.items() if actor != "model_design"}
+        elif "workflows" in manifest:
+            raise ValueError("Archived prompt manifests cannot register active workflows")
+        if set(manifest["roles"]) != role_dtos.keys():
+            raise ValueError("Prompt manifest does not match role contracts")
         context_version = manifest["context_builder_version"]
         common = _read_prompt(root, manifest["common"])
         common_hash = hashlib.sha256(common).hexdigest()
         model_config = {"provider": "scripted", "endpoint": None} if model_config is None else model_config
         model_config_hash = digest(model_config)
         roles = []
-        for actor, dto in sorted(ROLE_DTOS.items()):
+        for actor, dto in sorted(role_dtos.items()):
             entry = manifest["roles"][actor]
             if entry["schema"] != dto.__name__ or entry["tools"] != []:
                 raise ValueError(f"Unsupported contract in prompt manifest for {actor}")
             prompt = _read_prompt(root, entry["prompt"])
             if actor == "model_design":
-                # Open Kitchen requests use a separate section of the authoring file.
-                # Existing receipts keep the same legacy instruction and digest.
+                # Historical receipts hash only the archived broker instruction.
                 prompt = _KITCHEN_PROMPT_SECTION.split(prompt, maxsplit=1)[0]
             if "supplemental_prompt" in entry:
                 prompt += b"\n" + _read_prompt(root, entry["supplemental_prompt"])
@@ -162,6 +184,11 @@ class PromptRelease:
             "roles": {role.actor: [role.prompt_hash, role.schema_hash, role.tool_schema_hash] for role in roles},
             "model_config_hash": model_config_hash,
         }
+        if manifest_schema == _ACTIVE_MANIFEST_SCHEMA:
+            fingerprint["workflow_prompt_hashes"] = {
+                name: hashlib.sha256(_read_workflow_prompt(root, manifest, name)).hexdigest()
+                for name in _WORKFLOW_TOOLS
+            }
         release_id = digest(fingerprint)
         if expected_release_id is not None and release_id != expected_release_id:
             raise ValueError("Pinned prompt release fingerprint does not match its registered ID")

@@ -90,8 +90,19 @@ def statutory_proximity(days, names):
     """Return distances around each day, including holidays outside the requested date range."""
     known = sorted(names)
     for day in days:
-        after = bisect_left(known, day)
-        before = bisect_right(known, day) - 1
+        after = bisect_right(known, day)
+        before = bisect_left(known, day) - 1
         if before < 0 or after == len(known):
-            raise ValueError("OPM schedule needs adjacent dates to verify holiday proximity.")
+            raise ValueError("The holiday schedule needs adjacent dates to verify holiday proximity.")
         yield day, known[before], known[after]
+
+
+def holiday_features(day, before, after, names):
+    return {
+        "holiday_name": names.get(day, ""),
+        "is_public_holiday": day in names,
+        "prev_holiday_name": names[before],
+        "days_since_prev_holiday": (day - before).days,
+        "next_holiday_name": names[after],
+        "days_until_next_holiday": (after - day).days,
+    }

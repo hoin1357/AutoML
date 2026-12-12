@@ -11,7 +11,8 @@ import sys
 import tempfile
 
 
-from .common import COMPONENT_EXPORTS, MAX_RESPONSE_BYTES, SandboxError
+from .common import (COMPONENT_EXPORTS, COMPONENT_INTERNAL_MODULES, MAX_RESPONSE_BYTES, OFFICIAL_REPRODUCIBLE,
+                     SandboxError, worker_cpu_offset, worker_thread_environment)
 
 
 def _linux_source_path(path):
@@ -30,9 +31,12 @@ def _linux_source_path(path):
 def _component_bindings():
     root = Path(__file__).resolve().parent.parent / 'components'
     destination = '/mlkit/harness/model_lab/components'
+    public_package = root.parents[2] / 'mlkit' / '__init__.py'
     bindings = ['--ro-bind', '/dev/null', '/mlkit/harness/__init__.py',
-                '--ro-bind', '/dev/null', '/mlkit/harness/model_lab/__init__.py']
-    for source_name, target_name in [('_worker_init.py', '__init__.py'), *[(name + '.py', name + '.py') for name in COMPONENT_EXPORTS]]:
+                '--ro-bind', '/dev/null', '/mlkit/harness/model_lab/__init__.py',
+                '--ro-bind', _linux_source_path(public_package), '/mlkit/mlkit/__init__.py']
+    modules = (*COMPONENT_EXPORTS, *COMPONENT_INTERNAL_MODULES)
+    for source_name, target_name in [('_worker_init.py', '__init__.py'), *[(name + '.py', name + '.py') for name in modules]]:
         source = (root / source_name).resolve()
         if source.parent != root or not source.is_file():
             raise SandboxError('A safe component source is missing or escapes the component directory.')
@@ -40,38 +44,71 @@ def _component_bindings():
     return bindings
 
 
-_RUNTIME_PROBE = (
-    "import json, os, site, sys, sysconfig; "
-    "paths = [sysconfig.get_path('stdlib'), *site.getsitepackages()]; "
-    "paths += [site.getusersitepackages()] if sys.prefix == sys.base_prefix else []; "
-    "roots = ['/usr/lib', '/usr/lib64', '/lib', '/lib64', '/usr/local/lib']; "
-    "print(json.dumps([os.path.realpath(sys.executable), paths[0], "
-    "[path for path in dict.fromkeys(paths[1:]) if os.path.isdir(path)], "
-    "{root: os.readlink(root) if os.path.islink(root) else None "
-    "for root in roots if os.path.isdir(root)}]))"
-)
+_RUNTIME_PROBE = Path(__file__).with_name("paths.py").read_text(encoding="utf-8") + """
+import json
+import os
+
+# -S disables site initialization, including virtualenv prefix setup on Python <= 3.13.
+prefixes = list(dict.fromkeys((sys.base_prefix, sys.base_exec_prefix)))
+interpreter = Path(sys.executable)
+for venv in (interpreter.parent, interpreter.parent.parent):
+    config = venv / "pyvenv.cfg"
+    if config.is_file():
+        settings = dict(line.strip().lower().replace(" ", "").split("=", 1)
+                        for line in config.read_text(encoding="utf-8").splitlines() if "=" in line)
+        prefixes = [str(venv), *prefixes] if settings.get("include-system-site-packages") == "true" else [str(venv)]
+        break
+
+roots = ["/usr/lib", "/usr/lib64", "/lib", "/lib64", "/usr/local/lib"]
+# Shared builds such as pyenv may keep libpython beside their own stdlib.
+if library_dir := sysconfig.get_config_var("LIBDIR"):
+    library_dir = Path(library_dir).resolve()
+    base = Path(sys.base_exec_prefix).resolve()
+    if library_dir != base and library_dir.is_relative_to(base) and not any(
+        library_dir.is_relative_to(root) for root in roots
+    ):
+        roots.append(str(library_dir))
+print(json.dumps([str(interpreter.resolve()), standard_library_paths(), installed_package_paths(prefixes),
+                  {root: os.readlink(root) if os.path.islink(root) else None
+                   for root in roots if os.path.isdir(root)}]))
+"""
 _RUNTIME_ENV = {
-    "OPENBLAS_NUM_THREADS": "1",
-    "OMP_NUM_THREADS": "1",
-    "MKL_NUM_THREADS": "1",
-    "NUMEXPR_NUM_THREADS": "1",
     "JOBLIB_MULTIPROCESSING": "0",
     "MALLOC_ARENA_MAX": "2",
 }
+_WORKER_PATH = "/worker/kitchen.py"
+_WORKER_LAUNCH = """
+import sys
+
+worker = sys.argv[1]
+sys.path[:] = sys.argv[2:]
+sys.argv[:] = [worker]
+with open(worker, "rb") as source:
+    code = compile(source.read(), worker, "exec")
+exec(code)
+"""
 _MODULE_PROBE = """
-import importlib
-import json
-import os
 import sys
 
 separator = sys.argv.index("--")
-sys.path.extend(sys.argv[1:separator])
+sys.path[:] = sys.argv[2:separator]
+
+import importlib
+import json
+import os
+import runpy
+
 modules = sys.argv[separator + 1:]
+worker = runpy.run_path(sys.argv[1])
+worker["restrict_resources"]()
+worker["limit_linux_cpu_affinity"]()
 installed = []
 with os.fdopen(os.dup(sys.stdout.fileno()), "w") as result:
-    with open(os.devnull, "w") as null:
-        os.dup2(null.fileno(), sys.stdout.fileno())
-        os.dup2(null.fileno(), sys.stderr.fileno())
+    with open(os.devnull, "r+b") as null:
+        for fd in (0, 1, 2):
+            os.dup2(null.fileno(), fd)
+    worker["prepare_platform"]()
+    sys.addaudithook(worker["restrict_process_access"])
     for module in modules:
         try:
             importlib.import_module(module)
@@ -100,7 +137,8 @@ def _runtime(platform_info=None):
 
 
 @lru_cache(maxsize=4)
-def _sandbox_command(prefix, interpreter, probe_modules=()):
+def _sandbox_command(prefix, interpreter, probe_modules=(), *, execution_profile=OFFICIAL_REPRODUCIBLE, cpu_offset=0,
+                     thread_environment=None):
     if not interpreter.startswith("/"):
         raise SandboxError("HARNESS_KITCHEN_PYTHON must be an absolute Linux path.")
     bubblewrap = "/usr/bin/bwrap" if prefix else shutil.which("bwrap")
@@ -108,12 +146,12 @@ def _sandbox_command(prefix, interpreter, probe_modules=()):
         raise SandboxError("The kitchen requires Bubblewrap (bwrap).")
     try:
         result = subprocess.run(
-            [*prefix, interpreter, "-I", "-c", _RUNTIME_PROBE],
+            [*prefix, interpreter, "-I", "-S", "-B", "-X", "utf8", "-c", _RUNTIME_PROBE],
             capture_output=True,
             check=True,
             timeout=45,
         )
-        executable, stdlib, packages, library_roots = json.loads(result.stdout)
+        executable, standard_paths, packages, library_roots = json.loads(result.stdout)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         raise SandboxError("Could not discover the isolated Python runtime.") from exc
 
@@ -130,16 +168,20 @@ def _sandbox_command(prefix, interpreter, probe_modules=()):
         "--ro-bind", "/proc/self/statm", "/proc/self/statm",
         "--symlink", executable, "/proc/self/exe",
     ]
-    for name, value in _RUNTIME_ENV.items():
+    thread_environment = (worker_thread_environment(execution_profile) if thread_environment is None
+                          else dict(thread_environment))
+    environment = {**_RUNTIME_ENV, **thread_environment,
+                   "MODEL_LAB_CPU_OFFSET": str(cpu_offset)}
+    for name, value in environment.items():
         command.extend(["--setenv", name, value])
     for root, link in library_roots.items():
         if link is None:
             command.extend(["--ro-bind", root, root])
         else:
             command.extend(["--symlink", link, root])
-    if not any(stdlib.startswith(root + "/") for root in library_roots):
-        stdlib_parent = stdlib.rpartition("/")[0]
-        command.extend(["--ro-bind", stdlib_parent, stdlib_parent])
+    for standard_path in standard_paths:
+        if not any(standard_path == root or standard_path.startswith(root + "/") for root in library_roots):
+            command.extend(["--ro-bind", standard_path, standard_path])
     command.extend(["--ro-bind", executable, executable])
     mapped = []
     for index, package_path in enumerate(packages):
@@ -147,15 +189,15 @@ def _sandbox_command(prefix, interpreter, probe_modules=()):
         command.extend(["--ro-bind", package_path, destination])
         mapped.append(destination)
 
+    command.extend(_component_bindings())
+    # Keep the trusted source out of argv, which WSL must pass through CreateProcess.
+    worker_source = Path(__file__).resolve().parent.parent / "_kitchen_worker.py"
+    command.extend(["--ro-bind", _linux_source_path(worker_source), _WORKER_PATH])
+    source = _MODULE_PROBE if probe_modules else _WORKER_LAUNCH
+    command.extend(["--", executable, "-s", "-S", "-P", "-B", "-X", "utf8", "-c", source,
+                    _WORKER_PATH, *standard_paths, "/mlkit", *mapped])
     if probe_modules:
-        source = _MODULE_PROBE
-        args = [*mapped, "--", *probe_modules]
-    else:
-        command.extend(_component_bindings())
-        worker_source = (Path(__file__).parent.parent / "_kitchen_worker.py").read_bytes().hex()
-        source = f"exec(bytes.fromhex('{worker_source}'))"
-        args = ['/mlkit', *mapped]
-    command.extend(["--", executable, "-s", "-S", "-P", "-B", "-X", "utf8", "-c", source, *args])
+        command.extend(["--", *probe_modules])
     return tuple(command)
 
 
@@ -189,10 +231,12 @@ def installed_runtime_modules(modules: Iterable[str], *, runtime=None, sandbox_c
     return tuple(name for name in requested if name in available)
 
 
-def run_worker(payload: bytes, timeout: float) -> bytes:
+def run_worker(payload: bytes, timeout: float, *, execution_profile=OFFICIAL_REPRODUCIBLE) -> bytes:
     """Send trusted inputs by pipe and return only the worker's framed protocol."""
     prefix, interpreter = _runtime()
-    command = _sandbox_command(prefix, interpreter)
+    # Include the resolved budget in the cache key so a host override takes effect on the next run.
+    thread_environment = tuple(worker_thread_environment(execution_profile).items())
+    command = _sandbox_command(prefix, interpreter, cpu_offset=worker_cpu_offset(), thread_environment=thread_environment)
     wrapped = _wrapped_command(prefix, command, timeout)
     with tempfile.TemporaryFile() as output:
         try:
@@ -205,17 +249,21 @@ def run_worker(payload: bytes, timeout: float) -> bytes:
                 check=False,
             )
         except subprocess.TimeoutExpired as exc:
-            raise SandboxError("The candidate exceeded its kitchen timeout.") from exc
+            raise SandboxError(reason_code="kitchen_timeout") from exc
         except OSError as exc:
             raise SandboxError("Could not launch the isolated kitchen process.") from exc
-        if result.returncode in (9, 124, 137, -9):
-            raise SandboxError("The candidate exceeded its kitchen timeout or resource limit.")
+        if result.returncode == 124:
+            raise SandboxError(reason_code="kitchen_timeout")
+        if result.returncode in (9, 137, -9):
+            raise SandboxError(reason_code="kitchen_timeout_or_resource_limit")
         if result.returncode:
-            raise SandboxError(f"The kitchen sandbox exited with code {result.returncode}.")
+            raise SandboxError(reason_code="kitchen_worker_failed")
         if output.tell() > MAX_RESPONSE_BYTES:
-            raise SandboxError("The kitchen response exceeded its size limit.")
+            raise SandboxError(reason_code="kitchen_response_too_large")
         output.seek(0)
         response = output.read(MAX_RESPONSE_BYTES + 1)
-    if not response or len(response) > MAX_RESPONSE_BYTES:
-        raise SandboxError("The isolated kitchen produced an invalid response.")
+    if len(response) > MAX_RESPONSE_BYTES:
+        raise SandboxError(reason_code="kitchen_response_too_large")
+    if not response:
+        raise SandboxError(reason_code="kitchen_worker_failed")
     return response

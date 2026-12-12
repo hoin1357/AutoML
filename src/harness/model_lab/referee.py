@@ -1,6 +1,6 @@
 """Fixed development scoring and one-time, sealed holdout evaluation."""
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from collections.abc import Iterable
 from functools import wraps
@@ -8,6 +8,7 @@ from dataclasses import asdict, dataclass, replace
 import hashlib
 from importlib.metadata import PackageNotFoundError, version
 import json
+import math
 import os
 import pickle
 from pathlib import Path
@@ -17,27 +18,39 @@ from time import perf_counter
 import numpy as np
 import pandas as pd
 
+from harness._append_ledger import ledger_lock
+from harness._artifact_io import publish_staged_directory, write_atomic_bytes
+
 from . import kitchen
 from ._referee_data import (
-    BAYES_COST, EMPIRICAL_CALIBRATION, ROLLING_OBSERVED, _view,
-    all_feature_subsets, batch_mutation_probes, calibration_fold, candidate_batches, candidate_context,
+    BAYES_COST, EMPIRICAL_CALIBRATION, ROLLING_OBSERVED, Fold, _view,
+    all_feature_subsets, batch_mutation_probes, candidate_batches, candidate_context,
     candidate_train, final_parity_probe, final_training, future_probes, make_folds, parse_recipe, prepare_frame,
     delivery_disclosure, history_features, make_confirmation_folds, resolve_classes, static_confirmation_indices,
-    training_boundary_replay,
+    check_ranking_query_partition, search_prediction_view, static_ranking_query_keys, training_boundary_replay,
 )
 from ._referee_journal import append_search_journal
+from ._referee_evidence import (
+    released_error_examples, score_search_slices, search_feature_importance, search_native_importance,
+    search_permutation_importance,
+)
 from ._referee_metrics import (
     PRIMARY_METRIC, REGRESSION_SHORTFALL_METRICS, SECONDARY_GATES, WORST_METRIC,
     aggregate_folds, bayes_cost_threshold, binary_fold_diagnostics,
-    fit_baselines, fit_cost_threshold,
-    lower_is_better, normalize_predictions, predict_baselines, prediction_errors, score_fold, secondary_gate_metrics,
+    fit_baselines,
+    directed_score, lower_is_better, normalize_predictions, objective_for, predict_baselines, prediction_errors,
+    score_fold, secondary_gate_metrics, worst_metric,
 )
 from ._referee_temporal_rules import predict_temporal_rules
+from .components._calibration import calibration_folds
+from .components.objectives import _binary_threshold
+from .oof_cache import SearchOOFCache
 
 
-TOLERANCE = 1e-12
+TOLERANCE = kitchen.PARITY_TOLERANCE
 _EXTRA_MODULES = ContextVar("referee_extra_allowed_modules", default=())
 _SEARCH_PREDICTIONS = ContextVar("referee_search_predictions", default=None)
+_SEARCH_RULE_OUTPUTS = ContextVar("referee_search_rule_outputs", default=None)
 
 
 def _module_scope(function):
@@ -64,24 +77,35 @@ def _module_kwargs():
     return {"extra_allowed_modules": approved} if approved else {}
 
 
-def _restore_modules(run_dir):
+def _restore_modules(run_dir, *, manifest_digest=None):
     # Validate registry anchoring before trusting persisted host approvals.
-    _open_run(run_dir, check_engine=True)
-    manifest = json.loads((Path(run_dir) / "manifest.json").read_bytes())
-    saved = kitchen.validate_extra_allowed_modules(manifest.get("extra_allowed_modules", ()))
+    if manifest_digest is None:
+        _, manifest_digest = _open_run(run_dir, check_engine=True)
+    saved = _run_module_approvals(manifest_digest)
     requested = _EXTRA_MODULES.get()
     if requested and requested != saved:
         raise ValueError("Import approvals differ from the frozen Search run.")
     _EXTRA_MODULES.set(saved)
 
 
+def _run_module_approvals(manifest_digest):
+    encoded = (_ledger() / "runs" / f"{manifest_digest}.json").read_bytes()
+    if _digest(encoded) != manifest_digest:
+        raise ValueError("The trusted referee run registry is inconsistent.")
+    manifest = json.loads(encoded)
+    return kitchen.validate_extra_allowed_modules(manifest.get("extra_allowed_modules", ()))
+
+
 _FAILED_ERROR = float(np.finfo(float).max)
 _FORMAT = 1
-_REQUIRED_SNAPSHOTS = {"candidate_pipeline.py", "recipe.json", "report.json"}
+_REQUIRED_SNAPSHOTS = {"recipe.json", "report.json"}
+_RULE_SNAPSHOTS = {"rule_recommendation.json", "development.pkl", "policy.pkl"}
 _ENGINE_FILES = ("*.py", "components/*.py", "runtime/*.py")
 _ENGINE_DEPENDENCIES = (
     "numpy", "pandas", "scipy", "scikit-learn", "lightgbm", "xgboost", "catboost", "statsmodels",
     "optuna", "statsforecast", "shap", "mapie", "category_encoders",
+    "torch", "imbalanced-learn", "skrub", "prophet", "tabpfn", "neuralforecast", "mlforecast", "pygam", "boruta",
+    "ngboost", "scikit-optimize", "tsfresh", "pyod",
 )
 
 
@@ -99,6 +123,7 @@ def _engine_digest():
     # frozen runs. Only hash sources; never import optional ML packages here.
     modules = {path.relative_to(root).as_posix(): _digest(path.read_bytes())
                for pattern in _ENGINE_FILES for path in sorted(root.glob(pattern))}
+    modules["mlkit/__init__.py"] = _digest((root.parents[1] / "mlkit" / "__init__.py").read_bytes())
     dependencies = {}
     for name in _ENGINE_DEPENDENCIES:
         try:
@@ -124,61 +149,153 @@ def _write_once(path, content):
         os.fsync(stream.fileno())
 
 
-def _register_recipe(holdout_sha256, document, development_sha256):
-    path = _ledger() / "preregistrations" / f"{holdout_sha256}.json"
-    committed = _json_bytes({"recipe": document, "development_sha256": development_sha256})
+def _holdout_ledger_paths(stage, digests):
+    directory = _ledger() / stage
+    return tuple(directory / f"{digest}.json" for digest in sorted(set(digests) - {None}))
+
+
+def _write_holdout_bindings(paths, document, *, allow_identical=False):
+    committed = _json_bytes(document)
+    created = []
     try:
-        _write_once(path, committed)
+        for path in paths:
+            try:
+                _write_once(path, committed)
+            except FileExistsError:
+                if not allow_identical or path.read_bytes() != committed:
+                    raise
+            else:
+                created.append(path)
+    except OSError:
+        for path in created:
+            path.unlink()
+        raise
+
+
+def _register_recipe(recipe, document, development_sha256):
+    paths = _holdout_ledger_paths("preregistrations", recipe.holdout_digests)
+    try:
+        _write_holdout_bindings(paths, {"recipe": document, "development_sha256": development_sha256},
+                                allow_identical=True)
     except FileExistsError:
-        if path.read_bytes() != committed:
-            raise ValueError("This holdout already has a different preregistered referee recipe or development data.") from None
+        raise ValueError("This holdout already has a different preregistered referee recipe or development data.") from None
+
+
+def _confirmation_is_claimed(recipe):
+    return any(path.exists() for path in _holdout_ledger_paths("confirmations", recipe.holdout_digests))
+
+
+def _claim_confirmation(recipe, **binding):
+    paths = _holdout_ledger_paths("confirmations", recipe.holdout_digests)
+    try:
+        _write_holdout_bindings(paths, binding)
+    except FileExistsError:
+        raise ValueError("This holdout already has a winner claimed for Hidden Confirmation.") from None
+    return _ledger() / "confirmations" / f"{recipe.holdout_sha256}.json"
 
 
 @dataclass(frozen=True)
 class HoldoutTicket:
     manifest_sha256: str
     holdout_sha256: str
-    candidate_sha256: str
+    candidate_sha256: str | None
     recipe_sha256: str
     model_sha256: str
+    holdout_identity_sha256: str | None = None
+
+    @property
+    def claim_paths(self):
+        # Cover both the original holdout and the exact bytes passed to the referee.
+        return _holdout_ledger_paths("holdouts", (self.holdout_sha256, self.holdout_identity_sha256))
+
+    @property
+    def seal(self):
+        seal = asdict(self)
+        if self.holdout_identity_sha256 is None:
+            seal.pop("holdout_identity_sha256")
+        return seal
 
     @property
     def claim_path(self):
         return _ledger() / "holdouts" / f"{self.holdout_sha256}.json"
 
+    @property
+    def checkpoint(self):
+        return self.claim_path.parent / "results" / self.holdout_sha256
+
+    @contextmanager
+    def locked(self):
+        with ExitStack() as locks:
+            for path in self.claim_paths:
+                locks.enter_context(ledger_lock(path))
+            yield
+
+    def state(self, forward_binding):
+        primary = self.claim_path
+        alias_state = {"status": "alias", "holdout_sha256": self.holdout_sha256}
+        state = None
+        for path in self.claim_paths:
+            if not path.exists():
+                continue
+            record = json.loads(path.read_bytes())
+            if path == primary and (record.get("status") in {"pending", "committed"}
+                                    and record.get("seal") == self.seal
+                                    and record.get("forward_binding") == forward_binding):
+                state = record
+            elif path == primary or record != alias_state:
+                raise ValueError("This holdout has already been claimed for its one-time official evaluation.")
+        return state
+
+    def reserve(self, forward_binding):
+        state = {"status": "pending", "seal": self.seal, "forward_binding": forward_binding}
+        if not self.claim_path.exists():
+            write_atomic_bytes(self.claim_path, _json_bytes(state))
+        alias = _json_bytes({"status": "alias", "holdout_sha256": self.holdout_sha256})
+        for path in self.claim_paths:
+            if path != self.claim_path and not path.exists():
+                write_atomic_bytes(path, alias)
+
     def claim(self):
-        seal = asdict(self)
-        try:
-            _write_once(self.claim_path, _json_bytes(seal))
-        except FileExistsError:
-            raise ValueError("This holdout has already been claimed for its one-time official evaluation.") from None
-        return seal
+        with self.locked():
+            if self.state(None) is not None:
+                raise ValueError("This holdout has already been claimed for its one-time official evaluation.")
+            self.reserve(None)
+        return self.seal
+
+    def commit(self, forward_binding, result_sha256):
+        write_atomic_bytes(self.claim_path, _json_bytes({
+            "status": "committed", "seal": self.seal, "forward_binding": forward_binding,
+            "result_sha256": result_sha256,
+        }))
 
 
-def _direction(task, score):
-    return score if lower_is_better(task) else -score
+def _direction(recipe, score):
+    return directed_score(objective_for(recipe), score)
 
 
 def _primary_metric(recipe):
-    return recipe.gate_metric or PRIMARY_METRIC[recipe.task]
+    return objective_for(recipe).metric_id
 
 
 def _worst_metric(recipe):
-    return f"worst_fold_{recipe.gate_metric}" if recipe.gate_metric else WORST_METRIC[recipe.task]
+    if recipe.objective_spec is None and recipe.gate_metric is None:
+        return WORST_METRIC[recipe.task]
+    return worst_metric(objective_for(recipe))
 
 
 def _aggregate(recipe, fold_scores):
     folds = list(fold_scores)
-    scores = aggregate_folds(recipe.task, folds)
+    objective = objective_for(recipe) if recipe.objective_spec is not None or recipe.gate_metric else None
+    scores = aggregate_folds(recipe.task, folds, objective=objective)
     scores.update(secondary_gate_metrics(recipe.task, folds, recipe.secondary_gates))
-    if recipe.gate_metric:
-        scores[_worst_metric(recipe)] = max(fold[recipe.gate_metric] for fold in folds)
     return scores
 
 
 def _gain(recipe, baseline, candidate):
     primary = _primary_metric(recipe)
-    return _direction(recipe.task, baseline[primary]) - _direction(recipe.task, candidate[primary])
+    if baseline[primary] is None or candidate[primary] is None:
+        return None
+    return _direction(recipe, baseline[primary]) - _direction(recipe, candidate[primary])
 
 
 def _shortfall_gains(recipe, scores, baseline):
@@ -191,14 +308,36 @@ def _shortfall_gains(recipe, scores, baseline):
     }
 
 
+def _quality_gate_specs(recipe):
+    direction = "max" if lower_is_better(objective_for(recipe)) else "min"
+    primary = {f"mean_{direction}": _primary_metric(recipe), f"worst_{direction}": _worst_metric(recipe)}
+    return {
+        **{gate: (metric, direction, recipe.gate[gate]) for gate, metric in primary.items() if gate in recipe.gate},
+        **{gate: (*SECONDARY_GATES[recipe.task][gate], limit) for gate, limit in recipe.secondary_gates.items()},
+    }
+
+
+def _metric_passes(value, direction, limit):
+    return (type(value) in (int, float) and math.isfinite(value)
+            and (value <= limit if direction == "max" else value >= limit))
+
+
 def _passes(recipe, scores):
-    mean = scores[_primary_metric(recipe)]
-    worst = scores[_worst_metric(recipe)]
-    if lower_is_better(recipe.task):
-        primary_passed = mean <= recipe.gate["mean_max"] and worst <= recipe.gate["worst_max"]
-    else:
-        primary_passed = mean >= recipe.gate["mean_min"] and worst >= recipe.gate["worst_min"]
-    return primary_passed and all(_secondary_results(recipe, scores).values())
+    return all(_metric_passes(scores.get(metric), direction, limit)
+               for metric, direction, limit in _quality_gate_specs(recipe).values())
+
+
+def _gain_gate_spec(recipe):
+    limit = recipe.gate.get("min_gain")
+    if limit is None:
+        return 0.0, False
+    return limit, limit > 0 or bool(_quality_gate_specs(recipe))
+
+
+def _passes_gain(recipe, scores):
+    value = scores.get("baseline_gain")
+    limit, inclusive = _gain_gate_spec(recipe)
+    return _metric_passes(value, "min", limit) and (inclusive or value > limit)
 
 
 def _secondary_results(recipe, scores):
@@ -206,12 +345,12 @@ def _secondary_results(recipe, scores):
     for gate, limit in recipe.secondary_gates.items():
         metric, direction = SECONDARY_GATES[recipe.task][gate]
         value = scores.get(metric)
-        results[gate] = value is not None and (value <= limit if direction == "max" else value >= limit)
+        results[gate] = _metric_passes(value, direction, limit)
     return results
 
 
 def _score(recipe, evaluation, predictions, threshold=None, baseline_cost=None):
-    origin = recipe.origin_col or recipe.group_col
+    origin = recipe.query_col
     return score_fold(
         recipe.task, evaluation[recipe.target_col], predictions, classes=recipe.classes,
         threshold=threshold, miss_cost=recipe.miss_cost, false_alarm_cost=recipe.false_alarm_cost,
@@ -220,15 +359,13 @@ def _score(recipe, evaluation, predictions, threshold=None, baseline_cost=None):
         baseline_cost=baseline_cost,
         regression_large_shortfall_threshold=recipe.regression_large_shortfall_threshold,
         secondary_gates=recipe.secondary_gates,
+        objective=objective_for(recipe),
     )
 
 
 def _threshold(recipe, labels=None, predictions=None):
-    if predictions is None:
-        return bayes_cost_threshold(recipe.miss_cost, recipe.false_alarm_cost)
-    return fit_cost_threshold(
-        labels, predictions, recipe.miss_cost,
-        recipe.false_alarm_cost, positive_class=recipe.classes[1],
+    return _binary_threshold(
+        recipe.miss_cost, recipe.false_alarm_cost, classes=recipe.classes, labels=labels, predictions=predictions,
     )
 
 
@@ -241,42 +378,13 @@ def _fit_rules(recipe, train):
 
 
 def _calibration_folds(train, recipe):
-    if recipe.threshold_policy == BAYES_COST:
-        return []
-    if recipe.chronological:
-        return [calibration_fold(train, recipe)]
-    if recipe.group_col:
-        support = train[recipe.group_col].nunique()
-        mode = "group_kfold"
-    else:
-        support = train[recipe.target_col].value_counts().reindex(recipe.classes, fill_value=0).min()
-        mode = "stratified_kfold"
-    count = min(3, recipe.n_splits, int(support))
-    # No independent group or stratified split exists. Use the registered costs.
-    if count < 2:
-        return []
-    folds = make_folds(train, replace(recipe, split_mode=mode, n_splits=count))
-    if not recipe.group_col:
-        return folds
-    # No group-disjoint OOF can train on both classes when a label belongs to just one group.
-    labels = set(recipe.classes)
-    targets = train[recipe.target_col]
-    if any(train.loc[targets.eq(label), recipe.group_col].nunique() < 2 for label in labels):
-        return []
-    result = []
-    for fold in folds:
-        missing = labels.difference(fold.train[recipe.target_col])
-        if not missing:
-            result.append(fold)
-            continue
-        # A full class landed in one test fold. Hold one of its groups out separately:
-        # both complements now contain that class and OOF still covers every row once.
-        held = fold.evaluation
-        group = held.loc[held[recipe.target_col].isin(missing), recipe.group_col].iloc[0]
-        member = held[recipe.group_col].eq(group)
-        for part in (held.loc[member], held.loc[~member]):
-            result.append(replace(fold, train=train.drop(part.index), evaluation=part))
-    return result
+    return calibration_folds(
+        train, target_col=recipe.target_col, classes=recipe.classes, group_col=recipe.group_col,
+        origin_col=recipe.origin_col if recipe.chronological else None, target_on_col=recipe.target_on_col,
+        available_on_col=recipe.available_on_col, cohort_on_col=recipe.cohort_on_col,
+        n_splits=recipe.n_splits, seed=recipe.seed, calibration_fraction=recipe.calibration_fraction,
+        threshold_policy=recipe.threshold_policy,
+    )
 
 
 def _evaluation_history(recipe, fixed, evaluation, *, rolling_source=None):
@@ -335,6 +443,9 @@ def _score_rules(fold, recipe, features, history_source):
         outputs.update(predict_temporal_rules(
             recipe, history, fold.evaluation, fallback=states["constant_median"]["prediction"],
         ))
+    collector = _SEARCH_RULE_OUTPUTS.get()
+    if collector is not None and recipe.slice_specs:
+        collector["by_fold"][fold.fold_id] = (outputs, thresholds)
     return {
         name: _score(recipe, fold.evaluation, predictions, thresholds.get(name))
         for name, predictions in outputs.items()
@@ -378,7 +489,7 @@ def _timed_phase(phase, fold_id=None, **details):
         raise
 
 
-def _candidate_calibration(source, train, recipe, features, *, quick=False, fold_id=None):
+def _candidate_calibration(source, train, recipe, features, *, quick=False, fold_id=None, timeout=None):
     if recipe.task != "binary":
         return None, 0.0, None, None
     with _timed_phase("threshold_split", fold_id):
@@ -390,15 +501,19 @@ def _candidate_calibration(source, train, recipe, features, *, quick=False, fold
     # Static OOF models produce training-only threshold scores. Official and final models are replayed.
     verify_parity = recipe.chronological and not quick
     for index, fold in enumerate(folds, 1):
-        with _timed_phase("threshold_calibration", fold_id, calibration_fold_id=fold.fold_id, calibration_split=index):
+        with _timed_phase("threshold_calibration", fold_id, calibration_fold_id=fold.fold_id, calibration_split=index,
+                          timeout_seconds=recipe.timeout if timeout is None else timeout):
             cutoff = fold.evaluation[recipe.origin_col].min() if recipe.chronological else None
             inputs = _candidate_fit_inputs(fold.train, recipe, features, cutoff)
             history = _evaluation_history(recipe, fold.train, fold.evaluation, rolling_source=train)
             batches, positions = candidate_batches(fold.evaluation, history, recipe, features)
-            fitted = _fit_candidate(source, inputs, batches, recipe, verify_parity=verify_parity)
+            fitted = _fit_candidate(source, inputs, batches, recipe, verify_parity=verify_parity,
+                                    execution_profile="screen_fast" if quick else "official_reproducible",
+                                    timeout=timeout)
             estimates.append(_restore_order(fitted.predictions, positions, recipe))
             labels.append(fold.evaluation[recipe.target_col].to_numpy())
-            parity = max(parity, _parity(fitted))
+            if not quick:
+                parity = max(parity, _parity(fitted))
     labels, estimates = np.concatenate(labels), np.concatenate(estimates)
     with _timed_phase("threshold_selection", fold_id):
         threshold = _threshold(recipe, labels, estimates)
@@ -445,12 +560,15 @@ def _same_fit_inputs(first, second):
     )
 
 
-def _fit_candidate(source, inputs, batches, recipe, *, verify_parity=True):
+def _fit_candidate(source, inputs, batches, recipe, *, verify_parity=True,
+                   execution_profile="official_reproducible", collect_feature_importance=False, timeout=None):
     train, context = inputs
     return kitchen.run_candidate_batches(
-        source, train, batches, recipe.target_col, context, timeout=recipe.timeout,
+        source, train, batches, recipe.target_col, context, timeout=recipe.timeout if timeout is None else timeout,
         **_module_kwargs(),
         **({} if verify_parity else {"verify_parity": False}),
+        **({"execution_profile": execution_profile} if execution_profile == "screen_fast" else {}),
+        **({"collect_feature_importance": True} if collect_feature_importance else {}),
     )
 
 
@@ -552,6 +670,7 @@ def _repeat_and_boundary_checks(source, fitted, inputs, official, positions, ori
         replay_batches, replay_positions = candidate_batches(fold.evaluation, mutated, recipe, features)
     repeat_delta = boundary_delta = _FAILED_ERROR
     state_equal = False
+    model_bytes_equal = prediction_delta = None
     parity = 0.0
     repeated = None
     repeat_failure = {}
@@ -577,7 +696,11 @@ def _repeat_and_boundary_checks(source, fitted, inputs, official, positions, ori
                 else:
                     replay = _fit_candidate(source, mutated_inputs, replay_batches, recipe)
                     predictions = replay.predictions
-                state_equal = fitted.model_bytes == replay.model_bytes
+                model_bytes_equal = fitted.model_bytes == replay.model_bytes
+                fitted_digest = getattr(fitted, "semantic_state_sha256", None)
+                replay_digest = getattr(replay, "semantic_state_sha256", None)
+                state_equal = (fitted_digest == replay_digest if fitted_digest and replay_digest
+                               else model_bytes_equal)
                 prediction_delta = _max_delta(original, _restore_order(predictions, replay_positions, recipe))
                 boundary_delta = prediction_delta if state_equal else _FAILED_ERROR
                 parity = max(parity, _parity(replay))
@@ -585,7 +708,8 @@ def _repeat_and_boundary_checks(source, fitted, inputs, official, positions, ori
             boundary_failure["failure_context"] = exc.failure_context
     repeat = _check(fold.fold_id, "repeatability_baseline", repeat_delta, **repeat_failure)
     boundary = _check(fold.fold_id, "training_boundary_mutation", boundary_delta,
-                      model_state_equal=state_equal, **boundary_failure)
+                      model_state_equal=state_equal, model_bytes_equal=model_bytes_equal,
+                      prediction_max_error=prediction_delta, **boundary_failure)
     return repeat, boundary, max(parity, repeat_delta)
 
 
@@ -593,8 +717,12 @@ def _candidate_fold(source, full, fold, recipe, features, baseline):
     inputs = _candidate_fit_inputs(fold.train, recipe, features, fold.train_end)
     history = _evaluation_history(recipe, fold.train, fold.evaluation, rolling_source=full)
     official, positions = candidate_batches(fold.evaluation, history, recipe, features)
+    search_rules = _SEARCH_RULE_OUTPUTS.get()
     with _timed_phase("official_fit", fold.fold_id):
-        fitted = _fit_candidate(source, inputs, official, recipe)
+        fitted = _fit_candidate(
+            source, inputs, official, recipe,
+            **({"collect_feature_importance": True} if search_rules is not None else {}),
+        )
         original = _restore_order(fitted.predictions, positions, recipe)
     repeat, boundary, repeat_parity = _repeat_and_boundary_checks(
         source, fitted, inputs, official, positions, original, full, fold, recipe, features,
@@ -624,8 +752,10 @@ def _candidate_fold(source, full, fold, recipe, features, baseline):
         result["strongest_baseline_metrics"] = baseline
     collector = _SEARCH_PREDICTIONS.get()
     if collector is not None:
-        columns = list(dict.fromkeys(c for c in (recipe.row_id_col, recipe.origin_col, *features) if c))
-        rows = fold.evaluation.loc[:, columns].reset_index(drop=True).copy()
+        rows = search_prediction_view(fold.evaluation, recipe, features)
+        if recipe.row_id_col:
+            rows[recipe.row_id_col] = fold.evaluation[recipe.row_id_col].to_numpy()
+        rows = rows.drop(columns=["fold_id"], errors="ignore")
         rows.insert(0, "fold_id", fold.fold_id)
         rows["actual"] = fold.evaluation[recipe.target_col].to_numpy()
         if recipe.task == "regression":
@@ -636,9 +766,40 @@ def _candidate_fold(source, full, fold, recipe, features, baseline):
             rows["predicted_prob"] = original
         elif recipe.task == "multiclass":
             rows["predicted_class"] = np.asarray(recipe.classes)[np.argmax(original, axis=1)]
+            for index, label in enumerate(recipe.classes):
+                rows[f"prob_{label}"] = original[:, index]
         else:
             rows["predicted_score"] = original
-        collector.setdefault(tuple(features), []).append(rows)
+        collector.setdefault(tuple(features), []).append((rows, fold, original))
+    if search_rules is not None and all(check["passed"] for check in checks) and parity <= TOLERANCE:
+        if recipe.slice_specs:
+            outputs, thresholds = search_rules["by_fold"][fold.fold_id]
+            strongest = search_rules["strongest"]
+            result["slices"] = score_search_slices(
+                recipe, fold, recipe.slice_specs, original, outputs[strongest],
+                approved_features=search_rules["approved_features"], model_threshold=threshold,
+                rule_threshold=thresholds.get(strongest), strongest_rule=strongest, score=_score,
+            )
+        native = search_native_importance(getattr(fitted, "feature_importance", None), features, recipe)
+        if native is not None:
+            result["feature_importance"] = native
+        elif getattr(fitted, "model_bytes", None):
+            primary = _primary_metric(recipe)
+
+            def predict_scores(perturbations):
+                predictions = _frozen_probe_predictions(
+                    source, fitted, [batch for part in perturbations for batch in part], recipe,
+                )
+                for offset in range(0, len(predictions), len(official)):
+                    predicted = _restore_order(predictions[offset:offset + len(official)], positions, recipe)
+                    yield _score(recipe, fold.evaluation, predicted, threshold)[primary]
+
+            try:
+                result["feature_importance"] = search_permutation_importance(
+                    recipe, official, features, scores[primary], primary_metric=primary, predict_scores=predict_scores,
+                )
+            except (kitchen.KitchenExecutionError, ValueError):
+                result["feature_importance"] = {"method": "search_permutation", "status": "unavailable", "features": []}
     return result, checks, parity
 
 
@@ -647,8 +808,9 @@ def _worst_fold(recipe, fold_results):
     worst_metric = _primary_metric(recipe)
     if recipe.task == "ranking":
         comparable = [fold for fold in fold_results if fold["metrics"]["error_diagnostics"]["positive_outcome_origins"]] or fold_results
-        worst_metric = _worst_metric(recipe)
-    return max(comparable, key=lambda item: _direction(recipe.task, item["metrics"][worst_metric]))["fold_id"]
+        if _worst_metric(recipe) == "worst_origin_capture":
+            worst_metric = "worst_origin_capture"
+    return max(comparable, key=lambda item: _direction(recipe, item["metrics"][worst_metric]))["fold_id"]
 
 
 def _evaluate_subset(source, development, folds, recipe, features, best_rule_folds, best_rule):
@@ -688,6 +850,12 @@ def _search_development(development, recipe):
     return development.loc[development[recipe.cohort_column].lt(boundary)]
 
 
+def _frozen_recipe(recipe, policy, development):
+    if "classes" in policy:
+        return replace(recipe, classes=tuple(policy["classes"]))
+    return resolve_classes(recipe, _search_development(development, recipe))
+
+
 def _rank_rules(folds, recipe, features, history_source):
     by_fold = []
     for fold in folds:
@@ -699,7 +867,7 @@ def _rank_rules(folds, recipe, features, history_source):
     }
     primary = _primary_metric(recipe)
     ranked = sorted(baselines, key=lambda name: (
-        _direction(recipe.task, baselines[name][primary]),
+        _direction(recipe, baselines[name][primary]),
         # Separated calibration can give distinct probability rules identical
         # alert costs. Prefer the more accurate probabilities on that tie.
         baselines[name]["brier"] if primary == "avg_decision_cost" and recipe.threshold_policy == EMPIRICAL_CALIBRATION else 0.0,
@@ -714,6 +882,12 @@ def _rank_rules(folds, recipe, features, history_source):
     return baselines, by_fold, ranked
 
 
+def _eligible_rule(recipe, baselines, ranked):
+    primary = _primary_metric(recipe)
+    return next((name for name in ranked if math.isfinite(_direction(recipe, baselines[name][primary]))
+                 and _passes(recipe, baselines[name])), None)
+
+
 def _confirm_candidate(source, development, recipe, folds, features, rule_features):
     try:
         with _timed_phase("confirmation"):
@@ -725,7 +899,7 @@ def _confirm_candidate(source, development, recipe, folds, features, rule_featur
             )
     except (kitchen.KitchenExecutionError, ValueError) as exc:
         return {"evaluated": True, "passed": False, "status": "CANDIDATE_EVALUATION_FAILED",
-                "failure_context": exc.failure_context}
+                "failure_context": getattr(exc, "failure_context", None)}
     return {
         **result,
         "evaluated": True,
@@ -734,17 +908,16 @@ def _confirm_candidate(source, development, recipe, folds, features, rule_featur
         **({"secondary_gate_results": _secondary_results(recipe, result["metrics"])} if recipe.secondary_gates else {}),
         "passed": (
             _passes(recipe, result["metrics"])
-            and result["metrics"]["baseline_gain"] >= recipe.gate["min_gain"]
+            and _passes_gain(recipe, result["metrics"])
             and result["leakage_check"]["passed"]
             and result["reproducibility"]["passed"]
         ),
     }
 
 
-def _freeze_state(source, development, recipe, subsets, selected, best_rule, deployed_rule, decision):
-    # Partition the full registered frame once. Baselines, calibration and model
-    # fitting must all consume this same Confirmation-free training selection.
-    raw_train = final_training(development, recipe)
+def _freeze_state(source, development, recipe, subsets, selected, best_rule, deployed_rule, decision,
+                  *, deployment_refit=False, development_query_keys=None, search_max_train_rows=None):
+    raw_train = final_training(development, recipe, deployment_refit=deployment_refit)
     rule_train = candidate_train(raw_train, recipe, subsets["all_features"])
     fitted_rules = _fit_rules(recipe, rule_train)
     names = {best_rule, deployed_rule} - {None}
@@ -757,7 +930,14 @@ def _freeze_state(source, development, recipe, subsets, selected, best_rule, dep
     rules = {name: fitted_rules[name] for name in sorted(names & fitted_rules.keys())}
     threshold_states = fitted_rules if recipe.chronological else rules
     thresholds = _rule_thresholds(recipe, threshold_states, raw_train, subsets["all_features"])
-    policy = {"rules": rules, "rule_thresholds": {name: value for name, value in thresholds.items() if name in rules}}
+    policy = {
+        "classes": recipe.classes, "rules": rules,
+        "rule_thresholds": {name: value for name, value in thresholds.items() if name in rules},
+    }
+    if recipe.static_ranking:
+        if development_query_keys is None:
+            development_query_keys = static_ranking_query_keys(development, recipe)
+        policy["development_query_digests"] = _ranking_query_digests(development_query_keys)
     if recipe.chronological:
         policy["monitoring_rules"] = fitted_rules
         policy["monitoring_rule_thresholds"] = thresholds
@@ -769,18 +949,24 @@ def _freeze_state(source, development, recipe, subsets, selected, best_rule, dep
     snapshots = {"development.pkl": pickle.dumps(development, protocol=5)}
     final_error = 0.0
     diagnostics = {}
+    if deployment_refit:
+        diagnostics["final_fit_rows"] = len(raw_train)
     if decision == "deploy_ml":
         features = subsets[selected]
         inputs = _candidate_fit_inputs(raw_train, recipe, features, recipe.deployment_start)
         batches, _ = final_parity_probe(raw_train, development, recipe, features)
-        with _timed_phase("final_fit", "final_training"):
-            fitted = _fit_candidate(source, inputs, batches, recipe)
+        row_ratio = len(raw_train) / search_max_train_rows if search_max_train_rows else 1.0
+        timeout = recipe.timeout * max(2.5, row_ratio)
+        with _timed_phase("final_fit", "final_training", timeout_seconds=timeout):
+            fitted = _fit_candidate(source, inputs, batches, recipe, timeout=timeout)
+            for prediction, (frame, _) in zip(fitted.predictions, batches, strict=True):
+                normalize_predictions(recipe.task, prediction, len(frame), recipe.classes)
         final_error = _parity(fitted)
         if fitted.blend_weights is not None:
             diagnostics["blend_weights"] = list(fitted.blend_weights)
         if recipe.task == "binary":
             policy["ml_threshold"], calibration_parity, calibration_targets, _ = _candidate_calibration(
-                source, raw_train, recipe, features, fold_id="final_training",
+                source, raw_train, recipe, features, fold_id="final_training", timeout=timeout,
             )
             final_error = max(final_error, calibration_parity)
             if recipe.threshold_policy == EMPIRICAL_CALIBRATION and calibration_targets is None:
@@ -800,7 +986,7 @@ def _commit_run(output_dir, snapshots):
         "extra_allowed_modules": list(_EXTRA_MODULES.get()),
     })
     output_dir.parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(prefix=".referee-", dir=output_dir.parent) as temp:
+    with TemporaryDirectory(prefix=".referee-", dir=output_dir.parent, ignore_cleanup_errors=True) as temp:
         stage = Path(temp) / "run"
         stage.mkdir()
         for name, content in snapshots.items():
@@ -814,7 +1000,7 @@ def _commit_run(output_dir, snapshots):
                 raise ValueError("The trusted referee run registry is inconsistent.") from None
         if output_dir.exists():
             raise ValueError("Referee output directory already exists.")
-        stage.rename(output_dir)
+        publish_staged_directory(stage, output_dir)
 
 
 def _read_recipe(recipe):
@@ -832,17 +1018,22 @@ def _development_input(development, *, legacy_dataframe=False):
     return development, content
 
 
-def _prepare_development(document, recipe, development, *, search_only=False, legacy_dataframe=False):
+def _prepare_development(
+    document, recipe, development, *, search_only=False, legacy_dataframe=False, preserve_source_rows=False,
+    register=True, allow_chronological_holdout_rows=False,
+):
     development, content = _development_input(development, legacy_dataframe=legacy_dataframe)
-    if content is not None and _digest(content) == recipe.holdout_sha256:
-        raise ValueError("Development input matches the sealed holdout SHA-256.")
-    frame = prepare_frame(development, recipe, search_only=search_only)
     if content is None:
-        content = frame.to_csv(index=False, lineterminator="\n").encode("utf-8")
+        content = development.to_csv(index=False, lineterminator="\n").encode("utf-8")
     digest = _digest(content)
-    if digest == recipe.holdout_sha256:
+    if digest in recipe.holdout_digests:
         raise ValueError("Development input matches the sealed holdout SHA-256.")
-    _register_recipe(recipe.holdout_sha256, document, digest)
+    frame = prepare_frame(
+        development, recipe, search_only=search_only, preserve_source_rows=preserve_source_rows,
+        allow_chronological_holdout_rows=allow_chronological_holdout_rows,
+    )
+    if register:
+        _register_recipe(recipe, document, digest)
     return frame, digest
 
 
@@ -853,13 +1044,68 @@ def prepare_search_development(recipe, development):
     return resolve_classes(parsed, search), search
 
 
+def _search_rule_recommendation(recipe, search, digest, features):
+    baselines, _, ranked = _rank_rules(make_folds(search, recipe), recipe, features, search)
+    strongest = ranked[0]
+    eligible = _eligible_rule(recipe, baselines, ranked)
+    primary = _primary_metric(recipe)
+    return {
+        "strongest_baseline": strongest, "strongest_baseline_score": baselines[strongest][primary],
+        "strongest_baseline_metrics": baselines[strongest], "eligible_rule": eligible,
+        "primary_metric": primary, "primary_score": baselines[eligible][primary] if eligible is not None else None,
+        "metrics": baselines.get(eligible), "development_sha256": digest,
+    }
+
+
+def evaluate_search_rules(recipe, development, *, allow_chronological_holdout_rows=False):
+    """Score simple rules on Search, optionally filtering a combined chronological input."""
+    _, document, recipe = _read_recipe(recipe)
+    search, digest = _prepare_development(
+        document, recipe, development, search_only=True, register=False,
+        allow_chronological_holdout_rows=allow_chronological_holdout_rows,
+    )
+    recipe = resolve_classes(recipe, search)
+    features = all_feature_subsets(search, recipe)["all_features"]
+    return _search_rule_recommendation(recipe, search, digest, features)
+
+
+def freeze_search_rule(recipe, development, output_dir, *, expected_recommendation):
+    """Freeze the qualified Search rule for official Holdout scoring."""
+    recipe_bytes, document, recipe = _read_recipe(recipe)
+    development, _ = _development_input(development, legacy_dataframe=True)
+    search, digest = _prepare_development(document, recipe, development, search_only=True, register=False)
+    recipe = resolve_classes(recipe, search)
+    subsets = all_feature_subsets(search, recipe)
+    recommendation = _search_rule_recommendation(recipe, search, digest, subsets["all_features"])
+    deployed_rule = recommendation["eligible_rule"]
+    if deployed_rule is None or recommendation != expected_recommendation:
+        raise ValueError("The qualified Search rule recommendation does not match the design run.")
+    # The static Confirmation split has already been removed from this frame.
+    fit_recipe = replace(recipe, confirmation_fraction=None)
+    query_keys = static_ranking_query_keys(development, recipe) if recipe.static_ranking else None
+    _register_recipe(recipe, document, digest)
+    snapshots, _, _ = _freeze_state(
+        None, search, fit_recipe, subsets, "all_features", recommendation["strongest_baseline"],
+        deployed_rule, "deploy_rule", development_query_keys=query_keys,
+    )
+    report = {
+        **recommendation, "status": "QUALIFIED", "deployment_recommendation": "deploy_rule",
+        "pre_holdout_recommendation": "deploy_rule",
+        "deployed_rule": deployed_rule, "task": recipe.task,
+    }
+    snapshots.update({
+        "recipe.json": recipe_bytes,
+        "report.json": _json_bytes(report),
+        "rule_recommendation.json": _json_bytes(recommendation),
+    })
+    _commit_run(Path(output_dir), snapshots)
+    return report
+
+
 def search_anchor_fold_ids(recipe):
     """Return the outer registered Search folds, without preparing any evaluation rows."""
-    if recipe.chronological:
-        first, last = recipe.folds[0].fold_id, recipe.folds[-1].fold_id
-    else:
-        first, last = "fold-1", f"fold-{recipe.n_splits}"
-    return (first,) if first == last else (first, last)
+    ids = recipe.search_fold_ids
+    return (ids[0], ids[-1]) if len(ids) > 1 else ids
 
 
 def summarize_anchor_screens(recipe, screens):
@@ -881,44 +1127,93 @@ def summarize_anchor_screens(recipe, screens):
 
 @_module_scope
 def quick_screen_candidate(
-    candidate_path, recipe, development, *, fold_id=None, fold_index=None, journal_dir=None,
+    candidate_path, recipe, development, *, fold_id=None, fold_index=None, fold_ids=None, journal_dir=None,
     candidate_id=None, parent_id=None, hypothesis=None, family_id=None, include_prediction_errors=False,
-    include_blend_inputs=False, extra_allowed_modules: Iterable[str] = (),
+    include_blend_inputs=False, extra_allowed_modules: Iterable[str] = (), before_fold=None,
 ):
-    """Fit and score one registered Search fold with no replay or mutation probes."""
+    """Score Search folds against one fixed rule, with no replay or mutation probes."""
     start = perf_counter()
     source_bytes = Path(candidate_path).read_bytes()
     source = source_bytes.decode("utf-8-sig")
     kitchen.validate_candidate(source, **_module_kwargs())
     recipe, search = prepare_search_development(recipe, development)
-    if fold_index is not None:
-        ids = ([fold.fold_id for fold in recipe.folds] if recipe.chronological
-               else [f"fold-{i + 1}" for i in range(recipe.n_splits)])
+    if fold_ids is not None:
+        requested = tuple(fold_ids)
+        if (fold_id is not None or fold_index is not None or not requested
+                or not all(name in recipe.search_fold_ids for name in requested)
+                or len(set(requested)) != len(requested)):
+            raise ValueError("Screening requires distinct registered Search folds.")
+    elif fold_index is not None:
+        ids = recipe.search_fold_ids
         if type(fold_index) is not int or not 0 <= fold_index < len(ids) or fold_id is not None:
             raise ValueError("Invalid Search fold index.")
-        fold_id = ids[fold_index]
-    requested_fold = fold_id if fold_id is not None else search_anchor_fold_ids(recipe)[0]
-    fold, = make_folds(search, recipe, fold_id=requested_fold)
+        requested = (ids[fold_index],)
+    else:
+        requested = (fold_id if fold_id is not None else search_anchor_fold_ids(recipe)[0],)
+
+    folds = [make_folds(search, recipe, fold_id=name)[0] for name in requested]
     features = all_feature_subsets(search, recipe)["all_features"]
-    baselines, _, ranked = _rank_rules([fold], recipe, features, search)
+    baselines, rules_by_fold, ranked = _rank_rules(folds, recipe, features, search)
     strongest = ranked[0]
     baseline = baselines[strongest]
+    fold_reports, fold_scores = [], []
+    for fold, rules in zip(folds, rules_by_fold, strict=True):
+        if before_fold is not None:
+            before_fold()
+        report, scores = _quick_screen_fold(
+            source, search, fold, recipe, features, strongest, rules[strongest],
+            include_prediction_errors=include_prediction_errors, include_blend_inputs=include_blend_inputs,
+        )
+        fold_reports.append(report)
+        fold_scores.append(scores)
+
+    result = fold_reports[0]
+    if fold_ids is not None:
+        metrics = _aggregate(recipe, fold_scores)
+        primary = _primary_metric(recipe)
+        result = {
+            "stage": "quick_screen", "task": recipe.task,
+            "execution_profile": "screen_fast", "promotion_eligible": False,
+            "primary_metric": primary, "primary_score": metrics[primary], "metrics": metrics,
+            "strongest_baseline": strongest, "baseline_score": baseline[primary],
+            "gain": _gain(recipe, baseline, metrics), "folds": fold_reports,
+            "error_diagnostics": {"by_fold": {report["fold_id"]: report["error_diagnostics"]
+                                              for report in fold_reports}},
+        }
+    result["elapsed_seconds"] = perf_counter() - start
+    if journal_dir is not None:
+        append_search_journal(
+            Path(journal_dir), candidate_id=candidate_id, parent_id=parent_id, hypothesis=hypothesis,
+            code_sha256=_digest(source_bytes), search_primary_score=result["primary_score"],
+            leakage_passed=None, deployment_recommendation="screened",
+            stage="quick_screen", family_id=family_id,
+        )
+    return result
+
+
+def _quick_screen_fold(
+    source, search, fold, recipe, features, strongest, baseline, *, include_prediction_errors, include_blend_inputs,
+):
+    start = perf_counter()
     inputs = _candidate_fit_inputs(fold.train, recipe, features, fold.train_end)
     history = _evaluation_history(recipe, fold.train, fold.evaluation, rolling_source=search)
     batches, positions = candidate_batches(fold.evaluation, history, recipe, features)
-    with _timed_phase("anchor_fit", fold.fold_id):
-        fitted = _fit_candidate(source, inputs, batches, recipe, verify_parity=False)
-        estimates = _restore_order(fitted.predictions, positions, recipe)
-    threshold, _, calibration_targets, calibration_estimates = _candidate_calibration(
-        source, fold.train, recipe, features, quick=True, fold_id=fold.fold_id,
-    )
+    with kitchen._exception_diagnostics("quick_screen"):
+        with _timed_phase("anchor_fit", fold.fold_id):
+            fitted = _fit_candidate(source, inputs, batches, recipe, verify_parity=False, execution_profile="screen_fast")
+            estimates = _restore_order(fitted.predictions, positions, recipe)
+        threshold, _, calibration_targets, calibration_estimates = _candidate_calibration(
+            source, fold.train, recipe, features, quick=True, fold_id=fold.fold_id,
+        )
     scores = _score(recipe, fold.evaluation, estimates, threshold, baseline.get("avg_decision_cost"))
     scores.update(_shortfall_gains(recipe, scores, baseline))
     metrics = _aggregate(recipe, [scores])
+    baseline = _aggregate(recipe, [baseline])
     primary = _primary_metric(recipe)
     gain = _gain(recipe, baseline, metrics)
     result = {
         "stage": "quick_screen", "task": recipe.task, "fold_id": fold.fold_id,
+        "execution_profile": "screen_fast", "promotion_eligible": False,
         "primary_metric": primary, "primary_score": metrics[primary],
         "strongest_baseline": strongest, "baseline_score": baseline[primary], "gain": gain,
         "elapsed_seconds": perf_counter() - start, "metrics": metrics,
@@ -942,28 +1237,28 @@ def quick_screen_candidate(
             recipe.task, fold.evaluation[recipe.target_col], estimates, classes=recipe.classes,
             origins=fold.evaluation[origin] if origin is not None else None,
         ).tolist()
-    if journal_dir is not None:
-        append_search_journal(
-            Path(journal_dir), candidate_id=candidate_id, parent_id=parent_id, hypothesis=hypothesis,
-            code_sha256=_digest(source_bytes), search_primary_score=metrics[primary],
-            leakage_passed=None, deployment_recommendation="screened",
-            stage="quick_screen", family_id=family_id,
-        )
-    return result
+    return result, scores
 
 
 def _full_search(source, search, recipe, subsets):
     folds = make_folds(search, recipe)
-    baselines, rule_folds, ranked_rules = _rank_rules(folds, recipe, subsets["all_features"], search)
-    primary = _primary_metric(recipe)
-    best_rule = ranked_rules[0]
-    practical_rule = next((name for name in ranked_rules if _passes(recipe, baselines[name])), None)
-    comparisons = [fold[best_rule] for fold in rule_folds]
-    results = {
-        name: _evaluate_subset(source, search, folds, recipe, features, comparisons, baselines[best_rule])
-        for name, features in subsets.items()
-    }
-    ordered = sorted(results, key=lambda name: _direction(recipe.task, results[name]["metrics"][primary]))
+    rule_outputs = {"by_fold": {}} if recipe.slice_specs or recipe.contract_id else None
+    token = _SEARCH_RULE_OUTPUTS.set(rule_outputs)
+    try:
+        baselines, rule_folds, ranked_rules = _rank_rules(folds, recipe, subsets["all_features"], search)
+        primary = _primary_metric(recipe)
+        best_rule = ranked_rules[0]
+        practical_rule = _eligible_rule(recipe, baselines, ranked_rules)
+        comparisons = [fold[best_rule] for fold in rule_folds]
+        if rule_outputs is not None:
+            rule_outputs.update(strongest=best_rule, approved_features=subsets["all_features"])
+        results = {
+            name: _evaluate_subset(source, search, folds, recipe, features, comparisons, baselines[best_rule])
+            for name, features in subsets.items()
+        }
+    finally:
+        _SEARCH_RULE_OUTPUTS.reset(token)
+    ordered = sorted(results, key=lambda name: _direction(recipe, results[name]["metrics"][primary]))
     eligible = [name for name in ordered if _passes(recipe, results[name]["metrics"])]
     selected = (eligible or ordered)[0]
     chosen = results[selected]
@@ -974,16 +1269,16 @@ def _full_search(source, search, recipe, subsets):
                    for check in result["leakage_check"]["checks"]],
     }
     parity = max(result["reproducibility"]["max_error"] for result in results.values())
-    gain = chosen["metrics"]["baseline_gain"]
     status = "QUALIFIED" if parity <= TOLERANCE else "DISQUALIFIED_REPRODUCIBILITY"
     if not leakage["passed"]:
         status = "DISQUALIFIED_LEAKAGE"
     report = {
         "task": recipe.task, "split_mode": recipe.split_mode, "status": status,
-        "primary_metric": primary, "gate": recipe.gate,
+        "primary_metric": primary, "objective_spec": objective_for(recipe).model_dump(mode="json"), "gate": recipe.gate,
         "deployment_recommendation": "hold_needs_data_or_enrichment", "selected_feature_subset": selected,
-        "strongest_baseline": best_rule, "deployed_rule": None,
+        "strongest_baseline": best_rule, "eligible_rule": practical_rule, "deployed_rule": None,
         "metrics": chosen["metrics"], "folds": chosen["folds"],
+        "search_max_train_rows": max(len(fold.train) for fold in folds),
         'training_diagnostics': chosen.get('training_diagnostics', {}),
         "worst_fold": chosen["worst_fold"], "error_diagnostics": chosen["error_diagnostics"],
         "baselines": baselines, "ablations": {name: result["metrics"] for name, result in results.items()},
@@ -994,70 +1289,13 @@ def _full_search(source, search, recipe, subsets):
     if recipe.secondary_gates:
         report["secondary_gates"] = recipe.secondary_gates
         report["secondary_gate_results"] = _secondary_results(recipe, chosen["metrics"])
+    if rule_outputs is not None:
+        report["feature_importance"] = search_feature_importance(chosen["folds"])
+        report["slices"] = [item for fold in chosen["folds"] for item in fold.get("slices", ())]
     if recipe.task == "binary":
         report["threshold_policy"] = recipe.threshold_policy
-    return report, status == "QUALIFIED" and bool(eligible) and gain >= recipe.gate["min_gain"], practical_rule
-
-
-@_module_scope
-def measure_search_ablations(search_run_dir, development):
-    """Refit a frozen Search candidate without subsets of its registered inputs."""
-    files, _ = _open_run(search_run_dir, check_engine=True)
-    _restore_modules(search_run_dir)
-    report = json.loads(_snapshot(search_run_dir, files, "report.json"))
-    if report.get("stage") != "search" or report.get("selected_feature_subset") != "all_features":
-        raise ValueError("Production ablation requires a frozen Search run on all_features.")
-    document = json.loads(_snapshot(search_run_dir, files, "recipe.json"))
-    recipe = parse_recipe(document)
-    search, development_digest = _prepare_development(document, recipe, development, search_only=True)
-    if report.get("development_sha256") != development_digest:
-        raise ValueError("Production ablation requires the exact registered Search development input.")
-    recipe = resolve_classes(recipe, search)
-    subsets = all_feature_subsets(search, recipe)
-    source = _snapshot(search_run_dir, files, "candidate_pipeline.py").decode("utf-8-sig")
-    full_features = subsets.pop("all_features")
-    best_rule = report["strongest_baseline"]
-    folds = make_folds(search, recipe)
-    baselines = [_score_rules(fold, recipe, full_features, search)[best_rule] for fold in folds]
-    results = {}
-    for name, features in subsets.items():
-        masked = tuple(column for column in full_features if column not in features)
-        result = {"masked_feature_cols": list(masked)}
-        results[name] = result
-        if set(masked) & {recipe.origin_col, recipe.group_col}:
-            result.update(status="invalid_subset", error="The ablation must retain structural predictors.")
-            continue
-        # Retain the schema required by the original candidate, but conceal the
-        # excluded values in training, evaluation and every historical view.
-        excluded = set(masked)
-        used_clocks = {recipe.feature_available_on[column] for column in features
-                       if column in recipe.feature_available_on}
-        structural = {recipe.origin_col, recipe.target_on_col, recipe.available_on_col, recipe.cohort_on_col}
-        excluded.update(recipe.feature_available_on[column] for column in masked
-                        if column in recipe.feature_available_on
-                        and recipe.feature_available_on[column] not in used_clocks | structural)
-        ablated = search.copy()
-        for column in excluded:
-            ablated[column] = ablated[column].where(np.zeros(len(ablated), dtype=bool))
-        ablated_recipe = replace(recipe, masked_feature_cols=masked)
-        try:
-            measured = _evaluate_subset(
-                source, ablated, make_folds(ablated, ablated_recipe), ablated_recipe, full_features,
-                baselines, report["baselines"][best_rule],
-            )
-        except (kitchen.KitchenExecutionError, ValueError) as exc:
-            result.update(status="evaluation_failed", error=str(exc))
-            continue
-        trusted = measured["leakage_check"]["passed"] and measured["reproducibility"]["passed"]
-        result.update(
-            **measured, status="measured" if trusted else "guardrail_failed",
-            all_features_gain=_gain(recipe, measured["metrics"], report["metrics"]) if trusted else None,
-        )
-    return {
-        "primary_metric": _primary_metric(recipe), "all_features": report["metrics"],
-        "candidate_sha256": files["candidate_pipeline.py"],
-        "strongest_baseline": best_rule, "subsets": results,
-    }
+    qualified = status == "QUALIFIED" and bool(eligible) and _passes_gain(recipe, chosen["metrics"])
+    return report, qualified, practical_rule
 
 
 def _confirmation_search(search_run_dir, source_bytes, document, development_digest, recipe):
@@ -1077,7 +1315,15 @@ def _confirmation_search(search_run_dir, source_bytes, document, development_dig
     return report, manifest_digest
 
 
-def _finalize_development(source, development, recipe, subsets, report, search_qualified, practical_rule, folds):
+def _allows_rule_fallback(recipe, report, practical_rule):
+    return (report["status"] == "QUALIFIED" and practical_rule is not None
+            and not _passes_gain(recipe, report["metrics"])
+            and (report["metrics"].get("baseline_gain") is not None or not _quality_gate_specs(recipe)))
+
+
+@kitchen._exception_diagnostics("confirmation")
+def _finalize_development(source, development, recipe, subsets, report, search_qualified, practical_rule, folds,
+                          *, confirmation_claim=None):
     selected = report["selected_feature_subset"]
     best_rule = report["strongest_baseline"]
     decision = report["deployment_recommendation"]
@@ -1085,40 +1331,54 @@ def _finalize_development(source, development, recipe, subsets, report, search_q
     if search_qualified:
         if folds:
             confirmation = _confirm_candidate(source, development, recipe, folds, subsets[selected], subsets["all_features"])
+            if confirmation_claim is not None:
+                _write_once(confirmation_claim.with_suffix(".result.json"), _json_bytes(confirmation))
         if confirmation is None or confirmation["passed"]:
             decision = "deploy_ml"
-    elif (
-        report["status"] == "QUALIFIED" and report["metrics"]["baseline_gain"] < recipe.gate["min_gain"]
-        and practical_rule is not None
-    ):
+    elif _allows_rule_fallback(recipe, report, practical_rule):
         decision = "deploy_rule"
 
     snapshots = {}
     parity = report["reproducibility"]["max_error"]
     if decision in {"deploy_ml", "deploy_rule"}:
         deployed_rule = practical_rule if decision == "deploy_rule" else None
-        diagnostics = {}
+        refit = (recipe.final_fit_scope == "full_development_before_holdout"
+                 and confirmation is not None and confirmation["passed"])
         try:
             with _timed_phase("finalization", "final_training"):
                 snapshots, final_error, diagnostics = _freeze_state(
                     source, development, recipe, subsets, selected, best_rule, deployed_rule, decision,
+                    deployment_refit=refit, search_max_train_rows=report.get("search_max_train_rows"),
                 )
         except (kitchen.KitchenExecutionError, ValueError) as exc:
-            if confirmation is None:
-                raise
-            confirmation["finalization_status"] = "CANDIDATE_FINALIZATION_FAILED"
-            confirmation["finalization_failure_context"] = getattr(exc, "failure_context", None)
-            final_error = _FAILED_ERROR
-        parity = max(parity, final_error)
-        if parity > TOLERANCE:
+            # The sandbox cause carries a host-defined reason. Other messages may contain locked data.
+            cause = exc.__cause__
+            if isinstance(cause, kitchen.SandboxError):
+                reason_code, error = cause.reason_code, cause.safe_message
+            elif isinstance(exc, kitchen.KitchenExecutionError):
+                reason_code, error = "finalization_worker_failed", "The isolated worker failed during finalization."
+            else:
+                reason_code, error = "finalization_invalid_state", "Finalization could not produce a valid frozen state."
+            report["status"] = "FINALIZATION_FAILED"
+            report["finalization_failure_context"] = {**exc.failure_context, "reason_code": reason_code, "error": error}
             decision = "hold_needs_data_or_enrichment"
-            snapshots = {}
         else:
-            report.update(diagnostics)
+            parity = max(parity, final_error)
+            if final_error > TOLERANCE:
+                report["finalization_failure_context"] = {
+                    "phase": "final_prediction_replay",
+                    "reason_code": "finalization_reproducibility_failed",
+                    "error": "Finalization prediction replay exceeded the reproducibility tolerance.",
+                }
+                decision = "hold_needs_data_or_enrichment"
+                snapshots = {}
+            else:
+                report.update(diagnostics)
     if confirmation is not None:
         parity = max(parity, confirmation.get("reproducibility", {}).get("max_error", 0.0))
     report.update({
         "deployment_recommendation": decision,
+        "pre_holdout_recommendation": decision,
         "deployed_rule": practical_rule if decision == "deploy_rule" else None,
         "reproducibility": {"passed": parity <= TOLERANCE, "max_error": parity},
     })
@@ -1159,31 +1419,33 @@ def run_development(
     source = source_bytes.decode("utf-8-sig")
     kitchen.validate_candidate(source, **_module_kwargs())
     recipe_bytes, document, recipe = _read_recipe(recipe)
+    locked = bool(recipe.confirmation_folds or recipe.confirmation_fraction is not None)
+    if search_run_dir is not None and _confirmation_is_claimed(recipe):
+        raise ValueError("This holdout already has a winner claimed for Hidden Confirmation.")
     snapshots = {}
     stage = None
     if search_run_dir is not None:
-        claim_path = _ledger() / "confirmations" / f"{recipe.holdout_sha256}.json"
-        if claim_path.exists():
-            raise ValueError("This holdout already has a winner claimed for Hidden Confirmation.")
         development, content = _development_input(development)
         report, search_manifest = _confirmation_search(search_run_dir, source_bytes, document, _digest(content), recipe)
-        try:
-            _write_once(claim_path, _json_bytes({"search_manifest_sha256": search_manifest}))
-        except FileExistsError:
-            raise ValueError("This holdout already has a winner claimed for Hidden Confirmation.") from None
+        claim = _claim_confirmation(recipe, search_manifest_sha256=search_manifest)
+        if recipe.task in {"binary", "multiclass"} and not recipe.classes:
+            recipe = resolve_classes(recipe, prepare_frame(development, recipe, search_only=True))
         frame = prepare_frame(development, recipe)
-        recipe = resolve_classes(recipe, _search_development(frame, recipe))
         folds = make_confirmation_folds(frame, recipe)
         subsets = all_feature_subsets(frame, recipe)
         report["search_reproducibility"] = report["reproducibility"]
-        snapshots = _finalize_development(source, frame, recipe, subsets, report, True, None, folds)
+        snapshots = _finalize_development(
+            source, frame, recipe, subsets, report, True, None, folds, confirmation_claim=claim,
+        )
         stage = "confirmation"
     else:
-        frame, development_digest = _prepare_development(
-            document, recipe, development, search_only=not evaluate_confirmation,
-            legacy_dataframe=evaluate_confirmation,
+        development, _ = _development_input(development, legacy_dataframe=evaluate_confirmation)
+        search, development_digest = _prepare_development(
+            document, recipe, development, search_only=locked or not evaluate_confirmation,
+            legacy_dataframe=evaluate_confirmation, preserve_source_rows=locked and evaluate_confirmation,
         )
-        search = _search_development(frame, recipe) if evaluate_confirmation else frame
+        if evaluate_confirmation and locked and _confirmation_is_claimed(recipe):
+            raise ValueError("This holdout already has a winner claimed for Hidden Confirmation.")
         recipe = resolve_classes(recipe, search)
         subsets = all_feature_subsets(search, recipe)
         if shared_features_only:
@@ -1191,20 +1453,48 @@ def run_development(
         predictions = {} if not evaluate_confirmation else None
         token = _SEARCH_PREDICTIONS.set(predictions)
         try:
-            report, search_qualified, practical_rule = _full_search(source, search, recipe, subsets)
+            with kitchen._exception_diagnostics("confirmation" if evaluate_confirmation else "search"):
+                report, search_qualified, practical_rule = _full_search(source, search, recipe, subsets)
         finally:
             _SEARCH_PREDICTIONS.reset(token)
         if evaluate_confirmation:
-            folds = make_confirmation_folds(frame, recipe)
+            claim = None
+            if locked and search_qualified:
+                claim = _claim_confirmation(
+                    recipe, candidate_sha256=_digest(source_bytes), development_sha256=development_digest,
+                )
+            rule_fallback = not search_qualified and _allows_rule_fallback(recipe, report, practical_rule)
+            frame = prepare_frame(development, recipe) if locked and (search_qualified or rule_fallback) else search
+            folds = make_confirmation_folds(frame, recipe) if locked and search_qualified else ()
+            if locked and not search_qualified:
+                report["confirmation"] = {"evaluated": False, "passed": False}
             snapshots = _finalize_development(
                 source, frame, recipe, subsets, report, search_qualified, practical_rule, folds,
+                confirmation_claim=claim,
             )
         else:
             stage = "search"
+            # Two registered subset names can refer to the same predictor tuple.
             parts = predictions.get(tuple(subsets[report["selected_feature_subset"]]), [])
+            by_fold = {part[1].fold_id: part for part in reversed(parts)}
+            parts = list(reversed(by_fold.values()))
             if parts:
-                snapshots["search_predictions.csv"] = pd.concat(parts, ignore_index=True).to_csv(
+                snapshots["search_predictions.csv"] = pd.concat([rows for rows, _, _ in parts], ignore_index=True).to_csv(
                     index=False, lineterminator="\n").encode("utf-8")
+                if (recipe.contract_id and recipe.row_id_col
+                        and report["leakage_check"]["passed"] and report["reproducibility"]["passed"]):
+                    cache = SearchOOFCache(
+                        contract_id=recipe.contract_id, data_sha256=development_digest,
+                        bundle_id=candidate_id or _digest(source_bytes), classes=recipe.classes,
+                    )
+                    try:
+                        for _, fold, values in parts:
+                            cache.add_fold(fold, recipe, values, history_source=search)
+                    except ValueError:
+                        report["oof_cache_status"] = "unavailable_for_registered_folds"
+                    else:
+                        snapshots["search_oof_cache.json"] = cache.to_bytes()
+                        report["oof_cache_status"] = "available"
             report["search_qualified"] = search_qualified
             report["development_sha256"] = development_digest
     if stage is not None:
@@ -1234,11 +1524,13 @@ def _open_run(run_dir, *, check_engine=False):
     if not anchor.is_file() or anchor.read_bytes() != encoded:
         raise ValueError("Run manifest SHA-256 is absent from the trusted referee registry.")
     manifest = json.loads(encoded)
-    if manifest.get("version") != _FORMAT or not _REQUIRED_SNAPSHOTS <= manifest["files"].keys():
+    files = manifest["files"]
+    if (manifest.get("version") != _FORMAT or not _REQUIRED_SNAPSHOTS <= files.keys()
+            or ("candidate_pipeline.py" not in files and not _RULE_SNAPSHOTS <= files.keys())):
         raise ValueError("Invalid referee run manifest.")
     if check_engine and manifest["engine_sha256"] != _engine_digest():
         raise ValueError("The installed referee implementation or scoring dependencies differ from the frozen run.")
-    return manifest["files"], digest
+    return files, digest
 
 
 def _snapshot(run_dir, files, name):
@@ -1246,6 +1538,14 @@ def _snapshot(run_dir, files, name):
     if _digest(content) != files.get(name):
         raise ValueError(f"Frozen {name} SHA-256 does not match the registered run.")
     return content
+
+
+def load_search_oof_cache(run_dir) -> SearchOOFCache:
+    """Read the host-owned OOF cache only from an anchored official Search run."""
+    files, _ = _open_run(run_dir, check_engine=True)
+    if "search_oof_cache.json" not in files:
+        raise ValueError("This Search run has no verified OOF cache.")
+    return SearchOOFCache.from_bytes(_snapshot(run_dir, files, "search_oof_cache.json"))
 
 
 def _binary_period_stability(recipe, evaluation, predictions, rule_predictions, policy, baseline):
@@ -1283,43 +1583,117 @@ def _regression_holdout_rows(recipe, evaluation, predictions, baseline):
     return rows.to_csv(index=False, lineterminator="\n").encode("utf-8")
 
 
+def _ranking_query_digests(keys):
+    return sorted(_digest(key.encode("utf-8")) for key in set(keys))
+
+
+def _holdout_artifacts(run_dir, ticket, state):
+    """Publish the trusted completed scores and any approved row artifact."""
+    checkpoint = ticket.checkpoint
+    encoded = (checkpoint / "holdout.json").read_bytes()
+    result = json.loads(encoded)
+    if (result.get("seal") != ticket.seal or result.get("status") != "OFFICIAL_HOLDOUT_SCORED"
+            or state.get("status") == "committed" and state.get("result_sha256") != _digest(encoded)):
+        raise ValueError("The claimed holdout has no matching official receipt.")
+    artifacts = {"holdout.json": encoded, "evaluation.json": encoded}
+    if rows := result.get("holdout_row_report"):
+        rows_content = (checkpoint / "holdout_rows.csv").read_bytes()
+        if rows["file"] != "holdout_rows.csv" or rows["sha256"] != _digest(rows_content):
+            raise ValueError("The official Holdout row report does not match its receipt.")
+        artifacts = {"holdout_rows.csv": rows_content, **artifacts}
+    for name, content in artifacts.items():
+        destination = run_dir / name
+        if destination.exists():
+            if destination.read_bytes() != content:
+                raise ValueError("The claimed holdout has no matching official receipt.")
+        else:
+            write_atomic_bytes(destination, content)
+    return result, _digest(encoded)
+
+
+def _save_holdout_result(ticket, result, rows):
+    checkpoint = ticket.checkpoint
+    checkpoint.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".holdout-", dir=checkpoint.parent, ignore_cleanup_errors=True) as temporary:
+        staged = Path(temporary) / "result"
+        staged.mkdir()
+        _write_once(staged / "holdout.json", _json_bytes(result))
+        if rows is not None:
+            _write_once(staged / "holdout_rows.csv", rows)
+        publish_staged_directory(staged, checkpoint)
+
+
 @_module_scope
 def freeze_and_evaluate_holdout(run_dir, holdout_path, *, approve_rule=False, _forward_evidence=None,
+                                _forward_binding=None, _reuse_committed=False,
                                 extra_allowed_modules: Iterable[str] = ()):
     """Verify the frozen run, claim a preregistered holdout once and report aggregate scores."""
     files, manifest_digest = _open_run(run_dir, check_engine=True)
-    _restore_modules(run_dir)
+    _restore_modules(run_dir, manifest_digest=manifest_digest)
     report = json.loads(_snapshot(run_dir, files, "report.json"))
-    decision = report["deployment_recommendation"]
+    decision = report.get("pre_holdout_recommendation", report.get("deployment_recommendation"))
     if report["status"] != "QUALIFIED" or not (decision == "deploy_ml" or (decision == "deploy_rule" and approve_rule is True)):
         raise ValueError("Official holdout scoring requires a qualified deploy_ml or explicitly approved deploy_rule.")
     recipe = parse_recipe(json.loads(_snapshot(run_dir, files, "recipe.json")))
-    receipt_path = Path(run_dir) / "holdout.json"
-    evaluation_path = Path(run_dir) / "evaluation.json"
-    rows_path = Path(run_dir) / "holdout_rows.csv"
+    if "rule_recommendation.json" in files:
+        recommendation = json.loads(_snapshot(run_dir, files, "rule_recommendation.json"))
+        if (decision != "deploy_rule" or recommendation["eligible_rule"] != report["deployed_rule"]
+                or recommendation["strongest_baseline"] != report["strongest_baseline"]):
+            raise ValueError("Frozen Search rule recommendation does not match the registered run.")
+    run_dir = Path(run_dir)
     ticket = HoldoutTicket(
-        manifest_digest, recipe.holdout_sha256, files["candidate_pipeline.py"], files["recipe.json"],
-        files["model.joblib"] if decision == "deploy_ml" else files["policy.pkl"],
+        manifest_digest, recipe.holdout_sha256, files.get("candidate_pipeline.py"), files["recipe.json"],
+        files["model.joblib"] if decision == "deploy_ml" else files["policy.pkl"], recipe.holdout_identity_sha256,
     )
-    if receipt_path.exists() or evaluation_path.exists() or ticket.claim_path.exists():
-        raise ValueError("This holdout has already been claimed for its one-time official evaluation.")
-    if recipe.release_regression_holdout_rows and rows_path.exists():
-        raise ValueError("The preregistered holdout row report already exists.")
-    source = _snapshot(run_dir, files, "candidate_pipeline.py").decode("utf-8-sig")
+    source = (_snapshot(run_dir, files, "candidate_pipeline.py").decode("utf-8-sig")
+              if "candidate_pipeline.py" in files else None)
     development = pickle.loads(_snapshot(run_dir, files, "development.pkl"))
     policy = pickle.loads(_snapshot(run_dir, files, "policy.pkl"))
     model_bytes = _snapshot(run_dir, files, "model.joblib") if decision == "deploy_ml" else None
-    recipe = resolve_classes(recipe, _search_development(development, recipe))
-    held = Path(holdout_path).read_bytes()
-    if _digest(held) != recipe.holdout_sha256:
-        raise ValueError("Holdout SHA-256 does not match the preregistered digest.")
-    seal = ticket.claim()
+    recipe = _frozen_recipe(recipe, policy, development)
+    with ticket.locked():
+        state = ticket.state(_forward_binding)
+        committed = state is not None and state["status"] == "committed"
+        if committed and not _reuse_committed:
+            raise ValueError("This holdout has already been claimed for its one-time official evaluation.")
+        if committed or ticket.checkpoint.exists():
+            if state is None:
+                raise ValueError("The official Holdout result has no matching claim.")
+        else:
+            if any((run_dir / name).exists() for name in ("holdout.json", "evaluation.json", "holdout_rows.csv")):
+                raise ValueError("An official Holdout artifact already exists without its trusted result.")
+            if model_bytes is not None:
+                features = all_feature_subsets(development, recipe)[report["selected_feature_subset"]]
+                batches, positions = final_parity_probe(final_training(development, recipe), development, recipe, features)
+                with kitchen._exception_diagnostics("holdout"), _timed_phase("frozen_model_validation", "development"):
+                    parts = kitchen.predict_frozen_batches(
+                        source, model_bytes, batches, recipe.target_col, timeout=recipe.timeout, **_module_kwargs(),
+                    )
+                    _restore_order(parts, positions, recipe)
+            held = Path(holdout_path).read_bytes()
+            if _digest(held) != recipe.holdout_sha256:
+                raise ValueError("Holdout SHA-256 does not match the preregistered digest.")
+            ticket.reserve(_forward_binding)
+            result, rows = _score_holdout(recipe, development, policy, report, decision, source, model_bytes,
+                                          held, ticket.seal, _forward_evidence)
+            _save_holdout_result(ticket, result, rows)
+        result, digest = _holdout_artifacts(run_dir, ticket, state or {})
+        if not committed:
+            ticket.commit(_forward_binding, digest)
+        return result
 
+
+def _score_holdout(recipe, development, policy, report, decision, source, model_bytes, held, seal, _forward_evidence):
     evaluation = prepare_frame(held, recipe, holdout=True)
     if set(evaluation.columns) != set(development.columns):
         raise ValueError("The sealed holdout must have the development columns.")
     evaluation = evaluation.loc[:, development.columns]
-    if recipe.split_mode == "group_kfold" and set(evaluation[recipe.group_col]) & set(development[recipe.group_col]):
+    if recipe.static_ranking:
+        check_ranking_query_partition(
+            policy["development_query_digests"], _ranking_query_digests(static_ranking_query_keys(evaluation, recipe)),
+            boundary="Development and sealed Holdout",
+        )
+    elif recipe.split_mode == "group_kfold" and set(evaluation[recipe.group_col]) & set(development[recipe.group_col]):
         raise ValueError("The sealed holdout and development must have disjoint groups for group_kfold.")
     if recipe.row_id_col and set(evaluation[recipe.row_id_col]) & set(development[recipe.row_id_col]):
         raise ValueError("The sealed holdout and development must have disjoint registered row identifiers.")
@@ -1337,7 +1711,9 @@ def freeze_and_evaluate_holdout(run_dir, holdout_path, *, approve_rule=False, _f
     baseline_scores = None
     if recipe.regression_large_shortfall_threshold is not None:
         baseline_scores = {name: _score(recipe, evaluation, prediction) for name, prediction in rule_outputs.items()}
-        best_rule = min(baseline_scores, key=lambda name: (baseline_scores[name][_primary_metric(recipe)], name))
+        best_rule = min(baseline_scores, key=lambda name: (
+            _direction(recipe, baseline_scores[name][_primary_metric(recipe)]), name,
+        ))
         rule = baseline_scores[best_rule]
     else:
         rule = _score(recipe, evaluation, rule_outputs[best_rule], policy["rule_thresholds"].get(best_rule))
@@ -1350,7 +1726,7 @@ def freeze_and_evaluate_holdout(run_dir, holdout_path, *, approve_rule=False, _f
             evaluation, history_source, recipe, subsets[report["selected_feature_subset"]],
             strict_history=_forward_evidence is not None,
         )
-        with _timed_phase("holdout_prediction", "holdout"):
+        with kitchen._exception_diagnostics("holdout"), _timed_phase("holdout_prediction", "holdout"):
             parts = kitchen.predict_frozen_batches(source, model_bytes, batches, recipe.target_col,
                                                   timeout=recipe.timeout, **_module_kwargs())
         predictions = _restore_order(parts, positions, recipe)
@@ -1358,8 +1734,21 @@ def freeze_and_evaluate_holdout(run_dir, holdout_path, *, approve_rule=False, _f
     scores.update(_shortfall_gains(recipe, scores, rule))
     official = _aggregate(recipe, [scores])
     official["baseline_gain"] = _gain(recipe, rule, scores)
+    gate_results = {
+        name: _metric_passes(official.get(metric), direction, limit)
+        for name, (metric, direction, limit) in _quality_gate_specs(recipe).items()
+    }
+    primary = _primary_metric(recipe)
+    gate_results["primary_metric_available"] = _metric_passes(official.get(primary), "min", -math.inf)
+    if decision == "deploy_ml":
+        gate_results["min_gain"] = _passes_gain(recipe, official)
+        gate_results["strict_baseline_improvement"] = (official["baseline_gain"] is not None
+                                                       and official["baseline_gain"] > 0)
+    verdict = decision if all(gate_results.values()) else "hold_needs_data_or_enrichment"
     result = {
-        "status": "OFFICIAL_HOLDOUT_SCORED", "task": recipe.task, "deployment_recommendation": decision,
+        "status": "OFFICIAL_HOLDOUT_SCORED", "task": recipe.task,
+        "pre_holdout_recommendation": decision, "deployment_recommendation": verdict,
+        "official_gate_results": gate_results,
         "seal": seal, "strongest_baseline": best_rule, "deployed_rule": report["deployed_rule"], "metrics": official,
         "delivery_disclosure": delivery_disclosure(recipe),
         "primary_metric": _primary_metric(recipe),
@@ -1369,6 +1758,19 @@ def freeze_and_evaluate_holdout(run_dir, holdout_path, *, approve_rule=False, _f
             "error_diagnostics": rule["error_diagnostics"],
         },
     }
+    if recipe.release_error_examples:
+        result["error_diagnostics"]["largest_errors"] = released_error_examples(
+            recipe, evaluation, predictions, rule_outputs[best_rule],
+        )
+    if recipe.slice_specs:
+        deployed_threshold = (policy["rule_thresholds"].get(report["deployed_rule"])
+                              if model_bytes is None else policy.get("ml_threshold"))
+        result["slices"] = {"by_fold": {"holdout": score_search_slices(
+            recipe, Fold("holdout", development, evaluation), recipe.slice_specs,
+            predictions, rule_outputs[search_best_rule], approved_features=subsets["all_features"],
+            model_threshold=deployed_threshold, rule_threshold=policy["rule_thresholds"].get(search_best_rule),
+            strongest_rule=search_best_rule, score=_score,
+        )}}
     if recipe.task == "binary":
         result.update({
             "threshold_policy": recipe.threshold_policy,
@@ -1397,24 +1799,23 @@ def freeze_and_evaluate_holdout(run_dir, holdout_path, *, approve_rule=False, _f
         # It runs inside the official claim with the already verified bytes, so a
         # lifecycle comparison never needs to reopen its challenger's sealed file.
         result["forward_evidence"] = _forward_evidence(evaluation, predictions, held)
+    rows_content = None
     if recipe.release_regression_holdout_rows:
         rows_content = _regression_holdout_rows(recipe, evaluation, predictions, rule_outputs[best_rule])
         result["holdout_row_report"] = {
-            "file": rows_path.name, "sha256": _digest(rows_content), "row_count": len(evaluation),
+            "file": "holdout_rows.csv", "sha256": _digest(rows_content), "row_count": len(evaluation),
         }
-        _write_once(rows_path, rows_content)
-    encoded = _json_bytes(result)
-    _write_once(receipt_path, encoded)
-    _write_once(evaluation_path, encoded)
-    return result
+    return result, rows_content
 
 
 def build_referee_feedback(run_dir, *, search_only=False):
     """Build search feedback, preserving the legacy Python result for unlocked runs."""
     files, _ = _open_run(run_dir)
     development = json.loads(_snapshot(run_dir, files, "report.json"))
+    evidence = {key: development[key] for key in ("feature_importance", "slices") if key in development}
     if search_only or "confirmation" in development or development.get("stage") == "search":
         feedback = {field: development[field] for field in ("metrics", "error_diagnostics")}
+        feedback.update(evidence)
         for field in ("secondary_gates", "secondary_gate_results"):
             if field in development:
                 feedback[field] = development[field]
@@ -1453,6 +1854,7 @@ def build_referee_feedback(run_dir, *, search_only=False):
         "ablations", "leakage_check", "reproducibility",
     )
     feedback = {field: development[field] for field in fields}
+    feedback.update(evidence)
     for field in ("secondary_gates", "secondary_gate_results"):
         if field in development:
             feedback[field] = development[field]

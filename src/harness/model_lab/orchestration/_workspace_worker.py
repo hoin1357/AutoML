@@ -6,7 +6,8 @@ Scientific imports may read installed runtime code, never arbitrary host data.
 
 import ast
 import builtins
-import importlib
+import csv
+import io
 import json
 import os
 from pathlib import Path, PureWindowsPath
@@ -17,13 +18,26 @@ import types
 
 ALLOWED = {"pandas", "numpy", "scipy", "statsmodels", "sklearn", "duckdb", "math", "statistics",
            "json", "csv", "re", "datetime", "collections", "itertools", "pathlib", "io"}
+STATIC_DENIAL_EXIT_CODE = 2
+STATIC_DENIAL_FIELDS = {
+    "disallowed_import": ("blocked_module", "blocked_symbol"),
+    "unsafe_attribute_access": ("blocked_attribute",),
+    "unsafe_call": ("blocked_symbol",),
+    "unsafe_name": ("blocked_symbol",),
+}
+_IDENTIFIER = r"[A-Za-z_][A-Za-z_0-9]*"
+_STATIC_TOKEN_PATTERNS = {
+    "blocked_module": re.compile(rf"{_IDENTIFIER}(?:\.{_IDENTIFIER})*"),
+    "blocked_attribute": re.compile(_IDENTIFIER),
+    "blocked_symbol": re.compile(_IDENTIFIER),
+}
 BLOCKED = {
     "os", "sys", "subprocess", "socket", "urllib", "http", "requests", "ctypes", "ctypeslib",
     "importlib", "builtins", "inspect", "pickle", "joblib", "dill", "cloudpickle", "marshal",
     "eval", "exec", "compile", "globals", "locals", "vars", "dir", "getattr", "setattr", "delattr",
     "type", "super", "breakpoint", "help", "input", "exit", "quit", "format", "format_map",
     "attrgetter", "methodcaller", "f_globals", "f_locals", "f_back", "gi_frame", "cr_frame", "tb_frame",
-    "system", "popen", "spawn", "fork", "mmap", "memmap", "load", "dump", "save", "savez",
+    "system", "popen", "spawn", "fork", "mmap", "memmap", "memoryview", "load", "dump", "save", "savez",
     "savez_compressed", "load_library", "fromfile", "tofile", "loadtxt", "genfromtxt",
     "load_model", "save_model", "load_extension", "install_extension", "register_filesystem",
     "read_pickle", "read_hdf", "to_pickle", "to_hdf", "read_sql", "to_sql", "read_html", "read_xml",
@@ -37,50 +51,200 @@ BLOCKED = {
     "testing", "tests", "test", "examples", "compat", "externals", "lib", "utils",
     "add_note", "with_traceback", "settrace", "setprofile", "set_option", "setoptions", "query",
 }
+# Bare identifiers can name ordinary values. Keep import paths, import aliases,
+# attribute access, and the builtin namespace under the full policy.
+_ALLOWED_LOCAL_NAMES = {"requests", "group", "query", "_"}
+
+
+class _StaticDenial(PermissionError):
+    def __init__(self, reason_code, line, **details):
+        super().__init__(reason_code)
+        self.diagnostics = {"reason_code": reason_code, "line": line,
+                            **static_denial_tokens(reason_code, details)}
+
+
+def static_denial_tokens(reason_code, details):
+    return {
+        field: token for field in STATIC_DENIAL_FIELDS[reason_code]
+        if isinstance(token := details.get(field), str) and len(token) <= 64
+        and _STATIC_TOKEN_PATTERNS[field].fullmatch(token)
+    }
+
+
+def _unsafe_name(name):
+    return name.startswith("_") or name in BLOCKED or name == "*"
+
+
+def _unsafe_local_name(name):
+    return name not in _ALLOWED_LOCAL_NAMES and _unsafe_name(name)
+
+
+_GUARDED_MEMBERS = {"duckdb": {"query"}, "json": {"load", "dump"}}
+
+
+def _validate_import(node):
+    reason_code = "disallowed_import"
+    if isinstance(node, ast.ImportFrom):
+        if node.level or not node.module:
+            raise _StaticDenial(reason_code, node.lineno, blocked_module=node.module)
+        modules = [(node.module, node.lineno)]
+    else:
+        modules = [(alias.name, alias.lineno) for alias in node.names]
+    for module, line in modules:
+        if module.split(".")[0] not in ALLOWED:
+            raise _StaticDenial(reason_code, line, blocked_module=module)
+    for module, line in modules:
+        if any(_unsafe_name(part) for part in module.split(".")):
+            raise _StaticDenial(reason_code, line, blocked_module=module)
+    for alias in node.names:
+        if (isinstance(node, ast.ImportFrom) and _unsafe_name(alias.name)
+                and alias.name not in _GUARDED_MEMBERS.get(node.module, ())):
+            raise _StaticDenial(reason_code, alias.lineno, blocked_symbol=alias.name)
+        if alias.asname and _unsafe_name(alias.asname):
+            raise _StaticDenial(reason_code, alias.end_lineno, blocked_symbol=alias.asname)
 
 
 def validate(source):
     tree = ast.parse(source, filename="workspace_code.py")
-    for node in ast.walk(tree):
-        names = []
+    nodes = list(ast.walk(tree))
+    receivers = {}
+    members = set()
+    for node in nodes:
         if isinstance(node, (ast.Import, ast.ImportFrom)):
-            if isinstance(node, ast.ImportFrom):
-                if node.level or not node.module:
-                    raise PermissionError("Relative imports are blocked.")
-                modules = [node.module]
+            _validate_import(node)
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name in _GUARDED_MEMBERS:
+                        receivers.setdefault(alias.asname or alias.name, set()).update(_GUARDED_MEMBERS[alias.name])
             else:
-                modules = [alias.name for alias in node.names]
-            for module in modules:
-                if module.split(".")[0] not in ALLOWED:
-                    raise PermissionError("Module is not allowed in workspace exploration.")
-                names.extend(module.split("."))
-            for alias in node.names:
-                names.extend(alias.name.split("."))
-                if alias.asname:
-                    names.append(alias.asname)
-        elif isinstance(node, ast.Attribute):
-            names = [node.attr]
+                members.update(alias.name for alias in node.names if alias.asname is None
+                               and alias.name in _GUARDED_MEMBERS.get(node.module, ()))
+
+    for node in nodes:
+        if isinstance(node, ast.Attribute):
             # Prevent tampering with imported modules and guard objects.
-            if isinstance(node.ctx, (ast.Store, ast.Del)):
-                raise PermissionError("Attribute assignment is blocked.")
-        elif isinstance(node, ast.Name):
-            names = [node.id]
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            names = [node.name]
-        if any(name.startswith("_") or name in BLOCKED or name == "*" for name in names):
-            raise PermissionError("Unsafe Python access is blocked.")
-    return tree
+            guarded = isinstance(node.value, ast.Name) and node.attr in receivers.get(node.value.id, ())
+            if isinstance(node.ctx, (ast.Store, ast.Del)) or (_unsafe_name(node.attr) and not guarded):
+                raise _StaticDenial("unsafe_attribute_access", node.end_lineno, blocked_attribute=node.attr)
+        elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+              and _unsafe_local_name(node.func.id) and node.func.id not in members):
+            raise _StaticDenial("unsafe_call", node.func.lineno, blocked_symbol=node.func.id)
+        elif isinstance(node, ast.Name) and _unsafe_local_name(node.id) and node.id not in members:
+            raise _StaticDenial("unsafe_name", node.lineno, blocked_symbol=node.id)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and _unsafe_local_name(node.name):
+            raise _StaticDenial("unsafe_name", node.lineno, blocked_symbol=node.name)
+    class GuardMembers(ast.NodeTransformer):
+        def visit_Attribute(self, node):
+            if _unsafe_name(node.attr):
+                return ast.copy_location(ast.Call(ast.Name("_guarded_member", ast.Load()),
+                                                  [node.value, ast.Constant(node.attr)], []), node)
+            return self.generic_visit(node)
+
+    return ast.fix_missing_locations(GuardMembers().visit(tree))
+
+
+_QUOTED_SQL_PATH = re.compile(rb"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"")
+_SIMPLE_CSV_SCAN = re.compile(rb"read_csv(?:_auto)?\s*\(\s*'(?:[^']|'')*'\s*\)", re.I)
+
+
+def _rewrite_csv_tables(connection, query, register):
+    """Replace CSV sources at DuckDB's parsed table locations only."""
+    if ".csv" not in query.lower():
+        return query
+    parsed = json.loads(connection.execute("SELECT json_serialize_sql(?)", [query]).fetchone()[0])
+    if parsed["error"]:
+        return query
+    source = query.encode("utf-8")
+    replacements = []
+    pending = [parsed["statements"]]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, list):
+            pending.extend(node)
+        if not isinstance(node, dict):
+            continue
+        pending.extend(node.values())
+        if node.get("type") == "BASE_TABLE" and not (node["schema_name"] or node["catalog_name"]):
+            path = node["table_name"]
+            expression = _QUOTED_SQL_PATH
+        elif node.get("type") == "TABLE_FUNCTION":
+            function = node["function"]
+            if (function.get("function_name") not in {"read_csv", "read_csv_auto"} or function["schema"]
+                    or len(function["children"]) != 1 or function["children"][0]["type"] != "VALUE_CONSTANT"):
+                continue
+            path = function["children"][0]["value"].get("value")
+            expression = _SIMPLE_CSV_SCAN
+        else:
+            continue
+        if not isinstance(path, str) or not path.lower().endswith(".csv"):
+            continue
+        start = node["query_location"]
+        if isinstance(start, int) and 0 <= start < len(source) and (match := expression.match(source, start)):
+            replacements.append((start, match.end(), f'"{register(path)}"'.encode("ascii")))
+    for start, end, table in sorted(replacements, reverse=True):
+        source = source[:start] + table + source[end:]
+    return source.decode("utf-8")
+
+
+class _SearchStream:
+    def __init__(self, stream, header_end, consume):
+        self._stream = stream
+        self._header_end = header_end
+        self._consume = consume
+
+    def __getattr__(self, name):
+        operation = getattr(self._stream, name)
+        if name not in {"read", "readline", "readlines", "read1", "readinto", "readinto1"}:
+            return operation
+
+        def read(*args, **kwargs):
+            value = operation(*args, **kwargs)
+            if value and self._stream.tell() > self._header_end:
+                self._consume()
+            return value
+        return read
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        value = self.readline()
+        if not value:
+            raise StopIteration
+        return value
+
+    def __enter__(self):
+        self._stream.__enter__()
+        return self
+
+    def __exit__(self, *args):
+        return self._stream.__exit__(*args)
+
+
+def _header_as_row(options):
+    skipped = options.get("skiprows")
+    if isinstance(skipped, int) and skipped > 0:
+        return 0
+    header = options.get("header", "infer")
+    return int(header is None or (header == "infer" and options.get("names") is not None))
 
 
 def main():
     payload = json.loads(sys.stdin.read())
     source = payload["code"]
-    tree = validate(source)
+    try:
+        tree = validate(source)
+    except _StaticDenial as error:
+        # This status is reserved for policy denials before any user code runs.
+        print(json.dumps(error.diagnostics), file=sys.stderr)
+        return STATIC_DENIAL_EXIT_CODE
     root = Path.cwd().resolve()
     notes = (root / "notes").resolve()
     runtime = [Path(p).resolve() for p in sys.path if p]
     realpath = os.path.realpath
     resolving = False
+    search_read_marker = payload.get("search_read_marker")
+    search_rows_consumed = False
 
     def checked(path, write=False, relative=False):
         nonlocal resolving
@@ -105,48 +269,101 @@ def main():
             raise PermissionError("Special paths are blocked.")
         return resolved
 
-    # Trusted imports happen before guards; user imports only retrieve approved
-    # modules. Lazy imports later may read runtime code through importlib only.
-    modules = {name: importlib.import_module(name) for name in ALLOWED}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.name.split(".")[0] != "duckdb":
-                    importlib.import_module(alias.name)
-        elif isinstance(node, ast.ImportFrom) and node.module.split(".")[0] != "duckdb":
-            importlib.import_module(node.module)
-    pd, duckdb = modules["pandas"], modules["duckdb"]
-    connection = duckdb.connect(":memory:", config={"enable_external_access": "false",
-        "autoinstall_known_extensions": "false", "autoload_known_extensions": "false", "threads": "1"})
-    connection.execute("SET lock_configuration=true")
+    def consume():
+        nonlocal search_rows_consumed
+        search_rows_consumed = True
 
-    def sql(query, *args, **kwargs):
-        if not isinstance(query, str):
-            raise ValueError("SQL must be text.")
-        def csv_table(match):
-            path = checked(match.group(1), relative=True)
-            table = "workspace_csv_" + str(len(tables))
-            frame = pd.read_csv(path.relative_to(root))
-            tables.append(frame)
-            connection.register(table, frame)
-            return '"' + table + '"'
-        # Only quoted relative CSV paths gain access. Every other native DuckDB
-        # reader remains disabled, including ATTACH, COPY, URLs and extensions.
-        query = re.sub(r"\bread_csv(?:_auto)?\(\s*'([^']+\.[cC][sS][vV])'\s*\)", csv_table, query, flags=re.I)
-        query = re.sub(r"'([^']+\.[cC][sS][vV])'", csv_table, query)
-        return connection.sql(query, *args, **kwargs)
+    def is_search_path(path):
+        if search_read_marker and isinstance(path, (str, bytes, os.PathLike)):
+            try:
+                return checked(path, relative=True) == root / "search_data.csv"
+            except PermissionError:
+                pass
+        return False
 
-    tables = []
-    def connect(database=":memory:", **kwargs):
-        if database != ":memory:" or kwargs:
-            raise PermissionError("Only the guarded in-memory database is available.")
-        return sql_api
-    def read_csv(path, **kwargs):
-        frame = pd.read_csv(checked(path, relative=True).relative_to(root), **kwargs)
-        return connection.from_df(frame)
-    sql_api = types.SimpleNamespace(sql=sql, query=sql, execute=sql, connect=connect,
-                                    read_csv=read_csv, from_df=connection.from_df)
-    modules["duckdb"] = sql_api
+    def observe_frame(frame):
+        if len(frame.index):
+            consume()
+        return frame
+
+    def track_pandas_reads(module):
+        def read_csv(filepath_or_buffer, *args, **kwargs):
+            tracked_stream = isinstance(filepath_or_buffer, _SearchStream)
+            parse_source = filepath_or_buffer._stream if tracked_stream else filepath_or_buffer
+            result = pandas_read_csv(parse_source, *args, **kwargs)
+            if tracked_stream or is_search_path(filepath_or_buffer):
+                header_rows = _header_as_row(kwargs)
+                rows_returned = 0
+
+                def observe_rows(frame):
+                    nonlocal rows_returned
+                    rows_returned += len(frame.index)
+                    if rows_returned > header_rows:
+                        consume()
+                    return frame
+
+                if isinstance(result, module.io.parsers.TextFileReader):
+                    read = result.read
+                    result.read = lambda *args, **kwargs: observe_rows(read(*args, **kwargs))
+                else:
+                    observe_rows(result)
+            return result
+
+        nonlocal pandas_read_csv
+        if pandas_read_csv is None:
+            pandas_read_csv = module.read_csv
+            if search_read_marker:
+                module.read_csv = module.io.parsers.read_csv = read_csv
+
+    def create_duckdb_api():
+        duckdb = original_import("duckdb")
+        connection = duckdb.connect(":memory:", config={"enable_external_access": "false",
+            "autoinstall_known_extensions": "false", "autoload_known_extensions": "false", "threads": "1"})
+        connection.execute("SET lock_configuration=true")
+        tables = []
+        table_prefix = "workspace_csv_" + os.urandom(8).hex()
+
+        def read_csv(path, **kwargs):
+            relative_path = checked(path, relative=True).relative_to(root)
+            approved_import("pandas")
+            frame = pandas_read_csv(relative_path, **kwargs)
+            relation = connection.from_df(frame)
+            # DuckDB infers the map schema using an empty frame and passes real
+            # rows during execution. Binding the relation alone records nothing.
+            header_rows = _header_as_row(kwargs)
+            if is_search_path(relative_path) and len(frame.index) > header_rows:
+                return relation.map(observe_frame)
+            return relation
+
+        def csv_table(path):
+            table = f"{table_prefix}_{len(tables)}"
+            relation = read_csv(path)
+            relation.create_view(table)
+            tables.append(relation)
+            return table
+
+        def sql(query, *args, **kwargs):
+            if not isinstance(query, str):
+                raise ValueError("SQL must be text.")
+            return connection.sql(_rewrite_csv_tables(connection, query, csv_table), *args, **kwargs)
+
+        def connect(database=":memory:", **kwargs):
+            if database != ":memory:" or kwargs:
+                raise PermissionError("Only the guarded in-memory database is available.")
+            return sql_api
+
+        return types.SimpleNamespace(sql=sql, query=sql, execute=sql, connect=connect,
+                                     read_csv=read_csv, from_df=connection.from_df)
+
+    def import_in_progress():
+        frame = sys._getframe(2)
+        while frame:
+            if frame.f_code.co_filename.startswith("<frozen importlib"):
+                return True
+            if frame.f_code.co_filename == "workspace_code.py":
+                break
+            frame = frame.f_back
+        return False
 
     def runtime_import(path):
         nonlocal resolving
@@ -158,20 +375,26 @@ def main():
                 resolving = False
             if not any(resolved.is_relative_to(base) for base in runtime):
                 return False
-            frame = sys._getframe(2)
-            while frame:
-                if frame.f_code.co_filename.startswith("<frozen importlib"):
-                    return True
-                if frame.f_code.co_filename == "workspace_code.py":
-                    break
-                frame = frame.f_back
+            return import_in_progress()
         except (TypeError, ValueError):
             pass
         return False
 
     def audit(event, args):
+        # Installed native libraries initialize inside their import statements.
+        # Keep their setup probes scoped to importlib and the trusted runtime.
+        if event == "ctypes.dlopen" and import_in_progress():
+            library = args[0]
+            if library in (None, "kernel32", "kernel32.dll") or runtime_import(library):
+                return
+        if event == "ctypes.dlsym" and import_in_progress():
+            return
+        if event in {"winreg.OpenKey", "winreg.QueryValue", "winreg.EnumKey", "winreg.EnumValue"} and import_in_progress():
+            return
+        if event == "winreg.ConnectRegistry" and args[0] is None and import_in_progress():
+            return
         if event.startswith(("subprocess.", "socket.", "urllib.", "http.", "ctypes.", "winreg.")):
-            raise PermissionError("Network and process access are blocked.")
+            raise PermissionError(f"Network and process access are blocked ({event}).")
         if event == "open":
             path, mode, flags = args
             write = bool(flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND))
@@ -180,6 +403,11 @@ def main():
             checked(path, write, relative=True)
         elif event.startswith("os."):
             operation = event[3:]
+            if operation in {"putenv", "unsetenv"} and import_in_progress():
+                return
+            if (operation in {"listdir", "scandir", "add_dll_directory"} and args[0] is not None
+                    and runtime_import(args[0])):
+                return
             if operation in {"listdir", "scandir"}:
                 checked(args[0] if args[0] is not None else ".")
             elif operation in {"remove", "rmdir", "mkdir", "truncate", "utime"}:
@@ -192,9 +420,11 @@ def main():
                 if any(arg != -1 for arg in args[2:]):
                     raise PermissionError("Directory descriptors are blocked.")
             else:
-                raise PermissionError("OS operation is blocked.")
+                raise PermissionError(f"OS operation is blocked ({operation}).")
         elif event in {"sys.settrace", "sys.setprofile", "sys.addaudithook", "code.__new__", "function.__new__"}:
-            raise PermissionError("Runtime modification is blocked.")
+            if event in {"code.__new__", "function.__new__"} and import_in_progress():
+                return
+            raise PermissionError(f"Runtime modification is blocked ({event}).")
 
     # stat/access/readlink lack CPython audit events; guard those explicitly.
     def guard_metadata(function):
@@ -209,22 +439,64 @@ def main():
         setattr(os, name, guard_metadata(getattr(os, name)))
     sys.addaudithook(audit)
     original_import = builtins.__import__
+    pandas_read_csv = None
+    sql_api = None
+
     def approved_import(name, globals=None, locals=None, fromlist=(), level=0):
+        nonlocal sql_api
+        # DuckDB's native query execution looks up sys through the frame's
+        # import hook. Source imports of sys still fail AST validation.
+        if sql_api is not None and not level and name == "sys":
+            return sys
         if level or name.split(".")[0] not in ALLOWED:
             raise PermissionError("Import is blocked.")
-        if name.split(".")[0] == "duckdb":
+        if name == "duckdb":
+            if sql_api is None:
+                sql_api = create_duckdb_api()
             return sql_api
-        return original_import(name, globals, locals, fromlist, level)
+        if name.startswith("duckdb."):
+            raise PermissionError("DuckDB submodules are blocked.")
+        module = original_import(name, globals, locals, fromlist, level)
+        if name.split(".")[0] == "pandas":
+            track_pandas_reads(sys.modules["pandas"])
+        return module
+
+    def guarded_member(module, name):
+        if module is json and name in _GUARDED_MEMBERS["json"]:
+            return getattr(json, name)
+        if sql_api is not None and module is sql_api and name in _GUARDED_MEMBERS["duckdb"]:
+            return getattr(sql_api, name)
+        raise PermissionError("Unsafe attribute access is blocked.")
+
+    original_open = io.open
+    header_end = None
+
+    def tracked_open(file, *args, **kwargs):
+        nonlocal header_end
+        stream = original_open(file, *args, **kwargs)
+        opener = kwargs.get("opener", args[6] if len(args) > 6 else None)
+        if opener is not None or not is_search_path(file):
+            return stream
+        if header_end is None:
+            with original_open("search_data.csv", encoding="utf-8", newline="") as header:
+                next(csv.reader(iter(header.readline, "")), None)
+                header_end = header.tell()
+        return _SearchStream(stream, header_end, consume)
+
     safe_builtins = {name: value for name, value in vars(builtins).items()
                      if name not in BLOCKED and not name.startswith("_")}
     safe_builtins["__import__"] = approved_import
-    scope = {"__builtins__": safe_builtins, "__name__": "workspace"}
+    if search_read_marker:
+        safe_builtins["open"] = io.open = tracked_open
+    scope = {"__builtins__": safe_builtins, "__name__": "workspace", "_guarded_member": guarded_member}
     exec(compile(tree, "workspace_code.py", "exec"), scope, scope)
+    if search_rows_consumed:
+        print(search_read_marker, file=sys.stderr)
 
 
 if __name__ == "__main__":
     try:
-        main()
+        exit_code = main()
     except BaseException as error:
         # Do not invoke traceback/linecache: those would read runtime source files.
         trace = error.__traceback__
@@ -235,3 +507,4 @@ if __name__ == "__main__":
             trace = trace.tb_next
         print("\n".join([*lines, type(error).__name__ + ": " + str(error)]), file=sys.stderr)
         sys.exit(1)
+    sys.exit(exit_code)

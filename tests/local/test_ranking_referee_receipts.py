@@ -13,7 +13,7 @@ pytest.importorskip("sklearn")
 from harness.cli import main
 from harness.model_lab._referee_data import batch_mutation_probes, parse_recipe
 from harness.model_lab._referee_metrics import fit_baselines, predict_baselines, score_fold
-from harness.model_lab.referee import run_referee
+from harness.model_lab.referee import TOLERANCE, run_referee
 
 
 def _chronological_recipe():
@@ -91,7 +91,7 @@ def test_chronological_ranking_feedback_and_official_receipt(tmp_path, monkeypat
     assert report["confirmation"]["passed"]
     assert report["confirmation"]["metrics"]["ndcg"] < report["metrics"]["ndcg"]
     assert report["leakage_checks"]["passed"]
-    assert report["reproducibility"]["max_error"] <= 1e-12
+    assert report["reproducibility"]["max_error"] <= TOLERANCE
     required_checks = {
         "repeatability_baseline", "future_mutation", "batch_and_other_row_mutation", "training_boundary_mutation",
     }

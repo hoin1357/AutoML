@@ -10,6 +10,8 @@ JOB_OBJECT_LIMIT_ACTIVE_PROCESS = 0x00000008
 JOB_OBJECT_LIMIT_PROCESS_MEMORY = 0x00000100
 JOB_OBJECT_LIMIT_JOB_MEMORY = 0x00000200
 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+PROCESS_SET_INFORMATION = 0x0200
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 JobObjectExtendedLimitInformation = 9
 
 
@@ -45,6 +47,9 @@ def _kernel32():
         ("TerminateJobObject", [wintypes.HANDLE, wintypes.UINT], wintypes.BOOL),
         ("CloseHandle", [wintypes.HANDLE], wintypes.BOOL),
         ("OpenProcess", [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD], wintypes.HANDLE),
+        ("GetProcessAffinityMask", [wintypes.HANDLE, ctypes.POINTER(ctypes.c_size_t),
+                                    ctypes.POINTER(ctypes.c_size_t)], wintypes.BOOL),
+        ("SetProcessAffinityMask", [wintypes.HANDLE, ctypes.c_size_t], wintypes.BOOL),
     ):
         function = getattr(kernel, name)
         function.argtypes, function.restype = args, result
@@ -81,6 +86,30 @@ class WindowsJob:
         try:
             if not self.kernel.AssignProcessToJobObject(self.handle, process):
                 raise SandboxError("AssignProcessToJobObject failed.")
+        finally:
+            self.kernel.CloseHandle(process)
+
+    def limit_cpu_affinity(self, pid, cpu_limit, cpu_offset):
+        process = self.kernel.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION, False, pid)
+        if not process:
+            raise SandboxError("OpenProcess for kitchen CPU affinity failed.")
+        try:
+            process_mask, system_mask = ctypes.c_size_t(), ctypes.c_size_t()
+            if not self.kernel.GetProcessAffinityMask(process, ctypes.byref(process_mask), ctypes.byref(system_mask)):
+                raise SandboxError("GetProcessAffinityMask failed.")
+            available = process_mask.value
+            # Preserve any tighter parent affinity and select only allowed CPUs.
+            cpus = []
+            while available:
+                cpu = available & -available
+                cpus.append(cpu)
+                available ^= cpu
+            if not cpus:
+                raise SandboxError("The kitchen process has no available CPU affinity mask.")
+            start = cpu_offset % len(cpus)
+            ordered = cpus[start:] + cpus[:start]
+            if not self.kernel.SetProcessAffinityMask(process, sum(ordered[:cpu_limit])):
+                raise SandboxError("SetProcessAffinityMask failed.")
         finally:
             self.kernel.CloseHandle(process)
 

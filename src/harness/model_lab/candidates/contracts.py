@@ -96,39 +96,63 @@ class WorkspaceAction(CandidateDTO):
         return self
 
 
-_BRANCHES = {
-    ("explore_workspace", None): {"workspace"},
+_SUBMISSION_ACTIONS = {"submit_candidate", "screen_candidate"}
+_SOURCE_OPTIONS = {"family_id", "required_libraries"}
+_LEGACY_PAYLOAD_FIELDS = {"implementation_kind", "compose", "patch", "custom"}
+_PUBLIC_BRANCHES = {
+    "explore_workspace": {"workspace"},
+    "submit_candidate": {"source_code"},
+    "screen_candidate": {"source_code"},
+    "inspect_candidate": {"bundle_ids"},
+    "inspect_component": {"component_ids"},
+    "request_library": {"package_name", "import_name", "reason", "expected_gain"},
+    "needs_enrichment": {"missing_signals", "reason"},
+    "stop_and_promote": {"reason", "recommended_bundle_id"},
+    "deploy_rule": set(),
+}
+_LEGACY_BRANCHES = {
     ("submit_candidate", "compose"): {"compose"},
     ("submit_candidate", "patch"): {"patch"},
     ("submit_candidate", "custom"): {"custom"},
     ("screen_candidate", "compose"): {"compose"},
     ("screen_candidate", "patch"): {"patch"},
     ("screen_candidate", "custom"): {"custom"},
-    ("inspect_candidate", None): {"bundle_ids"},
-    ("inspect_component", None): {"component_ids"},
-    ("request_library", None): {"package_name", "import_name", "reason", "expected_gain"},
-    ("needs_enrichment", None): {"missing_signals", "reason"},
-    ("stop_and_promote", None): {"reason", "recommended_bundle_id"},
 }
-_PAYLOAD_FIELDS = set().union(*_BRANCHES.values())
+_PUBLIC_PAYLOAD_FIELDS = set().union(*_PUBLIC_BRANCHES.values(), _SOURCE_OPTIONS)
+_PAYLOAD_FIELDS = _PUBLIC_PAYLOAD_FIELDS | (_LEGACY_PAYLOAD_FIELDS - {"implementation_kind"})
+SCHEMA_VERSION = "candidate-design-turn.v1"
+
+
+def _optional_fields(action):
+    if action in _SUBMISSION_ACTIONS:
+        return _SOURCE_OPTIONS
+    if action == "deploy_rule":
+        return {"reason"}
+    return set()
 
 
 def _action_schema(schema):
-    """Keep JSON Schema's conditional payload rules identical to Pydantic's."""
+    """Advertise source submissions; old shapes remain valid for internal replay."""
+    for field in _LEGACY_PAYLOAD_FIELDS:
+        schema["properties"].pop(field, None)
     schema["oneOf"] = []
-    for (action, kind), required in _BRANCHES.items():
-        properties = {"action": {"const": action}, "implementation_kind": {"const": kind}}
-        properties.update({name: {"type": "null"} for name in _PAYLOAD_FIELDS - required})
-        properties.update({name: {"not": {"type": "null"}} for name in required})
-        schema["oneOf"].append({"properties": properties,
-                                "required": sorted({"action", *required} | ({"implementation_kind"} if kind else set()))})
+    for action, required in _PUBLIC_BRANCHES.items():
+        properties = {"action": {"const": action}}
+        disallowed = _PUBLIC_PAYLOAD_FIELDS - required - _optional_fields(action)
+        properties.update({name: {"type": "null"} for name in sorted(disallowed)})
+        properties.update({name: {"not": {"type": "null"}} for name in sorted(required)})
+        schema["oneOf"].append({"properties": properties, "required": sorted({"action", *required})})
 
 
 class DesignAction(CandidateDTO):
     model_config = ConfigDict(json_schema_extra=_action_schema)
 
-    action: Literal["submit_candidate", "screen_candidate", "inspect_candidate", "inspect_component", "request_library", "needs_enrichment", "stop_and_promote", "explore_workspace"]
+    action: Literal["submit_candidate", "screen_candidate", "inspect_candidate", "inspect_component",
+                    "request_library", "needs_enrichment", "stop_and_promote", "explore_workspace", "deploy_rule"]
     workspace: WorkspaceAction | None = None
+    source_code: str | None = Field(default=None, min_length=1, max_length=131072)
+    family_id: str | None = Field(default=None, min_length=1, max_length=128)
+    required_libraries: list[str] | None = None
     implementation_kind: Literal["compose", "patch", "custom"] | None = None
     compose: PipelineSpec | None = None
     patch: PatchSubmission | None = None
@@ -144,9 +168,14 @@ class DesignAction(CandidateDTO):
 
     @model_validator(mode="after")
     def check_action(self):
-        required = _BRANCHES.get((self.action, self.implementation_kind))
+        if self.implementation_kind is None:
+            required = _PUBLIC_BRANCHES[self.action]
+            optional = _optional_fields(self.action)
+        else:
+            required = _LEGACY_BRANCHES.get((self.action, self.implementation_kind))
+            optional = set()
         provided = {name for name in _PAYLOAD_FIELDS if getattr(self, name) is not None}
-        if required is None or provided != required:
+        if required is None or not required <= provided <= required | optional:
             raise ValueError("Action must contain exactly its required payload fields.")
         if self.action == "request_library":
             from .validation import validate_library_request
@@ -156,8 +185,8 @@ class DesignAction(CandidateDTO):
 
 
 class CandidateDesignTurn(DesignAction):
-    schema_version: Literal["candidate-design-turn.v1"] = "candidate-design-turn.v1"
-    execution_contract_id: str = Field(min_length=1)
-    hypothesis: str = Field(min_length=1)
-    target_weakness: str = Field(min_length=1)
-    expected_gain_note: str = Field(min_length=1)
+    schema_version: Literal["candidate-design-turn.v1"] = SCHEMA_VERSION
+    execution_contract_id: str | None = Field(default=None, min_length=1)
+    hypothesis: str | None = Field(default=None, min_length=1)
+    target_weakness: str | None = Field(default=None, min_length=1)
+    expected_gain_note: str | None = Field(default=None, min_length=1)

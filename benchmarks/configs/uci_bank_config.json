@@ -1,0 +1,11 @@
+{
+  "task": "binary",
+  "target_col": "y",
+  "classes": [
+    "no",
+    "yes"
+  ],
+  "row_id_col": "row_id",
+  "split_mode": "stratified_kfold",
+  "conservative_lag_assumption": "정적 과거 캠페인 표본입니다. 통화 종료 후 기록되는 duration은 발신 전 사용할 수 없으므로 입력에서 제외합니다."
+}

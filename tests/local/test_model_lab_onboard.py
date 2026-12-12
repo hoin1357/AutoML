@@ -174,6 +174,91 @@ def test_inspect_sources_reports_hashes_shape_and_column_names_without_values(on
     assert "PRIVATE" not in json.dumps(profile)
 
 
+def test_v3_preparation_preserves_code_identity_classes_and_release_vintages(tmp_path, onboarding_case, capsys):
+    from harness.cli import main
+    from harness.model_lab._referee_data import _read_frame, parse_recipe
+    from harness.model_lab.design_package import (
+        build_design_package, build_execution_contract, execution_contract_to_referee_recipe,
+    )
+
+    sources, legacy = onboarding_case
+    recipe = {key: value for key, value in legacy.items() if key in onboard.PreparationRecipe.model_fields}
+    recipe["task"] = "multiclass"
+    recipe["holdout_boundary"] = "target_on"
+    recipe["cohort_max_lead_days"] = 1
+    recipe["joins"] = []
+    recipe["asof_joins"] = [{
+        "table_id": "catalog", "left_on": ["sku"], "right_on": ["sku"], "availability_column": "published",
+    }]
+    recipe["sources"]["catalog"]["columns"] = {
+        "sku": {"meaning": "Product key", "availability": "static"},
+        "band": {"meaning": "Published service band", "availability": "at_event", "data_type": "categorical"},
+    }
+    recipe["features"] = [{
+        "column": "published_band", "meaning": "Band published by the decision date",
+        "inputs": [{"table_id": "catalog", "column": "band"}],
+    }]
+    headings, records = _read_csv(sources["orders"])
+    _write_csv(sources["orders"], headings, (
+        ("001" if row[0].endswith("1") else "01", *row[1:5], ("001", "01", "1")[i % 3], row[6])
+        for i, row in enumerate(records)
+    ))
+    _write_csv(sources["catalog"], ("sku", "published", "band"), [
+        ("001", "2024-12-30", "005"), ("01", "2024-12-30", "002"),
+        ("001", "2025-01-06", "009"),
+    ])
+
+    profile = onboard.inspect_sources(sources, include_missing_rates=True)
+    columns = {item["name"]: item for item in profile["tables"][0]["columns"]}
+    assert columns["sku"]["data_type"] == columns["sales"]["data_type"] == "text"
+    assert columns["sku"]["column_profile"]["distinct_count"] == 2
+    assert "005" not in json.dumps(profile)
+
+    output = tmp_path / "v3-prepared"
+    sources_path, recipe_path = tmp_path / "sources.json", tmp_path / "recipe.json"
+    sources_path.write_text(json.dumps({key: path.name for key, path in sources.items()}), encoding="utf-8")
+    recipe_path.write_text(json.dumps(recipe), encoding="utf-8")
+    assert main(["model-lab", "prepare-data", "--sources", str(sources_path), "--recipe", str(recipe_path),
+                 "--output", str(output)]) == 0
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["target_col"] == "sales"
+    assert receipt["column_types"] == {"sales": "string", "published_band": "categorical"}
+    assert (receipt["cohort_on_col"], receipt["cohort_max_lead_days"]) == ("cohort_on", 1)
+    assert receipt["holdout_sha256"] and not (output / "spec.json").exists()
+    header, development = _read_csv(output / "development.csv")
+    assert header == ["row_id", "origin", "available_on", "target_on", "sales", "published_band", "cohort_on"]
+    assert all(row[3] == row[-1] for row in development)
+    _, final = _read_csv(output / "private" / "holdout.csv")
+    assert min(row[1] for row in final) == "2025-01-09"
+    assert min(row[-1] for row in final) == "2025-01-10"
+    assert {row[4] for row in development} == {"001", "01", "1"}
+    assert {row[5] for row in development if row[1] < "2025-01-06"} == {"005", "002"}
+    assert {row[5] for row in development if row[1] >= "2025-01-06"} == {"009", "002"}
+
+    package = build_design_package(ontology=output / "ontology.json", design_agreement={
+        "recommended_track": "predictive_modeling", "decision_grain": "SKU × business date",
+        "decision_time": "Daily before issue", "outcome_columns": ["sales"],
+        "approved_inputs": ["model_input.published_band"], "accepted_external_tables": ["catalog"],
+    })
+    assert "published_band" in package.approved_inputs
+    assert package.outcome_columns == ["sales"]
+    config = {name: receipt[name] for name in (
+        "task", "target_col", "feature_cols", "row_id_col", "origin_col", "available_on_col", "target_on_col",
+        "holdout_start", "holdout_sha256", "cohort_on_col", "cohort_max_lead_days",
+    )}
+    execution = build_execution_contract(package, {
+        **config, "split_mode": "chronological", "classes": ["001", "01", "1"],
+        "folds": [{"fold_id": "search", "train_end": "2025-01-03", "validation_start": "2025-01-06",
+                   "validation_end": "2025-01-07"}],
+        "gate": {"mean_max": 1.0, "worst_max": 2.0, "min_gain": 0.0},
+    })
+    registered = parse_recipe(execution_contract_to_referee_recipe(execution))
+    assert registered.cohort_on_col == "cohort_on"
+    evaluated = _read_frame(output / "development.csv", registered)
+    assert set(evaluated["sales"]) == {"001", "01", "1"}
+    assert set(evaluated["published_band"]) == {"005", "002", "009"}
+
+
 def test_onboard_materializes_join_lineage_and_label_separated_csvs(tmp_path, onboarding_case):
     pytest.importorskip("duckdb")
     sources, raw_recipe = onboarding_case

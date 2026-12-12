@@ -1,0 +1,11 @@
+{
+  "task": "binary",
+  "target_col": "Churn",
+  "classes": [
+    "No",
+    "Yes"
+  ],
+  "row_id_col": "customerID",
+  "split_mode": "stratified_kfold",
+  "conservative_lag_assumption": "정적 고객 이탈 표본입니다. 고객 식별자(customerID)는 입력에서 제외하고 계약·요금·부가서비스·가입기간 등 사전 고객 속성 전체를 활용해 이탈 위험을 예측합니다."
+}

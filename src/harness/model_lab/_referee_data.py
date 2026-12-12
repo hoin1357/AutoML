@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import csv
-from collections.abc import Iterator
+from collections import Counter
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 import io
@@ -16,14 +17,20 @@ import numpy as np
 import pandas as pd
 from sklearn.model_selection import GroupKFold, GroupShuffleSplit, KFold, ShuffleSplit, StratifiedKFold, StratifiedShuffleSplit
 
-from harness.contracts.modeling import FinalFitScope, TaskType
+from harness.contracts.modeling import FinalFitScope, ObjectiveSpec, TaskType
 
-from ._referee_metrics import REGRESSION_SHORTFALL_GATES, SECONDARY_GATES
+from ._kitchen_worker import _eligible_history_rows, _HistoryContext
+from ._referee_metrics import REGRESSION_SHORTFALL_GATES, SECONDARY_GATES, lower_is_better, validate_objective
 from ._referee_temporal_rules import parse_temporal_rules
+from .components._calibration import BAYES_COST, EMPIRICAL_CALIBRATION, chronological_calibration_fold, training_before
+from .components._prediction_view import prediction_columns, prediction_views
+from .runtime.common import DEFAULT_WORKER_TIMEOUT_SECONDS
 
 
 _TASKS = {"regression", "binary", "multiclass", "ranking"}
 _STATIC_MODES = {"stratified_kfold", "group_kfold", "kfold"}
+_TEXT_TYPES = {"string", "str", "text", "categorical", "category", "code", "enum", "identifier", "id"}
+_BOOLEAN_VALUES = {"true": True, "false": False, "1": True, "0": False, "1.0": True, "0.0": False}
 _DATE_VALUE = re.compile(
     r"(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}/\d{1,2}/\d{4})(?:[ T].*)?"
 )
@@ -33,9 +40,7 @@ _SHADOW_ROWS = 64
 _OBSERVED_TIER = "tier_1_observed_available_at"
 _CSV_TIER = "tier_2_csv_conservative_lag"
 ROLLING_OBSERVED = "rolling_observed"
-BINARY_COST_GATE = "avg_decision_cost"
-EMPIRICAL_CALIBRATION = "empirical_calibration"
-BAYES_COST = "bayes_cost"
+_DERIVED_TARGET_ON = "_harness_target_on"
 _LEGACY_TEMPORAL_ASSUMPTION = (
     "기존 CSV는 행의 특성을 origin부터 사용할 수 있다고 가정하고, "
     "라벨은 target_on이 검증 시점 기준을 충족할 때만 사용했습니다."
@@ -83,7 +88,7 @@ class Recipe:
     conservative_lag_assumption: str | None = None
     confirmation_folds: tuple[TimeFold, ...] = ()
     history_policy: Literal["rolling_observed"] | None = None
-    gate_metric: Literal["avg_decision_cost"] | None = None
+    gate_metric: str | None = None
     categorical_rule_baselines: tuple[str, ...] = ()
     cohort_on_col: str | None = None
     cohort_max_lead_days: int | None = None
@@ -94,15 +99,45 @@ class Recipe:
     regression_large_shortfall_threshold: float | None = None
     history_feature_cols: tuple[str, ...] | None = None
     release_regression_holdout_rows: bool = False
-    # Judge-only runtime projection for an ablation of a fixed-schema candidate.
-    masked_feature_cols: tuple[str, ...] = ()
+    release_error_examples: bool = False
     calibration_fraction: float = 0.3
     min_promotion_gain: float | None = None
     final_fit_scope: FinalFitScope = "development_excluding_confirmation"
+    objective_spec: ObjectiveSpec | None = None
+    column_types: dict[str, str] = field(default_factory=dict)
+    slice_specs: tuple = ()
+    contract_id: str | None = None
+    holdout_identity_sha256: str | None = None
+    target_maturity_days: int | None = None
+
+    @property
+    def holdout_digests(self) -> tuple[str, ...]:
+        if self.holdout_identity_sha256 in (None, self.holdout_sha256):
+            return (self.holdout_sha256,)
+        return (self.holdout_sha256, self.holdout_identity_sha256)
+
+    @property
+    def history_enabled(self) -> bool:
+        # Recipes from before ExecutionContract support fixed training history.
+        return self.chronological and (self.history_policy is not None or self.contract_id is None)
+
+    @property
+    def query_col(self) -> str | None:
+        return self.origin_col or self.group_col
 
     @property
     def chronological(self) -> bool:
         return self.split_mode == "chronological"
+
+    @property
+    def search_fold_ids(self) -> tuple[str, ...]:
+        if self.chronological:
+            return tuple(fold.fold_id for fold in self.folds)
+        return tuple(f"fold-{index}" for index in range(1, self.n_splits + 1))
+
+    @property
+    def static_ranking(self) -> bool:
+        return self.task == "ranking" and not self.chronological
 
     @property
     def cohort_column(self) -> str | None:
@@ -265,28 +300,50 @@ def _classes(value, task: str) -> tuple:
     return tuple(value)
 
 
+def validate_static_ranking_split(task, split_mode, group_col) -> None:
+    if task == "ranking" and split_mode != "chronological" and (split_mode != "group_kfold" or not group_col):
+        raise ValueError("Static ranking requires split_mode='group_kfold' and group_col as the query identifier.")
+
+
+def _ranking_query_keys(values: pd.Series) -> pd.Series:
+    keys = values.astype("string")
+    if keys.isna().any() or keys.str.strip().eq("").any():
+        raise ValueError("Static ranking requires present query identifiers in group_col.")
+    return keys
+
+
+def check_ranking_query_partition(train_keys, evaluation_keys, *, boundary: str, source_keys=None) -> None:
+    train_counts = Counter(train_keys)
+    evaluation_counts = Counter(evaluation_keys)
+    if train_counts.keys() & evaluation_counts.keys():
+        raise ValueError(f"{boundary} must have disjoint ranking queries.")
+    if source_keys is not None and train_counts + evaluation_counts != Counter(source_keys):
+        raise ValueError(f"{boundary} must preserve every complete ranking query list.")
+
+
 def parse_recipe(document: dict) -> Recipe:
     """Freeze all split semantics and every customer gate before loading development rows."""
     if not isinstance(document, dict):
         raise ValueError("A referee recipe must be a JSON object.")
-    required = {"task", "target_col", "split_mode", "holdout_sha256", "gate"}
+    required = {"task", "target_col", "split_mode", "holdout_sha256"}
     optional = {
         "n_splits", "seed", "classes", "group_col", "row_id_col", "origin_col", "target_on_col",
+        "target_maturity_days",
         "available_on_col", "holdout_start", "folds", "feature_available_on", "feature_cols",
         "feature_subsets", "rule_baselines", "capacity", "miss_cost", "false_alarm_cost", "timeout", "history_max_origins",
         "availability_tier", "timestamp_trust", "conservative_lag_assumption", "confirmation_folds", "history_policy",
         "gate_metric", "categorical_rule_baselines", "cohort_on_col", "cohort_max_lead_days", "threshold_policy",
-        "confirmation_fraction", "calibration_fraction", "secondary_gates", "temporal_rule_baselines",
-        "history_feature_cols", "release_regression_holdout_rows",
+        "confirmation_fraction", "calibration_fraction", "gate", "secondary_gates", "temporal_rule_baselines",
+        "history_feature_cols", "release_regression_holdout_rows", "release_error_examples",
         "regression_large_shortfall_threshold",
         "min_promotion_gain",
-        "final_fit_scope",
+        "final_fit_scope", "objective_spec", "column_types", "slice_specs", "contract_id", "holdout_identity_sha256",
     }
     if not required <= document.keys() <= required | optional:
         raise ValueError("Invalid referee recipe keys.")
     task = _name(document["task"], "task")
     final_fit_scope = _name(document.get("final_fit_scope", "development_excluding_confirmation"), "final_fit_scope")
-    if final_fit_scope not in {"search_only", "development_excluding_confirmation"}:
+    if final_fit_scope not in {"search_only", "development_excluding_confirmation", "full_development_before_holdout"}:
         raise ValueError("Unsupported final_fit_scope.")
     mode = _name(document["split_mode"], "split_mode")
     target = _name(document["target_col"], "target_col")
@@ -295,6 +352,9 @@ def parse_recipe(document: dict) -> Recipe:
     release_rows = document.get("release_regression_holdout_rows", False)
     if type(release_rows) is not bool or (release_rows and task != "regression"):
         raise ValueError("release_regression_holdout_rows must be a boolean and requires a regression task.")
+    release_error_examples = document.get("release_error_examples", False)
+    if type(release_error_examples) is not bool:
+        raise ValueError("release_error_examples must be a boolean.")
     threshold_policy = None
     if task == "binary":
         threshold_policy = _name(document.get("threshold_policy", EMPIRICAL_CALIBRATION), "threshold_policy")
@@ -303,16 +363,24 @@ def parse_recipe(document: dict) -> Recipe:
     elif "threshold_policy" in document:
         raise ValueError("threshold_policy requires task='binary'.")
     gate_metric = _name(document.get("gate_metric"), "gate_metric", optional=True)
-    if gate_metric is not None and (gate_metric != BINARY_COST_GATE or task != "binary"):
-        raise ValueError("gate_metric='avg_decision_cost' requires task='binary'.")
+    objective = document.get("objective_spec")
+    if objective is not None:
+        objective = validate_objective(task, ObjectiveSpec.model_validate(objective))
+        if gate_metric is not None and gate_metric != objective.metric_id:
+            raise ValueError("gate_metric and objective_spec must name the same metric.")
+    elif gate_metric is not None:
+        validate_objective(task, ObjectiveSpec(metric_id=gate_metric))
     categorical_rules = _names(document.get("categorical_rule_baselines", ()), "categorical_rule_baselines")
     sha = document["holdout_sha256"]
     if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha):
         raise ValueError("Register holdout_sha256 as a lowercase SHA-256 digest.")
-    direction = "min" if task == "ranking" else "max"
-    gate = document["gate"]
-    if not isinstance(gate, dict) or set(gate) != {f"mean_{direction}", f"worst_{direction}", "min_gain"}:
-        raise ValueError(f"gate requires mean_{direction}, worst_{direction} and min_gain.")
+    identity = document.get("holdout_identity_sha256")
+    if identity is not None and (not isinstance(identity, str) or not re.fullmatch(r"[0-9a-f]{64}", identity)):
+        raise ValueError("Register holdout_identity_sha256 as a lowercase SHA-256 digest.")
+    direction = "max" if lower_is_better(objective or task, metric=None if objective else gate_metric) else "min"
+    gate = document.get("gate", {})
+    if not isinstance(gate, dict) or not gate.keys() <= {f"mean_{direction}", f"worst_{direction}", "min_gain"}:
+        raise ValueError(f"gate may contain only mean_{direction}, worst_{direction} and min_gain.")
     gates = {key: _number(value, key) for key, value in gate.items()}
     if task == "ranking" and any(value > 1 for value in gates.values()):
         raise ValueError("Ranking gates must be between zero and one.")
@@ -334,9 +402,17 @@ def parse_recipe(document: dict) -> Recipe:
     if secondary_gates.get("upper_quartile_large_shortfall_rate_gain_min", 0) > 1:
         raise ValueError("upper_quartile_large_shortfall_rate_gain_min must be between zero and one.")
     group = _name(document.get("group_col"), "group_col", optional=True)
+    validate_static_ranking_split(task, mode, group)
     row_id = _name(document.get("row_id_col"), "row_id_col", optional=True)
     origin = _name(document.get("origin_col"), "origin_col", optional=True)
     target_on = _name(document.get("target_on_col"), "target_on_col", optional=True)
+    maturity_days = _target_maturity_days(document.get("target_maturity_days"))
+    if target_on == _DERIVED_TARGET_ON:
+        raise ValueError("Register a real target_on_col or explicit target_maturity_days.")
+    if maturity_days is not None:
+        if mode != "chronological" or target_on is not None:
+            raise ValueError("target_maturity_days requires chronological evaluation without target_on_col.")
+        target_on = _settlement_column(target_on, maturity_days)
     available_on = _name(document.get("available_on_col"), "available_on_col", optional=True)
     cohort_on = _name(document.get("cohort_on_col"), "cohort_on_col", optional=True)
     max_lead = document.get("cohort_max_lead_days")
@@ -376,7 +452,7 @@ def parse_recipe(document: dict) -> Recipe:
     confirmation = ()
     if mode == "chronological":
         if origin is None or target_on is None:
-            raise ValueError("Chronological evaluation requires origin_col and target_on_col.")
+            raise ValueError("Chronological evaluation requires origin_col and either target_on_col or explicit target_maturity_days.")
         holdout_start = _timestamp(document.get("holdout_start"), "holdout_start")
         folds = _time_folds(document.get("folds"), holdout_start)
         if confirmation_windows:
@@ -401,30 +477,49 @@ def parse_recipe(document: dict) -> Recipe:
             raise ValueError("group_kfold requires group_col.")
         holdout_start = None
         folds = ()
+    if final_fit_scope == "full_development_before_holdout" and not (confirmation or confirmation_fraction is not None):
+        raise ValueError("Full development refit requires a locked Confirmation partition.")
     subsets = document.get("feature_subsets", {})
     if not isinstance(subsets, dict):
         raise ValueError("feature_subsets must map names to lists of columns.")
     subsets = {_name(name, "feature subset name"): _names(cols, name) for name, cols in subsets.items()}
     feature_cols = _names(document["feature_cols"], "feature_cols") if "feature_cols" in document else None
-    history_cols = _names(document["history_feature_cols"], "history_feature_cols") if "history_feature_cols" in document else None
+    history_cols = document.get("history_feature_cols")
+    history_cols = _names(history_cols, "history_feature_cols") if history_cols is not None else None
     if history_cols is not None and history_policy != ROLLING_OBSERVED:
         raise ValueError("history_feature_cols requires history_policy='rolling_observed'.")
     if history_cols is not None and feature_cols is not None and not set(history_cols) <= set(feature_cols):
         raise ValueError("history_feature_cols must be registered features.")
-    miss = _number(document.get("miss_cost", 1.0), "miss_cost")
-    false_alarm = _number(document.get("false_alarm_cost", 1.0), "false_alarm_cost")
+    params = objective.params if objective is not None else {}
+    for key in ("miss_cost", "false_alarm_cost", "capacity"):
+        parameter = params.get(key, params.get("k") if key == "capacity" else None)
+        if parameter is not None and key in document and document[key] != parameter:
+            raise ValueError(f"{key} must agree with objective_spec.")
+    miss = _number(document.get("miss_cost", params.get("miss_cost", 1.0)), "miss_cost")
+    false_alarm = _number(document.get("false_alarm_cost", params.get("false_alarm_cost", 1.0)), "false_alarm_cost")
     if miss + false_alarm == 0:
         raise ValueError("At least one binary error cost must be positive.")
     calibration_fraction = _number(document.get("calibration_fraction", 0.3), "calibration_fraction")
     if not 0.1 <= calibration_fraction <= 0.5:
         raise ValueError("calibration_fraction must be between 0.1 and 0.5 inclusive.")
     history_limit = document.get("history_max_origins")
+    column_types = document.get("column_types") or {}
+    if not isinstance(column_types, dict):
+        raise ValueError("column_types must map column names to data types.")
+    column_types = {_name(name, "typed column"): _name(kind, "column type").strip().lower()
+                    for name, kind in column_types.items()}
+    from ._referee_evidence import parse_search_slice_specs
+    slices = parse_search_slice_specs(document.get("slice_specs"))
+    slice_columns = set(feature_cols or ()) | {group, origin}
+    if feature_cols is not None and any(item.column not in slice_columns for item in slices):
+        raise ValueError("Search slices require approved predictor columns.")
     return Recipe(
         task=task,
         final_fit_scope=final_fit_scope,
         target_col=target,
         split_mode=mode,
         holdout_sha256=sha,
+        holdout_identity_sha256=identity,
         gate=gates,
         n_splits=_integer(document.get("n_splits", 3), "n_splits", 2),
         seed=_integer(document.get("seed", 0), "seed", 0, 2**32 - 1),
@@ -433,6 +528,7 @@ def parse_recipe(document: dict) -> Recipe:
         row_id_col=row_id,
         origin_col=origin,
         target_on_col=target_on,
+        target_maturity_days=maturity_days,
         available_on_col=available_on,
         holdout_start=holdout_start,
         folds=folds,
@@ -440,10 +536,10 @@ def parse_recipe(document: dict) -> Recipe:
         feature_cols=feature_cols,
         feature_subsets=subsets,
         rule_baselines=_names(document.get("rule_baselines", ()), "rule_baselines"),
-        capacity=_integer(document.get("capacity", 1), "capacity", 1),
+        capacity=_integer(document.get("capacity", params.get("capacity", params.get("k", 1))), "capacity", 1),
         miss_cost=miss,
         false_alarm_cost=false_alarm,
-        timeout=_number(document.get("timeout", 120.0), "timeout", positive=True),
+        timeout=_number(document.get("timeout", DEFAULT_WORKER_TIMEOUT_SECONDS), "timeout", positive=True),
         history_max_origins=None if history_limit is None else _integer(history_limit, "history_max_origins", 0),
         availability_tier=tier,
         conservative_lag_assumption=assumption,
@@ -466,10 +562,18 @@ def parse_recipe(document: dict) -> Recipe:
         regression_large_shortfall_threshold=shortfall_threshold,
         history_feature_cols=history_cols,
         release_regression_holdout_rows=release_rows,
+        release_error_examples=release_error_examples,
+        objective_spec=objective,
+        column_types=column_types,
+        slice_specs=slices,
+        contract_id=_name(document.get("contract_id"), "contract_id", optional=True),
     )
 
 
-def _read_frame(data, recipe: Recipe, *, search_only: bool = False) -> pd.DataFrame:
+def _read_frame(
+    data, recipe: Recipe, *, search_only: bool = False, preserve_source_rows: bool = False,
+    allow_chronological_holdout_rows: bool = False,
+) -> pd.DataFrame:
     if isinstance(data, pd.DataFrame):
         return data.copy(deep=True)
     raw = data if isinstance(data, bytes) else Path(data).read_bytes()
@@ -489,20 +593,27 @@ def _read_frame(data, recipe: Recipe, *, search_only: bool = False) -> pd.DataFr
                 raise ValueError("CSV rows must match the registered header width.")
             if row and (chrono_search or static_search):
                 records.append(row)
-        dtypes = {}
+        text_columns = {name for name, kind in recipe.column_types.items() if kind in _TEXT_TYPES}
         if recipe.classes and isinstance(recipe.classes[0], str):
-            dtypes[recipe.target_col] = str
-        if grouped_confirmation:
-            dtypes[recipe.group_col] = str
+            text_columns.add(recipe.target_col)
+        if recipe.task == "multiclass" and recipe.target_col in text_columns:
+            text_columns.update(recipe.rule_baselines)
+        if grouped_confirmation or recipe.static_ranking:
+            text_columns.add(recipe.group_col)
         if recipe.row_id_col:
-            dtypes[recipe.row_id_col] = str
+            text_columns.add(recipe.row_id_col)
+        # Converters preserve lexical identifiers (including 'NA') while leaving
+        # pandas' customary missing-value handling intact for untyped columns.
+        converters = dict.fromkeys(text_columns, _lexical_value)
         if chrono_search:
             position = headings.index(recipe.cohort_column)
             cohort = pd.Series([row[position] for row in records], name=recipe.cohort_column)
-            selected = np.flatnonzero(_chronological_search_mask(cohort, recipe).to_numpy())
+            selected = np.flatnonzero(_chronological_search_mask(
+                cohort, recipe, allow_holdout_rows=allow_chronological_holdout_rows,
+            ).to_numpy())
         elif static_search:
             stream.seek(0)
-            split_keys = pd.read_csv(stream, usecols=[split_column], dtype=dtypes)
+            split_keys = pd.read_csv(stream, usecols=[split_column], converters=converters)
             selected, _ = static_confirmation_indices(split_keys, recipe)
         if chrono_search or static_search:
             # Infer predictor and target dtypes from Search records alone.
@@ -511,13 +622,29 @@ def _read_frame(data, recipe: Recipe, *, search_only: bool = False) -> pd.DataFr
             writer.writerow(headings)
             writer.writerows(records[position] for position in selected)
         stream.seek(0)
-        return pd.read_csv(stream, index_col=False, on_bad_lines="error", dtype=dtypes)
+        frame = pd.read_csv(stream, index_col=False, on_bad_lines="error", converters=converters)
+        if preserve_source_rows and (chrono_search or static_search):
+            frame.index = selected
+        return frame
     except (UnicodeError, csv.Error, pd.errors.ParserError) as exc:
         raise ValueError("Referee input must be a valid UTF-8 CSV.") from exc
 
 
-def _contains_dates(frame: pd.DataFrame, target_col: str) -> bool:
+def _lexical_value(value):
+    return value if value else np.nan
+
+
+def static_ranking_query_keys(data: pd.DataFrame | bytes, recipe: Recipe) -> pd.Series:
+    column = recipe.group_col
+    if isinstance(data, bytes):
+        data = pd.read_csv(io.BytesIO(data), usecols=[column], converters={column: _lexical_value})
+    return _ranking_query_keys(data[column])
+
+
+def _contains_dates(frame: pd.DataFrame, target_col: str, *, active_columns: set[str] | None = None) -> bool:
     for column in frame.columns.difference([target_col], sort=False):
+        if active_columns is not None and column not in active_columns:
+            continue
         series = frame[column]
         if pd.api.types.is_datetime64_any_dtype(series):
             return True
@@ -558,19 +685,42 @@ def _timestamp_series(series: pd.Series, *, nullable: bool) -> pd.Series:
     return parsed
 
 
-def _chronological_search_mask(cohort_column, recipe):
+def _settlement_column(target_on_col: str | None, maturity_days: int | None) -> str | None:
+    return _DERIVED_TARGET_ON if maturity_days is not None else target_on_col
+
+
+def _target_maturity_days(value) -> int | None:
+    return None if value is None else _integer(value, "target_maturity_days", 0, 36500)
+
+
+def _target_maturity_times(origins: pd.Series, days: int) -> pd.Series:
+    try:
+        return origins + pd.Timedelta(days=days)
+    except (OverflowError, pd.errors.OutOfBoundsDatetime):
+        raise ValueError("target_maturity_days places settlement outside the supported calendar range.") from None
+
+
+def _chronological_search_mask(cohort_column, recipe, *, allow_holdout_rows=False):
     cohort = _timestamp_series(cohort_column, nullable=False)
-    if cohort.ge(recipe.holdout_start).any():
+    if not allow_holdout_rows and cohort.ge(recipe.holdout_start).any():
         boundary = "cohort" if recipe.cohort_on_col else "origin"
         raise ValueError(f"Table rows cross the registered holdout {boundary} boundary.")
     return cohort.lt(recipe.confirmation_folds[0].validation_start)
 
 
-def prepare_frame(data, recipe: Recipe, *, holdout: bool = False, search_only: bool = False) -> pd.DataFrame:
+def prepare_frame(
+    data, recipe: Recipe, *, holdout: bool = False, search_only: bool = False, preserve_source_rows: bool = False,
+    allow_chronological_holdout_rows: bool = False,
+) -> pd.DataFrame:
     """Load the judge's raw frame while normalizing and checking trusted time metadata."""
     if holdout and search_only:
         raise ValueError("The holdout cannot be prepared as Search data.")
-    frame = _read_frame(data, recipe, search_only=search_only).reset_index(drop=True)
+    frame = _read_frame(
+        data, recipe, search_only=search_only, preserve_source_rows=preserve_source_rows,
+        allow_chronological_holdout_rows=allow_chronological_holdout_rows,
+    )
+    if isinstance(data, pd.DataFrame):
+        frame = frame.reset_index(drop=True)
     if frame.empty or not frame.columns.is_unique:
         raise ValueError("Referee data must have rows and unique column names.")
     for column in frame.columns:
@@ -579,6 +729,10 @@ def prepare_frame(data, recipe: Recipe, *, holdout: bool = False, search_only: b
         recipe.target_col, *recipe.time_columns, *recipe.rule_baselines,
         *recipe.categorical_rule_baselines, *recipe.feature_available_on,
     }
+    if recipe.chronological and _DERIVED_TARGET_ON in frame:
+        raise ValueError(f"Input data cannot contain the reserved outcome clock {_DERIVED_TARGET_ON!r}.")
+    if recipe.target_maturity_days is not None:
+        required.remove(_DERIVED_TARGET_ON)
     required.update(recipe.feature_cols or ())
     required.update(column for columns in recipe.feature_subsets.values() for column in columns)
     if recipe.group_col:
@@ -592,10 +746,27 @@ def prepare_frame(data, recipe: Recipe, *, holdout: bool = False, search_only: b
             train, _ = static_confirmation_indices(frame, recipe)
             frame = frame.iloc[train].copy()
         elif recipe.confirmation_folds:
-            frame = frame.loc[_chronological_search_mask(frame[recipe.cohort_column], recipe)].copy()
+            selected = _chronological_search_mask(
+                frame[recipe.cohort_column], recipe, allow_holdout_rows=allow_chronological_holdout_rows,
+            )
+            frame = frame.loc[selected].copy()
         if frame.empty:
             raise ValueError("The registered Search partition is empty.")
-    if recipe.group_col and frame[recipe.group_col].isna().any():
+    for name, kind in recipe.column_types.items():
+        if name not in frame or name in recipe.time_columns or (recipe.static_ranking and name == recipe.group_col):
+            continue
+        if kind in _TEXT_TYPES:
+            frame[name] = frame[name].astype("string")
+        elif kind in {"bool", "boolean"} and name not in {recipe.target_col, recipe.row_id_col}:
+            values = frame[name].astype("string").str.strip().str.lower()
+            parsed = values.map(_BOOLEAN_VALUES)
+            if (values.notna() & parsed.isna()).any():
+                raise ValueError(f"Column {name} requires boolean values.")
+            # A nullable dtype survives masking even if the input has no missing values.
+            frame[name] = parsed.astype("boolean")
+    if recipe.static_ranking:
+        frame[recipe.group_col] = static_ranking_query_keys(frame, recipe)
+    elif recipe.group_col and frame[recipe.group_col].isna().any():
         raise ValueError("Group identifiers must not be missing.")
     if recipe.row_id_col:
         identifiers = frame[recipe.row_id_col].astype("string")
@@ -606,8 +777,10 @@ def prepare_frame(data, recipe: Recipe, *, holdout: bool = False, search_only: b
         nullable_columns = set(recipe.feature_available_on.values()) - {
             recipe.origin_col, recipe.target_on_col, recipe.available_on_col, recipe.cohort_on_col,
         }
-        for column in recipe.time_columns:
+        for column in recipe.time_columns & set(frame.columns):
             frame[column] = _timestamp_series(frame[column], nullable=column in nullable_columns)
+        if recipe.target_maturity_days is not None:
+            frame[recipe.target_on_col] = _target_maturity_times(frame[recipe.origin_col], recipe.target_maturity_days)
         if (frame[recipe.target_on_col] < frame[recipe.origin_col]).any():
             raise ValueError("Outcome times must occur on or after their origin.")
         cohort_clock = frame[recipe.cohort_column]
@@ -625,8 +798,11 @@ def prepare_frame(data, recipe: Recipe, *, holdout: bool = False, search_only: b
         if not holdout:
             matured = frame[recipe.target_on_col].lt(recipe.holdout_start)
             frame[recipe.target_col] = frame[recipe.target_col].where(matured)
-    elif _contains_dates(frame, recipe.target_col):
-        raise ValueError("Dated tables require split_mode='chronological'.")
+    else:
+        # An unscoped recipe still requires checking every non-target column.
+        active_columns = required | {spec.column for spec in recipe.slice_specs} if recipe.feature_cols else None
+        if _contains_dates(frame, recipe.target_col, active_columns=active_columns):
+            raise ValueError("Dated tables require split_mode='chronological'.")
     target = frame[recipe.target_col]
     scored_target = target[matured] if recipe.chronological and not holdout else target
     if scored_target.isna().any():
@@ -667,17 +843,10 @@ def resolve_classes(recipe: Recipe, frame: pd.DataFrame) -> Recipe:
 
 
 def _train_before(frame: pd.DataFrame, recipe: Recipe, boundary: pd.Timestamp, *, strict: bool) -> pd.DataFrame:
-    outcomes = frame[recipe.target_on_col]
-    available = frame[recipe.available_on_col] if recipe.available_on_col else frame[recipe.origin_col]
-    # Observed data for training must also have been published by the training boundary.
-    eligible = (
-        (outcomes < boundary) & (available < boundary)
-        if strict else (outcomes <= boundary) & (available <= boundary)
+    return training_before(
+        frame, boundary, target_on_col=recipe.target_on_col, available_on_col=recipe.available_on_col or recipe.origin_col,
+        cohort_on_col=recipe.cohort_on_col, strict=strict,
     )
-    if recipe.cohort_on_col is not None:
-        cohort = frame[recipe.cohort_on_col]
-        eligible &= cohort.lt(boundary) if strict else cohort.le(boundary)
-    return frame.loc[eligible]
 
 
 def _check_fold(fold: Fold) -> Fold:
@@ -705,7 +874,7 @@ def make_folds(frame: pd.DataFrame, recipe: Recipe, *, fold_id: str | None = Non
         splitter = KFold(n_splits=recipe.n_splits, shuffle=True, random_state=recipe.seed)
         indices = splitter.split(frame)
     else:
-        groups = frame[recipe.group_col]
+        groups = static_ranking_query_keys(frame, recipe) if recipe.static_ranking else frame[recipe.group_col]
         if groups.nunique() < recipe.n_splits:
             raise ValueError("group_kfold needs at least n_splits distinct groups.")
         splitter = GroupKFold(n_splits=recipe.n_splits)
@@ -717,6 +886,16 @@ def make_folds(frame: pd.DataFrame, recipe: Recipe, *, fold_id: str | None = Non
     ]
     if not folds:
         raise ValueError("The requested fold is not a registered Search fold.")
+    if recipe.static_ranking:
+        validation_counts = Counter()
+        for fold in folds:
+            training_keys = static_ranking_query_keys(fold.train, recipe)
+            evaluation_keys = static_ranking_query_keys(fold.evaluation, recipe)
+            check_ranking_query_partition(training_keys, evaluation_keys,
+                                          boundary=f"Search fold {fold.fold_id}", source_keys=groups)
+            validation_counts.update(evaluation_keys)
+        if fold_id is None and validation_counts != Counter(groups):
+            raise ValueError("Search validation folds must score every complete ranking query list once.")
     return folds
 
 
@@ -726,7 +905,8 @@ def static_confirmation_indices(frame: pd.DataFrame, recipe: Recipe) -> tuple[np
         train, evaluation = next(splitter.split(frame))
         return np.sort(train), np.sort(evaluation)
     if recipe.split_mode == "group_kfold":
-        groups = frame[recipe.group_col].astype("string")
+        groups = (static_ranking_query_keys(frame, recipe) if recipe.static_ranking
+                  else frame[recipe.group_col].astype("string"))
         if groups.isna().any():
             raise ValueError("Group identifiers must not be missing.")
         splitter = GroupShuffleSplit(n_splits=1, test_size=recipe.confirmation_fraction, random_state=recipe.seed)
@@ -734,6 +914,9 @@ def static_confirmation_indices(frame: pd.DataFrame, recipe: Recipe) -> tuple[np
             train, evaluation = next(splitter.split(frame, groups=groups))
         except ValueError as exc:
             raise ValueError("confirmation_fraction cannot produce a group-disjoint confirmation split.") from exc
+        if recipe.static_ranking:
+            check_ranking_query_partition(groups.iloc[train], groups.iloc[evaluation],
+                                          boundary="Search and Confirmation", source_keys=groups)
         return np.sort(train), np.sort(evaluation)
     labels = frame[recipe.target_col]
     splitter = StratifiedShuffleSplit(n_splits=1, test_size=recipe.confirmation_fraction, random_state=recipe.seed)
@@ -756,27 +939,29 @@ def make_confirmation_folds(frame: pd.DataFrame, recipe: Recipe) -> list[Fold]:
     return _make_time_folds(frame, recipe, recipe.confirmation_folds) if recipe.confirmation_folds else []
 
 
-def _make_time_folds(frame, recipe, windows):
+def _make_time_folds(frame, recipe, windows, *, allow_empty=False):
     cohorts = frame[recipe.cohort_column]
     outcomes = frame[recipe.target_on_col]
-    return [
-        _check_fold(Fold(
+    folds = [
+        Fold(
             window.fold_id,
             _train_before(frame, recipe, window.train_end, strict=False),
             frame.loc[cohorts.between(window.validation_start, window.validation_end)
                       & (outcomes < recipe.holdout_start)],
             window.train_end,
-        ))
+        )
         for window in windows
     ]
+    return folds if allow_empty else [_check_fold(fold) for fold in folds]
 
 
-def final_training(frame: pd.DataFrame, recipe: Recipe) -> pd.DataFrame:
-    """Select final-fit rows from the full development frame, never Confirmation."""
-    if recipe.final_fit_scope not in {"search_only", "development_excluding_confirmation"}:
+def final_training(frame: pd.DataFrame, recipe: Recipe, *, deployment_refit: bool = False) -> pd.DataFrame:
+    """Keep Confirmation out of fit inputs until an approved deployment refit."""
+    if recipe.final_fit_scope not in {"search_only", "development_excluding_confirmation", "full_development_before_holdout"}:
         raise ValueError("Unsupported final_fit_scope.")
+    include_confirmation = deployment_refit and recipe.final_fit_scope == "full_development_before_holdout"
     if not recipe.chronological:
-        if recipe.confirmation_fraction is not None:
+        if recipe.confirmation_fraction is not None and not include_confirmation:
             train, _ = static_confirmation_indices(frame, recipe)
             return frame.iloc[train]
         return frame
@@ -788,7 +973,7 @@ def final_training(frame: pd.DataFrame, recipe: Recipe) -> pd.DataFrame:
             boundary = recipe.folds[-1].validation_end
             train = _train_before(train, recipe, boundary, strict=False)
             train = train.loc[train[recipe.cohort_column].le(boundary)]
-    else:
+    elif not include_confirmation:
         for window in recipe.confirmation_folds:
             train = train.loc[~train[recipe.cohort_column].between(window.validation_start, window.validation_end)]
     if train.empty:
@@ -796,28 +981,14 @@ def final_training(frame: pd.DataFrame, recipe: Recipe) -> pd.DataFrame:
     return train
 
 
-def calibration_fold(train: pd.DataFrame, recipe: Recipe) -> Fold:
-    """Reserve the later part of a training window for binary cost calibration."""
-    origins = train[recipe.origin_col]
-    dates = origins.sort_values().unique()
-    classes = set(recipe.classes)
-    split = int(len(dates) * (1 - recipe.calibration_fraction))
-    fallback = None
-    choices = sorted(range(1, len(dates)), key=lambda position: abs(position - split))
-    for position in choices:
-        origin = dates[position]
-        earlier = _train_before(train, recipe, origin, strict=True)
-        if set(earlier[recipe.target_col].tolist()) != classes:
-            continue
-        later = train.loc[origins.ge(origin)]
-        fold = Fold("calibration", earlier, later)
-        if set(later[recipe.target_col].tolist()) == classes:
-            return fold
-        if fallback is None:
-            fallback = fold
-    if fallback is None:
-        raise ValueError("Chronological binary calibration needs a later training origin with both classes in its strictly prior training history.")
-    return fallback
+def calibration_fold(train: pd.DataFrame, recipe: Recipe) -> Fold | None:
+    """Reserve later origins when strictly prior training contains both classes."""
+    fold = chronological_calibration_fold(
+        train, target_col=recipe.target_col, classes=recipe.classes, origin_col=recipe.origin_col,
+        target_on_col=recipe.target_on_col, available_on_col=recipe.available_on_col,
+        cohort_on_col=recipe.cohort_on_col, calibration_fraction=recipe.calibration_fraction,
+    )
+    return None if fold is None else Fold(fold.fold_id, fold.train, fold.evaluation)
 
 
 def all_feature_subsets(frame: pd.DataFrame, recipe: Recipe) -> dict[str, tuple[str, ...]]:
@@ -856,15 +1027,25 @@ def history_features(recipe: Recipe, features: tuple[str, ...]) -> tuple[str, ..
 
 
 def _view_columns(
-    recipe: Recipe, features: tuple[str, ...], *, include_target: bool, history_clocks: tuple[str, ...] = (),
+    recipe: Recipe, features: tuple[str, ...], *, history_clocks: tuple[str, ...] = (),
 ) -> list[str]:
     visible = tuple(dict.fromkeys(
         [*features, *[col for col in (recipe.origin_col, recipe.group_col) if col]]
     ))
     known_times = tuple(column for column in (recipe.target_on_col, recipe.available_on_col) if column)
-    if not include_target:
-        return list(visible)
     return list(dict.fromkeys((*visible, recipe.target_col, *known_times, *history_clocks)))
+
+
+def _prediction_view_options(recipe: Recipe) -> dict:
+    return dict(
+        target_col=recipe.target_col, origin_col=recipe.origin_col, group_col=recipe.group_col,
+        target_on_col=recipe.target_on_col, available_on_col=recipe.available_on_col,
+        feature_available_on=recipe.feature_available_on, hidden_cols=(recipe.cohort_on_col, recipe.row_id_col),
+    )
+
+
+def candidate_prediction_columns(recipe: Recipe, features: tuple[str, ...]) -> list[str]:
+    return prediction_columns(feature_cols=features, **_prediction_view_options(recipe))
 
 
 def _mask_history_clocks(history, columns, cutoff):
@@ -879,11 +1060,13 @@ def _view(
     frame: pd.DataFrame, recipe: Recipe, features: tuple[str, ...], *,
     include_target: bool, as_of: pd.Timestamp | None = None, strict_history: bool = False,
 ) -> pd.DataFrame:
+    if not include_target:
+        return next(_batch_predictions(frame, recipe, features, (None,)))
     history_clocks = ()
-    if as_of is not None and include_target:
+    if as_of is not None:
         features = history_features(recipe, features)
         history_clocks = _history_clock_columns(recipe, features)
-    columns = _view_columns(recipe, features, include_target=include_target, history_clocks=history_clocks)
+    columns = _view_columns(recipe, features, history_clocks=history_clocks)
     result = frame.loc[:, columns].copy(deep=True)
     if recipe.chronological:
         cutoff = as_of if as_of is not None else frame[recipe.origin_col]
@@ -906,27 +1089,46 @@ def candidate_train(train: pd.DataFrame, recipe: Recipe, features: tuple[str, ..
     return _view(train, recipe, features, include_target=True)
 
 
+def search_prediction_view(frame: pd.DataFrame, recipe: Recipe, features=None) -> pd.DataFrame:
+    """Search diagnostics use the same predictor masking as candidate inputs."""
+    features = recipe.feature_cols if features is None else features
+    if features is None:
+        features = all_feature_subsets(frame, recipe)["all_features"]
+    positions = [np.arange(len(frame))]
+    if recipe.chronological:
+        return next(_batch_predictions(frame, recipe, features, positions))
+    return _view(frame, recipe, features, include_target=False)
+
+
 def candidate_context(recipe: Recipe, *, history: pd.DataFrame | None = None) -> dict:
+    from ._referee_metrics import objective_for
+
+    objective = objective_for(recipe)
     context = {
-        "history_df": history,
+        "history_df": history if recipe.history_enabled else None,
         "task": recipe.task,
         "target_col": recipe.target_col,
         "origin_col": recipe.origin_col,
         "group_col": recipe.group_col,
+        "query_col": recipe.query_col,
         "classes": list(recipe.classes),
         "capacity": recipe.capacity,
+        "miss_cost": recipe.miss_cost,
+        "false_alarm_cost": recipe.false_alarm_cost,
+        "threshold_policy": recipe.threshold_policy,
+        "calibration_fraction": recipe.calibration_fraction,
+        "n_splits": recipe.n_splits,
         "seed": recipe.seed,
+        "objective_spec": objective.model_dump(mode="json"),
+        "primary_metric": objective.metric_id,
+        "history_policy": recipe.history_policy,
+        "history_enabled": recipe.history_enabled,
+        "target_on_col": recipe.target_on_col,
+        "available_on_col": recipe.available_on_col,
+        "cohort_on_col": recipe.cohort_on_col,
+        "feature_available_on": dict(recipe.feature_available_on),
+        "history_max_origins": recipe.history_max_origins,
     }
-    if recipe.history_policy == ROLLING_OBSERVED:
-        publications = recipe.feature_available_on
-        if recipe.history_feature_cols is not None:
-            publications = {feature: clock for feature, clock in publications.items() if feature in recipe.history_feature_cols}
-        context.update({
-            "target_on_col": recipe.target_on_col,
-            "available_on_col": recipe.available_on_col,
-            "feature_available_on": dict(publications),
-            "history_max_origins": recipe.history_max_origins,
-        })
     return context
 
 
@@ -936,10 +1138,10 @@ def _history(
 ) -> pd.DataFrame:
     if recipe.history_max_origins == 0:
         return _view(source.iloc[:0], recipe, features, include_target=True, as_of=origin)
-    available = source[recipe.available_on_col or recipe.origin_col]
     strictly_prior = strict_history or recipe.history_policy == ROLLING_OBSERVED
-    published = available.lt(origin) & source[recipe.target_col].notna() if strictly_prior else available.le(origin)
-    eligible = published & source[recipe.origin_col].lt(origin) & source[recipe.target_on_col].lt(origin)
+    eligible = _eligible_history_rows(
+        source, origin, recipe.origin_col, recipe.target_on_col, recipe.available_on_col, recipe.target_col, strictly_prior,
+    )
     history = source.loc[eligible]
     if recipe.history_max_origins is not None:
         dates = history[recipe.origin_col].drop_duplicates().nlargest(recipe.history_max_origins)
@@ -947,35 +1149,52 @@ def _history(
     return _view(history, recipe, features, include_target=True, as_of=origin, strict_history=strict_history)
 
 
-def _batch_histories(source, recipe, features, cutoffs, *, strict_history=False):
-    """Use slice boundaries when all eligibility clocks are ordered by origin."""
+def _batch_history_specs(source, recipe, features, cutoffs, *, strict_history=False):
+    """Build one projected table and a cutoff or slice descriptor for each batch."""
     features = history_features(recipe, features)
-    if recipe.history_max_origins == 0:
-        clocks = _history_clock_columns(recipe, features)
-        columns = _view_columns(recipe, features, include_target=True, history_clocks=clocks)
-        empty = source.iloc[:0].loc[:, columns].reset_index(drop=True)
-        yield from (empty.copy(deep=True) for _ in cutoffs)
-        return
-    rolling = recipe.history_policy == ROLLING_OBSERVED
-    strictly_prior = strict_history or rolling
-    if strictly_prior:
-        source = source.loc[source[recipe.target_col].notna()]
-    origins = source[recipe.origin_col]
-    order = None if origins.is_monotonic_increasing else origins.array.argsort(kind="stable")
-    ordered = source if order is None else source.iloc[order]
-    origin_clock = pd.DatetimeIndex(ordered[recipe.origin_col])
-    target_clock = pd.DatetimeIndex(ordered[recipe.target_on_col])
-    publish_clock = pd.DatetimeIndex(ordered[recipe.available_on_col]) if recipe.available_on_col else origin_clock
-    if not all(clock.is_monotonic_increasing for clock in (origin_clock, target_clock, publish_clock)):
-        yield from (_history(source, recipe, features, cutoff, strict_history=strict_history) for cutoff in cutoffs)
+    history_clocks = _history_clock_columns(recipe, features)
+    columns = _view_columns(recipe, features, history_clocks=history_clocks)
+    limit = recipe.history_max_origins
+    strictly_prior = strict_history or recipe.history_policy == ROLLING_OBSERVED
+    eligibility = {
+        "origin_col": recipe.origin_col, "target_on_col": recipe.target_on_col,
+        "available_on_col": recipe.available_on_col, "target_col": recipe.target_col,
+        "strictly_prior": strictly_prior,
+    }
+    publications = {
+        column: recipe.feature_available_on[column]
+        for column in features if limit != 0 and column in recipe.feature_available_on
+    }
+    projected = list(dict.fromkeys((*columns, *publications.values())))
+    if limit == 0:
+        table = source.iloc[:0].loc[:, projected]
+    else:
+        # A row unavailable at the latest cutoff cannot enter any batch.
+        table = source.loc[_eligible_history_rows(source, cutoffs[-1], **eligibility), projected]
+    table = table.reset_index(drop=True)
+    shared = {
+        "table": table, "columns": columns, "publications": publications, "history_clocks": history_clocks,
+        "eligibility": eligibility, "limit": limit, "order": None,
+    }
+    if table.empty:
+        yield from ((shared, cutoff, (0, 0)) for cutoff in cutoffs)
         return
 
+    origins = table[recipe.origin_col]
+    order = None if origins.is_monotonic_increasing else origins.array.argsort(kind="stable")
+    clocks = [pd.DatetimeIndex(table[column]) for column in
+              (recipe.origin_col, recipe.target_on_col, recipe.available_on_col or recipe.origin_col)]
+    origin_clock, target_clock, publish_clock = clocks if order is None else [clock.take(order) for clock in clocks]
+    if not all(clock.is_monotonic_increasing for clock in (origin_clock, target_clock, publish_clock)):
+        yield from ((shared, cutoff, None) for cutoff in cutoffs)
+        return
+
+    shared["order"] = order
     ends = np.minimum.reduce([
         origin_clock.searchsorted(cutoffs, side="left"),
         target_clock.searchsorted(cutoffs, side="left"),
         publish_clock.searchsorted(cutoffs, side="left" if strictly_prior else "right"),
     ])
-    limit = recipe.history_max_origins
     if limit is None:
         starts = np.zeros_like(ends)
     else:
@@ -983,53 +1202,23 @@ def _batch_histories(source, recipe, features, cutoffs, *, strict_history=False)
         included = np.searchsorted(groups, ends, side="left")
         starts = groups[np.maximum(included - limit, 0)]
 
-    history_clocks = _history_clock_columns(recipe, features)
-    projected = source.loc[:, _view_columns(recipe, features, include_target=True, history_clocks=history_clocks)]
-    publications = {
-        column: source[recipe.feature_available_on[column]]
-        for column in features if column in recipe.feature_available_on
-    }
     for start, end, cutoff in zip(starts, ends, cutoffs, strict=True):
-        # Keep input row order, including the order of peers at a shared origin.
-        selected = slice(start, end) if order is None else np.sort(order[start:end])
-        history = projected.iloc[selected].reset_index(drop=True)
-        for column, clock in publications.items():
-            local = clock.iloc[selected]
-            known = (local.lt(cutoff) if strictly_prior else local.le(cutoff)).to_numpy()
-            if not known.all():
-                history[column] = history[column].where(known)
-        _mask_history_clocks(history, history_clocks, cutoff)
-        yield history
+        yield shared, cutoff, (int(start), int(end))
 
 
 def _batch_predictions(evaluation, recipe, features, positions):
     """Project columns once while retaining each batch's original masked dtypes."""
-    projected = evaluation.loc[:, _view_columns(recipe, features, include_target=False)]
-    origins = evaluation[recipe.origin_col]
-    row_ready = evaluation[recipe.available_on_col].le(origins) if recipe.available_on_col else None
-    masks = {}
-    for column in features:
-        if column in {recipe.origin_col, recipe.group_col}:
-            continue
-        ready = row_ready
-        if publication := recipe.feature_available_on.get(column):
-            feature_ready = evaluation[publication].le(origins)
-            ready = feature_ready if ready is None else ready & feature_ready
-        if ready is not None and not ready.all():
-            masks[column] = ready.to_numpy()
-    for selected in positions:
-        batch = projected.iloc[selected].reset_index(drop=True)
-        for column, mask in masks.items():
-            known = mask[selected]
-            if not known.all():
-                batch[column] = batch[column].where(known)
-        yield batch
+    batches = prediction_views(
+        evaluation, batches=positions, feature_cols=features, **_prediction_view_options(recipe),
+    )
+    for batch in batches:
+        yield batch.reset_index(drop=True)
 
 
 def candidate_batches(
     evaluation: pd.DataFrame, history_source: pd.DataFrame, recipe: Recipe, features: tuple[str, ...],
     *, strict_history: bool = False,
-) -> tuple[list[tuple[pd.DataFrame, dict]], list[np.ndarray]]:
+) -> tuple[list[tuple[pd.DataFrame, Mapping]], list[np.ndarray]]:
     """Project real candidate inputs and retain position mapping exclusively in the judge."""
     if not recipe.chronological:
         return [(_view(evaluation, recipe, features, include_target=False), candidate_context(recipe))], [
@@ -1040,16 +1229,20 @@ def candidate_batches(
     positions = list(grouped.values())
     if not positions:
         return [], []
-    histories = _batch_histories(history_source, recipe, features, pd.DatetimeIndex(grouped), strict_history=strict_history)
     predictions = _batch_predictions(evaluation, recipe, features, positions)
-    batches = [(frame, candidate_context(recipe, history=history))
+    if not recipe.history_enabled:
+        return [(frame, candidate_context(recipe)) for frame in predictions], positions
+    histories = _batch_history_specs(
+        history_source, recipe, features, pd.DatetimeIndex(grouped), strict_history=strict_history,
+    )
+    batches = [(frame, _HistoryContext(candidate_context(recipe), history))
                for frame, history in zip(predictions, histories, strict=True)]
     return batches, positions
 
 
 def final_parity_probe(
     train: pd.DataFrame, history_source: pd.DataFrame, recipe: Recipe, features: tuple[str, ...],
-) -> tuple[list[tuple[pd.DataFrame, dict]], list[np.ndarray]]:
+) -> tuple[list[tuple[pd.DataFrame, Mapping]], list[np.ndarray]]:
     """Check final state replay without using the sealed holdout file."""
     if not recipe.chronological:
         return candidate_batches(train.tail(128), history_source, recipe, features)
@@ -1196,7 +1389,7 @@ def future_probes(
     later = full.loc[future]
     mutable = [
         column for column in all_feature_subsets(full, recipe)["all_features"]
-        if column not in recipe.time_columns and column != recipe.group_col and column not in recipe.masked_feature_cols
+        if column not in recipe.time_columns and column != recipe.group_col
     ]
     if later.empty:
         later = (current if recipe.task == "ranking" else current.head(_SHADOW_ROWS)).copy(deep=True)
@@ -1216,7 +1409,7 @@ def future_probes(
             if recipe.task == "ranking" else later.nsmallest(_SHADOW_ROWS, recipe.origin_col)
         )
         changed = changed_full.loc[later.index]
-    history = candidate_context(recipe, history=_history(full, recipe, features, origin))
+    history = candidate_context(recipe, history=_history(full, recipe, features, origin) if recipe.history_enabled else None)
     prefix = _view(current, recipe, features, include_target=False)
     return FutureProbe(
         origin.isoformat(), positions,

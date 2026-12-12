@@ -17,9 +17,3 @@ def project_root() -> Path:
             if _is_checkout(candidate):
                 return candidate
     raise FileNotFoundError("Run from the research harness checkout or set HARNESS_PROJECT_ROOT.")
-
-
-def data_paths(root: Path) -> tuple[Path, Path]:
-    database = Path(os.getenv("SERVICE_DATABASE_PATH", root / "var" / "service.sqlite3"))
-    artifacts = Path(os.getenv("ARTIFACT_ROOT", root / "var" / "artifacts"))
-    return database, artifacts

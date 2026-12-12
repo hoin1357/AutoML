@@ -18,7 +18,7 @@ $env:HARNESS_KITCHEN_BACKEND = 'windows_guarded'
 
 1. **임시 작업폴더:** 실행마다 `harness-kitchen-` 임시 폴더 아래 `work`, `tmp`, `mlkit`를 만듭니다. 작업 디렉터리는 `work`이며 종료 시 정리합니다.
 2. **최소 코드 노출:** `components/`의 허용 파일만 `mlkit/harness/model_lab/components/`로 복사합니다. 호스트 심판·브로커·레지스트리는 복사하지 않습니다.
-3. **환경변수 화이트리스트:** 부모에게서 `SYSTEMROOT`, `COMSPEC`, `WINDIR`, `OS`, `PROCESSOR_ARCHITECTURE`만 가져옵니다. PATH와 HOME·TMP·TEMP는 다시 만듭니다. API 키, `HARNESS_*`, `PYTHONPATH`를 그대로 전달하지 않습니다. BLAS·OpenMP 등은 단일 스레드로 설정합니다.
+3. **환경변수 화이트리스트:** 부모에게서 `SYSTEMROOT`, `COMSPEC`, `WINDIR`, `OS`, `PROCESSOR_ARCHITECTURE`만 가져옵니다. PATH와 HOME·TMP·TEMP는 다시 만듭니다. API 키, `HARNESS_*`, `PYTHONPATH`를 그대로 전달하지 않습니다. BLAS·OpenMP와 워커 CPU 할당은 같은 스레드 상한을 사용합니다. 기본값은 `min(8, 사용 가능한 논리 CPU 수)`입니다. 부모에서 `HARNESS_WORKER_THREADS`로 상한을 설정할 수 있습니다.
 4. **Python 시작 옵션:** `-I -s -S -P -B -X utf8`을 사용합니다. 호스트 `sys.path`나 editable 설치의 `.pth` 훅을 따라가지 않고, `mlkit`, 표준 라이브러리, DLL과 설치된 `site-packages` 경로를 직접 지정합니다.
 5. **PID 핸드셰이크:** 작업 프로세스가 실제 PID를 4바이트로 먼저 보냅니다. 부모는 그 PID를 Win32 Job Object에 넣은 뒤 시작 신호 `G`와 입력을 보냅니다. 후보 코드와 외부 라이브러리는 신호 이전에 실행하지 않습니다. Windows 가상환경의 `python.exe`가 중간 실행기여도 실제 작업 프로세스를 제한합니다.
 6. **실행과 정리:** AST 검사와 Python audit hook을 적용합니다. 부모는 시간·응답 크기를 확인합니다. 실패·초과·종료 시 Job의 프로세스를 종료하고 파이프와 임시 폴더를 정리합니다.

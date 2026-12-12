@@ -1,0 +1,9 @@
+{
+  "task": "regression",
+  "target_col": "total_bikes",
+  "origin_col": "origin",
+  "target_on_col": "target_on",
+  "row_id_col": "row_id",
+  "holdout_start": "2025-01-01T00:00:00Z",
+  "conservative_lag_assumption": "운행일 D의 일별 자전거 통행량 집계는 D+2 00:00 UTC에 확정된다고 보수적으로 가정합니다. 당일 방향별 통행량(northbound_bikes, southbound_bikes)은 사후 관측치이므로 입력에서 제외합니다."
+}

@@ -1,0 +1,10 @@
+{
+  "task": "regression",
+  "target_col": "ridership",
+  "origin_col": "origin",
+  "target_on_col": "target_on",
+  "group_col": "mode_code",
+  "row_id_col": "row_id",
+  "holdout_start": "2024-10-01T00:00:00Z",
+  "conservative_lag_assumption": "사후 정정 이력 미보유 — 운행일 D의 수단별 집계는 D+3 00:00 UTC에 확정된다고 보수적으로 가정합니다."
+}

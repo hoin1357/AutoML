@@ -4,35 +4,77 @@ The worker accepts the same operations regardless of the design transport.
 Invalid development inputs fail closed to a header-only Search CSV.
 """
 
-from dataclasses import replace
+import csv
 import hashlib
+from itertools import islice
 import json
 import math
 import os
 from pathlib import Path, PureWindowsPath
 import re
+import secrets
 import stat
 import subprocess
 import sys
 import threading
 import time
 
-from harness.broker.injection_guard import _LOCAL_PATH
+from harness.broker.injection_guard import _LOCAL_PATH, InjectionBlocked, validate_output
 from .. import referee
 from ..design_package import execution_contract_to_referee_recipe
-from ..runtime.windows import _runtime_paths
+from ..runtime.paths import host_runtime_paths
 from ..runtime.windows_job import WindowsJob
-from .context import _CONTRACT_FIELDS, project_search_feedback
+from ._workspace_worker import ALLOWED, STATIC_DENIAL_EXIT_CODE, STATIC_DENIAL_FIELDS, static_denial_tokens
+from .context import _CONTRACT_FIELDS, project_search_feedback, runtime_column_visibility, search_workspace_columns
+
+
+_PIPE_CAPTURE_LIMIT = 1_000_000
+_OUTPUT_PREVIEW_LIMIT = 24576
+
+
+def _contains_complete_search_row(path, start, end):
+    if end < start:
+        return False
+    with path.open(encoding="utf-8", errors="replace") as stream:
+        rows = csv.reader(islice(stream, end), strict=True)
+        try:
+            next(rows, None)  # The header may span multiple physical lines.
+            while rows.line_num < end:
+                first_line = rows.line_num + 1
+                row = next(rows, None)
+                if row is None:
+                    break
+                if row and first_line >= start:
+                    return True
+        except csv.Error:
+            pass  # The visible slice can end midway through a quoted record.
+    return False
+
+
+class _PipeCapture:
+    def __init__(self, tail_size=0):
+        self.prefix = bytearray()
+        self.tail = b""
+        self.tail_size = tail_size
+        self.size = 0
+
+    def read(self, stream):
+        with stream:
+            while chunk := stream.read(64 * 1024):
+                self.size += len(chunk)
+                self.prefix.extend(chunk[:_PIPE_CAPTURE_LIMIT - len(self.prefix)])
+                if self.tail_size:
+                    self.tail = (self.tail + chunk)[-self.tail_size:]
 
 
 class SearchWorkspace:
-    def __init__(self, workspace_dir, development_path=None, package=None, contract=None):
+    def __init__(self, workspace_dir, development_path=None, package=None, contract=None, *, ontology=None):
         self.workspace_dir = Path(workspace_dir).resolve()
         self.workspace_dir.mkdir(parents=True, exist_ok=True)
         for name in ("notes", "candidates", "notes/.tmp"):
             self._resolve(name).mkdir(parents=True, exist_ok=True)
         if development_path is not None:
-            self.initialize(development_path, package, contract)
+            self.initialize(development_path, package, contract, ontology=ontology)
 
     def _resolve(self, path):
         if (not isinstance(path, str) or not path or Path(path).is_absolute()
@@ -63,33 +105,42 @@ class SearchWorkspace:
             return re.sub(_LOCAL_PATH.pattern, "<local-path>", value, flags=re.I)
         return value
 
-    def initialize(self, development_path, package, contract):
-        import pandas as pd
-        from harness.service_ontology.catalog import ServiceOntology
+    def write_ontology(self, ontology):
         from harness.service_ontology.linkml_store import to_linkml_yaml
 
+        self._resolve("ontology.yaml").write_text(self.sanitize(to_linkml_yaml(ontology)), encoding="utf-8")
+
+    def initialize(self, development_path, package, contract, *, ontology=None):
+        import pandas as pd
+        from harness.service_ontology.catalog import ServiceOntology
+
         recipe = referee.parse_recipe(execution_contract_to_referee_recipe(contract))
-        columns = list(dict.fromkeys(c for c in (
-            *recipe.feature_cols, recipe.target_col, *recipe.time_columns, recipe.group_col, recipe.row_id_col,
-        ) if c))
+        columns = search_workspace_columns(recipe)
         search = pd.DataFrame(columns=columns)
         try:
-            content = Path(development_path).read_bytes()
-            if hashlib.sha256(content).hexdigest() == recipe.holdout_sha256:
+            content = development_path if isinstance(development_path, bytes) else Path(development_path).read_bytes()
+            if hashlib.sha256(content).hexdigest() in recipe.holdout_digests:
                 raise ValueError("Sealed input is not Search data.")
             # Partition before dtype inference. Static reservation has already
             # happened in prepare_frame; never partition that reservation twice.
             frame = referee.prepare_frame(content, recipe, search_only=True)
-            partition = referee._search_development(frame, replace(recipe, confirmation_fraction=None))
-            search = partition.loc[:, columns]
+            projected = referee.search_prediction_view(frame, recipe)
+            projected_search = frame.loc[:, columns].reset_index(drop=True)
+            for column in recipe.feature_cols:
+                projected_search[column] = projected[column]
+            search = projected_search
         except (ValueError, KeyError, TypeError, OSError):
             pass  # No raw-data fallback, including single-row mock fixtures.
-        self._resolve("search_data.csv").write_text(search.to_csv(index=False), encoding="utf-8")
-        self._resolve("ontology.yaml").write_text(
-            self.sanitize(to_linkml_yaml(ServiceOntology.model_validate(package.ontology))), encoding="utf-8")
+        self._resolve("search_data.csv").write_text(search.to_csv(index=False), encoding="utf-8", newline="")
+        self.write_ontology(ontology if ontology is not None else ServiceOntology.model_validate(package.ontology))
         raw = contract.model_dump(mode="json")
         public = {key: raw[key] for key in (*_CONTRACT_FIELDS, "folds", "gate", "secondary_gates", "screen_fold_ids")
-                  if key in raw}
+                  if key in raw and key != "holdout_sha256"}
+        public.update(runtime_column_visibility(recipe))
+        public["search_data_availability"] = {
+            "predictors": "masked_at_each_prediction_origin",
+            "history": "Candidate pipelines can use their bounded history_df for authorized later publications."
+        }
         self._resolve("execution_contract.json").write_text(
             json.dumps(self.sanitize(public), ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -131,44 +182,56 @@ class SearchWorkspace:
                     continue
         return {"files": sorted(files, key=lambda f: f["path"])[:200]}
 
-    def read_file(self, path, start_line=None, end_line=None):
+    def read_file(self, path, start_line=None, end_line=None, *, max_bytes=32768, track_search_reads=False):
         resolved = self._resolve(path)
         start = 1 if start_line is None else start_line
         end = start + 199 if end_line is None else end_line
         if type(start) is not int or type(end) is not int or start < 1 or end < start:
             raise ValueError("Invalid line range.")
-        limit, content, size, last, total = min(end, start + 399), [], 0, start - 1, 0
+        limit, content, size, last, last_complete, total = min(end, start + 399), [], 0, start - 1, start - 1, 0
         clipped = False
         with resolved.open(encoding="utf-8", errors="replace") as stream:
             for total, line in enumerate(stream, 1):
                 if start <= total <= limit and not clipped:
                     safe = self.sanitize(line).encode("utf-8")
-                    remaining = 32768 - size
+                    remaining = max_bytes - size
                     part = safe[:remaining].decode("utf-8", errors="ignore")
                     content.append(part)
                     size += len(part.encode("utf-8"))
                     last = total
                     clipped = len(safe) > remaining
-        return {"path": resolved.relative_to(self.workspace_dir).as_posix(), "start_line": start,
-                "end_line": last, "total_lines": total, "truncated": clipped or total > last,
-                "content": "".join(content)}
+                    if not clipped:
+                        last_complete = total
+        result = {"path": resolved.relative_to(self.workspace_dir).as_posix(), "start_line": start,
+                  "end_line": last, "total_lines": total, "truncated": clipped or total > last,
+                  "content": "".join(content)}
+        if track_search_reads:
+            result["search_rows_consumed"] = (
+                resolved == self.workspace_dir / "search_data.csv"
+                and _contains_complete_search_row(resolved, start, last_complete)
+            )
+        return result
 
-    def run_python(self, code, *, timeout_seconds=60.0):
+    def run_python(self, code, *, timeout_seconds=60.0, track_search_reads=False):
         if not isinstance(code, str) or not 0 < len(code) <= 65536:
             raise ValueError("Python code must contain 1 to 65536 characters.")
         if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
             raise ValueError("Invalid workspace timeout.")
-        worker = Path(__file__).with_name("_workspace_worker.py").read_text(encoding="utf-8")
+        worker = str(Path(__file__).resolve().with_name("_workspace_worker.py"))
         temp = self._resolve("notes/.tmp")
         env = {key: os.environ[key] for key in ("SYSTEMROOT", "WINDIR") if key in os.environ}
-        env.update({key: str(temp) for key in ("HOME", "TMP", "TEMP", "USERPROFILE")})
+        env.update({key: str(temp) for key in ("HOME", "TMP", "TMPDIR", "TEMP", "USERPROFILE")})
         env.update(OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1", MKL_NUM_THREADS="1",
                    NUMEXPR_NUM_THREADS="1", JOBLIB_MULTIPROCESSING="0")
         bootstrap = ("import os,sys; print(os.getpid(), flush=True); "
                      "gate=sys.stdin.readline(); sys.exit(1) if gate.strip() != 'GO' else None; "
-                     f"sys.path[:]={_runtime_paths()!r}; sys.argv[:]=['workspace']; "
-                     f"exec(compile({worker!r}, '<workspace-worker>', 'exec'))")
+                     f"sys.path[:]={host_runtime_paths()!r}; sys.argv[:]=['workspace']; "
+                     f"exec(compile(open({worker!r}, 'rb').read(), '<workspace-worker>', 'exec'))")
         process, job = None, None
+        readers, writer = [], None
+        read_marker = secrets.token_hex(16) if track_search_reads else None
+        stdout_capture = _PipeCapture()
+        stderr_capture = _PipeCapture(tail_size=len(read_marker) + 2 if read_marker else 0)
         started = time.monotonic()
         try:
             if sys.platform == "win32":
@@ -180,41 +243,103 @@ class SearchWorkspace:
             )
             ready, header = threading.Event(), []
             def handshake():
-                header.append(process.stdout.readline())
-                ready.set()
-            reader = threading.Thread(target=handshake, daemon=True)
-            reader.start()
+                try:
+                    header.append(process.stdout.readline(32))
+                finally:
+                    ready.set()
+            startup = threading.Thread(target=handshake, daemon=True)
+            readers.append(startup)
+            startup.start()
             if not ready.wait(timeout_seconds) or not header or not header[0].strip().isdigit():
                 raise TimeoutError("Workspace worker startup failed.")
             if job:
                 job.assign_pid(int(header[0]))
-            stdout, stderr = process.communicate(
-                b"GO\n" + json.dumps({"code": code}).encode("utf-8"),
-                timeout=max(.01, timeout_seconds - (time.monotonic() - started)),
-            )
-            exit_code = process.returncode
+
+            def send_request():
+                try:
+                    with process.stdin:
+                        process.stdin.write(b"GO\n" + json.dumps({
+                            "code": code, "search_read_marker": read_marker,
+                        }).encode("utf-8"))
+                except OSError:
+                    pass
+
+            for stream, capture in ((process.stdout, stdout_capture), (process.stderr, stderr_capture)):
+                reader = threading.Thread(target=capture.read, args=(stream,), daemon=True)
+                readers.append(reader)
+                reader.start()
+            writer = threading.Thread(target=send_request, daemon=True)
+            writer.start()
+            exit_code = process.wait(timeout=max(.01, timeout_seconds - (time.monotonic() - started)))
         except (subprocess.TimeoutExpired, TimeoutError):
             if job:
                 job.terminate()
-            if process:
-                process.kill()
-                stdout, stderr = process.communicate()
-            else:
-                stdout, stderr = b"", b""
-            exit_code, stderr = 124, stderr + b"\nWorkspace timeout exceeded."
+            exit_code = 124
         finally:
             if process and process.poll() is None:
                 process.kill()
                 process.wait()
             if job:
                 job.close()
+            for reader in readers:
+                reader.join()
+            if writer:
+                writer.join()
+            if process:
+                for stream in (process.stdin, process.stdout, process.stderr):
+                    stream.close()
+
+        stdout, stderr = stdout_capture.prefix, stderr_capture.prefix
+        stderr_size = stderr_capture.size
+        extra = {}
+        if read_marker is not None:
+            marker = read_marker.encode("ascii")
+            suffix = next((marker + newline for newline in (b"\r\n", b"\n")
+                           if stderr_capture.tail.endswith(marker + newline)), None)
+            extra["search_rows_consumed"] = exit_code == 0 and suffix is not None
+            if suffix is not None:
+                stderr_size -= len(suffix)
+                stderr = stderr[:stderr_size]
+        if exit_code == 124:
+            stderr += b"\nWorkspace timeout exceeded."
+        denied = exit_code == STATIC_DENIAL_EXIT_CODE
+        if denied:
+            try:
+                diagnostics = json.loads(stderr)
+            except (TypeError, ValueError):
+                diagnostics = {}
+            if not isinstance(diagnostics, dict):
+                diagnostics = {}
+            reason_code, line = diagnostics.get("reason_code"), diagnostics.get("line")
+            if (type(reason_code) is str and reason_code in STATIC_DENIAL_FIELDS
+                    and type(line) is int and 1 <= line <= len(code.splitlines())):
+                extra.update(reason_code=reason_code, line=line, allowed_modules=sorted(ALLOWED))
+                tokens = static_denial_tokens(reason_code, diagnostics)
+                try:
+                    validate_output(tokens, "")
+                except InjectionBlocked:
+                    pass
+                else:
+                    extra.update(tokens)
+            stdout, stderr = b"", b""
         stdout = self.sanitize(stdout.decode("utf-8", errors="replace").replace("\r\n", "\n"))
         stderr = self.sanitize(stderr.decode("utf-8", errors="replace").replace("\r\n", "\n"))
-        overflow = len(stdout) > 24576
+        overflow = len(stdout) > _OUTPUT_PREVIEW_LIMIT
+        capture_truncated = stdout_capture.size > _PIPE_CAPTURE_LIMIT
         if overflow:
-            self._resolve("notes/last_eda_output.txt").write_text(stdout, encoding="utf-8")
-        return {"exit_code": exit_code, "stdout": stdout[:24576], "stderr": stderr[:24576],
-                "truncated": overflow or len(stderr) > 24576,
+            encoded = stdout.encode("utf-8")
+            if len(encoded) > _PIPE_CAPTURE_LIMIT:
+                stdout = encoded[:_PIPE_CAPTURE_LIMIT].decode("utf-8", errors="ignore")
+                capture_truncated = True
+            self._resolve("notes/last_eda_output.txt").write_text(stdout, encoding="utf-8", newline="")
+        if overflow and capture_truncated:
+            extra["overflow_file_truncated"] = True
+        return {"exit_code": exit_code, "stdout": stdout[:_OUTPUT_PREVIEW_LIMIT],
+                "stderr": stderr[:_OUTPUT_PREVIEW_LIMIT],
+                "truncated": overflow or len(stderr) > _OUTPUT_PREVIEW_LIMIT or capture_truncated
+                             or stderr_size > _PIPE_CAPTURE_LIMIT,
                 "overflow_file": "notes/last_eda_output.txt" if overflow else None,
                 "total_output_lines": len(stdout.splitlines()),
-                "notes_files": [f["path"] for f in self.list_files()["files"] if f["path"].startswith("notes/")]}
+                "notes_files": [] if denied else [f["path"] for f in self.list_files()["files"]
+                                                   if f["path"].startswith("notes/")],
+                **extra}

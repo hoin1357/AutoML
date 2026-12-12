@@ -96,7 +96,8 @@ def validate_pipeline_spec(spec, contract) -> dict:
     options = spec.model_dump(exclude={"task", "target_col", "feature_cols"})
     options.update(task=contract.task, feature_cols=list(columns), seed=contract.seed)
     clocks = {name: getattr(contract, name) for name in
-              ("origin_col", "target_on_col", "available_on_col", "group_col")}
+              ("origin_col", "available_on_col", "group_col")}
+    clocks["target_on_col"] = contract.settlement_column
     split = dict(spec.split_options)
     if set(split) - {*clocks, "validation_fraction", "n_splits", "n_inner_folds", "selection_metric", "capacity"}:
         raise ValueError("Unsupported split_options or contract override.")
@@ -109,7 +110,7 @@ def validate_pipeline_spec(spec, contract) -> dict:
             raise ValueError(f'{name} must be a positive integer.')
     derived = set()
     if spec.history_config is not None:
-        if contract.history_feature_cols is None or not contract.origin_col or not contract.target_on_col:
+        if contract.history_feature_cols is None or not contract.origin_col or not contract.settlement_column:
             raise ValueError("History requires an execution contract with approved history and clocks.")
         history = dict(spec.history_config)
         fixed = {**clocks, "target_col": contract.target_col, "feature_available_on": contract.feature_available_on,

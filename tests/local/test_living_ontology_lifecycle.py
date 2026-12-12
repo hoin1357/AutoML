@@ -4,6 +4,7 @@ import json
 import pickle
 
 import joblib
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -44,7 +45,8 @@ def frozen_runs(tmp_path, monkeypatch):
     monkeypatch.setenv("HARNESS_REFEREE_LEDGER", str(tmp_path / "trusted"))
     data = _data()
 
-    def freeze(name, start, *, bias, actual_shift=0, validation=None, minimum_gain=0.5):
+    def freeze(name, start, *, bias, actual_shift=0, validation=None, minimum_gain=0.5,
+               recipe_overrides=None, approved=()):
         development = data.iloc[:start]
         forward = data.iloc[start:start + 5].copy()
         forward["y"] += actual_shift
@@ -62,6 +64,7 @@ def frozen_runs(tmp_path, monkeypatch):
             "secondary_gates": {"rmse_max": 10, "max_prediction_bin_abs_bias": 10},
             "min_promotion_gain": minimum_gain,
         }
+        recipe.update(recipe_overrides or {})
         parsed = referee.parse_recipe(recipe)
         prepared = referee.prepare_frame(development, parsed)
         train = referee.candidate_train(referee.final_training(prepared, parsed), parsed, ("x",))
@@ -88,14 +91,114 @@ def frozen_runs(tmp_path, monkeypatch):
             ]},
         }
         run = tmp_path / name
-        referee._commit_run(run, {
-            "candidate_pipeline.py": PIPELINE.encode(), "recipe.json": referee._json_bytes(recipe),
-            "report.json": referee._json_bytes(report), "model.joblib": state_bytes.getvalue(),
-            "development.pkl": pickle.dumps(prepared), "policy.pkl": pickle.dumps(policy),
-        })
+        token = referee._EXTRA_MODULES.set(approved)
+        try:
+            referee._commit_run(run, {
+                "candidate_pipeline.py": PIPELINE.encode(), "recipe.json": referee._json_bytes(recipe),
+                "report.json": referee._json_bytes(report), "model.joblib": state_bytes.getvalue(),
+                "development.pkl": pickle.dumps(prepared), "policy.pkl": pickle.dumps(policy),
+            })
+        finally:
+            referee._EXTRA_MODULES.reset(token)
         return run, path, forward
 
     return freeze
+
+
+def _frozen_predictions(_source, artifact, batches, _target, **_kwargs):
+    bias = joblib.load(io.BytesIO(artifact))
+    return [frame["x"].to_numpy(dtype=float) + bias for frame, _ in batches]
+
+
+@pytest.mark.parametrize(("recipe_overrides", "failure"), [
+    ({"gate": {"mean_max": 0, "min_gain": 0}}, "mean_max"),
+    ({"secondary_gates": {"rmse_max": 0}}, "rmse_max"),
+    ({"gate": {"mean_max": 100, "min_gain": 0}, "secondary_gates": {}}, "strict_baseline_improvement"),
+])
+def test_official_holdout_can_reject_a_qualified_candidate(frozen_runs, monkeypatch, recipe_overrides, failure):
+    run, held, _ = frozen_runs("frozen", 20, bias=1, recipe_overrides=recipe_overrides)
+    predict = _frozen_predictions
+    if failure == "strict_baseline_improvement":
+        policy = pickle.loads((run / "policy.pkl").read_bytes())
+        constant = policy["rules"]["constant_median"]["prediction"]
+
+        def predict(_source, _artifact, batches, _target, **_kwargs):
+            return [np.full(len(frame), constant) for frame, _ in batches]
+
+    monkeypatch.setattr(kitchen, "predict_frozen_batches", predict)
+    result = referee.freeze_and_evaluate_holdout(run, held)
+    assert result["pre_holdout_recommendation"] == "deploy_ml"
+    assert result["deployment_recommendation"] == "hold_needs_data_or_enrichment"
+    assert result["official_gate_results"][failure] is False
+    if failure == "strict_baseline_improvement":
+        assert result["official_gate_results"]["min_gain"] is True
+        assert result["metrics"]["baseline_gain"] == 0
+
+
+def test_holdout_validates_the_frozen_shape_before_reading_or_reserving(frozen_runs, monkeypatch, tmp_path):
+    run, _, _ = frozen_runs("bad-predictions", 20, bias=1)
+    monkeypatch.setattr(kitchen, "predict_frozen_batches", lambda *args, **kwargs: [np.zeros((1, 3))])
+    with pytest.raises(ValueError, match="one numeric prediction per evaluation row"):
+        referee.freeze_and_evaluate_holdout(run, tmp_path / "holdout-must-not-be-read")
+    assert not list((referee._ledger() / "holdouts").glob("*.json"))
+
+
+def test_holdout_recovers_only_the_exact_pending_claim_and_reuses_saved_scores(frozen_runs, monkeypatch, tmp_path):
+    run, held, _ = frozen_runs("frozen", 20, bias=1)
+    other_model, _, _ = frozen_runs("other-model", 20, bias=2)
+    other_recipe, _, _ = frozen_runs("other-recipe", 20, bias=1, minimum_gain=1)
+    monkeypatch.setattr(kitchen, "predict_frozen_batches", _frozen_predictions)
+    claim_path = referee._ledger() / "holdouts" / f"{hashlib.sha256(held.read_bytes()).hexdigest()}.json"
+    save = referee._save_holdout_result
+    commit = referee.HoldoutTicket.commit
+
+    def fail(*args, **kwargs):
+        raise OSError("simulated crash")
+
+    monkeypatch.setattr(referee, "_save_holdout_result", fail)
+    with pytest.raises(OSError, match="simulated crash"):
+        referee.freeze_and_evaluate_holdout(run, held)
+    assert json.loads(claim_path.read_bytes())["status"] == "pending"
+    assert not (run / "holdout.json").exists()
+    for other in (other_model, other_recipe):
+        with pytest.raises(ValueError, match="already been claimed"):
+            referee.freeze_and_evaluate_holdout(other, tmp_path / "holdout-must-not-be-read")
+
+    monkeypatch.setattr(referee, "_save_holdout_result", save)
+    monkeypatch.setattr(referee.HoldoutTicket, "commit", fail)
+    with pytest.raises(OSError, match="simulated crash"):
+        referee.freeze_and_evaluate_holdout(run, held)
+    saved = (run / "holdout.json").read_bytes()
+    assert json.loads(claim_path.read_bytes())["status"] == "pending"
+
+    monkeypatch.setattr(referee.HoldoutTicket, "commit", commit)
+    monkeypatch.setattr(kitchen, "predict_frozen_batches", fail)
+    assert referee.freeze_and_evaluate_holdout(run, tmp_path / "holdout-must-not-be-read") == json.loads(saved)
+    assert json.loads(claim_path.read_bytes())["status"] == "committed"
+    assert saved == (run / "evaluation.json").read_bytes()
+    with pytest.raises(ValueError, match="one-time official evaluation"):
+        referee.freeze_and_evaluate_holdout(run, held)
+
+
+def test_lifecycle_frozen_repredictions_use_each_runs_own_allowlist(frozen_runs, monkeypatch, tmp_path):
+    champion, champion_holdout, _ = frozen_runs("first", 20, bias=2, approved=("first_optional",))
+    challenger, challenger_holdout, _ = frozen_runs("second", 30, bias=1, approved=("second_optional",))
+    approvals = []
+
+    def predict(source, artifact, batches, target, *, extra_allowed_modules, **kwargs):
+        approvals.append((joblib.load(io.BytesIO(artifact)), extra_allowed_modules))
+        return _frozen_predictions(source, artifact, batches, target, **kwargs)
+
+    monkeypatch.setattr(kitchen, "predict_frozen_batches", predict)
+    ledger = tmp_path / "promotion.jsonl"
+    assert decide_promotion(ledger, wave_id="first", challenger_run_dir=champion,
+                            holdout_path=champion_holdout)["decision"] == "promote_challenger"
+    approvals.clear()
+    assert decide_promotion(ledger, wave_id="second", challenger_run_dir=challenger,
+                            holdout_path=challenger_holdout)["decision"] == "promote_challenger"
+    assert approvals.count((1, ("second_optional",))) == 3
+    assert approvals.count((2, ("first_optional",))) == 2
+    assert len(approvals) == 5
 
 
 def test_frozen_champion_monitors_exact_drift_without_fit(frozen_runs, monkeypatch):

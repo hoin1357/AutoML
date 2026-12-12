@@ -1,5 +1,6 @@
 """Inspect approved development inputs without fitting a model."""
 
+from collections import Counter
 from datetime import date
 
 from .contract import LabFold, LabSpec, read_rows
@@ -22,7 +23,7 @@ def _fold_profile(records: list[dict], fold: LabFold, task: str) -> dict:
         issues.append("fewer_than_two_mature_training_rows")
     if not validation:
         issues.append("no_validation_rows")
-    if task == "binary" and training and len({row["target"] for row in training}) == 1:
+    if task in {"binary", "multiclass"} and training and len({row["target"] for row in training}) == 1:
         issues.append("only_one_training_class")
     if task == "ranking" and validation and not any(row["target"] > 0 for row in validation):
         issues.append("no_positive_validation_targets")
@@ -44,8 +45,22 @@ def describe_development(data: bytes, spec: LabSpec | dict) -> dict:
     records = read_rows(data, checked, scope="development")
     origins = {row["origin"] for row in records}
 
-    positive = sum(row["target"] > 0 for row in records)
-    zero = sum(row["target"] == 0 for row in records)
+    numeric = (checked.column_types or {}).get("target", "numeric") == "numeric"
+    development_profile = {"development_rows": len(records), "development_origins": len(origins)}
+    target_signs = None
+    if numeric:
+        positive = sum(row["target"] > 0 for row in records)
+        zero = sum(row["target"] == 0 for row in records)
+        development_profile["development_positive_targets"] = positive
+        target_signs = {"negative": len(records) - zero - positive, "zero": zero, "positive": positive}
+    classes = None
+    if checked.task in {"binary", "multiclass"}:
+        counts = Counter(row["target"] for row in records)
+        if checked.task == "binary" and numeric:
+            classes = {"0": counts[0.0], "1": counts[1.0]}
+        else:
+            # Report class sizes without projecting raw labels into metadata.
+            classes = {str(index): count for index, count in enumerate(sorted(counts.values(), reverse=True))}
     constant_features = [
         feature.column for feature in checked.features
         if all(row[feature.column] == records[0][feature.column] for row in records)
@@ -53,16 +68,12 @@ def describe_development(data: bytes, spec: LabSpec | dict) -> dict:
 
     return {
         "schema_version": SCHEMA_VERSION,
-        "development_profile": {
-            "development_rows": len(records),
-            "development_origins": len(origins),
-            "development_positive_targets": positive,
-        },
+        "development_profile": development_profile,
         "first_origin": min(origins).isoformat(),
         "last_origin": max(origins).isoformat(),
         "feature_count": len(checked.features),
         "constant_features": constant_features,
-        "target_sign_counts": {"negative": len(records) - zero - positive, "zero": zero, "positive": positive},
-        "class_counts": {"0": zero, "1": positive} if checked.task == "binary" else None,
+        "target_sign_counts": target_signs,
+        "class_counts": classes,
         "folds": [_fold_profile(records, fold, checked.task) for fold in checked.folds],
     }

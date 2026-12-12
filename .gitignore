@@ -5,6 +5,7 @@ __pycache__/
 build/
 dist/
 var/
+catboost_info/
 .env
 .env.*
 !.env.example

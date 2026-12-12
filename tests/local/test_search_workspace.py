@@ -116,6 +116,41 @@ def test_python_blocks_escape_routes(workspace, code):
     validate_output(result, "")
 
 
+@pytest.mark.parametrize(("blocked_source", "reason_code", "line", "diagnostics"), [
+    ("import os", "disallowed_import", 3, {"blocked_module": "os"}),
+    ("import os.path", "disallowed_import", 3, {"blocked_module": "os.path"}),
+    ("from math import (\n    sqrt as _alias,\n)", "disallowed_import", 4, {"blocked_symbol": "_alias"}),
+    ("print('private_marker'.__doc__)", "unsafe_attribute_access", 3, {"blocked_attribute": "__doc__"}),
+    ("(x\n .__class__)", "unsafe_attribute_access", 4, {"blocked_attribute": "__class__"}),
+    ("x.value = 1", "unsafe_attribute_access", 3, {"blocked_attribute": "value"}),
+    ("getattr('private_marker', 'upper')", "unsafe_call", 3, {"blocked_symbol": "getattr"}),
+    ("value = memoryview", "unsafe_name", 3, {"blocked_symbol": "memoryview"}),
+    ("print(_local)", "unsafe_name", 3, {"blocked_symbol": "_local"}),
+    ("import " + "a" * 64, "disallowed_import", 3, {"blocked_module": "a" * 64}),
+    ("import " + "a" * 65, "disallowed_import", 3, {}),
+    ("import \uAE08\uC9C0\uD328\uD0A4\uC9C0", "disallowed_import", 3, {}),
+    ("import holdout.csv", "disallowed_import", 3, {}),
+    ("from . import item", "disallowed_import", 3, {}),
+])
+def test_python_static_denial_reports_safe_diagnostics(tmp_path, blocked_source, reason_code, line, diagnostics):
+    workspace = SearchWorkspace(tmp_path)
+    (tmp_path / "notes" / "private_marker.txt").touch()
+    result = workspace.run_python(f"print('private_marker', 'C:/private/path_canary.csv')\n\n{blocked_source}")
+
+    assert result["exit_code"] != 0
+    assert result["reason_code"] == reason_code
+    assert result["line"] == line
+    assert result["allowed_modules"] == [
+        "collections", "csv", "datetime", "duckdb", "io", "itertools", "json", "math",
+        "numpy", "pandas", "pathlib", "re", "scipy", "sklearn", "statistics", "statsmodels",
+    ]
+    assert {key: value for key, value in result.items() if key.startswith("blocked_")} == diagnostics
+    assert result["stdout"] == result["stderr"] == ""
+    assert "private_marker" not in json.dumps(result)
+    assert "path_canary" not in json.dumps(result)
+    validate_output(result, "")
+
+
 def test_symlink_escape(workspace, tmp_path):
     w = workspace[0]
     link = w.workspace_dir / "escape.csv"
@@ -174,6 +209,17 @@ def test_tiny_invalid_input_is_empty_not_unsplit(workspace):
     assert pd.read_csv(w.workspace_dir / "search_data.csv").empty
 
 
+def test_unavailable_prediction_projection_leaves_only_header(workspace, monkeypatch):
+    w, package, contract, _, path = workspace
+
+    def fail(*args):
+        raise ValueError("prediction view unavailable")
+
+    monkeypatch.setattr(referee, "search_prediction_view", fail)
+    w.initialize(path, package, contract)
+    assert pd.read_csv(w.workspace_dir / "search_data.csv").empty
+
+
 def test_sanitization_and_read_byte_cap(workspace):
     w = workspace[0]
     code = "print(" + repr(str(w.workspace_dir)) + ")\nraise ValueError('C:/Windows/private.txt')"
@@ -222,6 +268,73 @@ def test_chronological_workspace_excludes_confirmation_and_holdout(workspace):
     assert pd.read_csv(w.workspace_dir / "search_data.csv").empty
 
 
+def test_workspace_and_design_context_report_actual_worker_columns(tmp_path, monkeypatch):
+    from harness.model_lab import kitchen
+    from harness.model_lab._kitchen_worker import _materialize_history
+    from harness.model_lab.orchestration.context import build_model_design_context
+
+    terms = agreement()
+    terms["approved_inputs"].append("published")
+    terms["feature_available_on"] = {"x": "late"}
+    package = build_design_package(ontology=ontology(), design_agreement=terms)
+    settings = config()
+    settings.pop("confirmation_fraction")
+    settings.update(
+        split_mode="chronological", origin_col="origin", target_on_col="target_on", row_id_col="row_id",
+        available_on_col="available_on", holdout_start="2025-01-12", feature_cols=["x", "published"],
+        feature_subsets={"all_features": ["published", "x"], "x_only": ["x"]},
+        history_policy="rolling_observed", history_feature_cols=["x"],
+        folds=[dict(fold_id="search", train_end="2025-01-03", validation_start="2025-01-04",
+                    validation_end="2025-01-05")],
+        confirmation_folds=[dict(fold_id="confirm", train_end="2025-01-07", validation_start="2025-01-08",
+                                 validation_end="2025-01-09")],
+    )
+    contract = build_execution_contract(package, settings)
+    dates = pd.date_range("2025-01-01", periods=10)
+    data = pd.DataFrame({"origin": dates, "target_on": dates + pd.Timedelta(days=1), "available_on": dates,
+                         "late": dates, "group": 1, "row_id": np.arange(10), "x": np.arange(10), "published": 1,
+                         "outcome": np.arange(10) * 2})
+    path = tmp_path / "development.csv"
+    data.to_csv(path, index=False)
+    w = SearchWorkspace(tmp_path / "search_workspace", path, package, contract)
+    search = pd.read_csv(w.workspace_dir / "search_data.csv")
+    assert not search.empty
+    public = json.loads((w.workspace_dir / "execution_contract.json").read_text(encoding="utf-8"))
+    context = build_model_design_context(package, contract)["execution_contract"]
+
+    request_columns = []
+
+    def request(payload, _timeout):
+        batches = payload["batches"]
+        request_columns.append((
+            list(payload["train"].columns), [list(frame.columns) for frame, _, _ in batches],
+            [list(payload["context"]["history_df"].columns),
+             *(list(_materialize_history(*history).columns) for _, _, history in batches)],
+        ))
+        return [frame["x"].to_numpy() for frame, _, _ in batches], b"", None
+
+    monkeypatch.setattr(kitchen, "_request", request)
+    monkeypatch.setenv("HARNESS_REFEREE_LEDGER", str(tmp_path / "ledger"))
+    candidate = tmp_path / "candidate.py"
+    candidate.write_text("def fit(train_df, target_col, context):\n    return None\n"
+                         "def predict(eval_df, model_state, context):\n    return eval_df['x']\n", encoding="utf-8")
+    referee.quick_screen_candidate(candidate, execution_contract_to_referee_recipe(contract), path)
+    (fit_columns, predict_batches, histories), = request_columns
+    assert fit_columns == ["published", "x", "origin", "group", "outcome", "target_on", "available_on"]
+    assert predict_batches and all(columns == ["published", "x", "origin", "group"] for columns in predict_batches)
+    for columns in histories:
+        assert columns == [*fit_columns[1:], "late"]
+    for projection in (public, context):
+        assert projection["fit_visible_columns"] == fit_columns
+        assert projection["predict_visible_columns"] == predict_batches[0]
+        assert projection["history_visible_columns"] == histories[0]
+        assert set(projection["search_only_columns"]) == set(search).difference(fit_columns, predict_batches[0], histories[0])
+        assert projection["search_only_columns"] == ["row_id"]
+        subset = projection["runtime_columns_by_feature_subset"]["x_only"]
+        assert subset["fit_visible_columns"] == fit_columns[1:]
+        assert subset["predict_visible_columns"] == predict_batches[0][1:]
+
+
 @pytest.mark.parametrize("task,prediction_column", [
     ("regression", "predicted"), ("binary", "predicted_prob"),
     ("multiclass", "predicted_class"), ("ranking", "predicted_score"),
@@ -265,7 +378,7 @@ def test_predictions_snapshot_only_for_search(tmp_path, monkeypatch, task, predi
     monkeypatch.setattr(referee, "_future_mutation_checks", lambda *args: (check, [], 0.))
     monkeypatch.setattr(referee, "_batch_mutation_checks", lambda *args: (check, []))
     monkeypatch.setattr(referee, "_candidate_calibration", lambda *args, **kwargs: (.5, 0., None, None))
-    def finalize(*args):
+    def finalize(*args, **kwargs):
         assert referee._SEARCH_PREDICTIONS.get() is None
         return {}
     monkeypatch.setattr(referee, "_finalize_development", finalize)
@@ -282,6 +395,8 @@ def test_predictions_snapshot_only_for_search(tmp_path, monkeypatch, task, predi
         if task == "regression":
             np.testing.assert_allclose(predictions.residual, predictions.actual - predictions.predicted)
             np.testing.assert_allclose(predictions.abs_error, np.abs(predictions.residual))
+        if task == "multiclass":
+            np.testing.assert_allclose(predictions[[f"prob_{label}" for label in contract.classes]], 1 / 3)
         manifest = json.loads((output / "manifest.json").read_text())
         assert "search_predictions.csv" in manifest["files"]
         bundle = assemble_candidate(CandidateDesignTurn.model_validate({

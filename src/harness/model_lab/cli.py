@@ -1,5 +1,6 @@
 """JSON entry points for an operator or an LLM tool host."""
 
+from argparse import BooleanOptionalAction
 from pathlib import Path
 
 
@@ -24,7 +25,7 @@ def _transport_arguments(command):
 def add_parser(commands):
     lab = commands.add_parser("model-lab", help="Prepare service ontologies, data and model comparisons")
     actions = lab.add_subparsers(dest="action", required=True)
-    actions.add_parser("schema")
+    actions.add_parser("schema", help="Show the source materialization recipe schema")
     design_splits = actions.add_parser("design-splits", help="Design independent validation splits before Model Design")
     _transport_arguments(design_splits)
     for name in ("design-package", "base-config", "data", "output"):
@@ -34,15 +35,24 @@ def add_parser(commands):
     _transport_arguments(design_run)
     for name in ("design-package", "contract", "development", "output-dir"):
         design_run.add_argument(f"--{name}", type=Path, required=True)
+    design_run.add_argument("--search-eda", type=Path,
+                            help="Use a verified EDA result directory (defaults to OUTPUT_DIR/search_eda if present)")
     from .orchestration import DesignBudget
 
     defaults = DesignBudget()
-    for name in ("max_turns", "max_candidates", "max_failed_attempts", "max_screen_attempts", "max_runtime_seconds"):
+    for name in ("max_turns", "max_candidates", "max_failed_attempts", "max_screen_attempts",
+                 "max_explore_turns", "max_inspect_turns", "max_runtime_seconds",
+                 "max_library_requests", "max_consecutive_failures"):
         design_run.add_argument("--" + name.replace("_", "-"),
                                 type=float if name == "max_runtime_seconds" else int,
-                                default=getattr(defaults, name))
-    design_run.add_argument("--allow-library-install", action="store_true")
+                                default=getattr(defaults, name),
+                                help="Optional cap (unlimited when omitted)" if getattr(defaults, name) is None else None)
+    design_run.add_argument("--allow-library-install", action=BooleanOptionalAction,
+                            default=defaults.allow_library_install)
     design_run.add_argument("--resume", action="store_true")
+    build_package = actions.add_parser("build-package", help="Validate an agreed ontology and save its design package")
+    for name in ("ontology", "agreement", "output"):
+        build_package.add_argument(f"--{name}", type=Path, required=True)
     build_contract = actions.add_parser("build-contract", help="Compile an agreed ontology into an execution contract and referee recipe")
     for name in ("ontology", "agreement", "config", "output"):
         build_contract.add_argument(f"--{name}", type=Path, required=True)
@@ -54,46 +64,26 @@ def add_parser(commands):
     summary.add_argument("--profile", type=Path, required=True)
     summary.add_argument("--table", action="append", help="Include this source table (repeatable)")
     summary.add_argument("--source-metadata", type=Path, help="Published file or workbook metadata for date coverage")
-    recipe_context = actions.add_parser("onboard-context", help="Prepare a raw source mapping task for an LLM")
+    prepare = actions.add_parser("prepare-data", help="Materialize reviewed source joins and time-safe data for contract design")
+    for name in ("sources", "recipe", "output"):
+        prepare.add_argument(f"--{name}", type=Path, required=True)
+    recipe_context = actions.add_parser("onboard-context", help="Prepare a legacy raw source mapping task for an LLM")
     recipe_context.add_argument("--profile", type=Path, required=True)
     recipe_context.add_argument("--brief", required=True)
     recipe_context.add_argument("--policy", type=Path)
-    recipe_check = actions.add_parser("validate-recipe", help="Validate an LLM source mapping proposal")
+    recipe_check = actions.add_parser("validate-recipe", help="Validate a legacy LLM source mapping proposal")
     recipe_check.add_argument("--context", type=Path, required=True)
     recipe_check.add_argument("--recipe", type=Path, required=True)
-    onboard = actions.add_parser("onboard", help="Make an ontology and split numeric inputs from source tables")
+    onboard = actions.add_parser("onboard", help="Replay a legacy LabSpec source mapping")
     for name in ("sources", "recipe", "output"):
         onboard.add_argument(f"--{name}", type=Path, required=True)
     onboard.add_argument("--context", type=Path, help="Bind an LLM recipe to the original source profile and policy")
     onboard.add_argument("--development-preregistration", type=Path,
                          help="Allow a preregistered retrospective replay on verified development sources only")
-    profile = actions.add_parser("profile", help="Validate and summarize development data without fitting")
-    for name in ("spec", "development"):
-        profile.add_argument(f"--{name}", type=Path, required=True)
-    folds = actions.add_parser("folds", help="Draft chronological folds from a JSON list of origin dates")
-    folds.add_argument("--origins", type=Path, required=True)
-    folds.add_argument("--n-splits", type=int, default=3)
-    folds.add_argument("--test-size", type=int, required=True)
-    folds.add_argument("--embargo-days", type=int, default=0)
-    context = actions.add_parser("context", help="Build an ontology-only context for a model-planning LLM")
-    context.add_argument("--ontology", type=Path, required=True)
-    context.add_argument("--brief", required=True)
-    context.add_argument("--task", choices=("regression", "binary", "ranking"))
-    context.add_argument("--task-id")
-    context.add_argument("--profile", type=Path)
-    proposal = actions.add_parser("propose", help="Request a structured proposal with the configured LLM")
-    proposal.add_argument("--context", type=Path, required=True)
-    proposal.add_argument("--model", required=True)
-    apply = actions.add_parser("apply", help="Apply a proposal inside an already approved plan")
-    for name in ("spec", "context", "proposal", "ontology"):
-        apply.add_argument(f"--{name}", type=Path, required=True)
-    apply.add_argument("--inventory", type=Path)
-    for command in (recipe_context, recipe_check, onboard, context, proposal, apply):
+    for command in (recipe_context, recipe_check, onboard):
         command.add_argument("--agreement", type=Path,
                              help="Server evidence JSON with handoff, consultation_receipt, transcript, source_profile and source_register")
-    for command in (context, proposal, apply):
-        command.add_argument("--agreement-recipe", type=Path, help="Accepted-design source mapping")
-    design = actions.add_parser("validate-design", help="Check a consultation-bound design without reading observations or running a model")
+    design = actions.add_parser("validate-design", help="Check a legacy consultation-bound design using its metadata")
     for name in ("handoff", "consultation-receipt", "transcript", "source-profile", "source-register", "recipe",
                  "ontology", "proposal", "broker-proposal"):
         design.add_argument(f"--{name}", type=Path, required=True)
@@ -153,13 +143,22 @@ def handle(args, root):
     if action == "design-run":
         from .orchestration import DesignBudget, IterativeDesignController
 
-        budget = DesignBudget(max_turns=args.max_turns, max_candidates=args.max_candidates,
-                              max_failed_attempts=args.max_failed_attempts, max_screen_attempts=args.max_screen_attempts,
-                              max_runtime_seconds=args.max_runtime_seconds,
-                              allow_library_install=args.allow_library_install)
+        budget = DesignBudget.model_validate({name: getattr(args, name)
+                                              for name in DesignBudget.model_fields if hasattr(args, name)})
         return IterativeDesignController(_make_transport(args, root), prompts_dir=root / "prompts", budget=budget).run(
-            args.design_package, args.contract, args.development, args.output_dir, resume=args.resume,
+            args.design_package, args.contract, args.development, args.output_dir,
+            resume=args.resume, search_eda_dir=args.search_eda,
         )
+    if action == "build-package":
+        from .design_package import build_design_package, save_design_package
+
+        package = build_design_package(ontology=args.ontology, design_agreement=args.agreement)
+        output = args.output.resolve() / "design_package.json"
+        try:
+            save_design_package(package, output, exclusive=True)
+        except FileExistsError:
+            raise ValueError("build-package output artifact already exists.") from None
+        return {"status": "built", "service_id": package.service_id, "files": {"design_package": str(output)}}
     if action == "build-contract":
         import json
 
@@ -245,7 +244,6 @@ def handle(args, root):
         from .design_agreement import prepare_design_agreement
 
         agreement = prepare_design_agreement(**_json(args.agreement))
-    agreement_recipe = _json(args.agreement_recipe) if getattr(args, "agreement_recipe", None) else None
     if action == "validate-design":
         from .design_agreement import prepare_design_agreement, validate_design_package
 
@@ -261,12 +259,11 @@ def handle(args, root):
         metadata = _json(args.source_metadata) if args.source_metadata else None
         return build_data_capability_summary(_json(args.profile), table_ids=args.table, source_metadata=metadata)
     if action == "schema":
-        from .model_design import schemas
-        from .onboard import OnboardRecipe
+        from .onboard import PreparationRecipe
 
-        return {**schemas(), "onboard_recipe_schema": OnboardRecipe.model_json_schema()}
-    if action in {"raw-profile", "onboard"}:
-        from .onboard import inspect_sources, onboard
+        return {"preparation_recipe_schema": PreparationRecipe.model_json_schema()}
+    if action in {"raw-profile", "onboard", "prepare-data"}:
+        from .onboard import inspect_sources, onboard, prepare_data
 
         paths = _json(args.sources)
         if not isinstance(paths, dict) or not paths or not all(isinstance(item, str) and item for item in paths.values()):
@@ -275,6 +272,8 @@ def handle(args, root):
         if action == "raw-profile":
             return inspect_sources(sources, include_missing_rates=args.development_missing_rates)
         recipe = _json(args.recipe)
+        if action == "prepare-data":
+            return prepare_data(sources, recipe, args.output.resolve())
         if args.context is None:
             if agreement is not None or args.development_preregistration is not None:
                 raise ValueError("A bound design needs its checked onboarding context before materialization.")
@@ -302,36 +301,6 @@ def handle(args, root):
             policy = None if args.policy is None else _json(args.policy)
             return build_onboard_context(_json(args.profile), brief=args.brief, locked_policy=policy, agreement=agreement)
         return validate_recipe(_json(args.context), _json(args.recipe), agreement=agreement)
-    if action == "profile":
-        from .profile import describe_development
-
-        return describe_development(_file(args.development, limit=70_000_000), _json(args.spec))
-    if action == "folds":
-        from .folds import draft_folds
-
-        return draft_folds(_json(args.origins), n_splits=args.n_splits, test_size=args.test_size,
-                           embargo_days=args.embargo_days)
-    if action in {"context", "propose", "apply"}:
-        from .model_design import apply_proposal, build_context, propose
-
-        if action == "context":
-            profile = None if args.profile is None else _json(args.profile)
-            if isinstance(profile, dict) and profile.get("schema_version") == "model-lab-development-profile.v1":
-                profile = profile["development_profile"]
-            ontology = _json(args.ontology)
-            return build_context(ontology, brief=args.brief, task=args.task, task_id=args.task_id,
-                                 observed_profile=profile, agreement=agreement, recipe=agreement_recipe)
-        context = _json(args.context)
-        if action == "propose":
-            return propose(context, model=args.model, root=root, agreement=agreement, recipe=agreement_recipe)
-        inventory = None if args.inventory is None else _json(args.inventory)
-        updated = apply_proposal(_json(args.spec), context, _json(args.proposal),
-                                 ontology=_json(args.ontology), observed_inventory=inventory,
-                                 agreement=agreement, recipe=agreement_recipe)
-        if agreement is not None:
-            return {"validation_scope": "metadata_only", "execution_ready": False,
-                    "decision_binding": agreement.marker(), "spec": updated.model_dump(mode="json")}
-        return updated.model_dump(mode="json")
 
 
 def _make_transport(args, root):
@@ -354,9 +323,12 @@ def _make_transport(args, root):
 def _customer_assess(args, root):
     from dataclasses import replace
 
+    from pydantic import ValidationError
+
     from harness.broker import ContextBuilder, PromptRelease, RoleArtifact, RoleScope, provider_schema
     from harness.broker.dto import RatedCustomerAssessment
     from harness.broker.release import canonical_json
+    from harness.broker.transport import TransportFailure, send_attempt
 
     from harness._artifact_io import read_json as _json
 
@@ -383,10 +355,13 @@ def _customer_assess(args, root):
         schema_json=canonical_json(provider_schema("rated_customer_assessment")),
     )
     transport = _make_transport(args, root)
-    result = transport.send(context)
-    if result.status != "completed" or not result.output:
-        raise ValueError(f"Customer assessment request did not complete ({result.status}).")
-    assessment = RatedCustomerAssessment.model_validate_json(result.output)
+    result = send_attempt(transport, context)
+    if result.status != "completed":
+        raise TransportFailure("Customer assessment", result.status)
+    try:
+        assessment = RatedCustomerAssessment.model_validate_json(result.output)
+    except ValidationError:
+        raise ValueError("Customer assessment did not match the response schema.") from None
     return {
         **assessment.model_dump(mode="json"),
         "transport": transport.run_spec(),

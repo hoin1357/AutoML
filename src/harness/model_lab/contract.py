@@ -31,6 +31,7 @@ _NUMERIC_TYPES = {
     "integer", "int", "int32", "int64", "float", "float32", "float64", "double", "decimal",
     "number", "numeric", "ratio", "count", "bool", "boolean",
 }
+_LEXICAL_TYPES = {"string", "categorical", "category", "code", "enum", "text", "identifier"}
 
 
 class FeatureRef(PropertyRef):
@@ -99,11 +100,12 @@ class LabSpec(Contract):
     feature_groups: FeatureGroups | None = None
     decision_policy: DecisionPolicy | None = None
     rule_baselines: list[_COLUMN] | None = Field(default=None, min_length=1, max_length=16)
+    column_types: dict[_COLUMN, rows.ColumnType] | None = None
 
     @model_serializer(mode="wrap")
     def serialize_plan(self, handler):
         plan = handler(self)
-        for name in ("feature_groups", "decision_policy", "rule_baselines", "holdout_boundary"):
+        for name in ("feature_groups", "decision_policy", "rule_baselines", "holdout_boundary", "column_types"):
             if plan.get(name) is None:
                 plan.pop(name, None)
         return plan
@@ -114,6 +116,11 @@ class LabSpec(Contract):
         references = {(item.entity_id, item.property) for item in self.features}
         columns = {item.column for item in self.features}
         check_feature_groups(self.feature_groups, columns)
+        types = self.column_types or {}
+        if not types.keys() <= columns | {rows.LABEL}:
+            raise ValueError("Column types must describe registered inputs or the target.")
+        if self.task in {"regression", "ranking"} and types.get(rows.LABEL, "numeric") != "numeric":
+            raise ValueError("Regression and ranking targets must be numeric.")
         rules = self.rule_baselines or []
         if len(set(rules)) != len(rules) or not set(rules) <= columns:
             raise ValueError("Rule baselines must be distinct approved feature columns.")
@@ -147,7 +154,7 @@ class LabSpec(Contract):
         if gate.worst_scope and self.task != "regression":
             raise ValueError("Fold-level worst error is available for regression only.")
         if self.task == "ranking":
-            if self.baseline_feature is None:
+            if self.baseline_feature is None or (self.column_types or {}).get(self.baseline_feature, "numeric") != "numeric":
                 raise ValueError("Ranking requires an approved model-time numeric baseline feature.")
             if (
                 gate.unit_capture is None or gate.worst_unit_capture is None
@@ -167,7 +174,11 @@ def _reference(item):
 
 def _is_numeric(data_type):
     tokens = set(re.findall(r"[a-z0-9]+", data_type.casefold()))
-    return bool(tokens & _NUMERIC_TYPES) and not tokens & {"identifier", "text", "category", "timestamp", "date"}
+    return bool(tokens & _NUMERIC_TYPES) and not tokens & (_LEXICAL_TYPES | {"timestamp", "date"})
+
+
+def _is_lexical(data_type):
+    return bool(set(re.findall(r"[a-z0-9]+", data_type.casefold())) & _LEXICAL_TYPES)
 
 
 def _properties(catalog):
@@ -194,12 +205,15 @@ def _ancestors(properties, key):
     return result
 
 
-def _validate_outcome(properties, approved_tables, key):
+def _validate_outcome(properties, approved_tables, key, task=None):
     if key not in properties:
         raise ValueError("Model-lab target is absent from the ontology.")
     status, outcome = properties[key]
-    if status == "unavailable" or outcome.availability != "after_outcome" or not _is_numeric(outcome.data_type):
-        raise ValueError("A model-lab target needs a numeric or binary outcome property.")
+    supported = _is_numeric(outcome.data_type) or (
+        task in {None, "binary", "multiclass"} and _is_lexical(outcome.data_type)
+    )
+    if status == "unavailable" or outcome.availability != "after_outcome" or not supported:
+        raise ValueError("A model-lab target needs an outcome property compatible with its task.")
     lineage = _ancestors(properties, key)
     sources = {ref.table_id for item in lineage for ref in properties[item][1].sources}
     if (
@@ -209,7 +223,7 @@ def _validate_outcome(properties, approved_tables, key):
         raise ValueError("Model-lab target requires verified observed source lineage.")
 
 
-def verified_outcome_refs(catalog: ServiceOntology) -> list[PropertyRef]:
+def verified_outcome_refs(catalog: ServiceOntology, task=None) -> list[PropertyRef]:
     """Return candidate outcomes whose source and type checks can be verified."""
     properties = _properties(catalog)
     approved_tables = _profiled_tables(catalog)
@@ -217,7 +231,7 @@ def verified_outcome_refs(catalog: ServiceOntology) -> list[PropertyRef]:
     for key, (_, prop) in properties.items():
         if prop.availability == "after_outcome":
             try:
-                _validate_outcome(properties, approved_tables, key)
+                _validate_outcome(properties, approved_tables, key, task)
             except ValueError:
                 continue
             outcomes.append(PropertyRef(entity_id=key[0], property=key[1]))
@@ -227,7 +241,7 @@ def verified_outcome_refs(catalog: ServiceOntology) -> list[PropertyRef]:
 def validate_ontology(
     spec: LabSpec | dict, ontology: ServiceOntology | dict, observed_inventory: Iterable[SourceTable | dict] | None = None,
 ) -> str:
-    """Link the prepared numeric inputs and outcome to a checked service ontology."""
+    """Link the prepared inputs and outcome to a checked service ontology."""
     spec = LabSpec.model_validate(spec.model_dump(mode="json") if isinstance(spec, LabSpec) else spec)
     catalog = ServiceOntology.model_validate(ontology.model_dump(mode="json") if isinstance(ontology, ServiceOntology) else ontology)
     if catalog.service_id != spec.service_id:
@@ -240,7 +254,7 @@ def validate_ontology(
     )
     properties = _properties(catalog)
     target = _reference(spec.target)
-    _validate_outcome(properties, _profiled_tables(catalog), target)
+    _validate_outcome(properties, _profiled_tables(catalog), target, spec.task)
     for feature in spec.features:
         key = _reference(feature)
         _, prop = properties[key]
@@ -249,8 +263,10 @@ def validate_ontology(
             raise ValueError(f"Future target lineage in feature {feature.column}.")
         if any(properties[item][1].availability == "unknown" for item in lineage):
             raise ValueError(f"Unknown availability in upstream lineage for feature {feature.column}.")
-        if not _is_numeric(prop.data_type):
-            raise ValueError(f"Feature {feature.column} must map to a numeric or binary property.")
+        column_type = (spec.column_types or {}).get(feature.column, "numeric")
+        compatible = _is_numeric if column_type == "numeric" else _is_lexical
+        if not compatible(prop.data_type):
+            raise ValueError(f"Feature {feature.column} must map to an ontology property with a compatible type.")
         if prop.availability == "after_close" and not prop.availability_basis:
             raise ValueError(f"Closed-history feature {feature.column} needs documented availability.")
     return catalog_digest
@@ -269,6 +285,9 @@ def read_rows(data: bytes, spec: LabSpec | dict, *, scope="development") -> list
     header = rows.columns_for(plan, scope)
     columns = {name: pa.Column(object) for name in rows.METADATA}
     for name in header[len(rows.METADATA):]:
+        if (checked.column_types or {}).get(name, "numeric") != "numeric":
+            columns[name] = pa.Column(str)
+            continue
         checks = [pa.Check.in_range(-rows.NUMERIC_BOUND, rows.NUMERIC_BOUND)]
         if name == rows.LABEL and checked.task == "binary":
             checks.append(pa.Check.isin([0.0, 1.0]))

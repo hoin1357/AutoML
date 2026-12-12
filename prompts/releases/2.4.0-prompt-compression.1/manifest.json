@@ -1,0 +1,41 @@
+{
+  "schema_version": "2.2",
+  "version": "2.4.0",
+  "revision": "prompt-compression.1",
+  "change_reason": "공통 보안 규칙과 역할별 지침을 압축하고 공개 보강, 후보 수정 및 최종 승격 조건을 명시한다.",
+  "common": "common_rules.md",
+  "context_builder_version": "7",
+  "roles": {
+    "customer_simulator": {
+      "prompt": "customer_simulator.md",
+      "supplemental_prompt": "service_customer_dialogue.md",
+      "schema": "CustomerTurn",
+      "tools": []
+    },
+    "consultation": {
+      "prompt": "consultation.md",
+      "schema": "ConsultationStep",
+      "tools": []
+    },
+    "ontology": {
+      "prompt": "ontology.md",
+      "schema": "OntologyProposal",
+      "tools": []
+    },
+    "model_design": {
+      "prompt": "model_design.md",
+      "schema": "ModelDesignProposal",
+      "tools": []
+    },
+    "customer_assessment": {
+      "prompt": "customer_assessment.md",
+      "schema": "CustomerAssessment",
+      "tools": []
+    },
+    "evaluator": {
+      "prompt": "evaluator.md",
+      "schema": "EvaluationProposal",
+      "tools": []
+    }
+  }
+}

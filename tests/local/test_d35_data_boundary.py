@@ -67,8 +67,11 @@ def test_wave_materialization_keeps_history_inputs_and_public_time_guards(tmp_pa
                 publication = (day - timedelta(days=3)).isoformat() + "T00:00:00Z"
                 if name == "public_holidays":
                     return {"calendar_date": day.isoformat(), "country_code": "US", "published_at": publication,
-                            "holiday_name": None, "is_public_holiday": False, "days_since_public_holiday": 1,
-                            "days_until_public_holiday": 2, "availability_basis": "known_in_advance"}
+                            "holiday_name": None, "is_public_holiday": False,
+                            "prev_holiday_name": "Previous federal holiday", "days_since_prev_holiday": 1,
+                            "next_holiday_name": "Next federal holiday", "days_until_next_holiday": 2,
+                            "days_since_public_holiday": 1, "days_until_public_holiday": 2,
+                            "availability_basis": "known_in_advance"}
                 return {"forecast_target_date": day.isoformat(), "issued_at": publication,
                         "forecast_lead_hours": 72, **dict.fromkeys(case.WEATHER_FEATURES, 5.0),
                         "availability_basis": "known_in_advance"}

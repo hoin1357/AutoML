@@ -62,9 +62,11 @@ def _reference(connector, **changes):
     }
 
 
-def _ontology(*references, gaps=(), actions=()):
+def _ontology(*references, gaps=(), actions=(), date_availability=None):
+    if date_availability is None:
+        date_availability = {"decision_day": "static"}
     columns = {
-        "decision_day": "date",
+        **dict.fromkeys(date_availability, "date"),
         "country_code": "string",
         "origin": "timestamp",
         "site_id": "string",
@@ -93,13 +95,13 @@ def _ontology(*references, gaps=(), actions=()):
             "description": "Activities considered at each decision origin",
             "grain": "Site and decision day",
             "status": "materialized",
-            "key": ["site_id", "decision_day"],
+            "key": ["site_id", next(iter(date_availability))],
             "properties": [
                 {
                     "name": name,
                     "data_type": dtype,
                     "meaning": name,
-                    "availability": "static" if name != "amount" else "after_outcome",
+                    "availability": date_availability.get(name, "static" if name != "amount" else "after_outcome"),
                     "sources": [{"table_id": "ledger", "column": name}],
                 }
                 for name, dtype in columns.items()
@@ -300,6 +302,10 @@ def test_nager_materializes_advance_known_holidays(tmp_path, public_run):
     july_fourth = by_date["2024-07-04"]
     assert july_fourth["country_code"] == "US"
     assert july_fourth["holiday_name"] == "Independence Day"
+    assert july_fourth["prev_holiday_name"] == "Juneteenth National Independence Day"
+    assert july_fourth["next_holiday_name"] == "Labor Day"
+    assert int(july_fourth["days_since_prev_holiday"]) == 15
+    assert int(july_fourth["days_until_next_holiday"]) == 60
     assert july_fourth["is_public_holiday"].casefold() in {"true", "1"}
     assert datetime.fromisoformat(july_fourth["published_at"]) < datetime(2024, 1, 1, tzinfo=UTC)
     assert provenance["url"] in fetcher.calls
@@ -325,6 +331,56 @@ def test_open_meteo_forecast_stores_prior_issue_clock_and_daily_aggregates(tmp_p
     assert not any("archive-api.open-meteo.com" in url for url in fetcher.calls)
 
 
+def test_open_meteo_forecast_chunks_two_years_and_preserves_asof_cutoffs(tmp_path):
+    start, end = date(2023, 1, 1), date(2024, 12, 31)
+    boundary = "2024-01-02T00:00"
+
+    def mark_boundary_precipitation(payload):
+        if payload["hourly"]["time"][0] == boundary:
+            payload["hourly"]["precipitation_previous_day2"][0] = 4.0
+
+    fetcher = _PublicHTTP(weather_change=mark_boundary_precipitation)
+    forecast_hashes = {}
+
+    def fetch(url):
+        body = fetcher(url)
+        if urlsplit(url).hostname == "previous-runs-api.open-meteo.com":
+            forecast_hashes[url] = hashlib.sha256(body).hexdigest()
+        return body
+
+    ontology = enrich_ontology(
+        _ontology(_reference("weather_forecast")), tmp_path, latitude=40.7, longitude=-74.0,
+        date_start=start.isoformat(), date_end=end.isoformat(), fetcher=fetch,
+    )
+    rows, provenance = _assert_attached(ontology, tmp_path, "weather_forecast", (
+        "forecast_target_date", "issued_at", "precip_sum_forecast",
+    ))
+    assert [row["forecast_target_date"] for row in rows] == [
+        (start + timedelta(days=offset)).isoformat() for offset in range((end - start).days + 1)
+    ]
+    ranges = [parse_qs(urlsplit(url).query) for url in forecast_hashes]
+    assert [(query["start_date"][0], query["end_date"][0]) for query in ranges] == [
+        ("2023-01-01", "2024-01-01"), ("2024-01-02", "2025-01-01"),
+    ]
+    response_hashes = {response["url"]: response["sha256"] for response in provenance["responses"]}
+    assert len(provenance["responses"]) == len(response_hashes) == len(fetcher.calls)
+    assert response_hashes.keys() == set(fetcher.calls)
+    assert all(response_hashes[url] == digest for url, digest in forecast_hashes.items())
+
+    boundary_rows = rows[365:367]
+    assert [float(row["precip_sum_forecast"]) for row in boundary_rows] == [15.5, 12.0]
+    decisions = pd.DataFrame([
+        {
+            "decision_day": row["forecast_target_date"],
+            "origin": (datetime.fromisoformat(row["issued_at"]) + timedelta(seconds=offset)).isoformat(),
+        }
+        for row in boundary_rows for offset in (-1, 0, 1)
+    ])
+    view = build_enriched_asof_frame(decisions, ontology, tmp_path, base_entity="decision")
+    clock = view.join_lineage[0]["output_columns"]["issued_at"]
+    assert view.frame[clock].notna().tolist() == [False, False, True] * 2
+
+
 def test_ecb_macro_applies_conservative_publication_lag(tmp_path, public_run):
     result, fetcher = public_run
     rows, provenance = _assert_attached(result, tmp_path, "macro_indicator", (
@@ -337,6 +393,71 @@ def test_ecb_macro_applies_conservative_publication_lag(tmp_path, public_run):
     assert provenance["url"] in fetcher.calls
     assert not _bundle(tmp_path).requests
     assert set(_bundle(tmp_path).auto_enriched_public) == set(CONNECTOR_METADATA)
+
+
+@pytest.mark.parametrize("rejection", [None, "rejected_external_tables", "rejected_sources"])
+def test_pipeline_attaches_verified_public_inputs_without_explicit_acceptance(tmp_path, public_run, rejection):
+    from harness._pipeline_intake import IntakeResult, attach_modeling_tables
+    from harness._pipeline_partition import partition_dataset
+    from harness.contracts.common import canonical_sha256
+    from harness.model_lab.design_package import build_design_package, load_design_package, save_design_package
+    from test_approved_local_enrichment import _approval
+    from test_consultation_design_binding import evidence
+    from test_generic_public_connector import DATA, _params, _ref
+
+    ontology, fetcher = public_run
+    generic = _ref(base_entity="decision", left_on=["decision_day"], right_on=["effective_date"], parameters=_params())
+    candidates = ontology.model_copy(update={"external_references": [*ontology.external_references, generic]})
+    generic_csv = b"effective_date,published_at,visitors\n2024-07-04,2024-07-05T00:00:00Z,35\n"
+    ontology = enrich_ontology(candidates, tmp_path, fetcher=lambda url: generic_csv if url == DATA else fetcher(url))
+    agreement = evidence()
+    del agreement["source_profile"], agreement["source_register"]
+    terms = dict(
+        grain_columns=[{"table_id": "ledger", "column": "decision_day"}],
+        signal_columns=[{"table_id": "ledger", "column": "site_id"}],
+        outcome_columns=[{"table_id": "ledger", "column": "amount"}],
+    )
+    if rejection == "rejected_external_tables":
+        terms[rejection] = ["weather forecast"]
+    elif rejection == "rejected_sources":
+        ontology = ontology.model_copy(update={rejection: ["open-meteo.com"]})
+    agreement["handoff"]["decision_terms"].update(terms)
+    for call in agreement["consultation_receipt"]["calls"]:
+        call["envelope"]["payload"]["decision_terms"].update(terms)
+        call["envelope_sha256"] = canonical_sha256(call["envelope"])
+
+    package = build_design_package(ontology=ontology, design_agreement=agreement, include_verified_public=True)
+    assert load_design_package(save_design_package(package, tmp_path / "package.json")) == package
+    assert package.decision_terms["accepted_external_tables"] == []
+    assert {"holiday_name", "macro_value", "visitors"} <= set(package.approved_inputs)
+    assert not {"published_at", "availability_basis", "calendar_date"} & set(package.approved_inputs)
+    assert ("temp_max_forecast" in package.approved_inputs) is (rejection is None)
+
+    source = tmp_path / "ledger.csv"
+    source.write_text(
+        "site_id,decision_day,country_code,origin,amount\n"
+        "001,2024-07-04,US,2024-07-07T12:00:00Z,1\n"
+        "001,2024-07-04,US,2024-07-08T12:00:00Z,2\n",
+        encoding="utf-8",
+    )
+    output = tmp_path / "run"
+    partition = partition_dataset(source, output, target="amount", holdout_start="2024-07-08T12:00:00Z",
+                                  target_maturity_days=0)
+    intake = IntakeResult(agreement, ontology, {}, "ledger", tmp_path, tmp_path / "operator_data_requests.json",
+                          (_approval(tmp_path),), "decision", ("public_holidays",), True)
+    enriched = attach_modeling_tables(
+        intake, partition, output_dir=output, outcome_bindings=package.outcome_bindings,
+        approved_inputs=[*package.approved_inputs, "score", "temp_max_forecast"],
+    )
+    for path in (enriched.development_path, enriched.holdout_path):
+        with path.open(encoding="utf-8", newline="") as stream:
+            row, = csv.DictReader(stream)
+        assert row["holiday_name"] == "Independence Day"
+        assert float(row["macro_value"]) > 0
+        assert float(row["visitors"]) == 35
+        assert "score" not in row
+        assert ("temp_max_forecast" in row) is (rejection is None)
+    assert enriched.metadata["holdout_identity_sha256"] == partition.holdout_sha256
 
 
 def _point_in_time_base(output):
@@ -356,7 +477,7 @@ def _point_in_time_base(output):
     return pd.DataFrame(rows)
 
 
-def test_enriched_asof_excludes_equal_origin_and_preserves_base_order(tmp_path, public_run):
+def test_enriched_asof_applies_source_cutoffs_and_preserves_base_order(tmp_path, public_run):
     ontology, _ = public_run
     base = _point_in_time_base(tmp_path)
     view = build_enriched_asof_frame(base, ontology, tmp_path, origin_column="origin", base_entity="decision")
@@ -368,12 +489,14 @@ def test_enriched_asof_excludes_equal_origin_and_preserves_base_order(tmp_path, 
         name = source["table_id"]
         clock_column = source["output_columns"][source["available_on_col"]]
         target_rows = merged[merged["site_id"].str.startswith(f"{name}-")]
-        assert target_rows[clock_column].notna().tolist() == [False, False, True]
+        inclusive = name == "public_holidays"
+        assert target_rows[clock_column].notna().tolist() == [False, inclusive, True]
         assert source["join_type"] == "ASOF LEFT JOIN"
-        assert " < " in source["availability_condition"]
+        assert (" <= " if inclusive else " < ") in source["availability_condition"]
         known = pd.to_datetime(merged[clock_column], format="mixed", utc=True)
         origin = pd.to_datetime(merged["origin"], format="mixed", utc=True)
-        assert not (known >= origin).any()
+        violations = known > origin if inclusive else known >= origin
+        assert not violations.any()
 
 
 def test_enrichment_asof_uses_duckdb_with_external_access_disabled(tmp_path, public_run, monkeypatch):
@@ -410,6 +533,128 @@ def test_explicit_holiday_date_join_does_not_cross_countries(tmp_path):
     assert lineage["right_on"] == ["calendar_date", "country_code"]
     column = lineage["output_columns"]["published_at"]
     assert view.frame[column].notna().tolist() == [True, False]
+
+
+@pytest.mark.parametrize("availability, target_availability", [("known_in_advance", "after_outcome"), ("static", "static")])
+def test_inferred_public_joins_use_service_date_before_target_on(tmp_path, availability, target_availability):
+    from harness._pipeline_intake import _assemble_attachment
+    from harness.service_ontology.enrichment import _verified_asof_sources
+
+    refs = [_reference(connector, left_on=[], right_on=[]) for connector in CONNECTOR_METADATA]
+    ontology = enrich_ontology(
+        _ontology(*refs, date_availability={"service_date": availability, "target_on": target_availability}),
+        tmp_path, country="US", latitude=40.7, longitude=-74.0,
+        macro_series="D.USD.EUR.SP00.A", fetcher=_PublicHTTP(), **MODERN,
+    )
+    base = pd.DataFrame({
+        "service_date": ["2024-07-04", "2024-07-03"],
+        "target_on": ["2024-07-05", "2024-07-04"],
+        "origin": ["2024-07-07T12:00:00Z"] * 2,
+        "country_code": ["US"] * 2,
+    })
+    refs = {ref.connector: ref for ref in ontology.external_references}
+    view = build_enriched_asof_frame(base, ontology, tmp_path, origin_column="origin", base_entity="decision")
+    assert len(view.join_lineage) == 3
+    for entry in view.join_lineage:
+        ref = refs[entry["table_id"]]
+        assert ref.status == "joined"
+        assert ref.left_on[0] == entry["left_on"][0] == "service_date"
+        assert entry["matched_rows"] == len(base)
+        assert entry["future_leakage_rows"] == 0
+    holiday = next(entry for entry in view.join_lineage if entry["table_id"] == "public_holidays")
+    flag = holiday["output_columns"]["is_public_holiday"]
+    assert view.frame[flag].tolist() == [True, False]
+
+    sources, _, _ = _verified_asof_sources(ontology, tmp_path, "decision")
+    _, features, receipt = _assemble_attachment(
+        base.to_csv(index=False).encode("utf-8"), sources, origin_column="origin", base_table="ledger",
+        outcome_columns={"amount"}, require_full_coverage=True,
+    )
+    assert all(entry["left_on"][0] == "service_date" for entry in receipt["join_lineage"])
+    assert [row["is_public_holiday"] for row in csv.DictReader(features.decode("utf-8").splitlines())] == ["True", "False"]
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.parametrize("dates", [
+    {"target_on": "static"},
+    {"target_on": "static", "event_date": "after_outcome"},
+])
+def test_holiday_join_keeps_legacy_target_on_fallback(tmp_path, explicit, dates):
+    reference = _reference(
+        "public_holidays", left_on=["target_on"] if explicit else [], right_on=["calendar_date"] if explicit else [],
+    )
+    ontology = enrich_ontology(
+        _ontology(reference, date_availability=dates),
+        tmp_path, country="US", fetcher=_PublicHTTP(), **MODERN,
+    )
+    ref, = ontology.external_references
+    assert ref.status == "joined"
+    assert ref.left_on == ["target_on", "country_code"]
+    assert ref.right_on == ["calendar_date", "country_code"]
+
+
+@pytest.mark.parametrize(("explicit", "dates", "reason"), [
+    (True, {"target_on": "static", "service_date": "static"}, "service date"),
+    (True, {"target_on": "after_outcome"}, "after_outcome"),
+    (False, {"target_on": "after_outcome"}, "after_outcome"),
+])
+def test_public_date_join_blocks_unsafe_target_on_before_fetch(tmp_path, explicit, dates, reason):
+    refs = [
+        _reference(connector, left_on=["target_on"] if explicit else [], right_on=[date_key] if explicit else [])
+        for connector, (_, date_key, _, _) in CONNECTOR_METADATA.items() if connector != "macro_indicator"
+    ]
+    fetcher = _PublicHTTP()
+    ontology = enrich_ontology(
+        _ontology(*refs, date_availability=dates),
+        tmp_path, country="US", latitude=40.7, longitude=-74.0, fetcher=fetcher, **MODERN,
+    )
+
+    assert not fetcher.calls
+    assert not list(tmp_path.glob("*.csv"))
+    for ref in ontology.external_references:
+        assert ref.status == "blocked"
+        assert "target_on" in ref.join_or_blocker and reason in ref.join_or_blocker
+
+
+@pytest.mark.parametrize(("dates", "reason"), [
+    ({"target_on": "static", "service_date": "static"}, "service date"),
+    ({"target_on": "after_outcome"}, "after_outcome"),
+])
+def test_asof_attachment_and_cache_revalidate_target_on(tmp_path, dates, reason):
+    ref = _reference("public_holidays", left_on=["target_on"])
+    previous = enrich_ontology(
+        _ontology(ref, date_availability={"target_on": "static"}),
+        tmp_path, country="US", fetcher=_PublicHTTP(), **MODERN,
+    )
+    assert previous.external_references[0].status == "joined"
+    current = _ontology(date_availability=dates)
+    previous.inventory[0] = current.inventory[0]
+    previous.entities[0] = current.entities[0]
+
+    with pytest.raises(ValueError, match=f"target_on.*{reason}"):
+        build_enriched_asof_frame(pd.DataFrame(), previous, tmp_path)
+
+    fetcher = _PublicHTTP()
+    result = enrich_ontology(previous, tmp_path, offline=True, fetcher=fetcher)
+    blocked, = result.external_references
+    assert blocked.status == "blocked"
+    assert "target_on" in blocked.join_or_blocker and reason in blocked.join_or_blocker
+    assert blocked.provenance_sha256 is None
+    assert result.coverage()["external_joins"] == 0
+    assert not fetcher.calls
+
+
+def test_inferred_holiday_join_blocks_ambiguous_primary_dates(tmp_path):
+    reference = _reference("public_holidays", left_on=[], right_on=[])
+    fetcher = _PublicHTTP()
+    ontology = enrich_ontology(
+        _ontology(reference, date_availability={"event_date": "static", "visit_date": "static", "target_on": "static"}),
+        tmp_path, country="US", fetcher=fetcher, **MODERN,
+    )
+    ref, = ontology.external_references
+    assert ref.status == "blocked"
+    assert "Ambiguous left date key for calendar_date" in ref.join_or_blocker
+    assert not fetcher.calls
 
 
 def test_asof_rejects_enriched_csv_tampering(tmp_path, public_run):
@@ -471,6 +716,58 @@ def test_unavailable_forecast_creates_archive_request_without_network(tmp_path, 
     assert request.data_category == "historical_archive"
     assert request.required_timestamp_column == "issued_at"
     assert "forecast_target_date" in request.required_columns
+    assert request.why_needed == reference.rationale
+    assert request.failure_cause == reference.join_or_blocker
+    assert f"{parameters['date_start']} ~ {parameters['date_end']}" in request.operator_action
+
+
+def test_failed_connector_preserves_declared_operator_specs_and_gap_ids(tmp_path):
+    def unexpected_fetch(url):
+        pytest.fail(f"Forecast guard made a network request to {url}")
+
+    gaps = [
+        {**_gap("original_archive", "historical_archive"), "reference_id": "weather_forecast"},
+        {
+            **_gap("original_feed", "realtime_stream", blocking=True),
+            "reference_id": "weather_forecast",
+            "join_keys": ["sensor_id"],
+            "required_columns": ["sensor_id", "received_at", "reading"],
+            "required_timestamp_column": "received_at",
+        },
+    ]
+    actions = [{
+        "action_id": "review",
+        "description": "Review alert inputs",
+        "entity_id": "decision",
+        "required_properties": ["site_id"],
+        "kind": "read_only_review",
+        "required_permission": "service_analyst",
+        "blocked_by_gaps": [gap["gap_id"] for gap in gaps],
+        "provenance": ["Service operator requirements"],
+    }]
+    result = enrich_ontology(
+        _ontology(_reference("weather_forecast"), gaps=gaps, actions=actions),
+        tmp_path, fetcher=unexpected_fetch, **MODERN,
+    )
+    for retry in (False, True):
+        if retry:
+            result = enrich_ontology(result, tmp_path, offline=True, fetcher=unexpected_fetch)
+        failure_cause = result.external_references[0].join_or_blocker
+        assert ("Offline" if retry else "latitude") in failure_cause
+        assert result.actions[0].blocked_by_gaps == actions[0]["blocked_by_gaps"]
+        assert [gap.model_dump(exclude={"failure_cause"}) for gap in result.gaps] == gaps
+        assert all(gap.failure_cause == failure_cause for gap in result.gaps)
+        requests = {request.source_gap_id: request for request in _bundle(tmp_path).requests}
+        for gap in gaps:
+            request = requests[gap["gap_id"]]
+            assert request.priority == "blocking"
+            assert request.title.startswith(gap["required_source"])
+            assert request.why_needed == gap["description"]
+            assert request.failure_cause == failure_cause
+            for field in ("data_category", "join_keys", "required_columns", "required_timestamp_column", "expected_cadence"):
+                assert getattr(request, field) == gap[field]
+        markdown = (tmp_path / "운영자_데이터_요청서.md").read_text(encoding="utf-8")
+        assert f"**자동 연결 실패 원인** {failure_cause}" in markdown
 
 
 @pytest.mark.parametrize("rejection", [
@@ -602,30 +899,37 @@ def test_rejection_revokes_existing_public_attachment(tmp_path):
     "https://date.nager.at/api/v3/AvailableCountries",
 ])
 def test_https_boundary_denies_non_allowlisted_requests_before_io(monkeypatch, url):
-    def unexpected_opener(*args):
-        pytest.fail("A disallowed URL reached the HTTP opener")
+    def unexpected_transport(*args, **kwargs):
+        pytest.fail("A disallowed URL reached the HTTPS transport")
 
-    monkeypatch.setattr(_public_connectors, "build_opener", unexpected_opener)
+    monkeypatch.setattr(_public_connectors, "fetch_pinned_https", unexpected_transport)
     with pytest.raises(_public_connectors.PublicFetchError, match="allowlist"):
         _public_connectors.fetch_https(url)
 
 
 @pytest.mark.parametrize("advertised_length", [None, "9"])
 def test_https_boundary_enforces_response_size_with_and_without_content_length(monkeypatch, advertised_length):
+    from email.message import Message
     from io import BytesIO
+
+    from harness.service_ontology import _public_http
 
     class BoundedResponse(BytesIO):
         status = 200
-        headers = {"Content-Length": advertised_length}
+        headers = Message()
 
-    class Opener:
-        def open(self, request, *, timeout):
-            assert timeout == _public_connectors._HTTP_TIMEOUT_SECONDS
-            assert request.full_url == "https://date.nager.at/api/v3/PublicHolidays/2024/US"
-            return BoundedResponse(b"123456789")
+    if advertised_length is not None:
+        BoundedResponse.headers["Content-Length"] = advertised_length
+
+    def transport(url, *, timeout, max_bytes, post_data):
+        assert timeout == _public_connectors._HTTP_TIMEOUT_SECONDS
+        assert url == "https://date.nager.at/api/v3/PublicHolidays/2024/US"
+        assert post_data is None
+        with BoundedResponse(b"123456789") as response:
+            return _public_http._response_body(response, _public_http.time.monotonic() + timeout, max_bytes)
 
     monkeypatch.setattr(_public_connectors, "_MAX_RESPONSE_BYTES", 8)
-    monkeypatch.setattr(_public_connectors, "build_opener", lambda *handlers: Opener())
+    monkeypatch.setattr(_public_connectors, "fetch_pinned_https", transport)
     with pytest.raises(_public_connectors.PublicFetchError, match="byte limit"):
         _public_connectors.fetch_https("https://date.nager.at/api/v3/PublicHolidays/2024/US")
 

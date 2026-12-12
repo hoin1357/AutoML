@@ -4,20 +4,20 @@ import math
 
 import numpy as np
 import pandas as pd
-from sklearn import metrics
+
+from harness.contracts.modeling import ObjectiveSpec
+
+from .components.objectives import (
+    METRIC_REGISTRY, PRIMARY_METRIC, _aggregate_folds, _bayes_cost_threshold as bayes_cost_threshold,
+    _class_order, _fit_cost_threshold as fit_cost_threshold, _label_indices, _mean, _median,
+    _metric_definition, _normalize_predictions as normalize_predictions, _numeric_targets, _prediction_bins, _ratio,
+    _score_fold, _score_objective, _validate_metric,
+)
 
 
-PRIMARY_METRIC = {
-    "regression": "mae",
-    "binary": "brier",
-    "multiclass": "log_loss",
-    "ranking": "ndcg",
-}
 WORST_METRIC = {
-    "regression": "worst_fold_mae",
-    "binary": "worst_fold_brier",
-    "multiclass": "worst_fold_log_loss",
-    "ranking": "worst_origin_capture",
+    task: METRIC_REGISTRY[metric].worst_key(metric, legacy=True)
+    for task, metric in PRIMARY_METRIC.items()
 }
 REGRESSION_SHORTFALL_METRICS = (
     "upper_quartile_mean_shortfall", "upper_quartile_large_shortfall_rate",
@@ -41,27 +41,58 @@ SECONDARY_GATES = {
 }
 
 
-def lower_is_better(task):
-    return task != "ranking"
+def metric_definition(task_or_objective, metric=None):
+    """Resolve metadata by task default, metric ID, or validated objective."""
+    if isinstance(task_or_objective, ObjectiveSpec):
+        return _metric_definition(task_or_objective.metric_id)
+    return _metric_definition(task_or_objective, metric)
 
 
-def _class_order(task, classes):
-    labels = tuple(label.item() if isinstance(label, np.generic) else label for label in classes)
-    if task == "binary" and not labels:
-        labels = (0, 1)
-    if len(set(labels)) != len(labels) or (task == "binary" and len(labels) != 2):
-        raise ValueError("Class labels must be distinct, with exactly two labels for binary scoring.")
-    if task == "multiclass" and len(labels) < 3:
-        raise ValueError("Multiclass scoring needs at least three registered labels.")
-    return labels
+def validate_objective(task, objective=None):
+    """Validate metric compatibility and normalize its parameters."""
+    if objective is not None and not isinstance(objective, ObjectiveSpec):
+        objective = ObjectiveSpec.model_validate(objective)
+    metric_id, params = _validate_metric(
+        task, objective.metric_id if objective else None, objective.params if objective else None,
+    )
+    return ObjectiveSpec(metric_id=metric_id, params=params)
 
 
-def _label_indices(values, classes):
-    indices = {label: index for index, label in enumerate(classes)}
-    try:
-        return np.array([indices[label] for label in values], dtype=int)
-    except (KeyError, TypeError):
-        raise ValueError("A target is outside the registered class labels.") from None
+def objective_for(recipe):
+    """Resolve an explicit objective, a legacy gate override, or the task default."""
+    def field(name):
+        return recipe.get(name) if isinstance(recipe, dict) else getattr(recipe, name, None)
+
+    objective = field("objective_spec")
+    if objective is None:
+        objective = field("objective")
+    gate_metric = field("gate_metric")
+    if objective is None and gate_metric is not None:
+        objective = ObjectiveSpec(metric_id=gate_metric)
+    return validate_objective(field("task"), objective)
+
+
+def lower_is_better(task_or_objective, metric=None):
+    return metric_definition(task_or_objective, metric).lower_is_better
+
+
+def directed_score(task_or_objective, score, metric=None):
+    """Map a valid score to an ascending sort key. Undefined scores sort last."""
+    if score is None or not math.isfinite(score):
+        return math.inf
+    return score if lower_is_better(task_or_objective, metric) else -score
+
+
+def worst_metric(task_or_objective, metric=None):
+    """Use the legacy task key or the selected objective's worst-fold key."""
+    if metric is None and isinstance(task_or_objective, str) and task_or_objective in WORST_METRIC:
+        return WORST_METRIC[task_or_objective]
+    metric_id = metric or getattr(task_or_objective, "metric_id", task_or_objective)
+    return metric_definition(task_or_objective, metric).worst_key(metric_id)
+
+
+def display_metric(task_or_objective, metric=None):
+    return metric_definition(task_or_objective, metric).display_name
 
 
 def prediction_errors(task, y_true, estimates, *, classes=(), origins=None):
@@ -80,227 +111,32 @@ def prediction_errors(task, y_true, estimates, *, classes=(), origins=None):
             return pd.Series(values).groupby(np.asarray(origins), sort=False).rank(pct=True).to_numpy()
 
         return ranks(estimates) - ranks(observed)
-    return estimates - observed
+    return observed - estimates
 
 
-def normalize_predictions(task, predictions, row_count, classes=()):
-    """Validate candidate outputs in the referee's registered class order."""
-    if task not in PRIMARY_METRIC or row_count < 1:
-        raise ValueError("Scoring requires a supported task and at least one row.")
-    values = np.asarray(predictions, dtype=float)
-    if not np.isfinite(values).all():
-        raise ValueError("Predictions must contain only finite numbers.")
-    if task in {"binary", "multiclass"}:
-        labels = _class_order(task, classes)
-        if (values < 0).any() or (values > 1).any():
-            raise ValueError("Classification probability scores must be in [0, 1].")
-        if values.shape == (row_count, len(labels)):
-            if not np.allclose(values.sum(axis=1), 1.0, atol=1e-7, rtol=0.0):
-                raise ValueError("Class probabilities must sum to one in every row.")
-            return values[:, 1] if task == "binary" else values
-        if task == "multiclass":
-            raise ValueError("Return one probability column per registered class, in classes order.")
-    if values.shape != (row_count,):
-        raise ValueError("Return one numeric prediction per evaluation row.")
-    return values
+def score_fold(
+    task, y_true, predictions, *, classes=(), threshold=None, miss_cost=1.0,
+    false_alarm_cost=1.0, capacity=1, origins=None, row_ids=None, baseline_cost=None,
+    regression_large_shortfall_threshold=None, secondary_gates=(), objective=None,
+):
+    """Score one validation population with the policy selected from its training partition."""
+    if objective is not None:
+        objective = validate_objective(task, objective)
+    return _score_fold(
+        task, y_true, predictions, classes=classes, threshold=threshold, miss_cost=miss_cost,
+        false_alarm_cost=false_alarm_cost, capacity=capacity, origins=origins, row_ids=row_ids,
+        baseline_cost=baseline_cost, regression_large_shortfall_threshold=regression_large_shortfall_threshold,
+        secondary_gates=secondary_gates, metric_id=objective.metric_id if objective else None,
+        params=objective.params if objective else None,
+    )
 
 
-def _check_costs(miss_cost, false_alarm_cost):
-    if (
-        not math.isfinite(miss_cost + false_alarm_cost)
-        or min(miss_cost, false_alarm_cost) < 0
-        or miss_cost + false_alarm_cost == 0
-    ):
-        raise ValueError("Binary costs must be finite, nonnegative and not both zero.")
-
-
-def bayes_cost_threshold(miss_cost, false_alarm_cost):
-    """Choose the cost-optimal action cutoff for a calibrated positive probability."""
-    _check_costs(miss_cost, false_alarm_cost)
-    return false_alarm_cost / (miss_cost + false_alarm_cost)
-
-
-def fit_cost_threshold(y_train, train_scores, miss_cost=1.0, false_alarm_cost=1.0, positive_class=1):
-    """Find the minimum-cost threshold on training scores, preferring fewer alerts on ties."""
-    _check_costs(miss_cost, false_alarm_cost)
-    scores = normalize_predictions("binary", train_scores, len(y_train))
-    labels = np.array([label == positive_class for label in y_train], dtype=bool)
-    order = np.argsort(-scores, kind="stable")
-    scores, labels = scores[order], labels[order]
-    block_ends = np.flatnonzero(np.r_[scores[1:] != scores[:-1], True])
-    true_positives = np.cumsum(labels)[block_ends]
-    false_positives = block_ends + 1 - true_positives
-    miss_scale = miss_cost
-    false_scale = false_alarm_cost
-    if max(miss_cost, false_alarm_cost) > np.finfo(float).max / len(labels):
-        miss_scale /= len(labels)
-        false_scale /= len(labels)
-    costs = (labels.sum() - true_positives) * miss_scale + false_positives * false_scale
-    best = int(np.argmin(costs))
-    if labels.sum() * miss_scale <= costs[best]:
-        return float(np.nextafter(scores[0], np.inf))
-    return float(scores[block_ends[best]])
-
-
-def _ratio(numerator, denominator):
-    return float(numerator / denominator) if denominator else 0.0
-
-
-def _mean(values):
-    count = len(values)
-    if not count:
-        return 0.0
-    try:
-        return math.fsum(values) / count
-    except OverflowError:
-        return math.fsum(value / count for value in values)
-
-
-def _median(values):
-    size = len(values)
-    lower, upper = (size - 1) // 2, size // 2
-    ordered = np.partition(values, (lower, upper))
-    return _mean(ordered[[lower, upper]])
-
-
-def _numeric_targets(y_true):
-    observed = np.asarray(y_true, dtype=float)
-    if observed.shape != (len(y_true),) or not np.isfinite(observed).all():
-        raise ValueError("Regression and ranking targets must be finite numbers.")
-    return observed
-
-
-def _prediction_bins(estimates, max_bins):
-    """Cut near equal row counts, keeping each distinct prediction in one bin."""
-    order = np.argsort(estimates, kind="stable")
-    ordered = estimates[order]
-    boundaries = np.flatnonzero(ordered[1:] != ordered[:-1]) + 1
-    count = min(max_bins, len(boundaries) + 1)
-    cuts = []
-    start = 0
-    for index in range(1, count):
-        # Reserve one distinct boundary for each subsequent cut.
-        stop = len(boundaries) - (count - index - 1)
-        available = boundaries[start:stop]
-        desired = index * len(order) / count
-        nearest = int(np.argmin(np.abs(available - desired)))
-        cuts.append(available[nearest])
-        start += nearest + 1
-    return np.split(order, cuts)
-
-
-def _regression(y_true, estimates, large_shortfall_threshold=None, secondary_gates=()):
-    observed = _numeric_targets(y_true)
-    with np.errstate(over="ignore"):
-        residuals = estimates - observed
-    scale = np.max(np.abs(residuals))
-    if not np.isfinite(scale):
-        raise ValueError("Regression residuals must be representable as finite numbers.")
-    scaled = residuals / (scale or 1.0)
-    bias = []
-    ranks = pd.Series(observed).rank(method="average").to_numpy()
-    percentiles = (ranks - 0.5) / len(observed)
-    lower = percentiles <= 0.25
-    upper = percentiles >= 0.75
-    for name, mask in (("lower_quartile", lower), ("middle_half", ~(lower | upper)), ("upper_quartile", upper)):
-        errors = scaled[mask]
-        if errors.size:
-            bias.append({
-                "interval": name,
-                "count": int(errors.size),
-                "mae": float(np.abs(errors).mean() * scale),
-                "mean_residual": float(errors.mean() * scale),
-                "underprediction_rate": float(np.mean(residuals[mask] < 0)),
-            })
-    scores = {
-        "mae": float(np.abs(scaled).mean() * scale),
-        "rmse": float(np.sqrt(np.mean(np.square(scaled))) * scale),
-        "error_diagnostics": {"mean_residual": float(scaled.mean() * scale), "target_quantile_bias": bias},
-    }
-    if "max_prediction_bin_abs_bias" in secondary_gates:
-        bins = _prediction_bins(estimates, 4)
-        scores["max_prediction_bin_abs_bias"] = float(max(abs(_mean(scaled[rows])) for rows in bins) * scale)
-    if large_shortfall_threshold is not None:
-        present = upper.any()
-        large = upper & (residuals < -large_shortfall_threshold)
-        large_count = int(large.sum())
-        scores["upper_quartile_mean_shortfall"] = (
-            float(np.maximum(-scaled[upper], 0).mean() * scale) if present else None
-        )
-        scores["upper_quartile_large_shortfall_rate"] = (
-            float(large_count / upper.sum()) if present else None
-        )
-        scores["upper_quartile_large_shortfall_mean"] = (
-            float((-scaled[large]).mean() * scale) if large_count else (0.0 if present else None)
-        )
-        scores["error_diagnostics"]["upper_quartile_large_shortfall_count"] = large_count
-    return scores
-
-
-def _binary(y_true, estimates, classes, threshold, miss_cost, false_alarm_cost, baseline_cost, secondary_gates=()):
-    _check_costs(miss_cost, false_alarm_cost)
-    if threshold is None or not math.isfinite(threshold) or threshold < 0:
-        raise ValueError("Binary evaluation needs a pre-fitted decision threshold.")
-    labels = _label_indices(y_true, _class_order("binary", classes)).astype(bool)
-    alerts = estimates >= threshold
-    tp = int(np.sum(alerts & labels))
-    fp = int(np.sum(alerts & ~labels))
-    fn = int(np.sum(~alerts & labels))
-    tn = int(np.sum(~alerts & ~labels))
-    avg_cost = fn / len(labels) * miss_cost + fp / len(labels) * false_alarm_cost
-    roc_auc = pr_auc = None
-    if tp + fn and tn + fp:
-        roc_auc = float(metrics.roc_auc_score(labels, estimates))
-        precision, recall, _ = metrics.precision_recall_curve(labels, estimates)
-        pr_auc = float(metrics.auc(recall, precision))
-    scores = {
-        "brier": float(np.mean(np.square(estimates - labels))),
-        "pr_auc": pr_auc,
-        "roc_auc": roc_auc,
-        "threshold": float(threshold),
-        "precision": _ratio(tp, tp + fp),
-        "recall": _ratio(tp, tp + fn),
-        "f1": _ratio(2 * tp, 2 * tp + fp + fn),
-        "avg_decision_cost": float(avg_cost),
-        "cost_reduction_rate": (
-            None if baseline_cost is None else _ratio(baseline_cost - avg_cost, baseline_cost)
-        ),
-        "error_diagnostics": {
-            "miss_rate": _ratio(fn, fn + tp),
-            "false_alarm_rate": _ratio(fp, fp + tn),
-            "confusion_matrix": [[tn, fp], [fn, tp]],
-            "calibration": _calibration(labels, estimates),
-        },
-    }
-    if "adaptive_ece_max" in secondary_gates:
-        bins = _prediction_bins(estimates, min(10, math.isqrt(len(labels))))
-        residuals = estimates - labels
-        scores["adaptive_ece"] = sum(abs(math.fsum(residuals[rows])) for rows in bins) / len(labels)
-    if "average_precision_min" in secondary_gates:
-        # With no positive observations, sklearn defines AP as zero and emits a warning.
-        scores["average_precision"] = float(metrics.average_precision_score(labels, estimates)) if labels.any() else 0.0
-    return scores
-
-
-def _calibration(labels, estimates):
-    bin_count = 10
-    indices = np.minimum((estimates * bin_count).astype(int), bin_count - 1)
-    counts = np.bincount(indices, minlength=bin_count)
-    predicted = np.bincount(indices, weights=estimates, minlength=bin_count)
-    observed = np.bincount(indices, weights=labels, minlength=bin_count)
-    return {
-        "expected_calibration_error": float(np.abs(predicted - observed).sum() / len(labels)),
-        "bins": [
-            {
-                "lower": index / bin_count,
-                "upper": (index + 1) / bin_count,
-                "count": int(count),
-                "mean_probability": float(predicted[index] / count),
-                "observed_rate": float(observed[index] / count),
-            }
-            for index, count in enumerate(counts) if count
-        ],
-    }
+def score_objective(task, objective, y_true, predictions, *, threshold=None, **kwargs):
+    """Return the registered selection metric without requiring report handling."""
+    objective = validate_objective(task, objective)
+    return _score_objective(
+        task, objective.model_dump(mode="json"), y_true, predictions, threshold=threshold, **kwargs,
+    )
 
 
 def binary_fold_diagnostics(scores, bayes_threshold):
@@ -320,119 +156,11 @@ def binary_fold_diagnostics(scores, bayes_threshold):
     }
 
 
-def _multiclass(y_true, probabilities, classes):
-    order = _class_order("multiclass", classes)
-    labels = _label_indices(y_true, order)
-    predicted = probabilities.argmax(axis=1)
-    counts = metrics.confusion_matrix(labels, predicted, labels=range(len(order)))
-    per_class = []
-    confusions = []
-    for index, label in enumerate(order):
-        supported = counts[index, :].sum()
-        predicted_total = counts[:, index].sum()
-        correct = counts[index, index]
-        per_class.append({
-            "class": label,
-            "precision": _ratio(correct, predicted_total),
-            "recall": _ratio(correct, supported),
-            "support": int(supported),
-        })
-        confusions.extend(
-            {"actual": label, "predicted": guess, "count": int(counts[index, column])}
-            for column, guess in enumerate(order) if index != column and counts[index, column]
-        )
-    confusions.sort(key=lambda item: -item["count"])
-    actual_probability = probabilities[np.arange(len(labels)), labels]
-    return {
-        "log_loss": float(-np.log(np.clip(actual_probability, np.finfo(float).eps, 1.0)).mean()),
-        "macro_f1": float(metrics.f1_score(labels, predicted, labels=range(len(order)), average="macro", zero_division=0)),
-        "accuracy": float(np.mean(labels == predicted)),
-        "error_diagnostics": {
-            "classes": per_class,
-            "confusion_matrix": counts.tolist(),
-            "top_confusions": confusions[:5],
-        },
-    }
-
-
-def _ranking(y_true, scores, capacity, origins, row_ids):
-    observed = _numeric_targets(y_true)
-    if type(capacity) is not int or capacity < 1 or (observed < 0).any():
-        raise ValueError("Ranking needs positive integer capacity and nonnegative targets.")
-    if origins is None or len(origins) != len(observed) or pd.isna(origins).any():
-        raise ValueError("Ranking needs a decision origin or query group on every row.")
-    keys = list(range(len(observed))) if row_ids is None else list(map(str, row_ids))
-    if len(keys) != len(observed) or len(set(keys)) != len(keys):
-        raise ValueError("Ranking row identifiers must be distinct within a scored fold.")
-    positions = pd.Series(np.arange(len(observed)))
-    groups = positions.groupby(list(origins), sort=False).indices
-    ndcgs, captures, selected_units, ideal_units = [], [], [], []
-    zero_origins = false_alerts = 0
-    greatest_relevance = observed.max()
-    for indices in groups.values():
-        selected = sorted(indices, key=lambda index: (-scores[index], keys[index]))[:capacity]
-        ideal = sorted(indices, key=lambda index: (-observed[index], keys[index]))[:capacity]
-        group_scale = observed[ideal[0]]
-        if group_scale == 0:
-            zero_origins += 1
-            false_alerts += len(selected)
-            continue
-        discount = np.log2(np.arange(2, len(selected) + 2))
-        selected_values = observed[selected] / group_scale
-        ideal_values = observed[ideal] / group_scale
-        ndcgs.append(float(np.sum(selected_values / discount) / np.sum(ideal_values / discount)))
-        actual, best = float(selected_values.sum()), float(ideal_values.sum())
-        captures.append(actual / best)
-        relative_scale = group_scale / greatest_relevance
-        selected_units.append(actual * relative_scale)
-        ideal_units.append(best * relative_scale)
-    return {
-        "ndcg": _mean(ndcgs),
-        "unit_capture": _ratio(math.fsum(selected_units), math.fsum(ideal_units)),
-        "worst_origin_capture": min(captures, default=0.0),
-        "zero_outcome_false_alerts": false_alerts,
-        "error_diagnostics": {
-            "zero_outcome_origins": zero_origins,
-            "positive_outcome_origins": len(ndcgs),
-            "zero_outcome_false_alerts": false_alerts,
-        },
-    }
-
-
-def score_fold(
-    task, y_true, predictions, *, classes=(), threshold=None, miss_cost=1.0,
-    false_alarm_cost=1.0, capacity=1, origins=None, row_ids=None, baseline_cost=None,
-    regression_large_shortfall_threshold=None, secondary_gates=(),
-):
-    """Score one validation population with the policy selected from its training partition."""
-    estimates = normalize_predictions(task, predictions, len(y_true), classes)
-    if task == "regression":
-        return _regression(y_true, estimates, regression_large_shortfall_threshold, secondary_gates)
-    if task == "binary":
-        return _binary(y_true, estimates, classes, threshold, miss_cost, false_alarm_cost, baseline_cost, secondary_gates)
-    if task == "multiclass":
-        return _multiclass(y_true, estimates, classes)
-    return _ranking(y_true, estimates, capacity, origins, row_ids)
-
-
-def aggregate_folds(task, fold_scores):
+def aggregate_folds(task, fold_scores, *, objective=None):
     """Average development fold scores and retain the worst observed validation result."""
-    folds = list(fold_scores)
-    if not folds:
-        raise ValueError("At least one validation fold is required.")
-    average = {}
-    if task == "ranking":
-        relevant = [fold for fold in folds if fold["error_diagnostics"]["positive_outcome_origins"]]
-        for key in ("ndcg", "unit_capture"):
-            average[key] = _mean([fold[key] for fold in relevant])
-        average["worst_origin_capture"] = min((fold["worst_origin_capture"] for fold in relevant), default=0.0)
-        average["zero_outcome_false_alerts"] = sum(fold["zero_outcome_false_alerts"] for fold in folds)
-        return average
-    for key in folds[0].keys() - {"error_diagnostics", "threshold"}:
-        values = [fold[key] for fold in folds if fold.get(key) is not None]
-        average[key] = _mean(values) if values else None
-    average[WORST_METRIC[task]] = max(fold[PRIMARY_METRIC[task]] for fold in folds)
-    return average
+    if objective is not None:
+        objective = validate_objective(task, objective)
+    return _aggregate_folds(task, fold_scores, metric_id=objective.metric_id if objective else None)
 
 
 def secondary_gate_metrics(task, folds, configured):

@@ -1,0 +1,77 @@
+{
+  "$defs": {
+    "CriterionProposal": {
+      "additionalProperties": false,
+      "properties": {
+        "criterion_id": {
+          "title": "Criterion Id",
+          "type": "string"
+        },
+        "verdict": {
+          "enum": [
+            "pass",
+            "fail",
+            "unknown"
+          ],
+          "title": "Verdict",
+          "type": "string"
+        },
+        "evidence_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Evidence Ids",
+          "type": "array"
+        },
+        "reason": {
+          "title": "Reason",
+          "type": "string"
+        }
+      },
+      "required": [
+        "criterion_id",
+        "verdict",
+        "evidence_ids",
+        "reason"
+      ],
+      "title": "CriterionProposal",
+      "type": "object"
+    },
+    "EvaluationPayload": {
+      "additionalProperties": false,
+      "properties": {
+        "criteria": {
+          "items": {
+            "$ref": "#/$defs/CriterionProposal"
+          },
+          "title": "Criteria",
+          "type": "array"
+        }
+      },
+      "required": [
+        "criteria"
+      ],
+      "title": "EvaluationPayload",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "action": {
+      "title": "Action",
+      "type": "string",
+      "enum": [
+        "evaluate_delivery"
+      ]
+    },
+    "payload": {
+      "$ref": "#/$defs/EvaluationPayload"
+    }
+  },
+  "required": [
+    "action",
+    "payload"
+  ],
+  "title": "EvaluationProposal",
+  "type": "object"
+}

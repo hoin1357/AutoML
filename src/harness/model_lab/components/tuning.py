@@ -1,13 +1,21 @@
-"""Training-internal splits and explicit candidate-list tuning."""
+"""Training-internal splits and deterministic parameter tuning."""
+
+from collections.abc import Mapping
+from copy import deepcopy
 
 import numpy as np
 import pandas as pd
-from sklearn.metrics import log_loss, mean_absolute_error, mean_pinball_loss, mean_squared_error, ndcg_score
+from sklearn.metrics import mean_pinball_loss, mean_squared_error
 from sklearn.model_selection import GroupKFold, KFold, StratifiedKFold, train_test_split
-from threadpoolctl import threadpool_limits
 
-from .estimators import make_standard_estimator
+from ._calibration import BAYES_COST, EMPIRICAL_CALIBRATION, calibration_folds
+from ._prediction_view import prediction_views
+from .estimators import _estimator_thread_scope, _thread_limit, make_standard_estimator
+from .objectives import _aggregate_folds, _binary_threshold, _mean, _metric_definition, _score_fold, _validate_metric
 from .preprocessing import TabularPreprocessor
+
+
+_TRIAL_ERRORS = (np.linalg.LinAlgError, ValueError, TypeError, FloatingPointError)
 
 
 def inner_split(frame, target_col=None, *, task='regression', origin_col=None,
@@ -101,15 +109,32 @@ def inner_splits(frame, target_col=None, *, n_inner_folds=1, **options):
     return [(np.sort(train), np.sort(valid)) for train, valid in folds]
 
 
-def fit_estimator(estimator, features, y, *, task, groups=None, sample_weight=None, _fit_options=None):
-    """Fit using one numerical thread; ranking queries remain contiguous."""
+def _native_thread_options(estimator, backend, threads):
+    if backend == 'catboost':
+        return {} if estimator.get_param('thread_count') == threads else {'thread_count': threads}
+    if backend in {'lightgbm', 'xgboost'}:
+        params = estimator.get_params(deep=False)
+        names = ('n_jobs', 'num_threads', 'num_thread', 'nthread', 'nthreads')
+        return {name: threads for name in names if name in params and params[name] != threads}
+    return {}
+
+
+def fit_estimator(estimator, features, y, *, task, groups=None, sample_weight=None,
+                  execution_profile=None, _fit_options=None):
+    """Fit within the execution profile's thread budget and keep ranking queries contiguous."""
     options = dict(_fit_options or {})
     if sample_weight is not None:
         sample_weight = np.asarray(sample_weight, dtype=float)
         if sample_weight.shape != (len(y),) or not np.isfinite(sample_weight).all() or np.any(sample_weight < 0) or not sample_weight.sum() > 0:
             raise ValueError('sample_weight must be finite, nonnegative and match training rows.')
         options['sample_weight'] = sample_weight
-    with threadpool_limits(limits=1):
+    with _estimator_thread_scope(estimator, execution_profile) as threads:
+        name = type(estimator).__module__.split('.')[0]
+        thread_options = _native_thread_options(estimator, name, threads)
+        if thread_options:
+            if name == 'catboost' and estimator.is_fitted():
+                raise ValueError('Use a fresh CatBoost estimator to change its fitted thread count.')
+            estimator.set_params(**thread_options)
         if task != 'ranking':
             estimator.fit(features, y, **options)
         else:
@@ -118,7 +143,6 @@ def fit_estimator(estimator, features, y, *, task, groups=None, sample_weight=No
             codes = pd.factorize(groups, use_na_sentinel=False)[0]
             order = np.argsort(codes, kind='stable')
             codes = codes[order]
-            name = type(estimator).__module__.split('.')[0]
             options.update({'group_id': codes} if name == 'catboost' else {'qid': codes} if name == 'xgboost' else {
                 'group': np.unique(codes, return_counts=True)[1]})
             if sample_weight is not None:
@@ -137,9 +161,20 @@ def fit_estimator(estimator, features, y, *, task, groups=None, sample_weight=No
     return estimator
 
 
-def predict_estimator(estimator, features, *, task, classes=None):
-    with threadpool_limits(limits=1):
-        options = {'thread_count': 1} if type(estimator).__module__.split('.')[0] == 'catboost' else {}
+def predict_estimator(estimator, features, *, task, classes=None, execution_profile=None):
+    with _estimator_thread_scope(estimator, execution_profile) as threads:
+        name = type(estimator).__module__.split('.')[0]
+        options = {}
+        if name == 'catboost':
+            options['thread_count'] = threads
+        elif name == 'lightgbm':
+            options['num_threads'] = threads
+        elif name == 'xgboost':
+            thread_options = _native_thread_options(estimator, name, threads)
+            if thread_options:
+                # XGBoost takes its prediction thread count from the stored booster.
+                estimator = deepcopy(estimator)
+                estimator.set_params(**thread_options)
         if task in {'binary', 'multiclass'}:
             prediction = np.asarray(estimator.predict_proba(features, **options), dtype=float)
             if classes is not None:
@@ -153,47 +188,122 @@ def predict_estimator(estimator, features, *, task, classes=None):
         return np.asarray(estimator.predict(features, **options), dtype=float).reshape(-1)
 
 
-def _selection_score(y, prediction, *, task, metric=None, objective=None, params=None,
-                     groups=None, classes=None, capacity=None):
+def _context_value(context, key, default=None):
+    if isinstance(context, Mapping):
+        return context.get(key, default)
+    return getattr(context, key, default)
+
+
+_LEGACY_REGRESSION_METRICS = {'mse', 'huber', 'quantile'}
+_THRESHOLD_METRICS = {'f1', 'avg_decision_cost'}
+
+
+def _validate_selection_metric(task, metric):
+    if metric is None or (task == 'regression' and isinstance(metric, str) and metric in _LEGACY_REGRESSION_METRICS):
+        return
+    _metric_definition(task, 'log_loss' if metric == 'logloss' else metric)
+
+
+def _selection_contract(task, metric, objective_spec, primary_metric, context):
+    """Resolve the selection metric independently of the estimator's training loss."""
+    spec = objective_spec if objective_spec is not None else _context_value(context, 'objective_spec')
+    if spec is None:
+        spec = _context_value(context, 'objective')
+    primary = primary_metric if primary_metric is not None else _context_value(context, 'primary_metric')
+    spec_metric = _context_value(spec, 'metric_id', _context_value(spec, 'metric'))
+    if spec is not None and (not spec_metric or _context_value(spec, 'task', task) != task):
+        raise ValueError('The selection objective must match the tuning task and name a metric.')
+    if metric is not None:
+        selected = metric
+    elif objective_spec is not None:
+        selected = spec_metric
+    elif primary_metric is not None:
+        selected = primary_metric
+    else:
+        selected = spec_metric or primary
+    if selected is None:
+        selected, _ = _validate_metric(task)
+        if selected == 'log_loss':
+            selected = 'logloss'
+    _validate_selection_metric(task, selected)
+    if selected in _LEGACY_REGRESSION_METRICS:
+        return selected, None
+    canonical = 'log_loss' if selected == 'logloss' else selected
+    spec_name = 'log_loss' if spec_metric == 'logloss' else spec_metric
+    options = _context_value(spec, 'params') if canonical == spec_name else None
+    options = {} if options is None else options
+    if isinstance(options, dict) and canonical == 'pinball' and not {'alpha', 'quantile'} & options.keys():
+        alpha = _context_value(context, 'alpha', _context_value(context, 'quantile'))
+        if alpha is not None:
+            options = {**options, 'alpha': alpha}
+    if isinstance(options, dict) and canonical == 'asymmetric_cost':
+        defaults = {key: value for key in ('under_cost', 'over_cost')
+                    if (value := _context_value(context, key)) is not None}
+        options = {**defaults, **options}
+    canonical, options = _validate_metric(task, canonical, options)
+    return selected, {'metric_id': canonical, 'params': options}
+
+
+def _selection_costs(spec, context):
+    params = spec['params'] if spec is not None else {}
+    return tuple(params.get(name, _context_value(context, name, 1.0))
+                 for name in ('miss_cost', 'false_alarm_cost'))
+
+
+def _selection_threshold_policy(task, spec, context):
+    if task != 'binary' or spec is None or spec['metric_id'] not in _THRESHOLD_METRICS:
+        return None
+    policy = _context_value(context, 'threshold_policy', BAYES_COST)
+    if policy not in (None, BAYES_COST, EMPIRICAL_CALIBRATION):
+        raise ValueError("threshold_policy must be 'empirical_calibration' or 'bayes_cost'.")
+    return policy or BAYES_COST
+
+
+def _selection_fold(y, prediction, *, task, metric, spec, params=None,
+                    groups=None, classes=None, capacity=None, context=None, row_ids=None, threshold=None):
+    if spec is not None:
+        if classes is None:
+            classes = _context_value(context, 'classes', ())
+        classes = () if classes is None else classes
+        if capacity is None:
+            capacity = _context_value(context, 'capacity')
+        miss_cost, false_alarm_cost = _selection_costs(spec, context)
+        # Standalone estimators also support multiclass log loss with two labels.
+        score_task = ('binary' if task == 'multiclass' and len(classes) == 2
+                      and spec['metric_id'] == 'log_loss' else task)
+        if score_task == 'binary' and threshold is None:
+            threshold = _binary_threshold(miss_cost, false_alarm_cost, classes=classes)
+        return _score_fold(
+            score_task, y, prediction, metric_id=spec['metric_id'], params=spec['params'],
+            classes=classes, threshold=threshold,
+            capacity=1 if capacity is None else capacity, origins=groups, row_ids=row_ids,
+            miss_cost=miss_cost, false_alarm_cost=false_alarm_cost,
+        )
     params = params or {}
-    metric = metric or ('logloss' if task in {'binary', 'multiclass'} else
-                        'ndcg' if task == 'ranking' else objective or 'mse')
-    if metric == 'logloss':
-        return float(log_loss(y, prediction, labels=classes))
-    if metric == 'brier':
-        if task != 'binary':
-            raise ValueError('brier requires binary probabilities.')
-        labels = np.unique(y) if classes is None else np.asarray(classes)
-        if len(labels) != 2:
-            raise ValueError('brier requires two class labels.')
-        return float(mean_squared_error(np.asarray(y) == labels[1], prediction))
-    if metric == 'ndcg':
-        if groups is None:
-            raise ValueError('NDCG requires query groups.')
-        scores = []
-        codes = pd.factorize(groups, use_na_sentinel=False)[0]
-        for code in np.unique(codes):
-            rows = codes == code
-            if rows.sum() >= 2:
-                scores.append(ndcg_score(y[rows][None, :], prediction[rows][None, :], k=capacity))
-        if not scores:
-            raise ValueError('Ranking validation needs a query with at least two rows.')
-        return -float(np.mean(scores))
-    if metric == 'mae':
-        return float(mean_absolute_error(y, prediction))
     if metric == 'mse':
-        return float(mean_squared_error(y, prediction))
+        return {metric: float(mean_squared_error(y, prediction))}
     if metric == 'quantile':
-        return float(mean_pinball_loss(y, prediction, alpha=params.get('quantile', .5)))
+        return {metric: float(mean_pinball_loss(y, prediction, alpha=params.get('quantile', .5)))}
     if metric == 'huber':
         residual = np.abs(y - prediction)
         delta = params.get('delta', 1.35)
-        return float(np.mean(np.where(residual <= delta, .5 * residual ** 2, delta * (residual - .5 * delta))))
+        values = np.where(residual <= delta, .5 * residual ** 2, delta * (residual - .5 * delta))
+        return {metric: float(np.mean(values))}
     raise ValueError(f'Unsupported selection_metric: {metric}.')
 
 
+def _aggregate_selection(task, metric, spec, folds):
+    if spec is None:
+        return _mean([fold[metric] for fold in folds])
+    metric = spec['metric_id']
+    value = _aggregate_folds(task, folds, metric_id=metric)[metric]
+    if value is None:
+        raise ValueError('The selection metric is undefined on the validation rows.')
+    return float(value if _metric_definition(task, metric).lower_is_better else -value)
+
+
 def _fit_with_early_stopping(model, x_train, y_train, x_valid, y_valid, *, task,
-                             groups, valid_groups, sample_weight, rounds):
+                             groups, valid_groups, sample_weight, rounds, execution_profile):
     """Use only inner validation; the caller refits a fresh fixed-iteration model."""
     name = type(model).__module__.split('.')[0]
     options = {}
@@ -222,7 +332,7 @@ def _fit_with_early_stopping(model, x_train, y_train, x_valid, y_valid, *, task,
     else:
         raise ValueError('early_stopping_rounds requires LightGBM, XGBoost or CatBoost.')
     fit_estimator(model, x_train, y_train, task=task, groups=groups,
-                  sample_weight=sample_weight, _fit_options=options)
+                  sample_weight=sample_weight, execution_profile=execution_profile, _fit_options=options)
     if name == 'lightgbm':
         return max(1, int(model.best_iteration_ or model.n_estimators_))
     if name == 'xgboost':
@@ -233,36 +343,121 @@ def _fit_with_early_stopping(model, x_train, y_train, x_valid, y_valid, *, task,
 def tune_estimator(frame, y, *, estimator_id='hist_gbdt', task='regression', objective=None,
                    candidates=None, split=None, splits=None, seed=42, preprocessing=None, groups=None,
                    estimator_factory=None, classes=None, sample_weight=None, selection_metric=None,
-                   target_invert=None, capacity=None, early_stopping_rounds=None, _fold_builder=None):
+                   target_invert=None, capacity=None, early_stopping_rounds=None, execution_profile=None,
+                   objective_spec=None, primary_metric=None, context=None, origin_col=None, group_col=None,
+                   target_on_col=None, available_on_col=None, row_ids=None, n_inner_folds=1,
+                   validation_fraction=0.25, n_splits=4, split_frame=None, _fold_builder=None, _report_trial=None):
     """Score explicit trials over inner splits with fold-local fitted preprocessing.
 
     target_invert maps both predictions and truth into original target units.
+    The selection metric can come from an explicit setting or the fit context.
+    Ranking uses the decision origin as its query when the origin is available.
+    Binary decision metrics calibrate only within each inner training partition.
+    Pass split_frame with aligned clocks and groups when frame has only predictors.
+    With explicit splits, missing calibration metadata triggers the Bayes threshold.
     Failed numerical/configuration trials remain visible and never win selection.
-    _fold_builder is an internal hook for leakage-safe history/anchor construction;
-    callbacks are used only during fitting and are never serialized into state.
+    Internal callbacks construct fold features and report trials during fitting.
     """
-    candidates = [{}] if candidates is None else list(candidates)
-    if not candidates:
+    if _report_trial is None:
+        candidates = [{}] if candidates is None else list(candidates)
+    if candidates is None or isinstance(candidates, list) and not candidates:
         raise ValueError('At least one tuning candidate is required.')
+    _thread_limit(execution_profile)
+    metric, spec = _selection_contract(task, selection_metric, objective_spec, primary_metric, context)
     y = np.asarray(y)
     if len(y) != len(frame):
         raise ValueError('Targets must match feature rows.')
-    if classes is None and task in {'binary', 'multiclass'}:
-        classes = np.unique(y)
+    if task in {'binary', 'multiclass'} and classes is None:
+        registered = _context_value(context, 'classes')
+        classes = np.unique(y) if registered is None or not len(registered) else registered
+    if capacity is None:
+        capacity = _context_value(context, 'capacity')
     if capacity is not None and (type(capacity) is not int or capacity < 1):
         raise ValueError('capacity must be a positive integer.')
     if early_stopping_rounds is not None and (type(early_stopping_rounds) is not int or early_stopping_rounds < 1):
         raise ValueError('early_stopping_rounds must be a positive integer.')
     if splits is not None and split is not None:
         raise ValueError('Supply split or splits, not both.')
+    split_source = frame if split_frame is None else split_frame
+    if len(split_source) != len(frame):
+        raise ValueError('Split metadata must match feature rows.')
+    origin_col = origin_col or _context_value(context, 'origin_col')
+    group_col = group_col or _context_value(context, 'group_col')
+    target_on_col = target_on_col or _context_value(context, 'target_on_col')
+    available_on_col = available_on_col or _context_value(context, 'available_on_col')
+    cohort_col = _context_value(context, 'cohort_on_col')
+    origins = (None if origin_col not in split_source else
+               pd.to_datetime(split_source[origin_col], utc=True, format='mixed', errors='raise'))
+    if task == 'ranking' and origins is not None:
+        groups = origins.to_numpy()
+    elif groups is None and group_col in split_source:
+        groups = split_source[group_col].to_numpy()
+    if groups is not None:
+        groups = np.asarray(groups)
+        if groups.shape != (len(frame),):
+            raise ValueError('Query groups must match feature rows.')
+    if task == 'ranking' and (groups is None or pd.isna(groups).any()):
+        raise ValueError('Ranking requires a decision origin or query group on every row.')
+    row_id_col = _context_value(context, 'row_id_col')
+    if row_ids is None and row_id_col in split_source:
+        row_ids = split_source[row_id_col]
+    if row_ids is not None:
+        row_ids = np.asarray(row_ids)
+        if row_ids.shape != (len(frame),):
+            raise ValueError('Row identifiers must match feature rows.')
+    empirical = _selection_threshold_policy(task, spec, context) == EMPIRICAL_CALIBRATION
+    needs_splits = splits is None and split is None
+    if empirical and not needs_splits:
+        if origin_col:
+            empirical = all(col in split_source for col in (origin_col, target_on_col, available_on_col) if col)
+        elif group_col:
+            empirical = groups is not None
+    if empirical or needs_splits:
+        geometry = pd.DataFrame({'target': y})
+        geometry_options = {}
+        if group_col and not origin_col and groups is None:
+            raise ValueError('group_col must be present to build a group split.')
+        if groups is not None:
+            geometry['group'] = groups
+            geometry_options['group_col'] = 'group'
+        if origin_col:
+            if origins is None:
+                raise ValueError('origin_col must be present to build a time split.')
+            geometry['origin'] = origins.to_numpy()
+            geometry_options['origin_col'] = 'origin'
+            for option, column in (('target_on_col', target_on_col), ('available_on_col', available_on_col)):
+                if column:
+                    clock = pd.to_datetime(split_source[column], utc=True, format='mixed', errors='raise')
+                    geometry[option] = clock.to_numpy()
+                    geometry_options[option] = option
     if splits is None:
-        if split is None:
-            split_frame = pd.DataFrame({'target': y})
-            if groups is not None:
-                split_frame['group'] = np.asarray(groups)
-            split = inner_split(split_frame, 'target', task=task, seed=seed,
-                                group_col='group' if groups is not None else None)
-        splits = [split]
+        splits = [split] if split is not None else inner_splits(
+            geometry, 'target', task=task, seed=seed, n_inner_folds=n_inner_folds,
+            validation_fraction=validation_fraction, n_splits=n_splits, **geometry_options,
+        )
+    if empirical and origins is not None and cohort_col in split_source:
+        cohort = pd.to_datetime(split_source[cohort_col], utc=True, format='mixed', errors='raise')
+        geometry['cohort'] = cohort.to_numpy()
+        geometry_options['cohort_on_col'] = 'cohort'
+
+    if _fold_builder is None:
+        visible = next(prediction_views(
+            frame, target_col=_context_value(context, 'target_col'), origin_col=origin_col, group_col=group_col,
+            target_on_col=target_on_col, available_on_col=available_on_col,
+            feature_available_on=_context_value(context, 'feature_available_on'), hidden_cols=(cohort_col, row_id_col),
+        ))
+
+    def prepare(train, valid):
+        if _fold_builder is None:
+            train_frame, valid_frame = visible.iloc[train], visible.iloc[valid]
+            yt, yv, invert = y[train], y[valid], target_invert
+            weight = None if sample_weight is None else np.asarray(sample_weight)[train]
+        else:
+            train_frame, valid_frame, yt, yv, invert, weight = _fold_builder(train, valid)
+        processor = TabularPreprocessor(**(preprocessing or {})).fit(train_frame)
+        return (processor.transform(train_frame), processor.transform(valid_frame),
+                np.asarray(yt), np.asarray(yv), invert, weight)
+
     prepared = []
     seen = set()
     for train, valid in splits:
@@ -273,52 +468,82 @@ def tune_estimator(frame, y, *, estimator_id='hist_gbdt', task='regression', obj
                 or len(np.unique(train)) != len(train) or len(np.unique(valid)) != len(valid)
                 or seen.intersection(valid.tolist())):
             raise ValueError('Inner split must contain disjoint, nonempty in-range positions.')
+        if task == 'ranking' and set(groups[train]) & set(groups[valid]):
+            raise ValueError('Ranking queries cannot cross inner training and validation.')
         seen.update(valid.tolist())
-        if _fold_builder is None:
-            train_frame, valid_frame, yt, yv, invert = frame.iloc[train], frame.iloc[valid], y[train], y[valid], target_invert
-            weight = None if sample_weight is None else np.asarray(sample_weight)[train]
-        else:
-            train_frame, valid_frame, yt, yv, invert, weight = _fold_builder(train, valid)
-        processor = TabularPreprocessor(**(preprocessing or {})).fit(train_frame)
-        prepared.append((train, valid, processor.transform(train_frame), processor.transform(valid_frame),
-                         np.asarray(yt), np.asarray(yv), invert, weight))
+        calibration = []
+        if empirical:
+            for fold in calibration_folds(
+                geometry.iloc[train], target_col='target', classes=classes,
+                n_splits=_context_value(context, 'n_splits', n_splits),
+                seed=_context_value(context, 'seed', seed),
+                calibration_fraction=_context_value(context, 'calibration_fraction', 0.3),
+                **geometry_options,
+            ):
+                calibration.append(prepare(fold.train.index.to_numpy(), fold.evaluation.index.to_numpy()))
+        prepared.append((train, valid, prepare(train, valid), calibration))
     if not prepared:
         raise ValueError('At least one inner split is required.')
     factory = estimator_factory or make_standard_estimator
+    factory_options = {} if estimator_factory is not None else {'execution_profile': execution_profile}
     trials, best = [], None
+    failure_types = set()
     for params in candidates:
+        trial_params = None
         try:
-            predictions, raw_predictions, truths, positions, iterations = [], [], [], [], []
-            for train, valid, xt, xv, yt, yv, invert, weight in prepared:
-                model = factory(estimator_id, task=task, objective=objective, seed=seed, params=dict(params))
-                train_groups = None if groups is None else np.asarray(groups)[train]
+            trial_params = dict(params)
+            predictions, raw_predictions, fold_scores, positions, iterations = [], [], [], [], []
+
+            def new_model():
+                return factory(estimator_id, task=task, objective=objective, seed=seed,
+                               params=dict(trial_params), **factory_options)
+
+            for train, valid, (xt, xv, yt, yv, invert, weight), calibration in prepared:
+                model = new_model()
+                train_groups = None if groups is None else groups[train]
                 if early_stopping_rounds is not None:
                     iterations.append(_fit_with_early_stopping(
                         model, xt, yt, xv, yv, task=task, groups=train_groups,
-                        valid_groups=None if groups is None else np.asarray(groups)[valid],
-                        sample_weight=weight, rounds=early_stopping_rounds))
+                        valid_groups=None if groups is None else groups[valid],
+                        sample_weight=weight, rounds=early_stopping_rounds, execution_profile=execution_profile))
                 else:
-                    fit_estimator(model, xt, yt, task=task, groups=train_groups, sample_weight=weight)
-                prediction = predict_estimator(model, xv, task=task, classes=classes)
+                    fit_estimator(model, xt, yt, task=task, groups=train_groups, sample_weight=weight,
+                                  execution_profile=execution_profile)
+                prediction = predict_estimator(model, xv, task=task, classes=classes, execution_profile=execution_profile)
                 raw_predictions.append(prediction.copy())
                 truth = yv
                 if invert is not None:
                     prediction, truth = invert(prediction), invert(truth)
                 if not np.isfinite(prediction).all():
                     raise ValueError('Tuning produced nonfinite predictions.')
+                threshold = None
+                if calibration:
+                    labels, estimates = [], []
+                    for cal_train, cal_valid, cal_y, cal_truth, _, cal_weight in calibration:
+                        # A fresh fit keeps threshold labels held back from preprocessing and fitting.
+                        cal_model = new_model()
+                        fit_estimator(cal_model, cal_train, cal_y, task=task, sample_weight=cal_weight,
+                                      execution_profile=execution_profile)
+                        estimates.append(predict_estimator(cal_model, cal_valid, task=task, classes=classes,
+                                                           execution_profile=execution_profile))
+                        labels.append(cal_truth)
+                    threshold = _binary_threshold(*_selection_costs(spec, context), classes=classes,
+                                                  labels=np.concatenate(labels), predictions=np.concatenate(estimates))
+                fold_scores.append(_selection_fold(
+                    truth, prediction, task=task, metric=metric, spec=spec, params=trial_params,
+                    classes=classes, capacity=capacity, groups=None if groups is None else groups[valid],
+                    context=context, row_ids=None if row_ids is None else row_ids[valid], threshold=threshold,
+                ))
                 predictions.append(prediction)
-                truths.append(truth)
                 positions.append(valid)
             valid = np.concatenate(positions)
-            prediction, truth = np.concatenate(predictions), np.concatenate(truths)
-            score = _selection_score(truth, prediction, task=task, metric=selection_metric,
-                                     objective=objective, params=params, classes=classes, capacity=capacity,
-                                     groups=None if groups is None else np.asarray(groups)[valid])
+            prediction = np.concatenate(predictions)
+            score = _aggregate_selection(task, metric, spec, fold_scores)
             if not np.isfinite(score):
                 raise ValueError('Tuning produced a nonfinite score.')
-            trials.append({'params': dict(params), 'score': float(score)})
+            trials.append({'params': trial_params, 'score': float(score)})
             if best is None or score < best['score']:
-                best_params = dict(params)
+                best_params = dict(trial_params)
                 if iterations:
                     key = 'iterations' if estimator_id == 'catboost' else 'n_estimators'
                     best_params.pop('num_iterations', None)
@@ -328,8 +553,67 @@ def tune_estimator(frame, y, *, estimator_id='hist_gbdt', task='regression', obj
                         'validation_predictions_original': prediction.copy()}
                 if iterations:
                     best['best_iteration'] = best_params[key]
-        except (ValueError, FloatingPointError, np.linalg.LinAlgError):
-            trials.append({'params': dict(params), 'score': None, 'status': 'failed'})
+        except _TRIAL_ERRORS as error:
+            failure_types.add(next(kind.__name__ for kind in _TRIAL_ERRORS if isinstance(error, kind)))
+            trials.append({'params': trial_params, 'score': None, 'status': 'failed'})
+        if _report_trial is not None:
+            _report_trial(trials[-1]['score'])
     if best is None:
-        raise ValueError('All tuning trials failed.')
+        kinds = ', '.join(sorted(failure_types))
+        raise ValueError(f'All tuning trials failed ({kinds}).') from None
     return {**best, 'trials': trials}
+
+
+def tune_with_optuna(frame, y, *, search_space, n_trials=20, seed=42, fixed_params=None, **tuning_options):
+    """Search one seeded TPE trial at a time with the same inner splits and scorer.
+
+    Each search-space entry accepts an Optuna distribution or a dictionary with
+    type 'int', 'float' or 'categorical' and that distribution's arguments.
+    """
+    if type(n_trials) is not int or n_trials < 1:
+        raise ValueError('n_trials must be a positive integer.')
+    if not isinstance(search_space, Mapping) or not search_space:
+        raise ValueError('search_space must map parameter names to distributions.')
+    if any(not isinstance(name, str) or not name for name in search_space):
+        raise ValueError('Search parameter names must be nonempty strings.')
+    if 'candidates' in tuning_options or '_report_trial' in tuning_options:
+        raise ValueError('Optuna defines its own candidates and trial reporting.')
+
+    import optuna
+
+    types = {
+        'int': optuna.distributions.IntDistribution,
+        'float': optuna.distributions.FloatDistribution,
+        'categorical': optuna.distributions.CategoricalDistribution,
+    }
+    distributions = {}
+    for name, spec in sorted(search_space.items()):
+        if isinstance(spec, optuna.distributions.BaseDistribution):
+            distributions[name] = spec
+        else:
+            if not isinstance(spec, Mapping):
+                raise ValueError(f'Invalid distribution for {name}.')
+            options = dict(spec)
+            kind = options.pop('type', None)
+            if kind not in types:
+                raise ValueError(f'Invalid distribution for {name}: {kind}.')
+            distributions[name] = types[kind](**options)
+    fixed = dict(fixed_params or {})
+    if fixed.keys() & distributions.keys():
+        raise ValueError('Fixed parameters cannot also be searched.')
+    study = optuna.create_study(direction='minimize', sampler=optuna.samplers.TPESampler(seed=seed))
+    trial = None
+
+    def candidates():
+        nonlocal trial
+        for _ in range(n_trials):
+            trial = study.ask(fixed_distributions=distributions)
+            yield {**fixed, **trial.params}
+
+    def report(score):
+        if score is None:
+            study.tell(trial, state=optuna.trial.TrialState.FAIL)
+        else:
+            study.tell(trial, score)
+
+    return tune_estimator(frame, y, candidates=candidates(), seed=seed, _report_trial=report, **tuning_options)

@@ -33,7 +33,8 @@ def test_empirical_threshold_uses_unseen_training_predictions_in_search_and_free
         lookup = pickle.loads(model_bytes)
         return [batch["key"].map(lookup).fillna(batch["hint"]).to_numpy() for batch, _ in batches]
 
-    def memorize(source, train, batches, target_col, context, *, timeout, verify_parity=True):
+    def memorize(source, train, batches, target_col, context, *, timeout, verify_parity=True,
+                 execution_profile="official_reproducible"):
         model_bytes = pickle.dumps(train.set_index("key")[target_col].to_dict())
         for batch, _ in batches:
             assert target_col not in batch
@@ -127,7 +128,8 @@ def test_empirical_calibration_falls_back_to_registered_costs_for_single_positiv
     outer = next(fold for fold in referee.make_folds(frame, recipe) if fold.train["label"].nunique() == 2)
     fit_sizes = []
 
-    def fit(source, train, batches, target_col, context, *, timeout, verify_parity=True):
+    def fit(source, train, batches, target_col, context, *, timeout, verify_parity=True,
+            execution_profile="official_reproducible"):
         assert set(train[target_col]) == {0, 1}
         fit_sizes.append(len(train))
         return kitchen.KitchenBatchResult([np.full(len(batch), 0.2) for batch, _ in batches], b"model", 0.0)
@@ -164,3 +166,91 @@ def test_grouped_calibration_repartitions_one_class_training_folds():
         assert set(fold.train["group"]).isdisjoint(fold.evaluation["group"])
         held.extend(fold.evaluation.index)
     assert sorted(held) == list(frame.index)
+
+
+def _chronological_binary_recipe(metric):
+    return {
+        "task": "binary", "split_mode": "chronological", "target_col": "label", "classes": [0, 1],
+        "origin_col": "origin", "target_on_col": "outcome", "available_on_col": "published",
+        "folds": [{"train_end": "2025-01-04", "validation_start": "2025-01-05", "validation_end": "2025-01-08"}],
+        "holdout_start": "2025-01-09", "holdout_sha256": "d" * 64, "feature_cols": ["x"],
+        "threshold_policy": "empirical_calibration", "gate_metric": metric,
+        "miss_cost": 3, "false_alarm_cost": 1,
+    }
+
+
+@pytest.mark.parametrize("metric", ["roc_auc", "pr_auc"])
+def test_chronological_search_scores_ranking_when_first_positive_is_at_last_training_origin(
+    tmp_path, monkeypatch, metric,
+):
+    monkeypatch.setenv("HARNESS_REFEREE_LEDGER", str(tmp_path / "ledger"))
+    dates = pd.date_range("2025-01-01", periods=8, tz="UTC")
+    labels = np.array([0, 0, 0, 1, 0, 1, 0, 0])
+    frame = pd.DataFrame({
+        "origin": dates, "outcome": dates, "published": dates,
+        "label": labels, "x": np.where(labels, 0.2, 0.1),
+    })
+    document = _chronological_binary_recipe(metric)
+    candidate = tmp_path / "candidate.py"
+    source = """\
+def fit(train_df, target_col, context):
+    return None
+
+def predict(eval_df, model_state, context):
+    return eval_df["x"].fillna(0.1).clip(0.0, 1.0).to_numpy()
+"""
+    candidate.write_text(source, encoding="utf-8")
+
+    def replay(source, model_bytes, batches, target_col, *, timeout):
+        return [batch["x"].fillna(0.1).clip(0.0, 1.0).to_numpy() for batch, _ in batches]
+
+    def fit(source, train, batches, target_col, context, *, timeout, **kwargs):
+        assert list(train[target_col]) == [0, 0, 0, 1]
+        estimates = replay(source, b"model", batches, target_col, timeout=timeout)
+        return kitchen.KitchenBatchResult(estimates, b"model", 0.0)
+
+    monkeypatch.setattr(kitchen, "run_candidate_batches", fit)
+    monkeypatch.setattr(kitchen, "predict_frozen_batches", replay)
+
+    development = tmp_path / "development.csv"
+    frame.to_csv(development, index=False)
+    screen = referee.quick_screen_candidate(candidate, document, development, include_blend_inputs=True)
+    assert screen["primary_score"] == 1.0
+    assert screen["threshold_fallback"] == "bayes_cost"
+    assert screen["_blend_inputs"]["calibration_targets"] is None
+
+    report = referee.run_development(candidate, document, development, tmp_path / "search", evaluate_confirmation=False)
+    result, = report["folds"]
+    assert report["leakage_check"]["passed"] is True, report["leakage_check"]
+    assert report["search_qualified"] is True
+    assert result["threshold_fallback"] == "bayes_cost"
+    assert result["metrics"][metric] == 1.0
+    assert result["metrics"]["threshold"] == 0.25
+
+    recipe = referee.parse_recipe(document)
+    training = referee.prepare_frame(frame.iloc[:4], recipe)
+    snapshots, _, _ = referee._freeze_state(
+        source, training, recipe, {"all_features": ("x",)}, "all_features", "class_prior", None, "deploy_ml",
+    )
+    policy = pickle.loads(snapshots["policy.pkl"])
+    assert policy["threshold_fallback"] == "bayes_cost"
+    assert policy["ml_threshold"] == policy["rule_thresholds"]["class_prior"] == 0.25
+
+
+def test_chronological_calibration_requires_publication_strictly_before_evaluation():
+    recipe = referee.parse_recipe(_chronological_binary_recipe("roc_auc"))
+    dates = pd.date_range("2025-01-01", periods=4, tz="UTC")
+    frame = referee.prepare_frame(pd.DataFrame({
+        "origin": dates, "outcome": dates, "published": dates, "label": [0, 1, 0, 0], "x": 0,
+    }), recipe)
+    frame.loc[1, "published"] = dates[-1]
+    assert referee._calibration_folds(frame, recipe) == []
+
+    frame.loc[1, "published"] = dates[-2]
+    fold, = referee._calibration_folds(frame, recipe)
+    boundary = fold.evaluation["origin"].min()
+    assert boundary == dates[-1]
+    assert fold.train["published"].lt(boundary).all()
+    assert fold.train["outcome"].lt(boundary).all()
+    assert set(fold.train["label"]) == {0, 1}
+    assert list(fold.evaluation["label"]) == [0]

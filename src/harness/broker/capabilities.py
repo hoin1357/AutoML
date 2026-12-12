@@ -5,6 +5,8 @@ from datetime import date, datetime, time, timedelta
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from .column_eligibility import LABEL_COLUMN, column_input_exclusion, source_metadata_columns
+
 
 VERSION = "consultation-capabilities.v1"
 DATA_KINDS = frozenset({"data_profile", "data_capability_summary", "file_descriptions"})
@@ -78,7 +80,6 @@ _ENRICHMENTS = (
     ("category_price_index", {"date","category"}, "Verify category mapping, effective period, release time and vintage."),
 )
 _RETAIL_KEYS = {"customerid", "customer", "buyerid", "sellingprice", "unitprice", "price", "고객번호", "판매단가"}
-_LABEL_COLUMN = re.compile(r"(?:^|[\W_])(?:target|label)(?:$|[\W_])", re.I)
 _AS_OF_NOTES = [
     "열의 존재는 결정 시점의 조회 가능성을 보장하지 않는다. 최초 조회 시각과 마감 시각을 대조한다.",
     "판매·품절·실측 날씨와 사후 집계는 결정 전에 확정된 과거 기록만 검토한다.",
@@ -110,9 +111,9 @@ _NUMERIC_TYPES = {"integer", "number", "integer[]", "number[]"}
 _TEMPORAL_TYPES = {"date", "timestamp"}
 _COLUMN_CARDINALITIES = {"unique", "mostly_unique", "repeated", "low", "constant"}
 _GENERIC_SIGNALS = {
-    "count": {"count", "cnt", "counts", "??", "??"},
-    "amount": {"amount", "quantity", "qty", "cost", "expense", "volume", "??", "??", "??"},
-    "rate": {"rate", "ratio", "pct", "percent", "percentage", "fraction", "proportion", "??"},
+    "count": {"count", "cnt", "counts", "건수", "횟수"},
+    "amount": {"amount", "quantity", "qty", "cost", "expense", "volume", "금액", "수량", "비용"},
+    "rate": {"rate", "ratio", "pct", "percent", "percentage", "fraction", "proportion", "비율"},
     "indicator": set(),
     "numeric_measure": set(),
 }
@@ -363,8 +364,9 @@ def _generic_signal(column, parts):
     return None
 
 
-def _safe_columns(table, table_id, clocks, case_id, episode_id, *, column_profiles=False):
+def _safe_columns(table, table_id, clocks, case_id, episode_id, *, column_profiles=False, input_eligibility=False):
     columns = []
+    metadata_columns = source_metadata_columns(table) if input_eligibility else ()
     for raw in _column_list(table.get("columns", [])):
         if not isinstance(raw, dict):
             raise ValueError("Invalid structural column metadata.")
@@ -374,12 +376,14 @@ def _safe_columns(table, table_id, clocks, case_id, episode_id, *, column_profil
             raise ValueError("Column metadata needs a physical name.")
         # A development label's existence helps diagnose feasibility. Its
         # values and missingness are not inputs. Still exclude reserved shards.
-        is_label = bool(_LABEL_COLUMN.search(name))
-        non_label_name = _LABEL_COLUMN.sub("_", name)
+        is_label = bool(LABEL_COLUMN.search(name))
+        non_label_name = LABEL_COLUMN.sub("_", name)
         if _reserved(raw, _SCOPE_KEYS) or reserved_identifier(non_label_name):
             continue
         name = _column_name(name)
         clock = "after_outcome" if is_label else raw.get("availability", clocks.get((table_id, name), "unknown"))
+        if input_eligibility and isinstance(raw.get("role"), str) and raw["role"].strip().casefold() == "outcome":
+            clock = "after_outcome"
         rate = None if clock == "after_outcome" else raw.get("missing_rate", raw.get("null_rate"))
         if rate is not None and (type(rate) not in {int, float} or not 0 <= rate <= 1):
             raise ValueError("Missing rates must be fractions between zero and one.")
@@ -391,6 +395,10 @@ def _safe_columns(table, table_id, clocks, case_id, episode_id, *, column_profil
             profile = _column_profile(raw, table.get("rows"), data_type, rate, case_id, episode_id)
             if profile:
                 column["column_profile"] = profile
+        if input_eligibility and (exclusion := column_input_exclusion(name, raw, metadata_columns=metadata_columns)):
+            # Keep the structural restriction across projections without forwarding free-form source notes.
+            if exclusion != "after_outcome":
+                column["input_exclusion"] = exclusion
         columns.append(column)
     if len({col["name"] for col in columns}) != len(columns):
         raise ValueError("Duplicate source column.")
@@ -416,7 +424,7 @@ def _signals(tables, *, legacy, extended=False, physical_names_only=False, colum
         names = {_key(col["name"]) for col in table["columns"]}
         retail_invoice = bool(names & _INVOICE_KEYS) and bool(names & _RETAIL_KEYS)
         for col in table["columns"]:
-            if extended and _LABEL_COLUMN.search(col["name"]):
+            if extended and LABEL_COLUMN.search(col["name"]):
                 continue
             name = _key(col["name"])
             generic = _generic_signal(col, _words(col["name"])) if column_profiles and not documented else None
@@ -814,7 +822,7 @@ def build_data_capability_summary(profile: dict, *, table_ids=None, case_id=None
         if descriptions_only and extended and status == "profiled":
             status = "documented"
         columns = _safe_columns(table, table_id, clocks, case_id, episode_id,
-                                column_profiles=column_profiles and status == "profiled")
+                                column_profiles=column_profiles and status == "profiled", input_eligibility=column_profiles)
         if column_profiles and resolution is None:
             cadences = {col.get("column_profile", {}).get("time_resolution") for col in columns
                         if _inferred_date(col, _words(col["name"]))} - {None}

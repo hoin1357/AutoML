@@ -2,13 +2,33 @@
 
 import json
 import math
+import re
 import shutil
 import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from .context import RoleContext
-from .transport import TransportResult
+from .transport import TransportResult, TransportStatus
+
+
+def _failure_status(error: str) -> TransportStatus:
+    error = error.casefold()
+    if re.search(r"\b(?:429|rate[ _-]limit(?:ed|[ _-]exceeded)?|usage[ _-]limit(?:[ _-]reached)?|"
+                 r"too many requests)\b", error):
+        return "rate_limited"
+    if re.search(r"\b(?:401|403|not logged in|unauthorized|authentication required)\b", error):
+        return "not_configured"
+    if re.search(r"\b(?:408|timed?[ _-]out|timeout)\b", error):
+        return "timeout"
+    if re.search(
+        r"\b(?:50[0234]|service[ _-]unavailable|server[ _-]error|overloaded|"
+        r"connection (?:failed|refused|reset)|failed to connect|stream disconnected)\b", error,
+    ):
+        return "unavailable"
+    if re.search(r"\b(?:unknown (?:option|argument)|unsupported(?:_model| model| option))\b", error):
+        return "unsupported"
+    return "rejected"
 
 
 class CodexEphemeralTransport:
@@ -81,6 +101,8 @@ class CodexEphemeralTransport:
 
     def _result(self, process: subprocess.CompletedProcess, final_message: Path) -> TransportResult:
         request_id, usage = None, None
+        failed = False
+        errors = []
         for line in process.stdout.splitlines():
             try:
                 event = json.loads(line)
@@ -94,15 +116,20 @@ class CodexEphemeralTransport:
                 usage = event.get("usage")
                 if not isinstance(usage, dict):
                     usage = {}
-        if process.returncode:
-            error = (process.stdout + process.stderr).casefold()
-            status = ("rate_limited" if "rate limit" in error or "usage limit" in error else
-                      "not_configured" if "not logged in" in error or "unauthorized" in error else
-                      "rejected")
+            if event.get("type") in ("error", "turn.failed"):
+                errors.append(json.dumps(event))
+                failed |= event["type"] == "turn.failed"
+        if process.returncode or failed:
+            status = _failure_status("\n".join([*errors, process.stderr]))
             return TransportResult(status, provider_request_id=request_id)
         if usage is None:
             return TransportResult("incomplete", provider_request_id=request_id)
-        output = final_message.read_text(encoding="utf-8").strip() if final_message.is_file() else ""
+        try:
+            output = final_message.read_text(encoding="utf-8").strip()
+        except (FileNotFoundError, UnicodeError):
+            output = ""
+        except OSError:
+            return TransportResult("unavailable", provider_request_id=request_id)
         return TransportResult(
             "completed" if output else "missing_output", output or None,
             provider_request_id=request_id, input_tokens=usage.get("input_tokens"),

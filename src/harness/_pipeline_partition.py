@@ -1,0 +1,272 @@
+"""Reserve evaluation rows before any role receives dataset context."""
+
+from __future__ import annotations
+
+import csv
+from dataclasses import dataclass
+import io
+from pathlib import Path
+
+import pandas as pd
+
+from ._artifact_io import read_artifact_bytes, require_plain, sha256
+from .model_lab._referee_data import (
+    _DERIVED_TARGET_ON, _target_maturity_days, _target_maturity_times, _timestamp, _timestamp_series,
+    check_ranking_query_partition, validate_static_ranking_split,
+)
+
+
+_TIME_COLUMNS = frozenset({"date", "decision_date", "decision_time", "origin", "origin_date", "timestamp"})
+_STATIC_MODES = frozenset({"kfold", "group_kfold", "stratified_kfold"})
+
+
+@dataclass(frozen=True)
+class ReservedDataset:
+    development_path: Path
+    holdout_path: Path
+    holdout_sha256: str
+    time_column: str | None
+    holdout_start: str | None
+    metadata: dict
+
+
+def _parse_csv(data: bytes) -> tuple[list[str], list[list[str]]]:
+    try:
+        reader = csv.reader(io.StringIO(data.decode("utf-8-sig"), newline=""), strict=True)
+        header = next(reader, [])
+        if not header or len(set(header)) != len(header) or any(not name.strip() for name in header):
+            raise ValueError("Partition input requires a header with unique nonempty column names.")
+        records = [row for row in reader if row]
+        if not records or any(len(row) != len(header) for row in records):
+            raise ValueError("Partition input requires data rows matching the header width.")
+        return header, records
+    except (UnicodeError, csv.Error):
+        raise ValueError("Partition input must be a valid UTF-8 CSV.") from None
+
+
+def _csv_bytes(header: list[str], records: list[list[str]]) -> bytes:
+    stream = io.StringIO(newline="")
+    writer = csv.writer(stream)
+    writer.writerow(header)
+    writer.writerows(records)
+    return stream.getvalue().encode("utf-8")
+
+
+def _column(header: list[str], records: list[list[str]], name: str) -> list[str]:
+    if name not in header:
+        raise ValueError(f"Partition input is missing registered column {name!r}.")
+    position = header.index(name)
+    return [row[position] for row in records]
+
+
+def _times(header: list[str], records: list[list[str]], name: str) -> pd.Series:
+    values = pd.Series(_column(header, records, name), dtype="object", name=name)
+    return _timestamp_series(values, nullable=False)
+
+
+def _settlement_times(header, records, origin_column, target_on_column, maturity_days):
+    if _DERIVED_TARGET_ON in header:
+        raise ValueError(f"Input data cannot contain the reserved outcome clock {_DERIVED_TARGET_ON!r}.")
+    origins = _times(header, records, origin_column)
+    if maturity_days is not None:
+        return _target_maturity_times(origins, maturity_days)
+    settlements = _times(header, records, target_on_column)
+    if settlements.lt(origins).any():
+        raise ValueError("Outcome times must occur on or after their origin.")
+    return settlements
+
+
+def _keys(header: list[str], records: list[list[str]], name: str, *, unique: bool = False) -> list[str]:
+    values = _column(header, records, name)
+    if any(not value.strip() for value in values) or (unique and len(set(values)) != len(values)):
+        requirement = "present and unique" if unique else "present"
+        raise ValueError(f"Partition identifiers in {name!r} must be {requirement}.")
+    return values
+
+
+def _holdout_count(total: int) -> int:
+    if total < 2:
+        raise ValueError("Partitioning needs at least two distinct split units.")
+    return (total + 4) // 5
+
+
+def _static_mask(keys: list[str]) -> list[bool]:
+    # Fixed namespace keeps assignment reproducible across processes and Python versions.
+    ordered = sorted(set(keys), key=lambda key: (sha256(f"pipeline-holdout-v1:{key}".encode()), key))
+    held = set(ordered[:_holdout_count(len(ordered))])
+    return [key in held for key in keys]
+
+
+def _write_partitions(run_dir: Path, development: bytes, holdout: bytes) -> tuple[Path, Path]:
+    split_dir = run_dir / "05_splits"
+    private_dir = run_dir / "private"
+    for directory in (run_dir, split_dir, private_dir):
+        directory.mkdir(parents=True, exist_ok=True)
+        require_plain(directory)
+    development_path = split_dir / "development.csv"
+    holdout_path = private_dir / "holdout.csv"
+    created = []
+    try:
+        for path, data in ((holdout_path, holdout), (development_path, development)):
+            with path.open("xb") as stream:
+                created.append(path)
+                stream.write(data)
+    except OSError:
+        for path in created:
+            path.unlink()
+        raise
+    return development_path, holdout_path
+
+
+def partition_dataset(
+    dataset_path: Path,
+    run_dir: Path,
+    *,
+    target: str | None = None,
+    time_column: str | None = None,
+    origin_column: str | None = None,
+    group_column: str | None = None,
+    row_id_column: str | None = None,
+    target_on_column: str | None = None,
+    target_maturity_days: int | None = None,
+    holdout_start: str | None = None,
+    holdout_path: Path | None = None,
+    holdout_sha256: str | None = None,
+    split_mode: str | None = None,
+    task: str | None = None,
+) -> ReservedDataset:
+    """Snapshot a full CSV or verify and copy an existing pair into a new run."""
+    development = read_artifact_bytes(Path(dataset_path))
+    header, records = _parse_csv(development)
+    if split_mode not in {None, "chronological", *_STATIC_MODES}:
+        raise ValueError("Unsupported partition split mode.")
+    if split_mode in _STATIC_MODES and (time_column is not None or holdout_start is not None):
+        raise ValueError("Static partitioning cannot use a holdout time boundary.")
+    if split_mode == "group_kfold" and group_column is None:
+        raise ValueError("Grouped partitioning requires a registered group column.")
+    if time_column is None and split_mode not in _STATIC_MODES and (
+        split_mode == "chronological" or holdout_start is not None or group_column is None
+    ):
+        candidates = [name for name in header if name != target and name.casefold() in _TIME_COLUMNS]
+        if len(candidates) == 1:
+            time_column = candidates[0]
+        elif len(candidates) > 1:
+            raise ValueError("Register the split clock in config when multiple date columns match.")
+    chronological = time_column is not None
+    if not chronological and (split_mode == "chronological" or holdout_start is not None):
+        raise ValueError("A chronological holdout requires one registered time column.")
+    origin_column = origin_column or time_column
+    if target is not None and target in {time_column, origin_column, group_column, row_id_column, target_on_column}:
+        raise ValueError("The outcome cannot serve as a partition key or timestamp.")
+    if target is not None and target not in header:
+        raise ValueError(f"Partition input is missing registered column {target!r}.")
+
+    use_groups = split_mode == "group_kfold" or (split_mode is None and group_column is not None)
+    strategy = "chronological" if chronological else "group_kfold" if use_groups else "kfold"
+    validate_static_ranking_split(task, strategy, group_column)
+    static_ranking = task == "ranking" and not chronological
+    groups = None
+    if group_column is not None:
+        groups = _keys(header, records, group_column)
+    row_ids = None
+    if row_id_column is not None:
+        row_ids = _keys(header, records, row_id_column, unique=True)
+    holdout_supplied = holdout_path is not None
+    cutoff = None if holdout_start is None else _timestamp(holdout_start, "holdout_start")
+    maturity_days = _target_maturity_days(target_maturity_days)
+    if chronological:
+        times = _times(header, records, time_column)
+        if maturity_days is None and target_on_column is None:
+            target_on_column = next((name for name in ("target_on", "target_date")
+                                     if name in header and name not in {target, time_column, origin_column}), None)
+        if target_on_column is None and maturity_days is None:
+            raise ValueError("Chronological partitioning requires a settlement timestamp column or explicit target_maturity_days (0 for same-day outcomes).")
+        if maturity_days is not None and target_on_column is not None:
+            raise ValueError("Provide either target_on_column or target_maturity_days.")
+        if target_on_column is not None and target_on_column in {time_column, origin_column}:
+            raise ValueError("The settlement timestamp must be separate from the decision and split clocks.")
+        settlements = _settlement_times(header, records, origin_column, target_on_column, maturity_days)
+    elif target_on_column is not None or maturity_days is not None:
+        raise ValueError("An outcome settlement timestamp or maturity lag requires chronological partitioning.")
+
+    if holdout_supplied:
+        holdout = read_artifact_bytes(Path(holdout_path))
+        if holdout_sha256 is not None and sha256(holdout) != holdout_sha256.lower():
+            raise ValueError("Supplied holdout differs from the registered SHA-256.")
+        if development == holdout:
+            raise ValueError("Development input matches the held-out CSV.")
+        held_header, held_records = _parse_csv(holdout)
+        if set(header) != set(held_header):
+            raise ValueError("Development and held-out CSVs must have the same columns.")
+        if row_ids is not None and set(row_ids).intersection(_keys(held_header, held_records, row_id_column, unique=True)):
+            raise ValueError("Development and holdout share registered row IDs.")
+        if chronological:
+            held_times = _times(held_header, held_records, time_column)
+            _settlement_times(held_header, held_records, origin_column, target_on_column, maturity_days)
+            if cutoff is None:
+                cutoff = held_times.min()
+            if times.ge(cutoff).any() or held_times.lt(cutoff).any():
+                raise ValueError("Supplied CSVs cross the registered holdout time boundary.")
+        elif strategy == "group_kfold":
+            held_groups = _keys(held_header, held_records, group_column)
+            if static_ranking:
+                check_ranking_query_partition(groups, held_groups, boundary="Development and Holdout")
+            elif set(groups).intersection(held_groups):
+                raise ValueError("Development and holdout share registered groups.")
+        elif row_ids is None:
+            positions = [held_header.index(name) for name in header]
+            held_values = {tuple(row[index] for index in positions) for row in held_records}
+            if any(tuple(row) in held_values for row in records):
+                raise ValueError("Development and holdout share CSV rows. Register distinct row IDs for repeated observations.")
+    else:
+        if chronological:
+            if cutoff is None:
+                distinct = sorted(times.unique())
+                cutoff = distinct[-_holdout_count(len(distinct))]
+            mask = times.ge(cutoff)
+            settlements = settlements.loc[~mask]
+        else:
+            keys = (groups if strategy == "group_kfold" else row_ids)
+            if keys is None:
+                keys = [str(index) for index in range(len(records))]
+            mask = _static_mask(keys)
+        held_records = [row for row, held in zip(records, mask, strict=True) if held]
+        records = [row for row, held in zip(records, mask, strict=True) if not held]
+        if static_ranking:
+            check_ranking_query_partition(_column(header, records, group_column),
+                                          _column(header, held_records, group_column),
+                                          boundary="Development and Holdout", source_keys=groups)
+        holdout = _csv_bytes(header, held_records)
+        if holdout_sha256 is not None and sha256(holdout) != holdout_sha256.lower():
+            raise ValueError("Generated holdout differs from the registered SHA-256.")
+
+    crossing_rows = 0
+    if chronological:
+        mature = settlements.lt(cutoff)
+        crossing_rows = int((~mature).sum())
+        records = [row for row, eligible in zip(records, mature, strict=True) if eligible]
+    if not records or not held_records:
+        raise ValueError("Reserved development and holdout must both contain eligible rows.")
+    if not holdout_supplied or crossing_rows:
+        development = _csv_bytes(header, records)
+
+    boundary = (holdout_start or cutoff.isoformat()) if chronological else None
+    digest = sha256(holdout)
+    metadata = {
+        "schema_version": "pipeline-partition.v1",
+        "strategy": strategy,
+        "supplied_holdout": holdout_supplied,
+        "time_column": time_column,
+        "target_on_column": target_on_column,
+        "origin_column": origin_column,
+        "target_maturity_days": maturity_days,
+        "group_column": group_column,
+        "holdout_start": boundary,
+        "development_rows": len(records),
+        "holdout_rows": len(held_records),
+        "crossing_rows_excluded": crossing_rows,
+        "development_sha256": sha256(development),
+        "holdout_sha256": digest,
+    }
+    development_path, sealed_path = _write_partitions(Path(run_dir), development, holdout)
+    return ReservedDataset(development_path, sealed_path, digest, time_column, boundary, metadata)

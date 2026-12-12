@@ -1,6 +1,7 @@
 """Real Windows Python integration; no WSL, Bubblewrap, live data or API calls."""
 
 import ctypes
+import os
 from pathlib import Path
 import sys
 import subprocess
@@ -15,7 +16,7 @@ import pytest
 from harness.model_lab import kitchen
 from harness.model_lab.runtime import backend_info, select_backend, SandboxError
 from harness.model_lab.runtime import backend, windows, windows_job
-from harness.model_lab.candidates import assemble_candidate
+from harness.model_lab.candidates import CandidateDesignTurn, assemble_candidate
 from harness.model_lab.design_package import build_design_package, build_execution_contract
 from test_candidates_assembly import CUSTOM, POSTPROCESSOR, compose, frames, patch, turn
 from test_design_package import agreement, config, ontology
@@ -59,14 +60,35 @@ def predict(eval_df, model_state, context):
 '''
     train = pd.DataFrame({'x': [1., 2., 3., 4.], 'y': [2., 4., 6., 8.]})
     result = kitchen.run_candidate_batches(source, train, [(train.drop(columns='y'), {})], 'y', {})
-    assert result.parity_max_error <= 1e-12
+    assert result.parity_max_error <= kitchen.PARITY_TOLERANCE
     assert result.training_diagnostics == {'best_params': {'alpha': 1.}, 'feature_count': 1,
                                            'tuning': [{'params': {'alpha': 1.}, 'score': .2}],
                                            'diagnostics': {'loss': .2}}
 
 
-@pytest.mark.parametrize("level", ["compose", "patch", "custom"])
-def test_three_levels_train_predict_and_fresh_process_reload(level):
+def test_native_search_feature_importance_in_guarded_worker():
+    source = '''
+from harness.model_lab.components import ModularPipeline, predict_modular_pipeline
+def fit(train_df, target_col, context):
+    model = ModularPipeline('regression', ['signal', 'zero'], estimator_id='linear_regularized')
+    return model.fit(train_df, target_col, context)
+def predict(eval_df, model_state, context):
+    return predict_modular_pipeline(eval_df, model_state, context)
+'''
+    train = pd.DataFrame({'signal': [1., 2., 3., 4.], 'zero': [0.] * 4, 'y': [2., 4., 6., 8.]})
+    evaluation = pd.DataFrame({'signal': [5., 6.], 'zero': [0., 0.]})
+    result = kitchen.run_candidate_batches(source, train, [(evaluation, {})], 'y', {}, collect_feature_importance=True)
+    assert result.model_bytes and result.parity_max_error <= kitchen.PARITY_TOLERANCE
+    importance = result.feature_importance
+    assert importance['method'] == 'native_absolute_coefficient' and importance['status'] == 'scored'
+    assert importance['transformed_feature_count'] == 4
+    assert importance['features'] == [
+        {'feature': 'signal', 'importance': pytest.approx(5 / 3)}, {'feature': 'zero', 'importance': 0.},
+    ]
+
+
+@pytest.mark.parametrize("level", ["compose", "patch", "custom", "source"])
+def test_submission_paths_train_predict_and_fresh_process_reload(level):
     contract = build_execution_contract(build_design_package(ontology=ontology(), design_agreement=agreement()), config())
     bundle = compose(contract)
     if level == "patch":
@@ -75,11 +97,16 @@ def test_three_levels_train_predict_and_fresh_process_reload(level):
         bundle = assemble_candidate(turn(contract, action="submit_candidate", implementation_kind="custom",
                                          custom={"reason": "Two stage model", "source_code": CUSTOM,
                                                  "required_libraries": ["scikit-learn"]}), contract)
+    elif level == "source":
+        source = CUSTOM.replace('from harness.model_lab.components import TabularPreprocessor',
+                                'import mlkit\nfrom mlkit import TabularPreprocessor')
+        source = source.replace('TabularPreprocessor.from_state', 'mlkit.TabularPreprocessor.from_state')
+        bundle = assemble_candidate(CandidateDesignTurn(action='submit_candidate', source_code=source), contract)
     train, evaluation = frames()
     result = kitchen.run_candidate(bundle.source_code, train, evaluation, "outcome", {})
     replay = kitchen.predict_frozen(bundle.source_code, result.model_bytes, evaluation, "outcome", {})
-    assert result.model_bytes and result.parity_max_error <= 1e-12
-    np.testing.assert_allclose(result.predictions, replay, atol=1e-12, rtol=0)
+    assert result.model_bytes and result.parity_max_error <= kitchen.PARITY_TOLERANCE
+    np.testing.assert_allclose(result.predictions, replay, atol=kitchen.PARITY_TOLERANCE, rtol=0)
 
 
 def test_optuna_category_encoders_execute_and_stdout_is_not_protocol():
@@ -103,7 +130,7 @@ def predict(eval_df, model_state, context):
 '''
     train = pd.DataFrame({"x": [1., 2., 3., 4.], "category": ["가", "나", "가", "나"], "y": [2., 4., 6., 8.]})
     result = kitchen.run_candidate(source, train, train.drop(columns="y"), "y", {})
-    assert result.parity_max_error <= 1e-12
+    assert result.parity_max_error <= kitchen.PARITY_TOLERANCE
 
 
 def _raw_candidate(source, timeout=30):
@@ -117,6 +144,82 @@ def _source(body):
     return "def fit(train_df, target_col, context):\n" + "\n".join(
         "    " + line for line in dedent(body).strip().splitlines()
     ) + "\n    return {}\ndef predict(eval_df, model_state, context):\n    return [1.] * len(eval_df)\n"
+
+
+def test_fit_error_survives_early_worker_input_close():
+    source = _source("raise KeyError('row_id')")
+    train = pd.DataFrame({"x": [1., 2.], "y": [2., 4.]})
+    # Keep more data in the trailing batches than fits in the request pipe.
+    evaluation = pd.DataFrame({"x": np.arange(50_000, dtype=np.float64)})
+    batches = [(evaluation, {}), (evaluation, {})]
+
+    with pytest.raises(kitchen.KitchenExecutionError) as error:
+        kitchen.run_candidate_batches(source, train, batches, "y", {})
+
+    assert error.value.candidate_error_type == "KeyError"
+    assert error.value.candidate_traceback
+    assert error.value.candidate_error_message is None
+
+
+@pytest.mark.parametrize(('stage', 'body', 'error_type', 'message'), [
+    ('quick_screen', 'from mlkit import fit_modular_pipeline\n'
+     'return fit_modular_pipeline(train_df, target_col, context, bad_kwarg=1)',
+     'TypeError', "ModularPipeline.__init__() got an unexpected keyword argument 'bad_kwarg'"),
+    ('search', 'from mlkit import make_standard_estimator\n'
+     'return make_standard_estimator(estimator_id="unknown", task="regression")',
+     'ValueError', 'Unsupported objective combination: task=regression, estimator=unknown, objective=mse.'),
+    ('search', "return train_df['row_id']", 'KeyError', "'row_id'"),
+    ('search', "unrelated_note = 'label'\nreturn train_df[context['label']]", 'KeyError', None),
+    ('search', "return train_df[context['label']]", 'KeyError', None),
+    ('confirmation', "return train_df['row_id']", 'KeyError', None),
+    ('holdout', "return train_df['row_id']", 'KeyError', None),
+])
+def test_windows_worker_sends_only_search_api_error_summaries(stage, body, error_type, message):
+    from harness.model_lab.orchestration.context import safe_error_fields
+
+    source = _source(body + "\n# private C:/customer/rows.csv")
+    frame = pd.DataFrame({"x": [123456789., 987654321.], "y": [2., 4.]})
+    profile = 'screen_fast' if stage == 'quick_screen' else 'official_reproducible'
+    with kitchen._exception_diagnostics(stage), pytest.raises(kitchen.KitchenExecutionError) as error:
+        kitchen.run_candidate(source, frame, frame[['x']], 'y', {'label': 'label'}, execution_profile=profile)
+    fields = safe_error_fields(error.value, source)
+    if stage in {'confirmation', 'holdout'}:
+        assert fields == {}
+        assert error.value.candidate_error_type is None
+        assert error.value.candidate_traceback is None
+        assert error.value.candidate_error_message is None
+        return
+    assert error.value.candidate_error_message == fields.get('candidate_error_message') == message
+    assert fields['candidate_error_type'] == error_type
+    assert fields['candidate_traceback'].splitlines()[-1] == (f'{error_type}: {message}' if message else error_type)
+    assert 'customer' not in str(fields) and '123456789' not in str(fields)
+
+
+@pytest.mark.parametrize(('action', 'phase'), [
+    ('screen_candidate', 'anchor_fit'), ('submit_candidate', 'official_fit'),
+])
+def test_real_candidate_api_error_reaches_followup_turn(action, phase, tmp_path, monkeypatch):
+    from harness.model_lab.orchestration import DesignBudget, IterativeDesignController
+    from test_design_controller import PROMPTS, Transport, turn as design_turn
+
+    monkeypatch.setenv('HARNESS_REFEREE_LEDGER', str(tmp_path / 'ledger'))
+    package = build_design_package(ontology=ontology(), design_agreement=agreement())
+    contract = build_execution_contract(package, config())
+    development = tmp_path / 'development.csv'
+    pd.DataFrame({'x': np.arange(60), 'outcome': np.arange(60) + 10,
+                  'group': np.arange(60) // 3}).to_csv(development, index=False)
+    source = _source('from mlkit import fit_modular_pipeline\n'
+                     'return fit_modular_pipeline(train_df, target_col, context, bad_kwarg=1)')
+    transport = Transport([
+        design_turn(contract, action, implementation_kind='custom', custom={'reason': 'Test', 'source_code': source}),
+        design_turn(contract, 'stop_and_promote'),
+    ])
+    controller = IterativeDesignController(transport, prompts_dir=PROMPTS, budget=DesignBudget(max_turns=2))
+    controller.run(package, contract, development, tmp_path / 'run')
+    feedback = transport.contexts[-1]['feedback'][-1]
+    assert feedback['code'] == 'candidate_execution_failed' and feedback['phase'] == phase
+    assert feedback['candidate_error_message'].endswith("got an unexpected keyword argument 'bad_kwarg'")
+    assert feedback['candidate_traceback'].endswith('TypeError: ' + feedback['candidate_error_message'])
 
 
 @pytest.mark.parametrize("body", [
@@ -138,13 +241,15 @@ def test_ast_and_audit_both_block_external_access(body):
 def test_actual_worker_environment_paths_and_component_files(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "fake-secret-never-in-worker")
     monkeypatch.setenv("HARNESS_PRIVATE_SECRET", "private-test-value")
+    monkeypatch.setenv("HARNESS_WORKER_THREADS", "2")
+    monkeypatch.setattr(os, "process_cpu_count", lambda: 2, raising=False)
     monkeypatch.setenv("PYTHONPATH", str(Path.cwd() / "src"))
     _raw_candidate(_source('''
         import os, sys, importlib, pathlib
         assert 'OPENAI_API_KEY' not in os.environ
         assert not any(key.startswith('HARNESS_') for key in os.environ)
         assert 'PYTHONPATH' not in os.environ
-        assert os.environ['OMP_NUM_THREADS'] == '1'
+        assert os.environ['OMP_NUM_THREADS'] == os.environ['MODEL_LAB_NUM_THREADS'] == '2'
         assert os.environ['PYTHONHASHSEED'] == '0'
         assert sys.flags.isolated and sys.flags.no_site and sys.flags.safe_path
         assert all(pathlib.Path(p).name != 'src' for p in sys.path)
@@ -152,8 +257,12 @@ def test_actual_worker_environment_paths_and_component_files(monkeypatch):
         root = pathlib.Path(sys.path[0])
         names = {p.stem for p in (root / 'harness/model_lab/components').glob('*.py')}
         assert names == {'__init__', 'contracts', 'features', 'preprocessing', 'targets',
-                         'objectives', 'estimators', 'tuning', 'postprocessing', 'pipeline', 'ensembles'}
-        assert len(list(root.rglob('*.py'))) == 13
+                         'objectives', 'estimators', 'tuning', 'postprocessing', 'pipeline', 'ensembles',
+                         '_calibration', '_importance', '_prediction_view'}
+        assert {path.relative_to(root).as_posix() for path in root.rglob('*.py')} == {
+            'harness/__init__.py', 'harness/model_lab/__init__.py', 'mlkit/__init__.py',
+            *('harness/model_lab/components/' + name + '.py' for name in names),
+        }
         assert pathlib.Path.cwd().name == 'work'
         assert 'OneDrive' not in str(pathlib.Path.cwd())
         for name in ('harness.broker', 'harness.model_lab.referee', 'harness.model_lab.registry',
@@ -164,7 +273,7 @@ def test_actual_worker_environment_paths_and_component_files(monkeypatch):
                 pass
             else:
                 raise AssertionError(name)
-    '''))
+    '''), timeout=kitchen.DEFAULT_WORKER_TIMEOUT_SECONDS)
 
 
 def _pid_exited(pid):
@@ -192,15 +301,17 @@ def test_timeout_kills_worker_and_cleans_temp(monkeypatch, entrypoint):
         return copy(root)
     monkeypatch.setattr(windows_job.WindowsJob, "assign_pid", track_assign)
     monkeypatch.setattr(windows, "_copy_components", track_copy)
+    # Leave room for the startup handshake before testing job-owned worker cleanup.
+    timeout = 5
     started = time.monotonic()
     if entrypoint == "worker":
         with pytest.raises(SandboxError, match="timeout"):
-            windows._run("while True: pass", b"", 1, 4 * 1024**3)
+            windows._run("while True: pass", b"", timeout, 4 * 1024**3)
     else:
         train = pd.DataFrame({"x": [1., 2.], "y": [2., 4.]})
         with pytest.raises(kitchen.KitchenExecutionError, match="timeout"):
-            kitchen.run_candidate(_source("while True: pass"), train, train.drop(columns="y"), "y", {}, timeout=1)
-    assert time.monotonic() - started < 8
+            kitchen.run_candidate(_source("while True: pass"), train, train.drop(columns="y"), "y", {}, timeout=timeout)
+    assert time.monotonic() - started < timeout + 7
     assert pids and all(_pid_exited(pid) for pid in pids)
     assert roots and all(not root.exists() for root in roots)
 
@@ -277,13 +388,24 @@ def test_pipe_limit_terminates_immediately(monkeypatch):
         windows._run("import os\nwhile True: os.write(1, b'x' * 65536)", b"", 10, 4 * 1024**3)
 
 
+def test_large_worker_source_runs_with_payload_after_job_gate():
+    source = "# " + "x" * 40_000 + "\nimport os\nos.write(1, os.read(0, 12))\n"
+    assert windows._run(source, b"worker-input", 10, 4 * 1024**3) == b"worker-input"
+
+
+def test_module_inventory_uses_guarded_worker():
+    assert windows.installed_windows_modules(["numpy", "_uninstalled_harness_test_module", "sklearn", "numpy"]) == (
+        "numpy", "sklearn",
+    )
+
+
 def test_korean_space_working_directory(tmp_path, monkeypatch):
     directory = tmp_path / "서울대공원 테스트"
     directory.mkdir()
     monkeypatch.chdir(directory)
     source = _source("print('서울대공원 테스트')")
     train = pd.DataFrame({"x": [1., 2.], "y": [2., 4.]})
-    assert kitchen.run_candidate(source, train, train.drop(columns="y"), "y", {}).parity_max_error <= 1e-12
+    assert kitchen.run_candidate(source, train, train.drop(columns="y"), "y", {}).parity_max_error <= kitchen.PARITY_TOLERANCE
 
 
 def test_referee_development_four_mutations_and_reproducibility(tmp_path, monkeypatch):
@@ -303,6 +425,6 @@ def test_referee_development_four_mutations_and_reproducibility(tmp_path, monkey
         checks = {check["check"]: check for check in report["leakage_checks"]["checks"]
                   if check["fold_id"] == fold["fold_id"]}
         assert required <= checks.keys()
-        assert all(checks[name]["max_diff"] <= 1e-12 for name in required)
+        assert all(checks[name]["max_diff"] <= kitchen.PARITY_TOLERANCE for name in required)
     assert report["reproducibility"]["passed"]
-    assert report["reproducibility"]["max_error"] <= 1e-12
+    assert report["reproducibility"]["max_error"] <= kitchen.PARITY_TOLERANCE

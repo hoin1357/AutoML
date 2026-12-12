@@ -39,6 +39,33 @@
 4. 데이터가 사건을 기록한 시간, 담당자가 처음 볼 수 있었던 시간, 값이 확정되는 시간을 구분한다. 예측 원점에 쓸 수 있는 값만 모델에 준다. 원본을 보존하고, 분석용 중복 제거 규칙과 출처는 따로 남긴다.
 5. 결과를 어느 역할이 어떤 결정에 쓰는지 객체와 연결한다. 사람이 하는 확인, 필요한 자료, 자동화하면 생길 위험을 적는다.
 
+### 공개 데이터 자동 연결
+
+예측에 필요한 무료 공개 자료는 온톨로지에 `generic_public_table` 후보로 등록한다. 직접 연결할 때는 `url`에 UTF-8 JSON 또는 CSV 주소를 넣고, `left_on`과 `right_on`으로 서비스 원장과 공개 자료의 키를 맞춘다. `parameters.generic`에 `feature_columns`, `effective_at_column`, `published_at_column`, `license`를 적는다. JSON 객체 안에 행이 여러 배열로 나뉘어 있으면 `json_rows_key`에 사용할 배열을 지정한다.
+
+카탈로그 주소를 쓰려면 `parameters.generic.data_format`을 `catalog`로 두고 `dataset_id`를 지정한다. ID가 비어 있으면 온톨로지에 적힌 이름이나 별칭과 일치하는 항목 하나를 찾는다. 카탈로그는 다음 형태로 무료·무인증 접근, 발행 열과 배포 주소를 알려 준다.
+
+```json
+{
+  "datasets": [{
+    "id": "daily-counts",
+    "name": "Daily counts",
+    "url": "https://statistics.example.org/daily-counts.csv",
+    "free": true,
+    "requires_auth": false,
+    "data_format": "csv",
+    "effective_at_column": "date",
+    "published_at_column": "published_at",
+    "feature_columns": ["count"],
+    "license": "CC BY 4.0"
+  }]
+}
+```
+
+시간대를 포함한 발행 시각이 결정 원점보다 이른 판본만 붙인다. 관측일과 수정 시각은 실제 발행 시각의 근거로 쓸 수 없다. 미리 발표되는 일정·예보는 적용 날짜도 조인 키에 넣는다. 고객이 거부한 이름·별칭·도메인·주소는 요청 전에 차단한다. 공개 IP의 HTTPS만 사용하고 리디렉션은 따라가지 않는다. 인증, 내부 자료, 실시간 피드, 발행 시각 확인이 필요한 경우 운영자 요청서에 필요한 조치를 남긴다. 연결에 성공하면 요청 주소, 응답 SHA-256, 행 수, 조인 키와 발행 근거를 보존한다.
+
+`harness ontology enrich --ontology <온톨로지.json> --output-dir <출력 폴더>`로 실행한다. `--offline`은 기존 출력 폴더의 검증된 자료만 재사용한다. 고객이 승인한 로컬 파일은 `--approved-local-tables`에 연결 명세를 제공하며, `--base-csv`에는 정답 열이 없는 결정 원장을 넣는다.
+
 ## 업무별 조사 기준
 
 주문·재고 연구에서는 상품·송장·가격·취소·재고를 확인하는 업무에서 필요한 판단을 조사한다.

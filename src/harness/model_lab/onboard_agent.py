@@ -11,11 +11,13 @@ from harness.contracts.common import Contract, ID, SHA256, canonical_json, canon
 
 _CONTEXT_VERSION = "model-lab-onboard-context.v1"
 # Verified schema fingerprints of the earlier released onboarding packets.
-_ARCHIVED_SCHEMAS = frozenset({
-    "71516b10f4ecf763a7da3b2f1c487354a7c8020b65097d7d7fd68dd9e713c760",
-    "89cdff250b85676519d6b9b5371dbe442b3a887c62126fb7a349b6bd700aa265",
-})
 _ARCHIVED_INSTRUCTIONS_SHA = "2106af273e38f41184a6143b850c3c3eab8a74febcca2e432acab74dee7811ac"
+_ARCHIVED_SCHEMAS = {
+    "71516b10f4ecf763a7da3b2f1c487354a7c8020b65097d7d7fd68dd9e713c760": _ARCHIVED_INSTRUCTIONS_SHA,
+    "89cdff250b85676519d6b9b5371dbe442b3a887c62126fb7a349b6bd700aa265": _ARCHIVED_INSTRUCTIONS_SHA,
+    "f8067eb3a87e5c97c61571ce6e7a8b6e11cd9d948b5d78c2bd8d2479ca0d7272":
+        "33142c76087610eb6bc4dc180de6be40be91d33fcc823ffe92bba45b5ae3d52c",
+}
 _MAX_METADATA_BYTES = 96_000
 _LOCKABLE = frozenset({
     "service_id", "task_id", "task", "observation_table", "identity", "origin", "available_on", "target_on",
@@ -48,11 +50,22 @@ class _Metadata(Contract):
     model_config = ConfigDict(hide_input_in_errors=True)
 
 
+class _ColumnProfile(_Metadata):
+    distinct_count: Annotated[int, Field(ge=1)]
+    cardinality_ratio: Annotated[float, Field(ge=0, le=1)]
+    monotonic: bool | None = None
+    median_step_seconds: Annotated[float, Field(ge=0)] | None = None
+    integer_like: bool | None = None
+    nonnegative: bool | None = None
+    binary: bool | None = None
+
+
 class _SourceColumn(_Metadata):
     name: _Name
     data_type: Literal["number", "date", "timestamp", "text"]
     nullable: bool
     missing_rate: Annotated[float, Field(ge=0, le=1)] | None = None
+    column_profile: _ColumnProfile | None = None
 
 
 class _SourceTable(_Metadata):
@@ -60,6 +73,8 @@ class _SourceTable(_Metadata):
     rows: Annotated[int, Field(ge=1)]
     sha256: SHA256
     columns: list[_SourceColumn] = Field(min_length=1, max_length=256)
+    external: bool | None = None
+    published_at_column: _Name | None = None
 
 
 class _SourceProfile(_Metadata):
@@ -139,7 +154,7 @@ def _load_context(context):
     archived = parsed.schema_sha256 in _ARCHIVED_SCHEMAS
     if archived:
         contract_ok = (parsed.schema_sha256 == canonical_sha256(parsed.proposal_schema)
-                       and canonical_sha256(parsed.instructions) == _ARCHIVED_INSTRUCTIONS_SHA
+                       and canonical_sha256(parsed.instructions) == _ARCHIVED_SCHEMAS[parsed.schema_sha256]
                        and parsed.locked_policy.keys() <= parsed.proposal_schema["properties"].keys())
     else:
         schema = _proposal_schema()

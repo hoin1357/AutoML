@@ -30,13 +30,17 @@ def _default_slots(options):
 def _boundary(contract):
     """Keep execution authority outside the freely editable slot functions."""
     fixed = {name: getattr(contract, name) for name in (
-        "task", "target_col", "feature_cols", "origin_col", "target_on_col", "available_on_col", "group_col",
+        "task", "target_col", "feature_cols", "origin_col", "available_on_col", "group_col",
+        "history_policy",
     )}
+    fixed["target_on_col"] = contract.settlement_column
+    fixed["capacity"] = contract.capacity or 1
     fixed["execution_contract_id"] = contract.contract_id
-    metadata = [name for name in (contract.origin_col, contract.target_on_col, contract.available_on_col,
+    metadata = [name for name in (contract.origin_col, contract.settlement_column, contract.available_on_col,
                                   contract.group_col, contract.row_id_col, *contract.feature_available_on.values()) if name]
     input_cols = list(dict.fromkeys([*contract.feature_cols, *metadata]))
-    history_cols = list(dict.fromkeys([*input_cols, *(contract.history_feature_cols or []), contract.target_col]))
+    history_features = contract.history_feature_cols if contract.history_feature_cols is not None else contract.feature_cols
+    history_cols = list(dict.fromkeys([*history_features, *metadata, contract.target_col]))
     return f'''
 def _checked_context(context):
     checked = dict(context)
@@ -46,7 +50,7 @@ def _checked_context(context):
             raise ValueError("Execution contract override: " + name)
         checked[name] = expected
     if checked.get('history_df') is not None:
-        if {contract.history_feature_cols is None!r}:
+        if {contract.history_policy is None!r}:
             raise ValueError("Execution contract does not approve history access.")
         history = checked['history_df']
         checked['history_df'] = history[[col for col in {history_cols!r} if col in history]].copy()
@@ -122,25 +126,32 @@ def _source_components(source):
     from .._kitchen_sandbox import COMPONENT_EXPORTS
 
     exported = {name for names in COMPONENT_EXPORTS.values() for name in names}
+    tree = ast.parse(source)
+    modules = {"mlkit", "harness.model_lab.components"}
+    kit_aliases = {
+        alias.asname or alias.name for node in ast.walk(tree) if isinstance(node, ast.Import)
+        for alias in node.names if alias.name in modules
+    }
     found = set()
-    for node in ast.walk(ast.parse(source)):
-        if isinstance(node, ast.ImportFrom) and (node.module or "").startswith("harness.model_lab.components"):
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and (node.module in modules or
+                (node.module or "").startswith("harness.model_lab.components.")):
             found.update(alias.name for alias in node.names if alias.name in exported)
+        elif (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
+              and node.value.id in kit_aliases and node.attr in exported):
+            found.add(node.attr)
     return sorted(found)
 
 
 def assemble_candidate(turn: CandidateDesignTurn, contract: ExecutionContract, *,
                        parent_bundle: CandidateBundle | None = None,
                        extra_allowed_modules: Iterable[str] = ()) -> CandidateBundle:
-    """Assemble compose/patch/custom. Other actions require host orchestration.
-
-    Patch parents must be assembler-produced compose/patch bundles. Free custom
-    modules do not promise slot semantics and are resubmitted through custom.
-    Every call requires current host import approvals, including patch children.
-    """
+    """Validate a Python submission with the active contract and import approvals."""
     approved = list(validate_extra_allowed_modules(extra_allowed_modules))
     turn = CandidateDesignTurn.model_validate(turn.model_dump(mode="json"))
     contract = ExecutionContract.model_validate(contract.model_dump(mode="json"))
+    if turn.execution_contract_id is None:
+        turn.execution_contract_id = contract.contract_id
     if turn.execution_contract_id != contract.contract_id:
         raise ValueError("Turn execution_contract_id does not match contract.")
     if turn.action not in {"submit_candidate", "screen_candidate"}:
@@ -149,11 +160,12 @@ def assemble_candidate(turn: CandidateDesignTurn, contract: ExecutionContract, *
     design = {"turn": turn.model_dump(mode="json"), "contract_sha256": contract_digest}
     parent_id = None
     libraries = []
-    if turn.implementation_kind == "custom":
-        validate_candidate(turn.custom.source_code, extra_allowed_modules=approved)
-        source = _custom_source(turn.custom.source_code, contract)
-        libraries = list(turn.custom.required_libraries)
-        family = "custom"
+    if turn.source_code is not None or turn.implementation_kind == "custom":
+        submitted_source = turn.source_code if turn.custom is None else turn.custom.source_code
+        libraries = (turn.required_libraries or []) if turn.custom is None else turn.custom.required_libraries
+        validate_candidate(submitted_source, extra_allowed_modules=approved)
+        source = _custom_source(submitted_source, contract)
+        family = turn.family_id or "custom"
     else:
         if turn.implementation_kind == "compose":
             spec = turn.compose
@@ -171,7 +183,7 @@ def assemble_candidate(turn: CandidateDesignTurn, contract: ExecutionContract, *
                     or parent.design.get("contract_sha256") != contract_digest):
                 raise ValueError("Patch parent execution contract mismatch.")
             if parent.implementation_kind not in {"compose", "patch"}:
-                raise ValueError("Patch requires an assembled parent with declared slots; use custom for free modules.")
+                raise ValueError("Patch requires an assembled parent with declared slots. Submit updated source for free modules.")
             spec = PipelineSpec.model_validate(parent.design["pipeline_spec"])
             options = validate_pipeline_spec(spec, contract)
             slots = dict(parent.design["slot_sources"])
@@ -193,7 +205,7 @@ def assemble_candidate(turn: CandidateDesignTurn, contract: ExecutionContract, *
         design.update(pipeline_spec=spec.model_dump(mode="json"), slot_sources=slots)
     validate_entrypoints(source)
     validate_candidate(source, extra_allowed_modules=approved)
-    values = dict(execution_contract_id=contract.contract_id, implementation_kind=turn.implementation_kind,
+    values = dict(execution_contract_id=contract.contract_id, implementation_kind=turn.implementation_kind or "custom",
                   family_id=family, parent_bundle_id=parent_id, source_code=source,
                   source_sha256=source_sha256(source), design=design, component_ids=_source_components(source),
                   extra_allowed_modules=approved, required_libraries=libraries)

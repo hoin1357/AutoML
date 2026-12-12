@@ -1,0 +1,16 @@
+{
+  "task": "binary",
+  "target_col": "is_canceled",
+  "row_id_col": "booking_id",
+  "split_mode": "stratified_kfold",
+  "miss_cost": 1.0,
+  "false_alarm_cost": 2.0,
+  "objective_spec": {
+    "metric_id": "avg_decision_cost",
+    "params": {
+      "miss_cost": 1.0,
+      "false_alarm_cost": 2.0
+    }
+  },
+  "conservative_lag_assumption": "과거 3년치 호텔 예약 스냅샷 장부입니다. booking_id 및 사후 확정 열(reservation_status, reservation_status_date)은 제외하고 체크인 전 확인 가능한 예약 속성을 활용해 취소 여부(is_canceled)를 예측하며, 헛경보 비용 2 : 놓침 비용 1의 평균 의사결정 손실을 최소화합니다."
+}

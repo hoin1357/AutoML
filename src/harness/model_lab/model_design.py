@@ -4,9 +4,11 @@ import json
 import re
 from typing import Literal
 
+from pydantic import ValidationError
+
 from harness.broker.context import RoleContext
 from harness.broker.release import canonical_json, digest
-from harness.broker.transport import OpenAIResponsesTransport
+from harness.broker.transport import OpenAIResponsesTransport, TransportFailure, send_attempt
 from harness.contracts.common import Contract, ID, SHA256
 from harness.service_ontology.catalog import (
     PropertyRef, ServiceOntology, SourceTable, require_model_catalog, verify_catalog_inventory,
@@ -163,7 +165,7 @@ def _catalog(value):
 def build_context(ontology, *, brief, task=None, task_id=None, observed_profile=None, observed_inventory=None,
                   agreement=None, recipe=None):
     """Expose ontology metadata and a proposal schema, without CSV rows or evaluator data."""
-    from .contract import MODEL_TIME_AVAILABILITY, _ancestors, _properties, _is_numeric, verified_outcome_refs
+    from .contract import MODEL_TIME_AVAILABILITY, _ancestors, _is_lexical, _is_numeric, _properties, verified_outcome_refs
 
     if not isinstance(brief, str) or not 1 <= len(brief.strip()) <= 2_000:
         raise ValueError("A business brief of up to 2,000 characters is required.")
@@ -185,7 +187,7 @@ def build_context(ontology, *, brief, task=None, task_id=None, observed_profile=
         check_catalog_agreement(agreement, checked_recipe, catalog)
     inventory = _inventory(catalog, observed_inventory)
     verify_catalog_inventory(catalog, inventory)
-    outcome_refs = _references(verified_outcome_refs(catalog))
+    outcome_refs = _references(verified_outcome_refs(catalog, task))
     properties = _properties(catalog)
     gaps = [
         {"gap_id": gap.gap_id, "description": gap.description[:220], "blocks_tasks": sorted(gap.blocks_tasks)}
@@ -199,7 +201,7 @@ def build_context(ontology, *, brief, task=None, task_id=None, observed_profile=
         if entity.status == "unavailable":
             continue
         for prop in sorted(entity.properties, key=lambda item: item.name):
-            if prop.name in entity.key or not _is_numeric(prop.data_type):
+            if prop.name in entity.key or not (_is_numeric(prop.data_type) or _is_lexical(prop.data_type)):
                 continue
             if (entity.entity_id, prop.name) in outcome_refs:
                 outcomes.append(_property_info(entity, prop))
@@ -223,7 +225,7 @@ def build_context(ontology, *, brief, task=None, task_id=None, observed_profile=
     if not blockers and not inputs:
         blockers.append("no_verified_model_time_input")
     if not blockers and not outcomes:
-        blockers.append("no_numeric_outcome")
+        blockers.append("no_verified_outcome")
     payload = _ContextData(
         schema_version=_VERSION, ontology_sha256=catalog.digest(), service_id=catalog.service_id,
         task_id=task_id, task=task, brief=brief.strip(), inputs=inputs, outcomes=outcomes,
@@ -303,7 +305,7 @@ def validate_proposal(context, proposal, *, agreement=None, recipe=None):
         or any(not _COLUMN.fullmatch(name) or name in (*METADATA, LABEL) for name in names)
         or not feature_refs <= _references(metadata.inputs)
     ):
-        raise ValueError("Proposal features must be distinct permitted ontology inputs and numeric CSV columns.")
+        raise ValueError("Proposal features must use distinct permitted ontology inputs and CSV columns.")
     allowed = _families()[advice.task]
     offers_training = advice.recommended_delivery not in {"rule_only", "needs_enrichment"}
     if ((offers_training and len(advice.families) < 2) or len(set(advice.families)) != len(advice.families)
@@ -347,14 +349,17 @@ def propose(context, *, model, transport=None, root=None, agreement=None, recipe
     if agreement is None:
         payload.pop("decision_binding")
         payload.pop("accepted_decision")
-    reply = transport.send(RoleContext(
+    reply = send_attempt(transport, RoleContext(
         role="model_lab_advisor", schema_name="ModelLabProposal",
         schema_json=canonical_json(_required_nullable(_WireProposal.model_json_schema())),
         messages=(("system", _SYSTEM), ("user", canonical_json(payload))),
     ))
-    if reply.status != "completed" or not reply.output:
-        raise ValueError(f"Model lab proposal was unavailable ({reply.status}).")
-    wire = _WireProposal.model_validate_json(reply.output)
+    if reply.status != "completed":
+        raise TransportFailure("Model lab proposal", reply.status)
+    try:
+        wire = _WireProposal.model_validate_json(reply.output)
+    except ValidationError:
+        raise ValueError("Model lab proposal did not match the response schema.") from None
     advice = wire.model_dump(mode="json",exclude_none=True)
     if wire.decision_policy is not None:
         advice["decision_policy"] = wire.decision_policy.model_dump(mode="json")
@@ -404,6 +409,11 @@ def apply_proposal(spec, context, proposal, *, ontology, observed_inventory=None
     families = set(advice["families"])
     body = approved.model_dump(mode="json")
     body["features"] = [item for item in body["features"] if item["column"] in columns]
+    if approved.column_types:
+        from .rows import LABEL
+
+        body["column_types"] = {key: value for key, value in approved.column_types.items()
+                                if key in columns or key == LABEL}
     body["families"] = [family for family in body["families"] if family in families]
     if approved.feature_groups:
         body["feature_groups"] = {name:[c for c in group if c in columns] for name,group in approved.feature_groups.items()}

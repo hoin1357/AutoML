@@ -1,0 +1,379 @@
+{
+  "$defs": {
+    "ConsultationPayload": {
+      "additionalProperties": false,
+      "properties": {
+        "source_turn_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Source Turn Ids",
+          "type": "array"
+        },
+        "questions": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Questions"
+        },
+        "customer_brief": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Customer Brief"
+        },
+        "ready_for_ontology": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Ready For Ontology"
+        },
+        "ready_for_training": {
+          "anyOf": [
+            {
+              "type": "boolean",
+              "enum": [
+                false
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Ready For Training"
+        },
+        "open_questions": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Open Questions",
+          "type": "array"
+        },
+        "recommended_track": {
+          "anyOf": [
+            {
+              "enum": [
+                "predictive_modeling",
+                "reframed_prediction",
+                "rule_first",
+                "blocked_needs_data"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Recommended Track"
+        },
+        "infeasible_requests": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Infeasible Requests"
+        },
+        "proposed_direction": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Proposed Direction"
+        },
+        "required_additional_data": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Required Additional Data"
+        },
+        "data_evidence_ids": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Data Evidence Ids"
+        },
+        "proposed_grain": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Proposed Grain"
+        },
+        "enrichment_suggestions": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Enrichment Suggestions"
+        },
+        "adjustment_reason": {
+          "anyOf": [
+            {
+              "enum": [
+                "feasibility_limit",
+                "added_value",
+                "customer_revision"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Adjustment Reason"
+        },
+        "unobserved_signals": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Unobserved Signals"
+        },
+        "decision_terms": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DecisionTerms"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "source_turn_ids",
+        "questions",
+        "customer_brief",
+        "ready_for_ontology",
+        "ready_for_training",
+        "open_questions",
+        "recommended_track",
+        "infeasible_requests",
+        "proposed_direction",
+        "required_additional_data",
+        "data_evidence_ids",
+        "proposed_grain",
+        "enrichment_suggestions",
+        "adjustment_reason",
+        "unobserved_signals",
+        "decision_terms"
+      ],
+      "title": "ConsultationPayload",
+      "type": "object"
+    },
+    "DecisionColumn": {
+      "additionalProperties": false,
+      "properties": {
+        "table_id": {
+          "title": "Table Id",
+          "type": "string"
+        },
+        "column": {
+          "title": "Column",
+          "type": "string"
+        }
+      },
+      "required": [
+        "table_id",
+        "column"
+      ],
+      "title": "DecisionColumn",
+      "type": "object"
+    },
+    "DecisionTerms": {
+      "additionalProperties": false,
+      "description": "Customer-approved terms that can be compared to a later design.",
+      "properties": {
+        "original_option": {
+          "title": "Original Option",
+          "type": "string"
+        },
+        "keep_original": {
+          "title": "Keep Original",
+          "type": "boolean"
+        },
+        "action": {
+          "title": "Action",
+          "type": "string"
+        },
+        "decision_time": {
+          "title": "Decision Time",
+          "type": "string"
+        },
+        "comparison": {
+          "title": "Comparison",
+          "type": "string"
+        },
+        "grain_columns": {
+          "items": {
+            "$ref": "#/$defs/DecisionColumn"
+          },
+          "title": "Grain Columns",
+          "type": "array"
+        },
+        "signal_columns": {
+          "items": {
+            "$ref": "#/$defs/DecisionColumn"
+          },
+          "title": "Signal Columns",
+          "type": "array"
+        },
+        "outcome_columns": {
+          "items": {
+            "$ref": "#/$defs/DecisionColumn"
+          },
+          "title": "Outcome Columns",
+          "type": "array"
+        },
+        "accepted_external_tables": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Accepted External Tables",
+          "type": "array"
+        },
+        "rejected_external_tables": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Rejected External Tables",
+          "type": "array"
+        },
+        "capacity": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Capacity"
+        },
+        "miss_cost": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Miss Cost"
+        },
+        "false_alarm_cost": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "False Alarm Cost"
+        }
+      },
+      "required": [
+        "original_option",
+        "keep_original",
+        "action",
+        "decision_time",
+        "comparison",
+        "grain_columns",
+        "signal_columns",
+        "outcome_columns",
+        "accepted_external_tables",
+        "rejected_external_tables",
+        "capacity",
+        "miss_cost",
+        "false_alarm_cost"
+      ],
+      "title": "DecisionTerms",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "action": {
+      "enum": [
+        "ask_questions",
+        "propose_scope_adjustment",
+        "submit_consultation_handoff"
+      ],
+      "title": "Action",
+      "type": "string"
+    },
+    "payload": {
+      "$ref": "#/$defs/ConsultationPayload"
+    }
+  },
+  "required": [
+    "action",
+    "payload"
+  ],
+  "title": "ConsultationStep",
+  "type": "object"
+}

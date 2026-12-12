@@ -3,7 +3,7 @@
 import json
 import re
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from harness.contracts.consultation import ScopeResponse
 
@@ -34,6 +34,156 @@ _RESERVED_SOURCE = re.compile(r"(?<![a-z0-9])(?:hold[ _-]?out|sealed|evaluator[ 
 _SOURCE_LOCATORS = {"artifact_id", "source_artifact_id", "table_id", "file_id", "filename", "asset", "path"}
 _SOURCE_SCOPE_FIELDS = {"split", "source_split", "dataset_split", "partition", "data_scope", "artifact_scope"}
 _SOURCE_FIELDS = _SOURCE_LOCATORS | _SOURCE_SCOPE_FIELDS
+
+_VALIDATION_REASONS = {
+    "LLM_SCHEMA_INVALID": {
+        "invalid_json": "중복 키 없이 유효한 JSON 객체 하나를 반환하세요.",
+        "invalid_response_shape": "응답 스키마의 action과 payload를 확인하고 필수 필드, 자료형, 허용 값을 맞추세요.",
+        "invalid_pinned_contract": "이번 요청에 지정된 스키마의 필수 필드를 채우고 등록된 필드만 사용하세요.",
+    },
+    "LLM_SEMANTIC_INVALID": {
+        "empty_customer_utterance": "utterance에 고객이 실제로 할 말을 한 문장 이상 적으세요.",
+        "invalid_customer_scope_response": "scope_response는 대화에 나온 상담 제안의 turn_id를 가리켜야 합니다. 발언과 choice를 일치시키세요.",
+        "incomplete_scope_terms": "propose_scope_adjustment와 submit_consultation_handoff에는 ConsultationPayload를 쓰세요. "
+        "decision_terms를 객체로 채우고 data_evidence_ids에 제공된 자료 ID를 한 개 이상 넣으세요(예: [\"data-profile\"]). "
+        "이전 계약에서 adjustment_reason과 unobserved_signals가 필수이면 두 필드도 채우세요.",
+        "invalid_scope_terms": "original_option은 고객 발언 그대로 인용하세요. 결정 행동·시점·비교 방식·제안 단위를 채우고, "
+        "한도와 비용은 0 이상으로 적으세요. 합의 조건을 제외 항목이나 가설에 다시 넣지 마세요.",
+        "invalid_scope_columns": "인용한 자료의 표·열 이름을 사용하세요. 중복·전부 결측인 열과 제외한 자료를 빼고, "
+        "키·식별자·시각 기록과 결과·사후 값은 signal_columns에서 빼세요. 외부 표에는 조회 시점 근거가 필요합니다.",
+        "invalid_unobserved_signals": "인용한 자료에서 미확인 또는 전부 결측으로 표시된 신호만 unobserved_signals에 한 번씩 적으세요.",
+        "inconsistent_scope_reason": "원안을 그대로 유지하면 adjustment_reason을 null, decision_terms.keep_original을 true, "
+        "recommended_track을 predictive_modeling 또는 rule_first, infeasible_requests를 []로 두세요. "
+        "원안 실행을 막지 않는 미관찰 신호나 추가 확인 자료는 기록할 수 있습니다. "
+        "자료 부족으로 실행할 수 없는 요청을 남기거나 범위를 좁히거나 보류하면 adjustment_reason을 feasibility_limit으로 두세요. "
+        "그 요청을 infeasible_requests에 넣고 해당 unobserved_signals 또는 required_additional_data를 적으세요. "
+        "원안에 보조 활용을 더하면 added_value를 쓰고, 보조 활용은 한 가지까지, infeasible_requests는 []로 두세요. "
+        "고객이 요청한 변경을 반영하면 customer_revision을 쓰세요. 확인된 열은 누락으로 쓰지 마세요.",
+        "invalid_scope_revision": "표시한 제안에 대한 고객의 변경 요청을 반영하세요. "
+        "original_option, rejected_terms, rejected_external_tables는 유지하세요. "
+        "excluded_inputs에서 고객이 직접 제외한 항목과 결과 열은 그대로 두세요. "
+        "최신 고객 발언에서 명시적으로 되살려 달라고 요청한 상담자 제외 열만 excluded_inputs에서 빼고 "
+        "decision_terms.signal_columns에 추가하세요.",
+        "invalid_source_turn_ids": "source_turn_ids에는 대화에서 role이 customer인 turn_id만 넣으세요(예: [\"customer-1\"]). "
+        "최신 고객 발언을 포함하고 중복, data-profile, consultation-* ID는 빼세요.",
+        "invalid_consultation_transcript": "고객 발언으로 시작하고 끝나는 교대 대화인지 확인하세요. 각 turn_id는 고유해야 합니다.",
+        "invalid_questions": "이미 한 질문은 빼고, 서로 다른 새 질문 1~2개를 적으세요.",
+        "question_contains_scope": "ask_questions에서는 질문과 발언 근거만 작성하고 범위·인계 필드는 비워 두세요.",
+        "invalid_data_evidence_ids": "data_evidence_ids에는 보이는 데이터 자료의 artifact_id만 한 번씩 넣으세요(예: [\"data-profile\"]).",
+        "premature_handoff_fields": "질문과 범위 제안에서 customer_brief, ready_for_ontology, ready_for_training은 비워 두세요.",
+        "incomplete_scope_proposal": "트랙, 제안 방향, 자료 근거를 채우세요. blocked_needs_data에서는 필요한 추가 자료를 구체적으로 적으세요.",
+        "handoff_scope_mismatch": "인계 payload에 confirmed_scope.fields의 모든 필드 값을 그대로 복사하세요. "
+        "decision_terms, proposed_direction, data_evidence_ids, accepted_terms 등을 한 글자도 바꾸지 마세요.",
+        "handoff_not_accepted": "표시된 제안에 대한 고객 수락을 확인하고, 수락 발언의 turn_id를 source_turn_ids에 포함하세요.",
+        "invalid_handoff": "인계에서는 질문을 비우고 customer_brief를 작성하세요. ready_for_training은 false, "
+        "ready_for_ontology는 합의한 트랙에 맞추세요.",
+        "invalid_ontology": "합의한 결정 단위와 입력 자료의 ID·표·열을 확인하세요. 관계에는 양쪽 키가 필요하고, 외부 자료 사용에는 검증 근거가 필요합니다.",
+        "invalid_ontology_input_clock": '자료에 기록된 조회 가능 시점을 따르세요. role="input"의 availability에는 '
+        '"unknown"이나 "after_outcome"을 쓸 수 없습니다. predictive_modeling·reframed_prediction에서는 '
+        '내부 원장과 검증된 외부 조인의 합의된 signal_columns 중 '
+        '제외하지 않았고 결정 전에 쓸 수 있는 열은 모두 role="input"으로 등록하세요. '
+        '결정 전에 알 수 있는 값에는 "static" 또는 "known_in_advance"를 쓰세요. '
+        '"at_event" 또는 "after_close"에는 결정 전 조회 근거를 availability_basis에 적으세요(예: "결정 전 전일 값 조회"). '
+        '정적 스냅샷 입력의 행별 공개 시각이 미확인이면 observations에 kind="caveat"로 기록하고 gaps에도 적으세요. '
+        '시점을 알 수 없는 비입력 열은 role="metadata"로 표시하세요.',
+        "invalid_ontology_agreed_signal_role": 'decision_terms.signal_columns의 표와 열을 entities의 properties와 대조하세요. '
+        '내부 원장과 검증된 외부 조인에서 결정 전에 쓸 수 있고 상담에서 제외하지 않은 열을 '
+        '빠짐없이 role="input"으로 등록하세요. '
+        '누락된 열과 role="metadata" 또는 availability="unknown"으로 분류한 열을 확인하세요. '
+        'availability는 "static", "known_in_advance" 또는 availability_basis로 결정 전 조회를 확인한 "at_event", "after_close"를 쓰세요.',
+        "invalid_ontology_input_basis": 'at_event 또는 after_close 입력은 availability_basis에 결정 전 조회 근거를 적으세요. '
+        '예를 들어 "결정 전 조회 가능" 또는 "명단 확정 시점 사전 확보"라고 적으세요. '
+        '정적 열은 "static", 결정 전에 확정된 열은 "known_in_advance"를 쓰세요.',
+        "invalid_ontology_grain": "decision_grain을 상담에서 합의한 proposed_grain에 맞추고, "
+        "합의한 grain_columns의 각 열을 해당 표 엔터티의 key_columns 또는 properties에 넣으세요.",
+        "invalid_ontology_exclusion": '상담에서 제외한 열을 excluded_inputs에 모두 적으세요. 제외 열과 결과 열에는 '
+        'role="input"을 쓸 수 없습니다. 고객이 거절한 자료와 행동은 다시 제안하지 마세요.',
+        "invalid_ontology_columns": "제공된 자료의 artifact_id와 그 자료에 속한 표·열 이름을 쓰세요. "
+        "같은 종류의 식별자 중복을 없애고, materialized 엔터티에는 실제 표의 key_columns를 적으세요.",
+        "invalid_ontology_external": "합의한 외부 자료를 사용하고, 관계 양쪽의 실제 표와 대응하는 키를 확인하세요. "
+        "주소는 로그인 정보가 들어 있지 않은 HTTP 또는 WebSocket URL을 쓰세요. "
+        "검증된 외부 조인에는 연결 근거, 사용 허가, 결정 전 공개 근거가 필요합니다. 검증 전에는 결과를 조인하거나 입력으로 쓰지 마세요.",
+        "invalid_ontology_external_generic_fields": 'url, name, source_identifiers, parameters.generic은 '
+        'connector="generic_public_table"일 때만 채우세요. name을 쓰면 이름을 비우지 마세요. '
+        'public_holidays, weather_forecast, macro_indicator 또는 '
+        'connector=null이면 네 필드를 모두 null로 두세요.',
+        "invalid_ontology_external_connector_settings": 'connector를 지정한 공개 자료는 status="candidate"로 두세요. '
+        'status="joined"는 실제 조인과 검증을 마친 뒤에만 쓰세요. '
+        'connector=null이면 parameters, base_entity, left_on, right_on을 모두 null로 두세요. '
+        'date_start와 date_end에는 실제 달력 날짜를 YYYY-MM-DD로 쓰고 시작일을 먼저 두세요.',
+        "invalid_ontology_external_join_keys": 'left_on에는 실제 내부 표인 base_entity의 열을 쓰고, right_on에는 같은 개수의 '
+        '외부 표 열을 같은 순서로 쓰세요. join_keys는 right_on과 같게 쓰거나 []로 두세요. '
+        'parameters.generic.join_key_columns를 쓰면 right_on과 맞추세요.',
+        "invalid_ontology_action": "actions에는 기존 entity_name과 그 엔터티의 target_property를 쓰고 action_id를 고유하게 정하세요. "
+        "사용할 수 없는 엔터티의 행동은 해당 엔터티와 행동을 가리키는 gaps 항목으로 막으세요.",
+        "invalid_ontology_gap": 'gaps의 gap_id를 고유하게 정하고 affected_entities에는 등록한 엔터티 이름만 쓰세요. '
+        'resolution="service_operator"이면 data_category와 필요한 자료(required_source)를 적으세요. '
+        '필요한 열과 키는 이름을 중복 없이 쓰고, reference_id는 등록된 외부 참조를 가리키세요. '
+        '다른 resolution에서는 운영자 자료 요청 필드를 비우세요.',
+        "invalid_ontology_observation": "observations의 observation_id를 고유하게 정하세요. topic, summary, evidence를 채우고 "
+        "related_properties에 빈 이름을 넣지 마세요.",
+        "invalid_ontology_special_values": "special_values에는 자료 설명에 등록된 특수 코드와 그 뜻을 한 번씩 적으세요. "
+        "확인된 특수 코드가 없으면 비워 두세요.",
+        "invalid_ontology_entity_required": "propose_ontology의 entities에 제공된 자료에 근거한 엔터티를 한 개 이상 적으세요.",
+        "invalid_ontology_clarification": "request_clarification의 open_questions에 온톨로지 작성에 필요한 질문을 한 개 이상 적으세요.",
+        "invalid_ontology_input_source": 'role="input"은 실제 프로필을 갖춘 materialized 엔터티에만 쓰세요. '
+        '문서로만 확인했거나 아직 받지 못한 자료는 gaps 또는 role="metadata"로 기록하세요.',
+        "invalid_ontology_deferred": "상담에서 온톨로지 작성을 보류했습니다. 필요한 자료나 규칙을 open_questions로 요청하세요.",
+        "invalid_ontology_relationship_endpoints": "left_entity와 right_entity에 entities에서 선언한 이름을 쓰세요. "
+        "검증된 관계는 양쪽 모두 실제 자료가 있어야 하며 근거와 알려진 카디널리티가 필요합니다.",
+        "invalid_ontology_relationship_keys": "left_columns와 right_columns에 각 엔터티의 실제 열을 쓰세요. "
+        "대응하는 키를 같은 개수와 순서로 넣으세요.",
+        "ontology_conversion_invalid": "필수 이름과 설명을 채우고, 자료 참조·표와 열·관계가 온톨로지 계약과 맞는지 확인하세요.",
+        "model_design_agreement_mismatch": "확인된 상담 합의에서 결정 행동, 단위, 대상, 입력, 운영 조건을 가져오세요. "
+        "합의가 규칙 사용 또는 자료 보강이면 모델 계획을 제출하지 마세요.",
+        "invalid_model_design_evidence": "evidence_ids에는 요청에 포함된 자료 ID를 적으세요.",
+        "unexpected_model_design_blocks": "propose_plan을 선택한 경우에만 blocks를 채우세요.",
+        "incomplete_model_design_plan": "propose_plan에서는 target, grain, horizon과 한 개 이상의 blocks를 채우세요.",
+        "invalid_model_design_blocks": "등록된 블록을 한 번씩 사용하고 허용된 설정만 넣으세요. 이전에 나열한 블록만 입력으로 참조하세요.",
+        "invalid_evaluation_criteria": "criteria에 고유한 criterion_id를 가진 기준을 한 개 이상 적으세요.",
+        "invalid_evaluation_evidence": "각 기준의 evidence_ids에는 요청에 포함된 자료 ID만 적으세요.",
+        "ontology_entity_invalid": "entities의 이름을 고유하게 정하고, source_artifact_id와 그 자료에 속한 source_table_id를 쓰세요. "
+        "자료를 찾을 수 없으면 실제 상태를 기록하세요.",
+        "ontology_entity_key_invalid": "key_columns에 해당 엔터티의 실제 열 이름을 중복 없이 쓰세요. "
+        "materialized 엔터티에는 키가 한 개 이상 필요합니다.",
+        "ontology_relationship_endpoint_invalid": "left_entity와 right_entity에 entities에서 선언한 이름을 쓰세요. "
+        "관계를 검증했다고 표시할 때는 양쪽 실제 자료와 검증 근거를 확인하세요.",
+        "ontology_relationship_key_invalid": "left_columns와 right_columns에 양쪽 엔터티의 실제 열을 쓰고, "
+        "대응하는 키를 같은 개수와 순서로 적으세요.",
+        "ontology_external_reference_invalid": "external_references의 식별자와 자료 연결을 확인하세요. "
+        "조인한 자료는 검증된 관계, 대응 키, 사용 허가, 공개 시점 근거를 갖춰야 합니다.",
+        "ontology_property_clock_invalid": "properties의 availability와 availability_basis를 자료의 조회 가능 시점에 맞추세요. "
+        "결정 전에 확인할 수 있는 근거가 있는 열만 role=\"input\"으로 쓰세요.",
+        "ontology_property_type_invalid": "properties의 data_type을 자료 프로필과 응답 스키마에 맞추세요. "
+        "각 속성은 해당 엔터티의 실제 열을 가리켜야 합니다.",
+    },
+}
+
+_SCOPE_REVISION_HINTS = {
+    "invalid_scope_revision_displayed_reply": "표시한 제안과 그에 대한 고객의 선택을 확인하세요. "
+    "수정 요청이면 제안 방향과 해당 조건을 바꾸고, 원안 유지 요청이면 decision_terms.keep_original을 true로 두세요.",
+    "invalid_scope_revision_original_option": "decision_terms.original_option에는 앞 제안에서 인용한 고객의 최초 요청을 그대로 쓰세요. "
+    "이번 변경은 proposed_direction과 해당 decision_terms 필드에 반영하세요.",
+    "invalid_scope_revision_rejected_drop": "앞 제안의 rejected_terms와 rejected_external_tables를 유지하세요. "
+    "decision_terms에 기록한 거절 자료도 함께 확인하세요.",
+    "invalid_scope_revision_excluded_restore": "고객이 제외한 항목, 결과 열, 계속 제외해야 할 열은 excluded_inputs에 유지하세요. "
+    "고객이 명시적으로 다시 쓰라고 요청한 상담자 제외 열만 signal_columns에 한 번씩 추가하세요. "
+    "고객이 입력 열 개수를 정했다면 signal_columns의 개수도 맞추세요.",
+    "invalid_scope_revision_unmatched": "고객의 변경 요청을 proposed_direction과 해당 decision_terms 필드에 함께 반영하세요. "
+    "요청한 수치와 조건을 유지하고, 변경 내용이 불분명하면 ask_questions로 확인하세요.",
+}
+
+
+def _validation_feedback(code: str, reason: str | None, detail_code: str | None = None) -> dict:
+    if type(code) is not str or code not in _VALIDATION_REASONS:
+        raise ValueError("Unsupported broker validation feedback code.")
+    feedback = {"code": code}
+    hint = _VALIDATION_REASONS[code].get(reason) if type(reason) is str else None
+    if hint is not None:
+        feedback.update(reason=reason, hint=hint)
+        if reason == "invalid_scope_revision" and type(detail_code) is str and detail_code in _SCOPE_REVISION_HINTS:
+            feedback.update(detail_code=detail_code, hint=_SCOPE_REVISION_HINTS[detail_code])
+    return feedback
 
 
 def _reserved_source(value: str) -> bool:
@@ -149,6 +299,18 @@ class RoleContext:
     schema_name: str
     schema_json: str
     input_risks_json: str = "[]"
+
+    def with_confirmed_scope(self, accepted_turn_id: str, fields: dict) -> "RoleContext":
+        inputs = json.loads(self.messages[1][1])
+        inputs["confirmed_scope"] = {"accepted_turn_id": accepted_turn_id, "fields": fields}
+        return replace(self, messages=(self.messages[0], ("user", canonical_json(inputs))))
+
+    def with_previous_validation_error(self, error: dict) -> "RoleContext":
+        inputs = json.loads(self.messages[1][1])
+        inputs["previous_validation_error"] = _validation_feedback(
+            error["code"], error.get("reason"), error.get("detail_code"),
+        )
+        return replace(self, messages=(self.messages[0], ("user", canonical_json(inputs))))
 
 
 class ContextBuilder:

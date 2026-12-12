@@ -1,0 +1,225 @@
+# 범용 의사결정 AutoML · 서비스 비전과 인수인계
+
+고객이 결정할 문제와 행동을 정한다. LLM은 자료를 이해하고 후보 모델을 설계한다. 프로그램은 합의한 기준으로 후보와 단순 규칙을 비교하고, 최종 후보를 별도로 떼어 둔 자료에서 검증한다. 모델이 이기면 적용 조건을, 규칙으로 충분하면 그 규칙을, 자료가 모자라면 다음에 확보할 자료를 고객에게 전달한다.
+
+이 문서는 **2026-12-12 기준 v3.3 작업본**을 설명한다. `v3.3`은 실행 흐름의 이름이다. Python 패키지 `shopping-research-harness`와 활성 프롬프트 릴리스는 각각 `3.0.0`이다. [설치와 사용](../README.md) · [코드 구조](architecture.md) · [활성 매니페스트](../prompts/manifest.json)
+
+## 1. 만들고 있는 서비스
+
+### 고객이 문제를 정한다
+
+- 상담에서 평소 말로 최근 어려웠던 일을 듣고, 누가 언제 어떤 단위로 판단해 무슨 행동을 할지 확정한다. 현재 쓰는 규칙, 처리할 수 있는 건수, 놓침과 헛경보의 손해, 특히 중요한 구간도 합의한다. 다음 결정을 가로막는 질문을 한 번에 1~2개씩 묻는다.
+- `predictive_modeling`은 원래 목표를 예측한다. `reframed_prediction`은 고객이 다시 수락한 좁은 결과나 단위에서 판단을 돕는다. 제공 자료로 충분한 현장 규칙은 `rule_first`로 보낸다. 필요한 결과나 결정 전 입력이 없으면 `blocked_needs_data`로 보류하고, 필요한 원천·키·시각을 짚는다.
+- 고객이 확인한 조건, 거절한 조건, 남은 가설은 실제 수락 발언과 연결한다. 예측 점수와 조치의 효과는 별개다. 조치 효과에는 적절한 비교 자료가 필요하다. [상담 지침](../prompts/consultation.md) · [고객 합의 계약](../src/harness/contracts/consultation.py)
+
+### 데이터의 뜻과 시점을 보존한다
+
+- 1차 LinkML 온톨로지는 원장, 결정 단위, 실제 키·관계, 열의 의미와 공개 시각을 기록한다. 정적 스냅샷은 정답·ID·사후값·제외 열을 빼고 실제 속성을 승인 범위 안에서 폭넓게 등록한다. 행별 조회 시각을 모르면 정적 오프라인 평가 조건과 운영 전 확인 사항으로 남긴다.
+- 시간순 자료는 결정·결과 발생·확정·공개 시각과 정정 판본을 구분한다. 개발 자료의 과거 이력은 별도 허용 경계에 보존한다. 과거 행의 결과나 지연된 값은 해당 예측 시점까지 확인·공개된 경우에 이력으로 쓴다. 원본 식별 코드의 앞자리 `0`, 진짜 0, 누락·품절·미노출도 구별한다.
+- 무료·무인증 공개 자료와 고객이 승인한 외부 표는 원천·키·발행 시각을 검증하고 ASOF로 연결한다. 예보는 해당 결정 때 발행된 판본을 써야 한다. 당시 판본이나 수신 시각을 확인할 수 없으면 운영 요청에 자료와 확인 방법을 남긴다. [온톨로지 역할](../prompts/ontology.md) · [외부 자료 사용 조건](service-ontology-research.md)
+
+### 공정한 검증 안에서 모델 설계는 자유롭게 한다
+
+- 독립 분할 설계가 시간순·그룹·층화 중 자료에 맞는 방법과 지표 방향, 오류 비용, 비교 규칙, 중요 구간을 고정한다. Search EDA와 모델 설계는 격리된 Search 데이터와 개발 피드백을 쓴다. Hidden Confirmation은 최종 Search 후보 한 개에 한 번 적용한다. Final Holdout은 별도 봉인하고, 후보 선택과 피드백에 섞이지 않게 한다. [분할 역할](../prompts/split_design.md) · [Search EDA 역할](../prompts/ontology_search_eda.md)
+- LLM은 `fit`·`predict`를 가진 Python 후보를 직접 작성한다. `mlkit`은 선택이며 `request_library`로 라이브러리 승인을 요청할 수 있다. 첫 기준 모델은 계약이 승인한 특성을 모두 쓴다. 이후 Search 교차 검증을 바탕으로 파생 변수와 전처리를 설계하고 LightGBM, CatBoost, XGBoost, Ridge, Lasso, 스플라인, SVR, MLP 또는 자체 파이프라인을 선택한다. EDA의 주의 사항은 운영 전 확인 조건으로 남긴다.
+- 8개 워커 스레드를 기본으로 빠른 검사와 전체 Search를 반복한다. 단순 규칙을 이기는 것이 최소 조건이다. Beat-Your-Best 방식으로 자기 최고 점수, 최악 폴드, 중요 구간을 개선하고 탐색의 추가 이득이 작아지면 승격을 요청한다. 심판은 안전성·재현성·등록 기준을 다시 확인한다. 실패 때는 확인 가능한 단계·폴드·원인과 모델 실행 실패인지 LLM 연결 실패인지 구분한 상태를 넘긴다.
+- 스태킹·블렌딩은 내부 폴드에서 각 행을 그 행을 학습하지 않은 모델로 예측한 OOF 값을 쓴다. 타깃 인코딩 역시 내부 학습 폴드의 통계로 검증 행을 변환한다. 내부 폴드에도 시간·그룹·공개 시각 제약이 적용된다. 심판이 검증한 Search OOF 캐시는 같은 경계에서 재사용할 수 있다. [자율 설계 역할](../prompts/autonomous_model_design.md) · [OOF 캐시](../src/harness/model_lab/oof_cache.py) · [타깃 인코딩 테스트](../tests/local/test_components_v3_target_encoding.py)
+
+### 결과물과 성공 기준
+
+- 역할별 한국어 프롬프트로 LLM이 데이터의 뜻, 숨은 가정, 운영 제약과 새로운 모델 후보를 살피도록 돕는다. 활성 프롬프트는 파일마다 30줄 이하다. 고객 상담과 모델 설계 각 30줄, 온톨로지 28줄, 독립 분할 29줄, Search EDA 21줄, 공통 규칙 16줄이다. `prompts validate`가 매니페스트·스키마·워크플로 연결을 확인한다. 릴리스에 묶인 과거 프롬프트는 이 줄 수의 범위에서 제외한다. [프롬프트](../prompts/) · [검증 코드](../src/harness/broker/release.py)
+- 통합 실행은 `full_development_before_holdout`를 기본으로 한다. Confirmation 통과 뒤 확정한 후보와 정책을 보류 구간 이전의 전체 개발 자료로 다시 맞춘다. 최종 자료의 해시를 대조하고 심판이 잠금·청구·원자적 기록으로 공식 평가를 한 번만 확정한다. [통합 실행](../src/harness/pipeline.py) · [고정 심판](../src/harness/model_lab/referee.py)
+- 고객에게 `08_report/customer_report.md`로 판단, 동일 자료에서 비교한 비용, 확인 범위와 한계를 쉬운 한국어로 전한다. 비전공자가 첫 1분 안에 결론과 다음 행동을 파악할 수 있게 한다. 보고서의 `[IT·운영팀 전달용]` 부록에는 필요한 키, 열, 기준 시각, 제공 주기와 대기 중 처리 방법을 적는다. Markdown은 확정된 결과로 프로그램이 렌더링한다. [보고서 렌더러](../src/harness/reporting/customer_report.py)
+- 장기 목표는 Kaggle 상위권·우승급 사람이 설계한 모델을 상대로 한 블라인드 비교다. 후보 확정 전에 같은 입력 권한·분할·지표·비용을 등록하고, 양쪽 모델을 한 번의 독립 평가로 겨룬다. 공개 리더보드 점수는 해당 대회의 시험 성적이다. 동일한 봉인 자료에서 재평가한 사람 기준과 구분해 해석한다.
+
+## 2. 현재 작업본의 실행 흐름
+
+```mermaid
+flowchart TD
+    A[원천 접수와 보류 자료 봉인] --> B[개발 자료 요약과 고객 상담]
+    B --> C[1차 온톨로지와 공개 자료 연결]
+    C --> D[설계 패키지와 독립 분할 고정]
+    D --> E[2차 온톨로지와 Search EDA]
+    E --> F[후보 설계와 Search 평가]
+    F -->|개발 피드백| F
+    F --> G[선정 후보 한 개의 Hidden Confirmation]
+    G -->|통과| H[개발 자료 전체로 최종 학습]
+    A -->|평가자 보관| I[봉인 Holdout 공식 평가]
+    H --> I
+    I --> J[고객 보고서]
+    F -->|규칙 권고| I
+    F -->|자료 보강 또는 미달| J
+    G -->|검증 미달| J
+```
+
+| 단계 | 실제 작업 | 주요 기록 |
+| --- | --- | --- |
+| `reserve_data` | 보류 구간을 선분리하고 해시·행 수·시점 경계를 등록한다. 시간순 자료는 결과 확정 지연도 반영한다. | `05_splits/data_partition.json` |
+| `profile` | 개발 원천만 구조·열·결측 요약을 만든다. | `01_profile/source_profile.json` |
+| `consultation` | 모의 고객과 합의하거나 기존 수락 영수증·대화를 검증한다. | `02_consultation/` |
+| `ontology` | 내부 열의 가용성을 검증하고 외부 연결 또는 자료 요청을 남긴다. | `03_ontology/` |
+| `build_package` | 합의와 온톨로지를 승인 입력·이력 전용 입력·정답 바인딩으로 컴파일한다. | `04_package/design_package.json` |
+| `design_splits` | 등록한 봉인 경계를 보존하며 Search·Confirmation, 심판 지표·규칙·중요 구간을 확정한다. | `05_splits/execution_contract.json`, `split_plan.json`, `recipe.json` |
+| `search_eda` | Search 전용 Python·DuckDB로 근거에 연결된 관찰을 쌓는다. | `06_search_eda/`, 격리된 `search_workspace/` |
+| `design_run` | 빠른 평가와 전체 Search, 한 후보의 Confirmation을 실행한다. | `07_design_run/design_result.json`, `design_journal.jsonl`, `orchestration_state.json`, 통과 시 `ready_for_holdout.json` |
+| `holdout` | 확정 모델 또는 승인된 규칙을 독립 평가하고 적용 권고를 확정한다. | `07_design_run/confirmation/` 또는 `rule_evaluation/`의 평가 영수증 |
+| `customer_report` | Markdown·HTML·JSON을 저장하고 `--pdf` 요청 시 PDF를 추가한다. | `08_report/customer_report.md`, `customer_report.html`, `customer_report.json` |
+
+`pipeline_summary.json`은 각 단계의 진행·실패·결과와 경로를 기록한다. 실제 요약에서 `profile`·`consultation`·`ontology`는 `intake`에 묶인다. `rule_first`·`blocked_needs_data`는 상담 결정이다. `deploy_rule`·`needs_enrichment`는 모델 설계 단계의 결과다. 통합 모델 실행에는 `predictive_modeling` 또는 `reframed_prediction` 합의가 필요하다. [흐름 코드](../src/harness/pipeline.py) · [상담과 온톨로지 연결](../src/harness/_pipeline_intake.py) · [설계 패키지 검증](../src/harness/model_lab/design_package.py)
+
+### v3.2에서 v3.3까지
+
+v3.2는 열린 온톨로지 관찰, 독립 분할 설계, Search 격리 공간·행별 개발 예측, 다중 폴드 검사와 후보 선정 방식을 세 단계로 도입했다. v3.3 작업은 Waves 1~5, Patches J~L, Upgrade M으로 이어졌다. 아래 표는 현재 코드에서 확인한 결과를 기능별로 묶었다. 개별 작업의 변경 목록과 당시 전체 실행 로그가 확인되는 범위에서 역사 기록을 구분한다. [분할 설계](../src/harness/model_lab/split_designer.py) · [Search 탐색](../src/harness/service_ontology/search_eda.py)
+
+| 구현 결과 | 확인한 동작 |
+| --- | --- |
+| 상담·온톨로지·전체 실행 | 정적 스냅샷 적용 범위, 고객 동의와 자료 출처, 공개 시각, 외부 연결, 독립 분할과 EDA를 하나의 실행으로 묶었다. [통합 실행 테스트](../tests/local/test_step5_run_pipeline.py) |
+| 재현 가능한 8코어 | 빠른 검사와 공식 워커의 기본 스레드 수는 `min(8, 사용 가능한 CPU 수)`다. `HARNESS_WORKER_THREADS`로 조정한다. 직렬화 모델의 재예측 허용 오차는 `1e-5`다. [워커 설정](../src/harness/model_lab/runtime/common.py) · [재현성 비교](../src/harness/model_lab/kitchen.py) |
+| OOF 및 최종 다시 맞추기 | 학습 폴드 안에서 보정·스태킹·인코딩을 검증한다. 최종 학습 작업 제한 시간은 `recipe.timeout × max(2.5, 최종 학습 행 수 / 가장 큰 Search 학습 폴드 행 수)`로 넓힌다. 이 제한은 최종 학습과 그 보정에 적용된다. [심판](../src/harness/model_lab/referee.py) · [OOF 테스트](../tests/local/test_mlkit_oof_workflow.py) |
+| 원자적 보류 평가 | 계약·모델·보류 해시를 비교하고, 잠금으로 평가 신청을 한 번 등록한다. 결과는 임시 폴더에서 완성해 게시한다. 이미 확정된 공식 보류 점수에 같은 CLI를 다시 실행하면 거절된다. [영수증과 상태 테스트](../tests/local/test_referee_boundary_state.py) |
+| 전송 실패와 피드백 | `timeout`, `rate_limited`, `unavailable`를 전송 상태로 기록한다. `timeout`은 지연 없이 재시도하고, 나머지 일시 오류는 15·30·60초 대기를 적용한다. 연결 문제는 모델 점수 미달과 별도로 남긴다. [전송 상태](../src/harness/broker/transport.py) · [설계 컨트롤러](../src/harness/model_lab/orchestration/controller.py) |
+| 40턴 이상 탐색의 문맥 크기 | 원본 일지는 보존한다. 요청에는 최신 피드백·작업공간 결과 8개씩과 최근 공식 점수 5개를 싣는다. 후보 상세는 최근 2개·선두·직접 조회 후보 위주로 싣고 나머지는 요약한다. 작업을 이어갈 때 고정 입력과 이전 상태를 대조한다. [문맥 투영](../src/harness/model_lab/orchestration/context.py) |
+| 오탐과 특성 누락 수정 | AST에서 `requests`, `query` 같은 일반 지역 이름의 오탐을 완화하고 금지된 import와 속성 접근을 계속 차단한다. 승인 입력을 첫 기준 후보에 모두 쓰도록 해 모델이 가용성을 다시 추측해서 빼는 문제를 줄인다. Search에서는 단계와 폴드를 포함한 제한된 오류를 제공한다. [후보 코드 검사](../src/harness/model_lab/kitchen.py) · [모델 프롬프트](../prompts/autonomous_model_design.md) |
+| 고객 Markdown | 공식 보류 결과와 개발 성적을 구분하고, 근거 자료와 조치 요청을 `[IT·운영팀 전달용]`에 적는다. [Markdown 출력 테스트](../tests/local/test_customer_report_export.py) |
+
+### 테스트 근거
+
+| 항목 | 확인 상태 |
+| --- | --- |
+| 현재 프롬프트 검증 | `python -m harness prompts validate` 종료 코드 0. 릴리스 해시 `c73b1cbab3a0493e13f43166fed4284561a5bb017d4e36065c4253ea861f8d57`. |
+| 현재 보고서 테스트 | `tests/local/test_customer_report_export.py` 24개 통과. |
+| 현재 Windows 스모크 | `scripts/smoke.ps1` 종료 코드 0. 543개 통과, 1개 건너뜀. |
+| 현재 전체 테스트 수 | `pytest --collect-only -q`에서 2,395개 수집. 통과 수는 전체 실행 결과로 확인한다. |
+| 역사 수치 | 인계 기록의 `pytest 2324+`, `Upgrade M 1221`, `smoke 516`은 해당 숫자의 원본 실행 로그를 확인하지 못했다. 현재 작업본의 검증 수치로 쓰지 않는다. 로컬의 이전 `var/stage6-smoke.log`는 132개 통과, `var/benchmarks/static-blend-100k-round2/pytest-full.log`는 993개 통과를 기록한다. |
+
+## 3. 검증 사례
+
+아래 보류 성적은 저장된 공개용 보고서나 승인된 집계 기록을 기준으로 적었다. Search 수치는 개발 구간의 후보 탐색 결과다. `var/experiments/` 경로는 원래 작업 환경의 로컬 실행 기록이다. 새로 복제한 저장소에는 `var/` 기록이 자동으로 생기지 않는다.
+
+### 초기 검증 · D35, NYC MTA, UCI Bank Marketing
+
+| 사례 | 평가 범위와 모형 성적 | 기준과 결론 |
+| --- | --- | --- |
+| D35 Chicago CTA | 2025년 9~12월 122일 봉인. 새 Challenger의 철도 승차량 MAE **25,591.12건/일**, 기존 Champion **34,362.82건/일**. | 최강 규칙 **41,465.92건/일**보다 38.3% 낮아 새 Champion으로 승격. 과거 합계를 언제 볼 수 있었는지는 D+3 정산 가정에 근거했다. `var/service-ontology/D35/REPORT.md` |
+| NYC MTA Case A `run9` | 개발 5,005행, 봉인 455행. 과소:과대 `2:1`의 공식 가중 비용 **191,301.90 비용점/건**, RMSE **261,970.21**. | `group_median` 비용 **392,848.80 비용점/건**. `deploy_ml`. `var/experiments/step6_caseA_nyc_mta/run9/08_report/customer_report.json` |
+| UCI Bank Marketing Case B `run10` | 개발 4,799행, 봉인 1,200행. 발신 전 예측에서 통화가 끝난 뒤 알 수 있는 `duration` 제외. 공식 PR-AUC **0.237807**, Brier **0.092585**. | `poutcome` 범주별 과거 비율 규칙 PR-AUC **0.199651**, Brier **0.093946**. `deploy_ml`. `var/experiments/step6_caseB_uci_bank/run10/08_report/customer_report.json` |
+
+작업 폴더 이름에 서울대공원이 들어가지만, `D35` 실행 기록의 대상은 시카고 CTA 철도다. 서울대공원 승객이나 방문객 성적으로 인용할 근거는 확인되지 않았다. D35의 Wave 1~3은 연도별 데이터 공개 회차이며 v3.3 개발 작업 Waves 1~5와 별개다. D35의 v3.2 후속 재현 `run-v2`는 Search MAE **21,744.15**, 상태는 `ready_for_holdout`이었다. [D35 서비스 정의](../scripts/d35_data.py) · `var/experiments/d35-wave3-v32-replay/run-v2/orchestration_state.json`
+
+### Telco Churn · Case D `run5`
+
+개발 5,634행, 봉인 1,409행의 정적 층화 비교다. `churn_local_billing_service_blend`를 승격했고 공식 판단은 `deploy_ml`이었다. `Contract`별 과거 이탈률을 최강 단순 규칙으로 비교했다.
+
+| 평가 | PR-AUC ↑ | ROC-AUC ↑ | Brier ↓ |
+| --- | ---: | ---: | ---: |
+| Search | 0.682489 | 0.851165 | 0.131942 |
+| Hidden Confirmation | 0.628938 | 0.838818 | 0.137286 |
+| 공식 Holdout | **0.679472** | **0.856190** | **0.132525** |
+
+공식 규칙 PR-AUC는 **0.424298**, Brier는 **0.165756**이다. 평균 비용은 모델 **0.192335**, 규칙 **0.274663**으로 29.97% 줄었다. 전달 기록은 표준 3개 시드 LightGBM·CatBoost·블렌드를 모두 앞섰다고 적는다. 해당 재실행의 원본 점수표와 시드별 결과는 미확인이다. 실행 근거는 `var/experiments/step7_caseD_telco_churn/run5/`의 `pipeline_summary.json`, `07_design_run/confirmation/report.json`, 공식 점수 집계와 `08_report/customer_report.json`이다.
+
+### Seattle Fremont Bike · Case C `run4`
+
+시애틀 현지 대상일 이틀 전 17시에 하루 통행량을 예측한다. 과소:과대 비용은 `3:1`이었다. Search 최선 가중 비용 **848.082672**는 규칙 **1,207.369427**보다 **29.76%** 낮았다. ASOF 공휴일 연결은 개발 1,094행 중 **1,094행 연결, 미연결 0, 미래 누수 0**이었다. Search 폴드 2의 혼잡 평일 28일에 선두 모델은 28일 모두 과소 예측해 18,648.81대가 부족했다. 표에 기록된 7일 전 값은 18일에 11,194대가 부족했다. 당시 조회 가능한 총량·정정 이력이 없어 이 비교를 운영 시점으로 재현할 수 없었다. 과거 예보 조회도 타임아웃됐다. `needs_enrichment`로 끝나 공식 Holdout은 건너뛰었다. `var/experiments/step7_caseC_seattle_bike/run4/`의 `pipeline_summary.json`, `asof_receipt.json`, `07_design_run/design_result.json`, `08_report/customer_report.json`에 근거가 있다.
+
+### Ames Housing · `rmsle_rematch_H`
+
+개발 2,344행, 봉인 586행이다. 목표 `log_sale_price`가 `log(1 + SalePrice)`라 해당 스케일의 RMSE를 최소화했다. 설정 설명에는 79개 특성이 적혀 있지만 실제 레시피는 **70개**를 허용했다. `spline_ridge_partial_pooling`의 Search **0.116207**, 공식 Holdout **0.123023**으로 `deploy_ml`이었다. 공식 전체 평균 규칙은 **0.419435**다.
+
+| 사람 비교의 전달 기록 | 로그 가격 RMSE ↓ | 근거 상태 |
+| --- | ---: | --- |
+| 70개 특성 LightGBM | 0.1274 | 원본 점수와 분할 미확인 |
+| 70개 특성 CatBoost | 0.1241 | 원본 점수와 분할 미확인 |
+| 70개 특성 SVR·스택 | 0.1174~0.1181 | 원본 점수와 분할 미확인 |
+| 79개 특성 사람 기준 | 0.1115 | Top 0.3%라는 전달 기록. 대회 결과와 동일 봉인 자료 재평가 원본 미확인 |
+
+Search **0.116207**과 사람의 공식 시험 점수를 바로 비교하면 분할 차이가 남는다. 입력을 70개와 79개로 고정한 비교를 각각 해야 특성 손실과 모델 차이를 가를 수 있다. Upgrade I는 온톨로지 특성 등록과 긴 학습의 시간 제한 보완으로 전달됐다. 당시 변경 단위·실행 원본은 미확인이다. 실제 특성 수와 하네스 점수는 `var/experiments/step8_human_benchmark_ames/rmsle_rematch_H/05_splits/recipe.json`과 `08_report/customer_report.json`에 있다.
+
+### Give Me Some Credit · `run_direct`
+
+정적 차주 자료 150,000행 중 개발 120,000행과 봉인 30,000행을 등록했다. `BorrowerId`를 빼고 10개 속성을 사용했다. 30~59일·60~89일·90일 이상 연체 횟수 세 열에 `96` 또는 `98`이 동시에 반복됐고 젊은 차주·소득 결측에 몰렸다. 후보는 이를 별도 표시하고 합산 횟수에서 제외했다. `DebtRatio`는 소득 양수·0·결측별로 나눴고, `RevolvingUtilizationOfUnsecuredLines`는 1 초과~10 이하와 10 초과를 나눠 표시했다. 원천 정의에서 이 값들의 뜻을 확인할 필요가 있다. `var/experiments/step9_human_benchmark_gmsc/run_direct/08_report/customer_report.json` · `07_design_run/confirmation/candidate_pipeline.py`
+
+| 평가 | ROC-AUC ↑ | 판단 |
+| --- | ---: | --- |
+| ML Search OOF | **0.866727** | 적격 후보의 전체 Search 점수 |
+| ML Confirmation | **0.862488** | 해당 구간의 누수·재현성 검사 통과 |
+| 공식 Holdout | **0.500000** | ML 최종화 실패 후 `class_prior` 규칙 채점. `deploy_rule` |
+| 전달 기록의 ML Holdout | 0.86544 | 별도 평가의 원본 미확인 |
+| 전달 기록의 사람 우승 앙상블 | 0.86691 | 모델 계열 6개 조합. ML과 차이 0.00147. 동일 분할의 원본 미확인 |
+
+최종 학습 뒤 임계값 보정의 첫 내부 폴드에서 **120.552초**에 `CANDIDATE_FINALIZATION_FAILED`가 발생했다. 공식 후보 자격은 `DISQUALIFIED_REPRODUCIBILITY`로 처리됐다. 전달 기록의 단일 코어 120,000행 재학습 **124.6초**와 Wave 2b의 8코어·시간 제한 확장은 해당 구현 작업의 설명이다. 그때의 별도 원본은 미확인이다. 로컬에서 **0.866918**이 나오는 항목은 Search의 첫 폴드다. 실행 근거는 `var/experiments/step9_human_benchmark_gmsc/run_direct/07_design_run/confirmation/report.json`과 `benchmark_summary.json`이다.
+
+### Hotel Booking · `run4`
+
+도심 호텔과 리조트를 15년간 총괄한 객실 영업 본부장 모의 고객과 체크인 전 취소 확인 전화를 의논했다. 헛경보:놓침 비용은 **2:1**이다. 장부 119,390행을 개발 95,512행·봉인 23,878행으로 분리했다. `booking_id`는 식별에만 쓰고 `reservation_status`·`reservation_status_date`는 사후 열로 제외했다. 계약은 **24개** 입력을 허용했다. 최종 LightGBM의 특성 생성은 `meal`, `previous_cancellations`, `required_car_parking_spaces`를 빼고 **21개** 원천 열을 사용했다. 보고서의 중요도 8개는 출력 상한이다. 49턴에서 전체 Search 후보 7개가 적격이었고, 비용이 **0.179678, 0.176733, 0.176327, 0.174783, 0.173042, 0.169378, 0.169025**로 연속 개선됐다. 워커 8코어 실행은 전달 기록에 있으며, 최종 후보 코드의 LightGBM 학습·예측은 스레드 4개를 지정했다.
+
+| 평가 | 비용점/건 ↓ | ROC-AUC ↑ | PR-AUC ↑ |
+| --- | ---: | ---: | ---: |
+| Search | 0.169025 | 0.940472 | 0.916294 |
+| Hidden Confirmation | 0.164320 | 0.941714 | 0.918626 |
+| 공식 Holdout | **0.164587** | **0.943372** | **0.921130** |
+| 공식 `deposit_type` 범주별 과거 비율 규칙 | **0.251570** |  |  |
+| 전달 기록의 사람 상위 모델 | 0.1522 | 0.9533 |  |
+
+공식 비용은 규칙 대비 **34.6%** 낮았고 최종 판단은 `deploy_ml`이었다. 사람 비교는 같은 행·입력·비용으로 점수를 낸 원본이 미확인이다. 도심·리조트 구간 점수와 실제 전화 효과는 보고서에서 확인되지 않았다. 보고서는 전화 선택 시각과 당시 장부 판본, 팀장 순위, 취소 이벤트와 실제 객실 이용 기록을 요청했다.
+
+Upgrade M의 개선 배경에는 승인 입력 3개를 스스로 제외한 모델 설계, 전송 실패와 AST 오탐이 있다. 실행 상태에는 `transport_not_completed` 8건과 `requests`·`query` 지역 변수의 `unsafe_name` 거절이 남았다. 42~49턴 타임아웃이라는 세부 원인은 전달 기록이며, 저장된 요약의 전송 상태로는 타임아웃 종류를 확정하기 어렵다. 앞선 `run1`·`run3`은 `design_splits`에서, `run2`는 `intake`에서 실패했다. 특성 목록과 성적은 `var/experiments/step10_hotel_booking_full_e2e/run4/05_splits/recipe.json`, `07_design_run/orchestration_state.json`, `07_design_run/confirmation/`의 후보 코드·성적표와 `08_report/customer_report.json`에 있다.
+
+### 신용카드 연체 · Step 11 실제 고객 상담
+
+고객은 현재 연체 고객이 3개월 뒤 얼마나 미납할지 알고 싶어 했다. 제공 자료의 개발 24,000행 요약에 납부 상태·청구액·납부액·`default_next_month`는 있었지만, 시점별 미납 잔액이나 3개월 뒤 미납 총액은 없었다. 청구액에서 납부액을 뺀 값도 미납 잔액으로 사용하지 않기로 했다.
+
+고객은 `rule_first`로 **과거 기준월에 연체 중이던 고객을 고정하고, 같은 고객이 이어지는 3개월에 실제 낸 돈을 합산**하는 방향을 수락했다. 납부 상태 코드와 월 순서, 단위와 0의 뜻을 확인한 뒤 계산하는 조건이다. 학습·평가·실제 합산 금액 결과는 없다. `var/experiments/step11_live_human_credit_card/live_session/02_consultation/human_agreed_handoff.json`에 수락이 남아 있다.
+
+## 4. 다음 담당자가 실행하는 방법
+
+### 설치와 검증
+
+Windows PowerShell과 CPython 3.11 기준이다. 저장소 경로를 짧게 두면 여러 겹의 실행 기록을 만들 때 경로 길이 문제를 줄일 수 있다. 이미 작업본이 있으면 그 루트에서 시작한다.
+
+```powershell
+git clone https://github.com/hoin1357/AutoML.git C:\work\AutoML
+Set-Location -LiteralPath 'C:\work\AutoML'
+.\scripts\setup.ps1
+$labPython = '.\.venv\Scripts\python.exe'
+& $labPython -m harness doctor
+& $labPython -m harness prompts validate
+& $labPython -m pytest -q tests/local/test_customer_report_export.py
+.\scripts\smoke.ps1
+& $labPython -m pytest -q
+```
+
+`setup.ps1`은 `.[dev,api,research,model-lab]`을 편집 가능 설치한다. `smoke.ps1`은 Windows 실행기, 주요 CLI, 프롬프트와 통합 흐름을 검사한다. 다른 Python은 `-Python 'C:\경로\python.exe'`로 지정한다. 다른 폴더에서 실행할 때 `HARNESS_PROJECT_ROOT`는 `pyproject.toml`과 `prompts/manifest.json`이 있는 저장소 루트를 가리킨다. `OPENAI_API_KEY`는 환경변수나 `.env.local`에 설정한다. Codex CLI를 쓸 때는 `codex login` 후 `--provider codex-cli`를 지정한다. [설치 스크립트](../scripts/setup.ps1) · [스모크 스크립트](../scripts/smoke.ps1) · [경로 확인](../src/harness/paths.py)
+
+### 전체 실행과 보고서 재생성
+
+아래 예시는 저장소에 있는 은행 마케팅 CSV, 고객 카드와 설정을 사용한다. `--output-dir`는 새 폴더 또는 빈 폴더여야 한다. 연결한 계정에서 쓸 수 있는 모델과 추론 수준을 지정한다. [다른 벤치마크 입력과 설정](../benchmarks/README.md)
+
+```powershell
+$labPython = '.\.venv\Scripts\python.exe'
+$dataFile = 'benchmarks/datasets/uci_bank_marketing.csv'
+$customerCard = 'benchmarks/configs/uci_bank_customer.json'
+$pipelineConfig = 'benchmarks/configs/uci_bank_config.json'
+$runOutput = 'var/benchmark-uci-bank'
+& $labPython -m harness run-pipeline `
+    --data $dataFile --customer-card $customerCard --config $pipelineConfig `
+    --output-dir $runOutput --provider openai --model gpt-6.2-sol --reasoning-effort ultra `
+    --customer-provider openai --customer-model gpt-6.1-terra --customer-reasoning-effort max
+
+& $labPython -m harness customer-report `
+    --input "$runOutput/08_report/customer_report.json" `
+    --md "$runOutput/08_report/customer_report_review.md"
+```
+
+- 원래 상담 영수증·대화를 포함한 고객 합의로 시작할 때는 `--agreement`를 사용한다. 다중 원천은 `--sources` JSON과 `--primary-table`을 사용한다. `--offline`으로 공개 자료 HTTP 조회를 끌 수 있다. LLM 연결은 선택한 공급자를 사용한다.
+- Codex CLI로 실행하려면 두 provider를 `codex-cli`로 바꾼다. 실행 파일은 PATH에서 자동으로 찾는다. Windows에서는 `Get-Command codex.exe`로 위치를 확인할 수 있다. PATH에 없으면 설치한 실행 파일의 절대경로를 `--codex-executable`에 전달한다. [Codex 전송 코드](../src/harness/broker/codex_transport.py)
+- 봉인 자료가 이미 있으면 `--data`에 개발 자료를, `--holdout`에 보류 CSV를 전달한다. 등록된 SHA-256이나 시간순 경계가 있으면 `--holdout-sha256`, `--holdout-start`를 전달한다. 개발 검토까지만 필요하면 `--skip-holdout`을 쓴다. 평가자는 확정된 `ready_for_holdout.json`의 `run_dir`로 `model-lab referee-evaluate --run-dir ... --holdout ...`을 실행할 수 있다. 규칙 평가는 단계별 CLI에서 `--approve-rule`이 필요하다.
+- 단계별로 이어갈 때 `model-lab build-package`, `model-lab design-splits`, `ontology explore-search`, `model-lab design-run`을 쓴다. 설계 재개는 동일 입력·출력에 `--resume`을 붙인다. `--timeout-seconds`는 LLM 요청 제한이다. 후보 학습 제한은 실행 계약의 `timeout`이다. [개별 실행 예시](../README.md#단계별-실행) · [Model Lab 명령](model-lab.md)
+
+### 다음 비교 실행
+
+| 순서 | 시작점 | 완료 기준 |
+| --- | --- | --- |
+| Hotel Booking `run5` | 체크인 전에 쓸 수 있다고 승인한 24개 입력으로 첫 후보를 만든다. `reservation_status`·`reservation_status_date`·`booking_id`는 예측 입력에서 제외한다. 비용은 헛경보 2, 놓침 1로 고정한다. | run4의 21개 원천 열과 24개 입력의 차이를 Search·Confirmation에서 검증한다. 새 공식 비교는 별도로 등록·봉인한다. 전달 기록의 비용 **0.1522**, ROC-AUC **0.9533**은 같은 분할에서 비교할 목표로 둔다. |
+| Credit Card `default_next_month` 전체 흐름 | Step 11의 과거 납부액 규칙과 별개의 목표다. 30,000명 자료로 다음 달 미납 여부를 어디에 쓸지 고객과 합의하고 평가 범위와 실수 비용을 고정한다. | 상담부터 한국어 보고서까지 새 실행 기록을 남긴다. 사람의 공개 Kaggle 솔루션을 동일한 승인 입력·분할·지표로 재평가해 봉인 성적을 비교한다. |
+| GMSC 150,000행 8코어 | 10개 승인 특성으로 시작한다. `DebtRatio`와 회전 신용 한도 사용률의 높은 값은 Search에서 남김·변환·제외를 비교한다. 후보 학습 제한과 8개 워커 스레드를 실행 전에 기록한다. | 동일 입력·분할에서 사람 모델과 공식 ROC-AUC를 비교한다. 전달 기록의 **0.8669**를 비교 목표로 둔다. 최종 다시 맞추기, 재현성, 확인 평가를 통과한 후보의 독립 점수와 시간·실패 원인을 기록한다. |

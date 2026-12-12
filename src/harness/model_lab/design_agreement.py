@@ -4,14 +4,14 @@ import json
 import re
 import unicodedata
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from threading import Lock
 from typing import Literal
 
 from pydantic import Field
 
 from harness.contracts.common import Contract, ID, SHA256, Text, canonical_json, canonical_sha256
-from harness.contracts.consultation import DecisionTerms
+from harness.contracts.consultation import ConsultationHandoff, DecisionTerms, Transcript, _scope_keys
 from harness.service_ontology.catalog import ColumnRef
 
 
@@ -56,6 +56,110 @@ def _pairs(values):
 
 def _aliases(refs):
     return {f"{t}.{c}" for t, c in refs} | {c for _, c in refs}
+
+
+def _checked_envelope(call, actor):
+    envelope = call.get("envelope") if isinstance(call, dict) else None
+    _require(isinstance(envelope, dict) and envelope.get("actor") == actor
+             and call.get("envelope_sha256") == canonical_sha256(envelope),
+             "Consultation receipt does not match the broker envelope.")
+    if "receipt_sha256" in call:
+        _require(call["receipt_sha256"] == canonical_sha256({k: v for k, v in call.items() if k != "receipt_sha256"}),
+                 "The recorded consultation receipt changed.")
+    return envelope
+
+
+def _recorded_exclusion_revision(calls, previous_index, current_index, turns, indices):
+    """Replay the broker's restoration checks against the verified customer turn."""
+    from harness.broker.dto import ConsultationPayload
+    from harness.broker.service import (
+        _ScopeAdjustment, _recorded_revision, _removed_scope_values, _valid_exclusion_revision,
+    )
+
+    previous_call, current_call = calls[previous_index], calls[current_index]
+    previous, current = (call["envelope"]["payload"] for call in (previous_call, current_call))
+    previous_id, current_id = (call.get("consultation_turn_id") for call in (previous_call, current_call))
+    if (current.get("adjustment_reason") != "customer_revision"
+            or not isinstance(previous_id, str) or not isinstance(current_id, str)):
+        return False
+    start, end = indices.get(previous_id), indices.get(current_id)
+    if start is None or end is None or start % 2 != 1 or end % 2 != 1 or start + 2 > end:
+        return False
+    try:
+        earlier, revised = (ConsultationPayload.model_validate(payload) for payload in (previous, current))
+    except ValueError:
+        return False
+    if (earlier.decision_terms is None or revised.decision_terms is None or earlier.recommended_track is None
+            or revised.recommended_track is None or not earlier.proposed_direction or not revised.proposed_direction
+            or _scope_keys((earlier.proposed_direction,)) == _scope_keys((revised.proposed_direction,))
+            or _scope_keys((earlier.decision_terms.original_option,)) != _scope_keys((revised.decision_terms.original_option,))):
+        return False
+
+    prefix = turns[:end]
+    for i, turn in enumerate(turns[:end + 1]):
+        response = turn.get("scope_response")
+        if (turn.get("role") != ("consultation" if i % 2 else "customer") or not isinstance(turn.get("text"), str)
+                or response is not None and (i % 2 or not isinstance(response, dict)
+                    or not isinstance(response.get("proposal_turn_id"), str)
+                    or response.get("choice") not in ("accept", "keep_original", "revise", "decline"))):
+            return False
+    if (prefix[-1].get("scope_response") != {"proposal_turn_id": previous_id, "choice": "revise"}
+            or prefix[-1]["turn_id"] not in revised.source_turn_ids):
+        return False
+
+    positions = range(start, end + 1, 2)
+    offer_chain = calls[previous_index:current_index + 1]
+    if len(positions) != len(offer_chain):
+        return False
+    for position, call in zip(positions, offer_chain, strict=True):
+        envelope = call["envelope"]
+        payload = envelope.get("payload")
+        offer = position in (start, end)
+        displayed = turns[position]["text"]
+        if (call.get("consultation_turn_id") != turns[position]["turn_id"]
+                or envelope.get("action") != ("propose_scope_adjustment" if offer else "ask_questions")
+                or not isinstance(payload, dict)):
+            return False
+        questions = payload.get("questions")
+        if (not isinstance(questions, list) or not questions
+                or not all(isinstance(q, str) and q.strip() and q in displayed for q in questions)):
+            return False
+        if offer:
+            direction = payload.get("proposed_direction")
+            if not isinstance(direction, str) or not direction.strip() or direction.strip() not in displayed:
+                return False
+        if position == start:
+            pending = _ScopeAdjustment.from_offer(previous, turns[:start])
+        elif not offer:
+            if pending.latest_revision_reply(turns[:position]) is None:
+                return False
+            pending = replace(pending, clarification=(position, canonical_sha256(turns[:position]), tuple(questions)))
+    restored_inputs = _removed_scope_values(previous, current, "excluded_inputs")
+    return (bool(restored_inputs)
+            and pending.latest_revision_reply(prefix) == (prefix[-1]["turn_id"], "revise")
+            and _valid_exclusion_revision(previous, current, prefix)
+            and _recorded_revision(revised, pending, prefix, previous, restored_inputs) is True)
+
+
+def _check_rejected_scope(calls, offer_indices, scope_fields, *, turns, indices, verified_customers):
+    offers = [calls[i]["envelope"]["payload"] for i in offer_indices]
+    if not any(offer.get(name) is not None for offer in offers for name in scope_fields):
+        return
+    for name in ("rejected_terms", "excluded_inputs", "rejected_external_tables"):
+        previous = set()
+        previous_index = None
+        for index, offer in zip(offer_indices, offers, strict=True):
+            values = offer.get(name) or []
+            _require(isinstance(values, list) and all(isinstance(value, str) for value in values),
+                     "The recorded offer exclusions must list names.")
+            if name == "rejected_external_tables":
+                terms = DecisionTerms.model_validate(offer.get("decision_terms"))
+                values = [*values, *terms.rejected_external_tables]
+            current = _scope_keys(values)
+            _require(previous <= current or (name == "excluded_inputs" and verified_customers and previous_index is not None
+                     and _recorded_exclusion_revision(calls, previous_index, index, turns, indices)),
+                     "An offer cannot restore a previously rejected source, term or input.")
+            previous, previous_index = current, index
 
 
 class _PhysicalSource(Contract):
@@ -108,6 +212,7 @@ class CustomerDecision:
     # Canonical bytes avoid retaining mutable inputs supplied by any role.
     handoff_json: bytes
     proof_json: bytes
+    evidence_json: bytes = b"{}"
 
     @property
     def handoff(self):
@@ -116,6 +221,24 @@ class CustomerDecision:
     @property
     def terms(self):
         return DecisionTerms.model_validate(self.handoff["decision_terms"]).model_dump(mode="json")
+
+    @property
+    def evidence(self):
+        return {"handoff": self.handoff, "acceptance": json.loads(self.proof_json),
+                **json.loads(self.evidence_json)}
+
+    @property
+    def blocked_sources(self):
+        return _scope_keys([*self.terms["rejected_external_tables"],
+                            *(self.handoff.get("rejected_external_tables") or []),
+                            *(self.handoff.get("rejected_terms") or []),
+                            *(self.handoff.get("open_hypotheses") or [])])
+
+    @property
+    def excluded_inputs(self):
+        return _scope_keys([*(self.handoff.get("excluded_inputs") or []),
+                            *(self.handoff.get("rejected_terms") or []),
+                            *(self.handoff.get("open_hypotheses") or [])])
 
     def require_model(self):
         _require(self.handoff.get("recommended_track") in _MODEL_TRACKS
@@ -126,10 +249,12 @@ class CustomerDecision:
         refs = _refs(source_columns)
         terms = self.terms
         accepted = set(terms["accepted_external_tables"])
-        rejected = set(terms.get("rejected_external_tables", []))
-        _require(not (accepted & rejected), "An external source cannot be both accepted and rejected.")
+        rejected = self.blocked_sources
+        _require(not (_scope_keys(accepted) & rejected), "An external source cannot be both accepted and rejected.")
         approved_signals = refs & _refs(terms["signal_columns"])
-        approved_signals = {(t, c) for t, c in approved_signals if t not in rejected}
+        excluded = self.excluded_inputs
+        approved_signals = {(t, c) for t, c in approved_signals
+                            if not _scope_keys((t,)) & rejected and not _scope_keys((c, f"{t}.{c}")) & excluded}
         return _register_requirements({
             "schema_version": _REQUIREMENTS, "handoff": self.handoff,
             "acceptance": json.loads(self.proof_json), "source_columns": _pairs(refs),
@@ -141,56 +266,82 @@ class CustomerDecision:
 
 def bind_customer_decision(handoff, *, consultation_receipt, transcript):
     """Resolve an accepted offer against the broker envelopes and customer-owned turn."""
-    receipt = consultation_receipt
-    turns = transcript.get("turns") if isinstance(transcript, dict) else transcript
-    _require(isinstance(handoff, dict) and isinstance(receipt, dict) and isinstance(turns, list)
-             and receipt.get("handoff_accepted") is True and receipt.get("calls")
+    from harness.broker.service import _SCOPE_DETAIL_FIELDS, _SCOPE_FIELDS, _explicit_decline, _plain_acceptance
+
+    receipt = _data(consultation_receipt)
+    raw = _data(transcript)
+    turns = raw.get("turns") if isinstance(raw, dict) else raw
+    if isinstance(transcript, Transcript) and isinstance(receipt, dict):
+        # Loading a Transcript can fill optional keys absent from the recorded turns.
+        candidates = (transcript.model_dump(mode="json", exclude_unset=True)["turns"],
+                      transcript.model_dump(mode="json", exclude_none=True)["turns"], turns)
+        turns = next((value for value in candidates if canonical_sha256(value) == receipt.get("transcript_prefix_sha256")), turns)
+    _require(isinstance(receipt, dict) and isinstance(turns, list)
+             and receipt.get("handoff_accepted") is True and isinstance(receipt.get("calls"), list) and receipt["calls"]
              and receipt.get("transcript_prefix_sha256") == canonical_sha256(turns),
              "A received, completed consultation and its original transcript are required.")
-    from harness.contracts.consultation import ConsultationHandoff
-
-    ConsultationHandoff.model_validate(handoff)
     calls = receipt["calls"]
-    for call in calls:
-        envelope = call["envelope"]
-        _require(envelope.get("actor") == "consultation"
-                 and call.get("envelope_sha256") == canonical_sha256(envelope),
-                 "Consultation receipt does not match the broker envelope.")
-        if "receipt_sha256" in call:
-            _require(call["receipt_sha256"] == canonical_sha256({k: v for k, v in call.items() if k != "receipt_sha256"}),
-                     "The recorded consultation receipt changed.")
-    final = calls[-1]["envelope"]
-    _require(final.get("action") == "submit_consultation_handoff" and final.get("payload") == handoff
+    envelopes = [_checked_envelope(call, "consultation") for call in calls]
+    final = envelopes[-1]
+    handoff = final.get("payload") if handoff is None else _data(handoff)
+    _require(isinstance(handoff, dict) and final.get("action") == "submit_consultation_handoff"
+             and canonical_sha256(final.get("payload")) == canonical_sha256(handoff)
              and handoff.get("ready_for_training") is False,
              "The proposed handoff differs from the accepted consultation.")
+    ConsultationHandoff.model_validate(handoff)
+    _require(all(isinstance(turn, dict) and isinstance(turn.get("turn_id"), str) for turn in turns),
+             "The consultation transcript must contain recorded turns with IDs.")
     indices = {t["turn_id"]: n for n, t in enumerate(turns)}
     _require(len(indices) == len(turns), "The consultation transcript contains duplicate turn IDs.")
     customers = [(i, t) for i, t in enumerate(turns) if t.get("role") == "customer"]
-    _require(customers and isinstance(customers[-1][1].get("scope_response"), dict),
-             "The latest customer turn must accept the displayed offer.")
+    sources = set(handoff["source_turn_ids"])
+    _require(len(sources) == len(handoff["source_turn_ids"]) and sources <= {turn["turn_id"] for _, turn in customers},
+             "The handoff must cite visible customer turns.")
+    if (customer_calls := receipt.get("customer_calls")) is not None:
+        _require(isinstance(customer_calls, list) and len(customer_calls) == len(customers),
+                 "The receipt must cover each recorded customer turn.")
+        for call, (_, turn) in zip(customer_calls, customers, strict=True):
+            envelope = _checked_envelope(call, "customer_simulator")
+            payload = envelope.get("payload")
+            _require(envelope.get("action") == "customer_turn" and isinstance(payload, dict)
+                     and payload.get("utterance") == turn.get("text")
+                     and payload.get("scope_response") == turn.get("scope_response"),
+                     "The transcript differs from the recorded customer turn.")
+    _require(customers, "The latest customer turn must accept the displayed offer.")
     index, customer = customers[-1]
-    response = customer["scope_response"]
-    offer_id = response.get("proposal_turn_id")
-    offers = [call for call in calls if call["envelope"].get("action") == "propose_scope_adjustment"]
-    _require(offers and offers[-1].get("consultation_turn_id") == offer_id
-             and response.get("choice") == "accept"
-             and customer["turn_id"] in handoff["source_turn_ids"] and index > 0
-             and turns[index - 1]["turn_id"] == offer_id and turns[index - 1]["role"] == "consultation",
+    offer_indices = [i for i, envelope in enumerate(envelopes) if envelope.get("action") == "propose_scope_adjustment"]
+    offer_id = calls[offer_indices[-1]].get("consultation_turn_id") if offer_indices else None
+    _require(isinstance(offer_id, str) and customer["turn_id"] in sources and index > 0
+             and turns[index - 1]["turn_id"] == offer_id and turns[index - 1].get("role") == "consultation",
              "The latest customer decision must accept the exact offer cited by this handoff.")
-    offer = offers[-1]["envelope"]["payload"]
+    displayed = turns[index - 1].get("text")
+    response = customer.get("scope_response")
+    _require(isinstance(displayed, str) and isinstance(customer.get("text"), str) and (
+        _plain_acceptance(customer["text"], displayed) if response is None else
+        isinstance(response, dict) and response.get("proposal_turn_id") == offer_id
+        and response.get("choice") == "accept" and not _explicit_decline(customer["text"])
+    ), "The latest customer turn must accept the displayed offer.")
+    _require(all(isinstance(envelopes[i].get("payload"), dict) for i in offer_indices),
+             "Supply the recorded consultation offers.")
+    _check_rejected_scope(calls, offer_indices, _SCOPE_DETAIL_FIELDS, turns=turns, indices=indices,
+                          verified_customers=customer_calls is not None)
+    offer = envelopes[offer_indices[-1]]["payload"]
     terms = handoff.get("decision_terms")
     _require(isinstance(terms, dict)
-             and all(offer.get(key) == handoff.get(key) for key in (
-                 "recommended_track", "proposed_direction", "proposed_grain", "decision_terms",
-                 "adjustment_reason", "enrichment_suggestions", "infeasible_requests",
-                 "required_additional_data", "data_evidence_ids", "unobserved_signals",
-             )) and offer.get("proposed_direction") and offer["proposed_direction"] in turns[index - 1]["text"],
+             and all(canonical_sha256(offer.get(key)) == canonical_sha256(handoff.get(key)) for key in _SCOPE_FIELDS)
+             and isinstance(offer.get("proposed_direction"), str) and bool(offer["proposed_direction"].strip())
+             and offer["proposed_direction"].strip() in displayed,
              "The offered terms and the accepted handoff differ.")
+    questions = offer.get("questions")
+    _require(questions is None or (isinstance(questions, list) and all(
+        isinstance(question, str) and question in displayed for question in questions
+    )), "The transcript does not display the recorded offer questions.")
     DecisionTerms.model_validate(terms)
     proof = {"proposal_turn_id": offer_id, "customer_turn_id": customer["turn_id"],
              "handoff_sha256": canonical_sha256(handoff), "transcript_sha256": canonical_sha256(turns),
              "consultation_receipt_sha256": canonical_sha256(receipt)}
-    return CustomerDecision(canonical_json(handoff), canonical_json(proof))
+    return CustomerDecision(canonical_json(handoff), canonical_json(proof),
+                            canonical_json({"consultation_receipt": receipt, "transcript": turns}))
 
 
 @dataclass(frozen=True)
@@ -215,14 +366,25 @@ class DesignAgreement:
         register = self.register
         allowed = {(t, column) for t, data in register.physical_sources.items() for column in data.columns}
         result = self.decision.business_requirements(source_columns=_pairs(allowed))
-        accepted = set(self.decision.terms["accepted_external_tables"])
-        outcomes = _refs(self.decision.terms["outcome_columns"])
+        handoff, terms = self.decision.handoff, self.decision.terms
+        accepted = set(terms["accepted_external_tables"])
+        outcomes = _refs(terms["outcome_columns"])
+        explicit_scope = any(handoff.get(name) is not None for name in (
+            "accepted_terms", "rejected_terms", "rejected_external_tables", "excluded_inputs", "open_hypotheses",
+        ))
+        signals = _refs(terms["signal_columns"]) if explicit_scope else allowed
+        rejected = _registered_rejections(self.decision, register)
+        excluded = self.decision.excluded_inputs
         inputs, targets = set(), set(result["target_aliases"])
         for table_id, table in register.tables.items():
             for name in table.roles.inputs:
                 refs = _refs(table.lineage[name])
-                if ((not refs & outcomes or name in table.historical_inputs)
-                        and all(not register.physical_sources[t].external or t in accepted for t, _ in refs)):
+                used = refs | _refs(table.join_dependencies.get(name, []))
+                permitted = signals | outcomes if name in table.historical_inputs else signals - outcomes
+                if (refs <= permitted
+                        and not (_scope_keys(_aliases(used | {(table_id, name)})) & excluded)
+                        and all(t not in rejected and (not register.physical_sources[t].external or t in accepted)
+                                for t, _ in used)):
                     inputs.update({name, f"{table_id}.{name}"})
                     inputs.update(f"{t}.{c}" for t, c in refs)
             for name in table.roles.outcomes:
@@ -230,6 +392,12 @@ class DesignAgreement:
                     targets.update({name, f"{table_id}.{name}"})
         result.update(input_aliases=sorted(inputs), target_aliases=sorted(targets))
         return _register_requirements(result)
+
+
+def _registered_rejections(decision, register):
+    rejected = decision.blocked_sources
+    return {table_id for table_id, source in register.physical_sources.items()
+            if _scope_keys(name for name in (table_id, source.source_url) if name is not None) & rejected}
 
 
 def prepare_design_agreement(handoff, *, consultation_receipt, transcript, source_profile, source_register):
@@ -261,16 +429,13 @@ def prepare_design_agreement(handoff, *, consultation_receipt, transcript, sourc
              and terms["grain_columns"] and terms["outcome_columns"],
              "An accepted outcome and grain must resolve to actual registered source columns.")
     accepted = set(terms["accepted_external_tables"])
-    _require(not accepted & set(terms["rejected_external_tables"])
+    rejected = _registered_rejections(decision, register)
+    _require(not accepted & rejected
              and accepted <= {t for t, data in register.physical_sources.items() if data.external},
              "An accepted external source must be registered independently.")
+    _require(all(t not in rejected for key in ("grain_columns", "signal_columns", "outcome_columns")
+                 for t, _ in _refs(terms[key])), "An accepted decision term uses a rejected source.")
     return DesignAgreement(decision, canonical_json(source_profile), canonical_json(source_register))
-
-
-def agreement_block():
-    """Registry entry for the decision options that a ModelDesignProposal implements."""
-    return {"block_id": "decision_agreement", "allowed_setting_names": [
-        *_CHOICES, "features", "baseline_feature", "feature_lag_days", "feature_available_by_origin"]}
 
 
 def check_marker(marker, agreement):
@@ -393,9 +558,15 @@ def _check_external(agreement, recipe, chosen):
     register = agreement.register
     features = _feature_columns(recipe)
     selected = {ref for name in chosen for ref in features[name]}
-    observed = {t for t, c in _lineage(register, selected) if register.physical_sources[t].external}
+    lineage = _lineage(register, selected)
+    join_dependencies = {ref for t, c in selected for ref in _refs(register.tables[t].join_dependencies.get(c, []))}
+    _require(not _scope_keys(_aliases(lineage | selected | join_dependencies) | set(chosen)) & agreement.decision.excluded_inputs,
+             "A model input uses a customer-excluded field.")
+    observed = {t for t, _ in lineage | join_dependencies if register.physical_sources[t].external}
     active_sources = {t for t, source in recipe.sources.items() if not source.inventory_only}
-    rejected = set(agreement.decision.terms["rejected_external_tables"])
+    rejected = _registered_rejections(agreement.decision, register)
+    _require(not {t for t, _ in lineage | join_dependencies} & rejected,
+             "A model input uses a rejected source.")
     for table_id in active_sources:
         table = register.tables[table_id]
         if table.kind == "physical" and table_id in register.physical_sources and register.physical_sources[table_id].external:

@@ -13,10 +13,24 @@ Availability = Literal[
     "known_in_advance", "at_event", "after_close", "after_outcome", "unknown", "static"
 ]
 Count = Annotated[int, Field(ge=0)]
-PublicConnector = Literal["public_holidays", "weather_forecast", "macro_indicator"]
+PublicConnector = Literal["public_holidays", "weather_forecast", "macro_indicator", "generic_public_table"]
 OperatorDataCategory = Literal[
     "realtime_stream", "internal_snapshot", "historical_archive", "external_api_credentials"
 ]
+
+
+class GenericPublicParameters(Contract):
+    data_format: Literal["json", "csv", "catalog"] | None = None
+    dataset_id: ID | None = None
+    catalog_url: Text | None = None
+    access: Literal["public", "credentials", "internal", "stream"] | None = None
+    join_key_columns: list[Text] | None = Field(default=None, max_length=32)
+    feature_columns: list[Text] | None = Field(default=None, min_length=1, max_length=100)
+    published_at_column: Text | None = None
+    effective_at_column: Text | None = None
+    availability_basis: Literal["known_in_advance", "after_close"] | None = None
+    json_rows_key: Text | None = None
+    license: Text | None = None
 
 
 class PublicParameters(Contract):
@@ -29,7 +43,16 @@ class PublicParameters(Contract):
     publication_lag_days: Annotated[int, Field(ge=1, le=366)] | None = None
     timezone: Text | None = None
     weather_provider: Literal["gfs_archive", "open_meteo"] | None = None
-    holiday_provider: Literal["us_opm"] | None = None
+    holiday_provider: Literal["nager", "us_opm"] | None = None
+    generic: GenericPublicParameters | None = None
+
+    # Preserve the serialized shape and digest of older provider configurations.
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        data = handler(self)
+        if self.generic is None:
+            data.pop("generic", None)
+        return data
 
 
 class _EnrichmentMetadata(Contract):
@@ -157,7 +180,7 @@ class ExternalReference(_EnrichmentMetadata):
 class ServiceGap(_EnrichmentMetadata):
     _optional_metadata = frozenset({
         "data_category", "reference_id", "required_source", "join_keys", "required_columns",
-        "required_timestamp_column", "expected_cadence",
+        "required_timestamp_column", "expected_cadence", "failure_cause",
     })
     gap_id: ID
     description: Text
@@ -171,6 +194,7 @@ class ServiceGap(_EnrichmentMetadata):
     required_columns: list[Text] = Field(default_factory=list)
     required_timestamp_column: Text | None = None
     expected_cadence: Text | None = None
+    failure_cause: Text | None = None
 
 
 class ServiceAction(_EnrichmentMetadata):

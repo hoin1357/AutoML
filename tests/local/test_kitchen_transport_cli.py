@@ -90,7 +90,8 @@ def test_design_run_cli_passes_stateless_openai_transport(tmp_path, monkeypatch)
                 max_screen_attempts=8, max_runtime_seconds=120, allow_library_install=True,
             )
 
-        def run(self, selected_package, selected_contract, selected_development, output_dir, *, resume):
+        def run(self, selected_package, selected_contract, selected_development, output_dir, *, resume, search_eda_dir=None):
+            assert search_eda_dir is None
             calls.append((selected_package, selected_contract, selected_development, output_dir, resume))
             return {"ready_for_holdout": False}
 

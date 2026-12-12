@@ -68,8 +68,19 @@ def test_average_precision_gate_scores_constant_predictor_at_prevalence():
     y, estimates = [1] + [0] * 99, [0.01] * 100
     scores = referee._aggregate(recipe, [_fold(recipe, y, estimates)])
     assert scores["average_precision"] == pytest.approx(0.01)
-    assert scores["pr_auc"] == pytest.approx(0.505)
-    assert referee._secondary_results(recipe, scores) == {"average_precision_min": False, "pr_auc_min": True}
+    assert scores["pr_auc"] == pytest.approx(0.01)
+    assert referee._secondary_results(recipe, scores) == {"average_precision_min": False, "pr_auc_min": False}
     assert _fold(recipe, [1, 0], [1, 0])["average_precision"] == 1
     assert _fold(recipe, [0, 0], [0, 0])["average_precision"] == 0
     assert "average_precision" not in _fold(_recipe("binary", {}), y, estimates)
+
+
+def test_precision_recall_gates_average_single_class_folds():
+    recipe = _recipe("binary", {"average_precision_min": 0.5, "pr_auc_min": 0.5})
+    all_negative = _fold(recipe, [0, 0], [0.2, 0.8])
+    all_positive = _fold(recipe, [1, 1], [0.4, 0.6])
+    scores = referee._aggregate(recipe, [all_negative, all_positive])
+
+    assert scores["pr_auc"] == scores["average_precision"] == 0.5
+    assert scores["roc_auc"] is None
+    assert referee._secondary_results(recipe, scores) == {"average_precision_min": True, "pr_auc_min": True}

@@ -2,6 +2,7 @@
 
 import json
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -101,7 +102,7 @@ def test_chronological_recipe_preserves_clocks_and_history_whitelist(task):
     settings = config(task)
     settings.pop("confirmation_fraction")
     settings.update(split_mode="chronological", origin_col="origin", target_on_col="target_on",
-                    history_feature_cols=["x"], holdout_start="2025-01-10",
+                    history_policy="rolling_observed", history_feature_cols=["x"], holdout_start="2025-01-10",
                     folds=[dict(fold_id="search", train_end="2025-01-02", validation_start="2025-01-03", validation_end="2025-01-04")],
                     confirmation_folds=[dict(fold_id="confirm", train_end="2025-01-05", validation_start="2025-01-06", validation_end="2025-01-07")])
     parsed = referee.parse_recipe(execution_contract_to_referee_recipe(build_execution_contract(package, settings)))
@@ -109,6 +110,20 @@ def test_chronological_recipe_preserves_clocks_and_history_whitelist(task):
     assert parsed.history_feature_cols == ("x",)
     assert parsed.feature_available_on == {"x": "published"}
     assert parsed.confirmation_folds[0].fold_id == "confirm"
+
+
+def test_explicit_inputs_cannot_relabel_late_measurements_or_clocks_as_static():
+    catalog = ontology().model_dump(mode="json")
+    props = {prop["name"]: prop for prop in catalog["entities"][0]["properties"]}
+    props["late"].update(availability="static", availability_basis="Known only after the decision.")
+    props["published"]["data_type"] = "timestamp"
+    agreed = agreement()
+    agreed["approved_inputs"] += ["published", "row_id"]
+
+    package = build_design_package(ontology=ServiceOntology.model_validate(catalog), design_agreement=agreed)
+
+    assert package.approved_inputs == ["x"]
+    assert {"late", "leaky_alias", "published", "row_id"} <= set(package.excluded_inputs)
 
 
 def test_existing_consultation_handoff_column_references_compile():
@@ -263,13 +278,17 @@ def test_frozen_model_and_baselines_receive_only_search_rows(task, monkeypatch):
         seen.append("rules")
         return original_rules(recipe, train)
 
-    def check_fit(source, inputs, batches, recipe):
+    def check_fit(source, inputs, batches, recipe, *, timeout):
         train, context = inputs
         assert set(train.x) == expected
         assert set(train.x).isdisjoint(confirmation.evaluation.x)
         assert context["history_df"] is None
         seen.append("model")
-        return KitchenBatchResult([], b"checked-model", 0.0)
+        if task == "multiclass":
+            predictions = [np.full((len(batch), len(recipe.classes)), 1 / len(recipe.classes)) for batch, _ in batches]
+        else:
+            predictions = [np.zeros(len(batch)) for batch, _ in batches]
+        return KitchenBatchResult(predictions, b"checked-model", 0.0)
 
     monkeypatch.setattr(referee, "_fit_rules", check_rules)
     monkeypatch.setattr(referee, "_fit_candidate", check_fit)
@@ -335,6 +354,160 @@ def test_cli_build_contract(tmp_path, capsys, existing_directory):
     recipe = json.loads((output / "recipe.json").read_text(encoding="utf-8"))
     assert referee.parse_recipe(recipe).feature_cols == tuple(package.approved_inputs)
     assert recipe == execution_contract_to_referee_recipe(contract)
+
+
+def test_cli_build_package_needs_no_split_or_config(tmp_path, capsys):
+    source = tmp_path / "ontology.json"
+    source.write_text(ontology().model_dump_json(), encoding="utf-8")
+    agreed = tmp_path / "agreement.json"
+    agreed.write_text(json.dumps(agreement()), encoding="utf-8")
+    output = tmp_path / "built"
+    args = ["model-lab", "build-package", "--ontology", str(source), "--agreement", str(agreed),
+            "--output", str(output)]
+    assert main(args) == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert list(output.iterdir()) == [output / "design_package.json"]
+    assert summary["files"]["design_package"] == str(output / "design_package.json")
+    assert load_design_package(output / "design_package.json").approved_inputs == ["x"]
+    assert main(args) == 2
+
+
+def test_execution_projects_ontology_types_and_objective():
+    document = ontology().model_dump(mode="json")
+    document["entities"][0]["properties"][1]["data_type"] = "String"
+    package = build_design_package(ontology=json.dumps(document), design_agreement=agreement())
+    settings = {**config(), "row_id_col": "row_id", "objective_spec": {"metric_id": "rmse"},
+                "feature_subsets": {"signal": ["x"]},
+                "slice_specs": [{"slice_id": "known", "column": "x", "op": "eq", "value": "001"}]}
+    contract = build_execution_contract(package, settings)
+    recipe = execution_contract_to_referee_recipe(contract)
+    assert recipe["contract_id"] == contract.contract_id
+    assert recipe["column_types"] == {"outcome": "number", "row_id": "identifier", "x": "string"}
+    assert recipe["objective_spec"] == {"metric_id": "rmse", "params": {}}
+    assert contract.prediction_spec.primary_metric == "rmse"
+    assert recipe["feature_subsets"] == {"signal": ["x"]}
+    assert recipe["slice_specs"] == settings["slice_specs"]
+    with pytest.raises(ValueError, match="ontology column_types"):
+        build_execution_contract(package, {**settings, "column_types": {"x": "integer"}})
+    with pytest.raises(ValueError, match="selected features"):
+        build_execution_contract(package, {**settings, "feature_subsets": {"bad": ["excluded"]}})
+
+
+def test_static_default_screen_folds_and_optional_evidence_fields():
+    package = build_design_package(ontology=ontology(), design_agreement=agreement())
+    settings = {**config(), "screen_fold_ids": ["fold-3"], "feature_subsets": None, "slice_specs": None}
+    del settings["n_splits"]
+    contract = build_execution_contract(package, settings)
+    recipe = execution_contract_to_referee_recipe(contract)
+    assert contract.screen_fold_ids == ["fold-3"]
+    assert referee.parse_recipe(recipe).n_splits == 3
+    assert "feature_subsets" not in recipe and "slice_specs" not in recipe
+
+
+def test_ranking_objective_sets_registered_capacity():
+    package = build_design_package(ontology=ontology(), design_agreement=agreement())
+    settings = config("ranking")
+    del settings["capacity"]
+    settings["objective_spec"] = {"metric_id": "ndcg", "params": {"capacity": 4}}
+    contract = build_execution_contract(package, settings)
+    assert contract.capacity == contract.prediction_spec.capacity == 4
+    assert contract.objective_spec.params == {"k": 4}
+    assert referee.parse_recipe(execution_contract_to_referee_recipe(contract)).capacity == 4
+    with pytest.raises(ValueError, match="capacity must agree"):
+        build_execution_contract(package, {**settings, "capacity": 3})
+    assert build_execution_contract(package, config("ranking")).objective_spec is None
+
+
+def test_binary_costs_match_explicit_and_legacy_objectives():
+    package = build_design_package(ontology=ontology(), design_agreement=agreement())
+    settings = {**config("binary"), "objective_spec": {"metric_id": "avg_decision_cost", "params": {
+        "miss_cost": 4, "false_alarm_cost": 2,
+    }}}
+    contract = build_execution_contract(package, settings)
+    assert (contract.miss_cost, contract.false_alarm_cost) == (4., 2.)
+    assert contract.prediction_spec.primary_metric == "avg_decision_cost"
+    with pytest.raises(ValueError, match="miss_cost must agree"):
+        build_execution_contract(package, {**settings, "miss_cost": 3.})
+    legacy = build_execution_contract(package, {**config("binary"), "gate_metric": "avg_decision_cost"})
+    assert legacy.objective_spec is None and legacy.prediction_spec.primary_metric == "avg_decision_cost"
+    assert execution_contract_to_referee_recipe(legacy)["gate_metric"] == "avg_decision_cost"
+
+
+@pytest.mark.parametrize("labels", [[0, 1], [False, True], ["001", "1"]])
+def test_execution_preserves_registered_class_label_types(labels):
+    package = build_design_package(ontology=ontology(), design_agreement=agreement())
+    contract = build_execution_contract(package, {**config("binary"), "classes": labels})
+    recipe = execution_contract_to_referee_recipe(contract)
+    for expected, actual in zip(labels, referee.parse_recipe(recipe).classes, strict=True):
+        assert type(expected) is type(actual) and expected == actual
+
+
+def test_rolling_history_policy_and_optional_whitelist():
+    agreed = {**agreement(), "history_only_inputs": ["late"], "feature_available_on": {"late": "published"}}
+    package = build_design_package(ontology=ontology(), design_agreement=agreed)
+    settings = dict(
+        **{key: value for key, value in config().items() if key != "confirmation_fraction"},
+        origin_col="origin", target_on_col="target_on", holdout_start="2025-01-10",
+        folds=[dict(train_end="2025-01-02", validation_start="2025-01-03", validation_end="2025-01-04")],
+    )
+    settings["split_mode"] = "chronological"
+    with pytest.raises(ValueError, match="requires history_policy"):
+        build_execution_contract(package, {**settings, "history_feature_cols": ["x"]})
+    default = build_execution_contract(package, settings)
+    assert "history_policy" not in execution_contract_to_referee_recipe(default)
+    rolling = build_execution_contract(package, {**settings, "feature_cols": ["x", "late"],
+                                                "history_policy": "rolling_observed"})
+    recipe = execution_contract_to_referee_recipe(rolling)
+    assert recipe["history_policy"] == "rolling_observed"
+    assert "history_feature_cols" not in recipe
+    assert recipe["feature_available_on"] == {"late": "published"}
+    with pytest.raises(ValueError, match="unapproved"):
+        build_execution_contract(package, {**settings, "feature_cols": ["x", "late"],
+                                           "history_policy": "rolling_observed", "history_feature_cols": []})
+
+
+@pytest.mark.parametrize("mode", ["rejected", "not_joined", "not_accepted", "rejected_identifier"])
+@pytest.mark.parametrize("feature", ["late", "leaky_alias"])
+def test_rolling_history_cannot_launder_blocked_sources(mode, feature):
+    document = ontology().model_dump(mode="json")
+    late_source = dict(table_id="delayed", source_url="urn:delayed", asset="delayed.csv", table="delayed",
+                       status="documented", grain="row",
+                       columns=[dict(name="late", data_type="number", meaning="Late measurement")])
+    if mode == "rejected":
+        document["rejected_sources"] = ["urn:delayed"]
+    else:
+        late_source["external_reference_id"] = "delayed-provider"
+        document["external_references"] = [dict(
+            reference_id="delayed-provider", name="Delayed provider", url="urn:delayed-provider",
+            status="candidate" if mode == "not_joined" else "joined", rationale="Context",
+            join_or_blocker="Unapproved for this design", source_identifiers=["provider-alias"],
+        )]
+        if mode != "not_joined":
+            late_source.update(status="profiled", rows=1, sha256="b" * 64)
+            document["external_references"][0].update(evidence="Checked", license="Open", relationship_ids=["join"])
+            document["relationships"] = [dict(
+                relationship_id="join", from_entity="rows", to_entity="rows", meaning="Aligned rows",
+                cardinality="1:1", status="validated", evidence="Same record", keys=[
+                    {"from_property": "row_id", "to_property": "late"},
+                ],
+            )]
+        if mode == "rejected_identifier":
+            document["rejected_sources"] = ["provider-alias"]
+    original = document["inventory"][0]
+    original["columns"] = [column for column in original["columns"] if column["name"] != "late"]
+    document["inventory"].append(late_source)
+    properties = {prop["name"]: prop for prop in document["entities"][0]["properties"]}
+    properties["late"]["sources"] = [{"table_id": "delayed", "column": "late"}]
+    properties["leaky_alias"]["availability"] = "after_outcome"
+    agreed = {**agreement(), "history_only_inputs": [feature], "feature_available_on": {feature: "published"}}
+    if mode in {"not_joined", "rejected_identifier"}:
+        agreed["accepted_external_tables"] = ["delayed"]
+    package = build_design_package(ontology=json.dumps(document), design_agreement=agreed)
+    assert package.history_only_inputs == []
+    with pytest.raises(ValueError, match="unapproved"):
+        build_execution_contract(package, {**config(), "feature_cols": ["x", feature],
+                                           "history_policy": "rolling_observed", "history_feature_cols": [feature],
+                                           "feature_available_on": {feature: "published"}})
 
 
 def test_consultation_handoff_derived_clock_and_standard_public_connectors():
@@ -414,6 +587,7 @@ def test_consultation_handoff_derived_clock_and_standard_public_connectors():
         origin_col="origin",
         target_on_col="target_on",
         feature_cols=["weekday", "is_public_holiday", "bus"],
+        history_policy="rolling_observed",
         history_feature_cols=["bus"],
         feature_available_on={"is_public_holiday": "holiday_published_at", "bus": "bus_published_at"},
         holdout_start="2025-01-10",

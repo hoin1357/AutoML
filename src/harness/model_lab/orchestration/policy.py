@@ -1,29 +1,39 @@
-"""Fixed design budgets and fail-closed Search promotion rules."""
+"""Optional design budgets and fail-closed Search promotion rules."""
 
 import math
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from .. import referee
+from .._referee_metrics import directed_score, objective_for
 
 
 class DesignBudget(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
 
-    max_turns: int = Field(default=40, ge=0)
-    max_candidates: int = Field(default=20, ge=0)  # Completed unique full Search evaluations only.
-    max_failed_attempts: int = Field(default=30, ge=0)
-    max_screen_attempts: int = Field(default=30, ge=0)
-    max_inspect_turns: int = Field(default=20, ge=0)
-    max_explore_turns: int = Field(default=25, ge=0)
+    max_turns: int | None = Field(default=None, ge=0)
+    max_candidates: int | None = Field(default=None, ge=0)  # Completed full Search evaluations only.
+    max_failed_attempts: int | None = Field(default=None, ge=0)
+    max_screen_attempts: int | None = Field(default=None, ge=0)
+    max_inspect_turns: int | None = Field(default=None, ge=0)
+    max_explore_turns: int | None = Field(default=None, ge=0)
+    max_consecutive_failures: int = Field(default=8, gt=0)
     near_tie_tolerance_ratio: float = Field(default=0.015, ge=0.0, le=0.2)
     max_library_requests: int = Field(default=10, ge=0)
-    max_runtime_seconds: float = Field(default=14400.0, gt=0)
-    allow_library_install: bool = False
+    max_runtime_seconds: float | None = Field(default=None, gt=0)
+    challenge_early_promote: bool = True
+    allow_library_install: bool = True
     approved_installable_packages: tuple[str, ...] = (
         "torch", "imbalanced-learn", "skrub", "prophet", "tabpfn", "neuralforecast", "mlforecast",
         "pygam", "ngboost", "scikit-optimize", "boruta", "tsfresh", "pyod",
         "optuna", "statsforecast", "shap", "mapie", "category-encoders",
+    )
+
+
+def passed_probe(result: dict) -> bool:
+    error = result.get("max_error")
+    return result.get("passed") is True and (
+        error is None or (type(error) in (int, float) and 0 <= error <= referee.TOLERANCE)
     )
 
 
@@ -32,32 +42,33 @@ def search_gate_results(report: dict, recipe) -> dict[str, bool]:
     if isinstance(recipe, dict):
         recipe = referee.parse_recipe(recipe)
     metrics = report.get("metrics", {})
-    primary, worst = referee._primary_metric(recipe), referee._worst_metric(recipe)
-
-    def compare(name, limit, lower):
-        value = metrics.get(name)
-        return (type(value) in (int, float) and math.isfinite(value)
-                and (value <= limit if lower else value >= limit))
-
-    lower = referee.lower_is_better(recipe.task)
+    primary = metrics.get(referee._primary_metric(recipe))
+    worst = metrics.get(referee._worst_metric(recipe))
     results = {
-        "leakage": report.get("leakage_check", {}).get("passed") is True,
-        "reproducibility": report.get("reproducibility", {}).get("passed") is True,
-        "mean": compare(primary, recipe.gate["mean_max" if lower else "mean_min"], lower),
-        "worst": compare(worst, recipe.gate["worst_max" if lower else "worst_min"], lower),
-        "min_gain": compare("baseline_gain", recipe.gate["min_gain"], False),
+        "leakage": passed_probe(report.get("leakage_check", {})),
+        "reproducibility": passed_probe(report.get("reproducibility", {})),
+        "min_gain": referee._passes_gain(recipe, metrics),
     }
-    for gate, limit in recipe.secondary_gates.items():
-        metric, direction = referee.SECONDARY_GATES[recipe.task][gate]
-        results["secondary:" + gate] = compare(metric, limit, direction == "max")
-    results["search"] = report.get("search_qualified") is True and report.get("stage") == "search"
+    for gate, (metric, direction, limit) in referee._quality_gate_specs(recipe).items():
+        value = metrics.get(metric)
+        results[gate] = (type(value) in (int, float) and math.isfinite(value)
+                         and (value <= limit if direction == "max" else value >= limit))
+    results["search"] = (report.get("search_qualified") is True and report.get("stage") == "search"
+                         and all(type(value) in (int, float) and math.isfinite(value) for value in (primary, worst)))
     return results
 
 
 def preserves_secondary_gates(previous: dict, proposed: dict, recipe) -> bool:
+    if isinstance(recipe, dict):
+        recipe = referee.parse_recipe(recipe)
     before, after = search_gate_results(previous, recipe), search_gate_results(proposed, recipe)
-    return all(after.get(name) is True for name, passed in before.items()
-               if name.startswith("secondary:") and passed)
+    return all(not before[name] or after[name] for name in recipe.secondary_gates)
+
+
+def qualified_search_candidates(candidates, recipe):
+    return [candidate for candidate in candidates
+            if candidate.get("evaluation_status") == "completed"
+            and all(search_gate_results(candidate.get("search", {}), recipe).values())]
 
 
 def select_final_candidate(candidates: list[dict], recipe, *, recommended_bundle_id=None,
@@ -65,13 +76,15 @@ def select_final_candidate(candidates: list[dict], recipe, *, recommended_bundle
     """Return one eligible candidate; stable ties retain the earlier candidate."""
     if isinstance(recipe, dict):
         recipe = referee.parse_recipe(recipe)
-    eligible = [candidate for candidate in candidates
-                if candidate.get("evaluation_status") == "completed"
-                and all(search_gate_results(candidate.get("search", {}), recipe).values())]
+    eligible = qualified_search_candidates(candidates, recipe)
     if not math.isfinite(near_tie_tolerance_ratio) or not 0 <= near_tie_tolerance_ratio <= .2:
         raise ValueError("Invalid near tie tolerance.")
     primary = referee._primary_metric(recipe)
-    direction = lambda c: referee._direction(recipe.task, c["search"]["metrics"][primary])
+    objective = objective_for(recipe)
+
+    def direction(candidate):
+        return directed_score(objective, candidate["search"]["metrics"][primary])
+
     best = min(eligible, key=direction, default=None)
     best_score = best["search"]["metrics"][primary] if best else None
     margin = abs(best_score) * near_tie_tolerance_ratio if best else 0.0
@@ -88,7 +101,7 @@ def select_final_candidate(candidates: list[dict], recipe, *, recommended_bundle
             bias = metrics.get("max_prediction_bin_abs_bias")
             if type(bias) not in (int, float) or not math.isfinite(bias):
                 bias = math.inf
-            return (referee._direction(recipe.task, metrics[referee._worst_metric(recipe)]),
+            return (directed_score(objective, metrics[referee._worst_metric(recipe)]),
                     bias, direction(candidate))
         selected, reason = min(near_ties, key=stability), "stability_preferred_within_near_tie_band"
     audit = {"reason": reason, "primary_metric": primary, "best_score": best_score,

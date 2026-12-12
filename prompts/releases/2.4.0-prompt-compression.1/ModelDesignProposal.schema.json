@@ -1,0 +1,169 @@
+{
+  "$defs": {
+    "BlockProposal": {
+      "additionalProperties": false,
+      "properties": {
+        "block_id": {
+          "title": "Block Id",
+          "type": "string"
+        },
+        "settings": {
+          "items": {
+            "$ref": "#/$defs/BlockSetting"
+          },
+          "title": "Settings",
+          "type": "array"
+        },
+        "input_block_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Input Block Ids",
+          "type": "array"
+        }
+      },
+      "required": [
+        "block_id",
+        "settings",
+        "input_block_ids"
+      ],
+      "title": "BlockProposal",
+      "type": "object"
+    },
+    "BlockSetting": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "value": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Value"
+        }
+      },
+      "required": [
+        "name",
+        "value"
+      ],
+      "title": "BlockSetting",
+      "type": "object"
+    },
+    "ModelDesignPayload": {
+      "additionalProperties": false,
+      "properties": {
+        "target": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Target"
+        },
+        "grain": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Grain"
+        },
+        "horizon": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Horizon"
+        },
+        "blocks": {
+          "items": {
+            "$ref": "#/$defs/BlockProposal"
+          },
+          "title": "Blocks",
+          "type": "array"
+        },
+        "rationale": {
+          "title": "Rationale",
+          "type": "string"
+        },
+        "proposed_action": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Proposed Action"
+        },
+        "evidence_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Evidence Ids",
+          "type": "array"
+        }
+      },
+      "required": [
+        "target",
+        "grain",
+        "horizon",
+        "blocks",
+        "rationale",
+        "proposed_action",
+        "evidence_ids"
+      ],
+      "title": "ModelDesignPayload",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "action": {
+      "enum": [
+        "propose_plan",
+        "request_clarification",
+        "propose_extension",
+        "diagnostic_only"
+      ],
+      "title": "Action",
+      "type": "string"
+    },
+    "payload": {
+      "$ref": "#/$defs/ModelDesignPayload"
+    }
+  },
+  "required": [
+    "action",
+    "payload"
+  ],
+  "title": "ModelDesignProposal",
+  "type": "object"
+}

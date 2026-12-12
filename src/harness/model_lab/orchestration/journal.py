@@ -4,38 +4,14 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 import time
 
+from harness._artifact_io import write_atomic_bytes as _atomic_bytes
 from harness.contracts.common import canonical_sha256
 
 
 def atomic_json(path: Path, value) -> None:
     _atomic_bytes(path, (json.dumps(value, ensure_ascii=False, allow_nan=False, indent=2) + "\n").encode("utf-8"))
-
-
-def _atomic_bytes(path, content):
-    temporary = None
-    try:
-        with NamedTemporaryFile(dir=path.parent, prefix=".design-", delete=False) as stream:
-            temporary = Path(stream.name)
-            stream.write(content)
-            stream.flush()
-            os.fsync(stream.fileno())
-        delay = 0.025
-        for attempt in range(8):
-            try:
-                os.replace(temporary, path)
-                temporary = None
-                break
-            except PermissionError:
-                if os.name != "nt" or attempt == 7:
-                    raise
-                time.sleep(delay)
-                delay = min(delay * 2.0, 0.25)
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
 
 
 class DesignJournal:

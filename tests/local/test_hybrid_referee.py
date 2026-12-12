@@ -11,6 +11,7 @@ pytest.importorskip('sklearn')
 
 from harness.model_lab import kitchen
 from harness.model_lab.referee import (
+    TOLERANCE,
     build_referee_feedback,
     freeze_and_evaluate_holdout,
     quick_screen_candidate,
@@ -30,18 +31,20 @@ def test_engine_digest_covers_all_components_and_runtime_sources(monkeypatch):
     for directory in ('components', 'runtime'):
         expected = {path.relative_to(root).as_posix() for path in (root / directory).glob('*.py')}
         assert expected and expected <= documents[0]['modules'].keys()
+    assert 'mlkit/__init__.py' in documents[0]['modules']
     assert set(referee._ENGINE_DEPENDENCIES) == documents[0]['scoring_dependencies'].keys()
 
 
 @pytest.mark.parametrize('relative', [
     'components/_worker_init.py', 'components/tuning.py', 'components/pipeline.py',
     'runtime/common.py', 'runtime/linux.py', 'runtime/windows.py', 'runtime/windows_job.py',
+    '../../mlkit/__init__.py',
 ])
 def test_engine_digest_changes_when_executed_source_changes(monkeypatch, relative):
     from pathlib import Path
     from harness.model_lab import referee
     before = referee._engine_digest()
-    target = Path(referee.__file__).parent / relative
+    target = (Path(referee.__file__).parent / relative).resolve()
     read = Path.read_bytes
     monkeypatch.setattr(Path, 'read_bytes', lambda path: read(path) + (b'\n# changed\n' if path == target else b''))
     assert referee._engine_digest() != before
@@ -49,7 +52,7 @@ def test_engine_digest_changes_when_executed_source_changes(monkeypatch, relativ
 
 @pytest.mark.parametrize('package', [
     'numpy', 'pandas', 'scipy', 'scikit-learn', 'lightgbm', 'xgboost', 'catboost', 'statsmodels',
-    'optuna', 'statsforecast', 'shap', 'mapie', 'category_encoders',
+    'optuna', 'statsforecast', 'shap', 'mapie', 'category_encoders', 'torch', 'imbalanced-learn',
 ])
 def test_engine_digest_tracks_library_versions_and_optional_absence(monkeypatch, package):
     from harness.model_lab import referee
@@ -349,9 +352,9 @@ def test_four_tasks_pass_referee_and_score_holdout_once(tmp_path, make_data, sou
             if check['fold_id'] == fold['fold_id']
         }
         assert required_checks <= checks.keys()
-        assert all(checks[name]['max_diff'] <= 1e-12 for name in required_checks)
+        assert all(checks[name]['max_diff'] <= TOLERANCE for name in required_checks)
     assert report['reproducibility']['passed']
-    assert report['reproducibility']['max_error'] <= 1e-12
+    assert report['reproducibility']['max_error'] <= TOLERANCE
     metrics = report['metrics']
     assert len(report['folds']) == 2
     assert metrics['baseline_gain'] >= recipe['gate']['min_gain']
@@ -443,9 +446,9 @@ def test_future_batch_statistics_trigger_leakage_disqualification(tmp_path):
     assert report['status'] == 'DISQUALIFIED_LEAKAGE'
     assert report['deployment_recommendation'] == 'hold_needs_data_or_enrichment'
     assert not report['leakage_check']['passed']
-    assert report['leakage_check']['max_error'] > 1e-12
+    assert report['leakage_check']['max_error'] > TOLERANCE
     assert any(
-        check['check'] == 'future_perturbation' and check['max_error'] > 1e-12
+        check['check'] == 'future_perturbation' and check['max_error'] > TOLERANCE
         for check in report['leakage_check']['checks']
     )
     assert any(check['check'] == 'future_mutation' and not check['passed']
@@ -712,18 +715,18 @@ def test_csv_lag_disclosure_and_confirmed_holdout_receipts(tmp_path):
     assert result['primary_metric'] == 'mae'
     assert result['metrics']['mae'] == pytest.approx(3.8)
     assert result['metrics']['rmse'] == pytest.approx(np.sqrt(20.2))
-    assert result['error_diagnostics']['mean_residual'] == pytest.approx(-2.2)
+    assert result['error_diagnostics']['mean_residual'] == pytest.approx(2.2)
     assert result['error_diagnostics']['target_quantile_bias'] == [
         pytest.approx({'interval': 'lower_quartile', 'count': 1, 'mae': 4.0,
-                       'mean_residual': 4.0, 'underprediction_rate': 0.0}),
+                       'mean_residual': -4.0, 'underprediction_rate': 0.0}),
         pytest.approx({'interval': 'middle_half', 'count': 3, 'mae': 7 / 3,
-                       'mean_residual': -7 / 3, 'underprediction_rate': 1.0}),
+                       'mean_residual': 7 / 3, 'underprediction_rate': 1.0}),
         pytest.approx({'interval': 'upper_quartile', 'count': 1, 'mae': 8.0,
-                       'mean_residual': -8.0, 'underprediction_rate': 1.0}),
+                       'mean_residual': 8.0, 'underprediction_rate': 1.0}),
     ]
     assert result['strongest_baseline'] == 'category_mean:category'
     rule = result['strongest_baseline_result']
-    residuals = np.array([-80 / 9 - 3, 3.25, -5.75, -16.75, -80 / 9 + 23])
+    residuals = np.array([80 / 9 + 3, -3.25, 5.75, 16.75, 80 / 9 - 23])
     assert rule['metrics']['mae'] == pytest.approx(np.abs(residuals).mean())
     assert rule['metrics']['rmse'] == pytest.approx(np.sqrt(np.square(residuals).mean()))
     assert rule['error_diagnostics']['mean_residual'] == pytest.approx(residuals.mean())
@@ -781,7 +784,7 @@ def test_rolling_observed_replays_strictly_matured_labels(tmp_path):
     assert report['deployment_recommendation'] == 'deploy_ml'
     assert report['confirmation']['passed']
     assert report['leakage_checks']['passed']
-    assert report['reproducibility']['max_error'] <= 1e-12
+    assert report['reproducibility']['max_error'] <= TOLERANCE
 
     official = freeze_and_evaluate_holdout(run_dir, holdout)
     # The +100 shift is first observed after the second held outcome and its delay.
@@ -932,8 +935,10 @@ def test_binary_threshold_policy_search_feedback_and_sealed_holdout(tmp_path, ca
     bayes = policy == 'bayes_cost'
     with monkeypatch.context() as patch:
         if bayes:
-            patch.setattr(referee, 'fit_cost_threshold', unexpected_calibration)
-            patch.setattr(referee, 'calibration_fold', unexpected_calibration)
+            from harness.model_lab.components import _calibration, objectives
+
+            patch.setattr(objectives, '_fit_cost_threshold', unexpected_calibration)
+            patch.setattr(_calibration, 'chronological_calibration_fold', unexpected_calibration)
         report, run_dir, holdout = _run_case(tmp_path, development, held, candidate, recipe)
 
         threshold = 0.25 if bayes else 0.6
@@ -941,7 +946,7 @@ def test_binary_threshold_policy_search_feedback_and_sealed_holdout(tmp_path, ca
         assert report['threshold_policy'] == policy
         assert report['strongest_baseline'] == 'category_prior:channel'
         assert report['leakage_checks']['passed']
-        assert report['reproducibility']['max_error'] <= 1e-12
+        assert report['reproducibility']['max_error'] <= TOLERANCE
         if temporal:
             assert report['confirmation']['passed']
             assert report['confirmation']['folds'][0]['metrics']['threshold'] == threshold
@@ -1090,7 +1095,7 @@ def test_static_multiclass_confirmation_and_search_feedback(tmp_path, capsys, mo
     assert report['confirmation']['passed'] is not degrade_confirmation
     assert report['confirmation']['strongest_baseline'] == 'class_prior'
     assert report['leakage_checks']['passed']
-    assert report['confirmation']['reproducibility']['max_error'] <= 1e-12
+    assert report['confirmation']['reproducibility']['max_error'] <= TOLERANCE
 
     assert main(['model-lab', 'referee-feedback', '--run-dir', str(run_dir)]) == 0
     feedback = json.loads(capsys.readouterr().out)
@@ -1111,7 +1116,7 @@ def test_static_multiclass_confirmation_and_search_feedback(tmp_path, capsys, mo
             freeze_and_evaluate_holdout(run_dir, holdout)
     else:
         assert report['deployment_recommendation'] == 'deploy_ml'
-        assert report['reproducibility']['max_error'] <= 1e-12
+        assert report['reproducibility']['max_error'] <= TOLERANCE
         official = freeze_and_evaluate_holdout(run_dir, holdout)
         assert official['primary_metric'] == 'log_loss'
         assert official['error_diagnostics']['confusion_matrix'] == (np.eye(3, dtype=int) * 6).tolist()
@@ -1182,8 +1187,9 @@ def test_quick_screen_scores_only_one_registered_search_fold(tmp_path, monkeypat
     content = development.to_csv(index=False).encode()
     fits = []
 
-    def one_fit(source, train, batches, target_col, context, *, timeout, verify_parity):
+    def one_fit(source, train, batches, target_col, context, *, timeout, verify_parity, execution_profile):
         assert not verify_parity
+        assert execution_profile == "screen_fast"
         assert pd.api.types.is_integer_dtype(train['x'])
         assert train['origin'].max() <= pd.Timestamp('2025-01-07', tz='UTC')
         for frame, batch_context in batches:
@@ -1270,7 +1276,7 @@ def test_search_only_snapshot_confirms_exact_winner_once(tmp_path, monkeypatch):
         freeze_and_evaluate_holdout(search_dir, tmp_path / 'unused-holdout')
 
     monkeypatch.setattr(referee, 'make_confirmation_folds', original_confirmation_builder)
-    monkeypatch.setattr(referee, '_freeze_state', lambda *args: ({'model.joblib': b'frozen'}, 0, {}))
+    monkeypatch.setattr(referee, '_freeze_state', lambda *args, **kwargs: ({'model.joblib': b'frozen'}, 0, {}))
     different_candidate = tmp_path / 'different.py'
     different_candidate.write_text(dedent(MEAN_CANDIDATE), encoding='utf-8')
     with pytest.raises(ValueError, match='exact Search candidate'):
@@ -1379,6 +1385,33 @@ def test_static_confirmation_fraction_validation():
         make_folds(fold.train, too_large)
 
 
+def test_training_boundary_mutation_accepts_grid_search_timing_variation(tmp_path):
+    frame = pd.DataFrame({'group_id': np.repeat(range(4), 4), 'x': range(16), 'y': np.arange(16) * 3})
+    recipe = {
+        'task': 'regression', 'split_mode': 'group_kfold', 'n_splits': 2, 'group_col': 'group_id',
+        'gate': {'mean_max': 1, 'worst_max': 1, 'min_gain': 0},
+    }
+    source = """
+        from sklearn.linear_model import Ridge
+        from sklearn.model_selection import GridSearchCV
+        from sklearn.pipeline import make_pipeline
+
+        def fit(train_df, target_col, context):
+            model = make_pipeline(GridSearchCV(Ridge(), {'alpha': [.01, .1]}, cv=2))
+            return {'model': (model.fit(train_df[['x']], train_df[target_col]),)}
+
+        def predict(eval_df, model_state, context):
+            return model_state['model'][0].predict(eval_df[['x']])
+    """
+    report, _, _ = _run_case(tmp_path, frame, frame.assign(group_id=100), source, recipe)
+    checks = [check for check in report['leakage_checks']['checks']
+              if check['check'] == 'training_boundary_mutation']
+    assert report['status'] == 'QUALIFIED'
+    assert len(checks) == 2
+    assert all(check['passed'] and check['model_state_equal'] for check in checks)
+    assert all(not check['model_bytes_equal'] and check['prediction_max_error'] == 0.0 for check in checks)
+
+
 def test_training_boundary_mutation_rejects_validation_label_dependence(tmp_path):
     development, held, recipe = _temporal_data()
     candidate = """
@@ -1397,9 +1430,33 @@ def test_training_boundary_mutation_rejects_validation_label_dependence(tmp_path
         if check['check'] == 'training_boundary_mutation'
     ]
     assert len(checks) == len(recipe['folds'])
-    assert any(not check['passed'] and check['max_diff'] > 1e-12 for check in checks)
+    assert any(not check['passed'] and check['max_diff'] > TOLERANCE for check in checks)
     assert report['status'] == 'DISQUALIFIED_LEAKAGE'
     assert report['deployment_recommendation'] == 'hold_needs_data_or_enrichment'
+
+
+def test_training_boundary_mutation_requires_same_semantic_state_even_if_predictions_match(tmp_path):
+    frame = pd.DataFrame({'group_id': np.repeat(range(4), 3), 'x': range(12), 'y': range(12)})
+    recipe = {
+        'task': 'regression', 'split_mode': 'group_kfold', 'n_splits': 2, 'group_col': 'group_id',
+        'gate': {'mean_max': 1, 'worst_max': 1, 'min_gain': 0},
+    }
+    candidate = """
+        import numpy as np
+
+        def fit(train_df, target_col, context):
+            return {'mean_fit_time': np.random.default_rng().random()}
+
+        def predict(eval_df, model_state, context):
+            return eval_df['x'].to_numpy()
+    """
+    report, _, _ = _run_case(tmp_path, frame, frame.assign(group_id=100), candidate, recipe)
+    checks = [check for check in report['leakage_checks']['checks']
+              if check['check'] == 'training_boundary_mutation']
+    assert report['status'] == 'DISQUALIFIED_LEAKAGE'
+    assert len(checks) == 2
+    assert all(not check['passed'] and not check['model_state_equal'] for check in checks)
+    assert all(check['prediction_max_error'] == 0.0 for check in checks)
 
 
 def test_same_input_repeatability_requires_an_independent_fit(tmp_path):
@@ -1420,7 +1477,7 @@ def test_same_input_repeatability_requires_an_independent_fit(tmp_path):
     report, _, _ = _run_case(tmp_path, frame, frame.assign(group_id=100), candidate, recipe)
     assert report['status'] == 'DISQUALIFIED_LEAKAGE'
     assert any(
-        check['check'] == 'repeatability_baseline' and check['max_diff'] > 1e-12
+        check['check'] == 'repeatability_baseline' and check['max_diff'] > TOLERANCE
         for check in report['leakage_checks']['checks']
     )
 
@@ -1537,7 +1594,10 @@ def test_temporal_convex_blend_uses_three_causal_oof_blocks_and_mae(rolling, mon
             assert inner_train['target_on'].lt(cutoff).all()
             assert inner_train['available_on'].lt(cutoff).all()
             assert frame.loc[frame['origin'].isin(inner_train['origin']), 'published_on'].lt(cutoff).all()
-            pd.testing.assert_frame_equal(inner_train, history)
+            # The estimator's rows are purged at the inner cutoff. Authorized
+            # rolling data stays available for per-origin replay.
+            expected_history = context['history_df'] if rolling else inner_train
+            pd.testing.assert_frame_equal(expected_history, history)
     for final_train, _ in fits[6:]:
         pd.testing.assert_frame_equal(final_train, train)
 

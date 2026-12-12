@@ -1,6 +1,20 @@
 # 온톨로지 기반 Model Lab
 
-상담 LLM이 결정의 대상·시점·행동·비용을 고객과 합의합니다. 모델링 LLM은 온톨로지와 개발 증거만으로 가설과 규칙·하이브리드·ML 후보를 제안합니다. Model Lab은 승인된 레시피로 원천을 가공하고 회귀, 이진 경보, 용량 제한 순위를 평가합니다. 데이터 형식, 개발 구간, 통과 기준은 실행 전에 고정합니다. [상담과 온톨로지 지침](service-ontology-research.md)
+상담 LLM이 결정의 대상·시점·행동·비용과 중요한 구간을 고객과 합의합니다. Model Lab은 검토한 레시피로 원천을 가공하고 회귀, 이진·다중클래스 분류, 용량 제한 순위를 평가합니다. 데이터 형식과 분할, 합의된 수치 기준은 후보를 평가하기 전에 고정합니다. [상담과 온톨로지 지침](service-ontology-research.md)
+
+`harness run-pipeline`은 보류 분리부터 고객 보고서까지 실행합니다. 아래 명령은 단계별 결과나 계약을 직접 준비해 실행할 때 사용합니다. [전체 흐름 실행 예시](../README.md#전체-흐름-실행)
+
+통합 실행은 고객 보고서에 제한된 수의 비식별 오차 예시를 내보낼 수 있습니다. 제외하려면 `--config` JSON에 `"release_error_examples": false`를 지정합니다. 단계별 실행에서 쓰는 심판 레시피는 기본으로 예시를 내보내지 않습니다.
+
+## 분할에서 모델 설계까지
+
+`model-lab prepare-data`는 검토한 원천 명세로 데이터를 가공합니다. `model-lab build-package`는 1차 온톨로지와 고객 합의를 검증합니다. `model-lab design-splits`는 고객이 중요하게 보는 오차와 구간을 반영해 Search, Hidden Confirmation, Final Holdout을 확정합니다.
+
+`ontology explore-search`는 2차 온톨로지에 Search EDA 관찰과 근거를 남깁니다. `model-lab design-run --search-eda <결과 폴더>`는 계약과 일치하는 EDA 결과를 사용합니다. 모델 설계의 `explore_workspace`는 격리된 `search_workspace`에서 승인된 열과 Search 행을 담은 `search_data.csv`, 온톨로지, 공개 계약 필드, 후보의 Search 예측과 집계를 확인합니다. 확인·보류 성적은 모델 설계 문맥에 전달하지 않습니다.
+
+`screen_candidate`는 가설을 빠르게 비교하고 `submit_candidate`는 전체 Search 폴드를 평가합니다. 확인 평가에는 전체 Search를 통과한 후보를 한 개 선정합니다. 후보가 통과하면 `ready_for_holdout`, 규칙을 권고하면 `deploy_rule`, 자료가 더 필요하면 `needs_enrichment`로 기록합니다.
+
+모델 설계의 턴·후보·누적 실패·빠른 평가·탐색·조회 횟수와 전체 시간 한도는 기본 `None`입니다. `design-run`의 `--max-turns`, `--max-candidates`, `--max-runtime-seconds` 등으로 제한할 수 있습니다. 기본값은 연속 실패 8회 중단과 라이브러리 요청 10회입니다. `request_library`는 승인 목록에 있는 배포판의 설치를 요청할 수 있습니다. 설치는 기본 허용이며 `design-run --no-allow-library-install`로 끌 수 있습니다.
 
 ## 고정 심판과 자유 주방
 
@@ -8,21 +22,19 @@
 
 ### 후보 작성
 
-후보 모듈에는 `fit(train_df, target_col, context)`와 `predict(eval_df, model_state, context)`를 작성합니다. 채점 행에 정답 열을 넘기지 않습니다. 두 함수는 업무 유형과 열 정보인 `task`, `target_col`, `origin_col`, `group_col`, `classes`, `capacity`, `seed`를 `context`에서 읽을 수 있습니다. 시점이 있는 작업의 `predict`에 넘기는 `history_df`에는 해당 원점까지 입력이 공개됐고 해당 원점 전에 정답이 확정된 행만 들어갑니다. 보류 채점 중에는 개발 자료만 이력으로 사용합니다. `history_max_origins`를 지정하면 최근 원점 수만큼 이력을 제공하며 `0`이면 같은 열을 가진 빈 이력을 제공합니다. 생략하면 조건에 맞는 이력을 모두 제공합니다.
+후보 모듈에는 `fit(train_df, target_col, context)`와 `predict(eval_df, model_state, context)`를 작성합니다. 모델 설계 LLM은 전체 Python 코드를 `source_code`에 담습니다. `pip install -e '.[model-lab]'`로 설치한 `mlkit`의 도구는 `from mlkit import ...`로 재사용합니다. 채점 행에 정답 열을 넘기지 않습니다. 두 함수는 업무 유형과 열 정보인 `task`, `target_col`, `origin_col`, `group_col`, `classes`, `capacity`, `seed`를 `context`에서 읽을 수 있습니다. 시점이 있는 작업의 `predict`에 넘기는 `history_df`에는 해당 원점까지 입력이 공개됐고 해당 원점 전에 정답이 확정된 행만 들어갑니다. 보류 채점 중에는 개발 자료만 이력으로 사용합니다. `history_max_origins`를 지정하면 최근 원점 수만큼 이력을 제공하며 `0`이면 같은 열을 가진 빈 이력을 제공합니다. 생략하면 조건에 맞는 이력을 모두 제공합니다.
 
 ```python
-from sklearn.impute import SimpleImputer
-from sklearn.linear_model import Ridge
-from sklearn.pipeline import make_pipeline
+from mlkit import ModularPipeline, predict_modular_pipeline
 
 
 def fit(train_df, target_col, context):
-    model = make_pipeline(SimpleImputer(add_indicator=True), Ridge())
-    return model.fit(train_df[["workload", "backlog"]], train_df[target_col])
+    pipeline = ModularPipeline("regression", ["workload", "backlog"], estimator_id="linear_regularized")
+    return pipeline.fit(train_df, target_col, context)
 
 
 def predict(eval_df, model_state, context):
-    return model_state.predict(eval_df[["workload", "backlog"]])
+    return predict_modular_pipeline(eval_df, model_state, context)
 ```
 
 예측은 입력 행과 같은 순서로 반환합니다. 회귀는 원래 단위의 수치, 이진 분류는 양성 클래스 확률, 다중클래스는 `context["classes"]` 순서대로 한 행에 클래스별 확률을 반환합니다. 순위는 값이 클수록 우선하는 점수를 반환합니다. 인코더, 결측 처리, 앙상블, 보정, 타깃 변환은 설치된 허용 라이브러리로 구성할 수 있습니다. 반환한 모델 상태는 자유 주방이 Joblib으로 저장했다가 새 프로세스에서 다시 읽습니다. 난수에는 `context["seed"]`를 사용합니다. 후보의 파일 접근, 네트워크, 외부 실행은 허용하지 않습니다.
@@ -60,15 +72,17 @@ def predict(eval_df, model_state, context):
 - `row_id_col`에 고유한 행 ID 열을 등록할 수 있습니다. 심판은 이 열을 후보에 전달하지 않으며 개발과 보류 자료의 ID가 겹치는지 검사합니다.
 - `feature_subsets`에 이름과 특성 열 목록을 등록하면 각 묶음의 아블레이션을 전체 입력과 같은 폴드에서 실행합니다. 현행 단순 규칙의 점수나 예측 클래스가 입력 열에 있으면 열 이름 목록을 `rule_baselines`에 등록합니다. 순위의 `capacity`는 원점 또는 그룹당 상위 K개입니다.
 - 이진 분류의 `miss_cost`와 `false_alarm_cost`는 경보 임계값을 정하는 데 씁니다. 시점 과제의 ML은 각 학습 구간을 다시 시간순으로 나눠 앞 구간에서 학습하고 뒤 구간의 점수와 정답으로 임계값을 선택합니다. 정적 과제와 단순 규칙은 학습 자료의 예측 점수로 선택합니다.
-- `gate`의 `mean_max`와 `worst_max`는 회귀의 MAE, 이진 분류의 Brier, 다중클래스의 Log-loss에 적용합니다. 순위는 `mean_min`과 `worst_min`으로 각각 평균 NDCG와 최악 원점 포착률을 제한합니다. `min_gain`은 최강 단순 규칙 대비 최소 개선폭입니다.
+- `gate`와 `secondary_gates`는 선택 항목입니다. `mean_max`와 `worst_max`는 기본 지표가 회귀의 MAE, 이진 분류의 Brier, 다중 분류의 로그 손실일 때 상한을 정합니다. 순위의 `mean_min`과 `worst_min`은 기본 지표인 평균 NDCG와 최악 원점 포착률에 하한을 둡니다. 합의한 `objective_spec`이 있으면 해당 지표의 방향과 평균·최악 집계를 따릅니다. 최강 단순 규칙 대비 개선폭은 기본적으로 양수여야 합니다. `min_gain`에 양수를 지정하면 그 값 이상이어야 하며, 성능 기준과 함께 `min_gain: 0`을 지정한 기존 계약은 동률을 허용합니다.
 
 ### 실행과 다음 후보 개선
 
-자유 주방은 `HARNESS_KITCHEN_BACKEND=auto`가 기본이며, Windows에서는 `windows_guarded`, Linux에서는 `linux_bwrap`을 선택합니다. 실행 시간 기본 한도는 120초이며 레시피의 `timeout`은 초 단위입니다. 보호 기능이 시작되지 않으면 후보 실행을 중단합니다.
+자유 주방은 `HARNESS_KITCHEN_BACKEND=auto`가 기본이며, Windows에서는 `windows_guarded`, Linux에서는 `linux_bwrap`을 선택합니다. 레시피의 `timeout`은 초 단위이며 기본값은 120초입니다. 최종 모델 학습과 임계값 보정의 워커 한도는 `timeout`의 최소 2.5배입니다. Search의 가장 큰 학습 폴드 대비 최종 학습 행 수 비율이 2.5보다 크면 그 비율을 적용합니다. 보호 기능이 시작되지 않으면 후보 실행을 중단합니다.
 
 Windows에서는 현재 실행 중인 `.venv` Python을 그대로 사용하므로 WSL2와 Bubblewrap이 필요 없습니다. Job Object는 워커 프로세스를 1개로 제한하고, 프로세스·Job 메모리를 각각 기본 4 GiB로 제한하며, 부모 종료 시 워커를 정리합니다. 저수준 `run_windows_worker(..., memory_limit_bytes=...)`로 메모리 한도를 바꿀 수 있습니다. Windows venv 실행기가 별도 Python 자식을 만드는 경우 실제 워커 PID를 받아 Job에 할당한 뒤에만 후보 입력을 전달합니다. 생성·설정·할당 실패 시 보호 없는 실행으로 전환하지 않습니다.
 
-실행별 시스템 TEMP 폴더에 `work/`, `tmp/`, `mlkit/`을 만들고, 안전한 컴포넌트 9개와 전용 초기화 파일만 복사합니다. 환경변수는 Windows 실행에 필요한 항목과 단일 스레드 설정만 전달합니다. 호스트 API 키와 `HARNESS_*` 변수는 전달하지 않습니다. `-I -s -S -P -B -X utf8`로 실행하며, `sys.path`는 최소 컴포넌트·표준 라이브러리·설치 패키지 경로로 구성합니다. `.pth`와 editable 설치 초기화는 실행하지 않습니다. 응답 파이프는 128 MiB를 넘으면 즉시 종료합니다. `PYTHONHASHSEED=0`은 환경에 넣지만 CPython의 `-I`가 이를 무시하므로 해시 순서는 보장하지 않습니다. 실제 모델 결정성은 새 프로세스 재로딩과 referee 재현성 검사로 확인합니다.
+실행별 시스템 TEMP 폴더에 `work/`, `tmp/`, `mlkit/`을 만들고, 허용된 구성요소와 전용 초기화 파일을 복사합니다. 환경변수는 Windows 실행에 필요한 항목과 워커 스레드 설정만 전달합니다. 호스트 API 키와 `HARNESS_*` 변수는 전달하지 않습니다. `-I -s -S -P -B -X utf8`로 실행하며, `sys.path`는 최소 컴포넌트·표준 라이브러리·설치 패키지 경로로 구성합니다. `.pth`와 editable 설치 초기화는 실행하지 않습니다. 응답 파이프는 128 MiB를 넘으면 즉시 종료합니다. `PYTHONHASHSEED=0`은 환경에 넣지만 CPython의 `-I`가 이를 무시하므로 해시 순서는 보장하지 않습니다. 실제 모델 결정성은 새 프로세스 재로딩과 referee 재현성 검사로 확인합니다.
+
+정식 평가와 빠른 스크리닝의 기본 스레드 수는 `min(8, 사용 가능한 논리 CPU 수)`입니다. 호스트의 `HARNESS_WORKER_THREADS`에 정수를 지정하면 1부터 사용 가능한 논리 CPU 수까지로 제한해 적용합니다. 값이 비어 있거나 정수가 아니면 기본값을 사용합니다. 워커는 계산된 값을 `MODEL_LAB_NUM_THREADS`로 받습니다.
 
 Windows 백엔드는 **통제된 개인/실험 환경용 보호 실행기이며 OS 계정/컨테이너 수준 멀티테넌트 샌드박스가 아닙니다.** AST 검증과 audit hook으로 프로세스·네트워크·레지스트리 접근을 제한하지만, 파일 시스템 namespace나 네이티브 확장 코드의 OS 접근을 격리하지는 않습니다. `dateutil`의 Windows 시간대 정보는 Job 할당 후 audit hook 설치 전에 초기화합니다. 후보 실행 중에는 `winreg.*`를 차단합니다. 현재 보호 목록은 `harness.model_lab.runtime.backend_info()`로 확인합니다.
 
@@ -82,13 +96,13 @@ python -m harness model-lab referee-evaluate --run-dir referee-run-1 --holdout e
 
 `referee-run`에 아직 없는 출력 폴더를 지정합니다. 후보의 AST를 검사한 뒤 격리 프로세스에서 개발 폴드를 실행합니다. 시간순 검증에서는 대표 원점 이후의 개발 행에서 정답과 등록 특성 값을 변조한 뒤 후보를 다시 학습해 그 원점의 예측을 대조합니다. 후보가 배치 전체 값에 의존하는지도 검사합니다. 같은 원점의 입력에 제한된 수의 미래 행을 붙여 보고, 그 행의 값도 바꿔 예측을 비교합니다. 행 순서를 바꾼 예측과 새 프로세스에서 저장한 상태를 다시 읽은 예측도 대조합니다. 최대 허용 오차는 `1e-12`입니다. 누수가 적발되면 `DISQUALIFIED_LEAKAGE`로 기록합니다. 이미 만들어진 특성 값의 실제 출처와 공개 시각은 자료를 제공하는 시점에 확인해야 합니다.
 
-`report.json`의 `deployment_recommendation`이 `deploy_ml`이면 누수·재현성 검사, 평균과 최악 기준, 최강 규칙 대비 개선폭을 충족한 것입니다. 단순 규칙이 실용 기준을 충족하고 ML의 개선폭이 부족하면 `deploy_rule`을 냅니다. 나머지는 `hold_needs_data_or_enrichment`에 해당합니다.
+`report.json`의 `deployment_recommendation`이 `deploy_ml`이면 누수·재현성 검사, 등록한 성능 기준, 최강 규칙 대비 개선폭을 모두 충족한 것입니다. 단순 규칙이 등록한 성능 기준을 충족하고 ML의 개선폭이 부족하면 `deploy_rule`을 냅니다. 성능 기준이 없는 자동 설계에서는 Search에서 통과한 ML 후보가 없을 때 가장 강한 단순 규칙을 권고할 수 있습니다. 나머지는 `hold_needs_data_or_enrichment`에 해당합니다.
 
-`referee-feedback`은 탐색 폴드의 집계 점수와 오류 진단을 반환합니다. 다중클래스는 각 탐색 폴드의 로그 손실, macro F1, 정확도, 클래스별 정밀도·재현율·건수와 주요 오분류를 보여줍니다. 모델 설계 AI에는 이 출력과 `prompts/model_design.md`를 전달합니다. 확인 점수는 심판이 관리하는 `report.json`에서 확인합니다. `referee-run`에 `--candidate-id`, `--parent-id`, `--hypothesis`를 지정하면 실행 폴더의 상위 폴더에 있는 `search_journal.jsonl`에 후보 계보와 탐색 점수가 쌓입니다. 후보 ID를 생략하면 코드 SHA-256을 씁니다.
+`referee-feedback`은 탐색 폴드의 집계 점수와 오류 진단을 반환합니다. 다중클래스는 각 탐색 폴드의 로그 손실, macro F1, 정확도, 클래스별 정밀도·재현율·건수와 주요 오분류를 보여줍니다. 모델 설계 AI에는 이 출력과 `prompts/autonomous_model_design.md`를 전달합니다. 확인 점수는 심판이 관리하는 `report.json`에서 확인합니다. `referee-run`에 `--candidate-id`, `--parent-id`, `--hypothesis`를 지정하면 실행 폴더의 상위 폴더에 있는 `search_journal.jsonl`에 후보 계보와 탐색 점수가 쌓입니다. 후보 ID를 생략하면 코드 SHA-256을 씁니다.
 
 `referee-evaluate`는 `deploy_ml` 또는 `--approve-rule`을 붙인 `deploy_rule`만 평가합니다. 후보 코드, 실행 레시피, 저장된 모델이나 규칙 상태, 심판 코드와 채점 라이브러리 버전의 해시를 확인합니다. CLI 레시피의 `recipe_sha256`은 제출한 JSON 파일 바이트의 해시입니다. 보류 파일 해시가 일치하면 `HoldoutTicket`이 원장에 공식 채점 시도를 먼저 등록합니다. 같은 보류를 다른 실행 폴더에서 다시 요청해도 같은 평가 담당 원장에서는 차단합니다. 평가 담당자는 원장과 공식 점수를 개발 AI와 별도로 관리합니다. 기본 원장 위치는 `~/.harness/model-lab/referee`이며 `HARNESS_REFEREE_LEDGER`로 지정할 수 있습니다. 공식 집계 결과는 `evaluation.json`과 기존 `holdout.json` 양쪽에 저장합니다.
 
-## 집계 단위, 외부 기록과 행동 기준
+## 기존 온보딩 레시피의 집계, 외부 기록과 행동 기준
 
 아래는 기존 온보딩 레시피에 넣는 선택 필드입니다. 예시는 장소와 날짜별로 관측한 작업량을 더해 다음 기간의 피크에 대응하는 경우입니다. 원천 정의에서 각 열의 의미·가용 시점을 따로 선언하고, 일반 `features`에는 외부 표의 `forecast`를 등록합니다. 시계열 특성은 프로그램이 자동으로 명세에 등록합니다.
 
@@ -117,7 +131,7 @@ python -m harness model-lab referee-evaluate --run-dir referee-run-1 --holdout e
 
 일중 결정에 일별 발표 자료를 함께 붙이면 발표 시각을 모르는 당일 판본은 제외합니다. 학습기와 포터블 추론기가 같은 경계값에서 같은 경보를 내도록 확률과 경보 임계값은 소수점 12자리에서 비교합니다. Brier 오차에는 원래 확률을 씁니다.
 
-## 같은 조건에서 비교하고 채택하기
+## 기존 LabSpec에서 비교하고 채택하기
 
 `feature_groups`의 각 묶음과 `all_features`는 같은 날짜·후보군·시드·시도 횟수로 각각 학습합니다. `baseline_feature`에 더해 `rule_baselines`에 단순 규칙의 수치 열을 등록할 수 있습니다. 이진 과제의 규칙 열은 [0, 1] 사이 확률입니다. 여러 규칙 중 사용할 규칙은 첫 학습 구간에서 평균 지표와 동률 시 최악 지표로 선택하며, 개발 검증값으로 선택을 바꾸지 않습니다.
 
@@ -133,7 +147,30 @@ python -m harness model-lab referee-evaluate --run-dir referee-run-1 --holdout e
 
 온보딩의 원천 조인과 검사는 DuckDB·Pandera를 사용합니다. 고정 심판의 후보는 scikit-learn·LightGBM·CatBoost·XGBoost 등을 자유 주방에서 실행하며, 저장한 모델을 다시 불러 예측을 대조합니다. 실행과 평가 기록은 심판·주방·온톨로지 원장에 남깁니다.
 
-## 원본 데이터를 온톨로지와 학습 입력으로 만들기
+## 원본에서 분할 계획까지 단계별로 실행하기
+
+`sources.json`은 원천 테이블 ID를 CSV 경로에 연결한 객체입니다. 상대 경로의 기준은 이 파일의 폴더입니다. `consultation-summary`는 상담에 쓸 원천 구조와 근거를 추립니다. `prepare-data`의 레시피 형식은 `model-lab schema`로 확인합니다.
+
+```powershell
+$labPython = '.\.venv\Scripts\python.exe'
+& $labPython -m harness model-lab raw-profile --sources sources.json |
+    Set-Content -LiteralPath raw-profile.json -Encoding utf8
+& $labPython -m harness model-lab consultation-summary --profile raw-profile.json
+& $labPython -m harness model-lab prepare-data `
+    --sources sources.json --recipe approved-recipe.json --output var/prepared
+& $labPython -m harness model-lab build-package `
+    --ontology var/prepared/ontology.json --agreement agreement.json --output var/package
+& $labPython -m harness model-lab design-splits `
+    --provider codex-cli --model <model_id> `
+    --design-package var/package/design_package.json --base-config execution-config.json `
+    --data var/prepared/development.csv --output var/splits
+```
+
+`execution-config.json`에는 `var/prepared/materialization.json`에 기록된 열 이름과 보류 해시 등 실행 계약에 필요한 항목을 넣습니다. `design-splits`에는 보류를 떼어 둔 개발 자료를 넘깁니다. 결과는 `split_plan.json`, `execution_contract.json`, `recipe.json`입니다. 계약과 같은 개발 CSV로 `ontology explore-search`, `model-lab design-run`을 실행합니다. [전체 명령 예시](../README.md#단계별-실행)
+
+새로 확정된 실적에서 모델을 점검하려면 `model-lab monitor-champion`을 사용합니다. 독립 고객 평가에는 `model-lab customer-assess`, 보고서 렌더링에는 `customer-report`를 사용합니다.
+
+## 기존 온보딩 실행 재현
 
 `sources.json`은 로컬 테이블 ID에서 CSV 경로로 가는 JSON 객체입니다. 상대 경로는 `sources.json`의 위치에서 해석합니다. LLM에는 `raw-profile`의 열 목록, 자료형, 결측 여부와 집계 수만 제공합니다. 어떤 열이 정답인지, 언제 사용할 수 있는지와 기준표의 연결 키를 제안하도록 합니다.
 
@@ -148,48 +185,11 @@ $labPython = '.\.venv\Scripts\python.exe'
     Set-Content -LiteralPath approved-recipe.json -Encoding utf8
 & $labPython -m harness model-lab onboard --sources sources.json --recipe approved-recipe.json `
     --context onboard-context.json --output var/model-lab/prepared
-& $labPython -m harness model-lab profile --spec var/model-lab/prepared/spec.json --development var/model-lab/prepared/development.csv |
-    Set-Content -LiteralPath development-profile.json -Encoding utf8
 ```
 
 `onboard-context`의 `--policy`는 선택 사항입니다. 업무 목표, 평가 기간, 점수 기준처럼 이미 확정한 값을 JSON으로 전달하면 `validate-recipe`가 제안이 해당 값을 보존했는지 확인합니다.
 
 `onboard`는 원본 열의 의미와 사용 가능 시점, 실제 파일 해시, 검증된 다대일 관계를 기존 온톨로지 형식에 저장합니다. 기준일이 있는 관측 CSV, 정적 기준표, 목록으로만 보관할 CSV를 함께 처리합니다. 모델에 쓰지 않는 테이블은 `inventory_only`로 표시합니다. 숫자 열 선택, 합과 차, 곱과 비율을 명세로 지정합니다. 중복 기준표 키, 미래 정답의 입력 유입과 기준일 이후 입력을 검사합니다. `--context`를 전달하면 프로파일을 만든 뒤 원본 파일이 바뀌었는지 확인합니다. 개발, 보류, 추론 파일은 각각 생성합니다. `onboarding.json`의 `holdout_sha256` 값을 고정 심판 레시피에 등록합니다. 온보딩의 `spec.json`과 고정 심판 레시피는 서로 다른 계약이므로 열·시점·폴드·기준을 맞춰 별도로 작성합니다.
-
-`profile`은 학습 전에 입력 CSV와 구간별 행 수를 검사합니다. 날짜가 지나 정답을 알게 된 행, 변하지 않는 열, 비어 있는 검증 구간과 이진 클래스 부족을 진단합니다. 그 결과를 `context --profile ...`에 주면 LLM의 모델 소개에 사용할 집계만 골라 연결합니다.
-
-## 서비스에 제공할 입력
-
-- `ontology.json`은 기존 `service-ontology.v1` 형식입니다. 실제로 검증한 원천 인벤토리가 있으면 `--inventory`로 함께 제출합니다.
-- `spec.json`은 업무 유형, 정답과 특징의 온톨로지 참조, 날짜 구간, 허용 모델 가족, 실험 횟수, 성능 하한을 정의합니다. `model-lab schema`가 정확한 JSON 형식을 반환합니다.
-- 학습 CSV 헤더는 `row_id,origin,available_on,target_on,target,<승인된 특징 열>`입니다. `available_on`은 해당 행의 입력 중 가장 늦게 알 수 있었던 날짜입니다. 원점과 목표 날짜는 ISO 날짜입니다. 실제 입력값은 유한한 숫자이며 형식과 온톨로지에 등록된 순서를 따릅니다.
-- 보류 정답 CSV는 따로 보관합니다. 최종 검증을 계획한다면 모델 개발을 시작하기 전에 파일의 SHA-256을 기록합니다. 추론 파일 헤더에서는 `target`을 뺍니다.
-
-회귀는 절대 오차, 이진 분류는 확률의 Brier 오차, 순위는 NDCG와 물량 포착률을 씁니다. 각 작업은 동일한 원점별 평균, 최저 성능, 기준 모델 대비 개선을 검사합니다. 순위의 기본 NDCG는 실제 수량을 선형 가중치로 쓰므로 기존 D01의 등급 기반 지표와 비교하려면 평가 정의를 맞춰야 합니다.
-
-## 실행
-
-```powershell
-.\.venv\Scripts\python.exe -m pip install -e '.[model-lab]'
-.\.venv\Scripts\python.exe -m harness model-lab schema
-.\.venv\Scripts\python.exe -m harness model-lab folds --origins origins.json --n-splits 3 --test-size 4
-```
-
-`folds`에는 개발 구간에 포함할 날짜만 넣습니다. 각 날짜의 모든 상품이나 주문이 같은 쪽에 배정돼야 합니다. `test-size`는 한 검증 구간에 넣을 기준일 개수입니다.
-
-후보 실행은 위의 `referee-run`, `referee-feedback`, `referee-evaluate`를 사용합니다. 후보 조립과 반복 설계는 `design-run`, 새로 확정된 실적의 감시는 `monitor-champion`으로 실행합니다. 각 명령의 필수 입력은 `--help`에서 확인합니다.
-
-## LLM을 연결하는 법
-
-```powershell
-.\.venv\Scripts\python.exe -m harness model-lab context --ontology ontology.json --brief '매주 확인할 상품 순서가 필요하다' --task ranking --task-id shelf-review
-```
-
-출력한 JSON을 Codex와 같은 에이전트에 제공합니다. 그 안의 제안 스키마로 승인된 온톨로지 속성, 모델 가족과 이유를 반환하도록 합니다. `apply --spec ... --context ... --proposal ... --ontology ...`는 목표와 성능 기준이 잠긴 명세 안에서 후보와 입력을 좁힙니다. 결과를 `selected-spec.json`으로 저장합니다. CSV와 보류 정답은 LLM용 문맥과 별도로 유지합니다.
-
-설계 검토 결과에서 승인된 열과 조건을 고정 심판 레시피에 반영합니다. 다음 후보 개선에는 `referee-feedback --run-dir ...`의 탐색 집계만 전달합니다. 보류 결과와 원본 행은 모델 설계 문맥에 넣지 않습니다.
-
-별도 API 연동은 `propose --context ... --model ...`을 호출할 때만 사용합니다. 기존 OpenAI Responses 연결이 사용되며 `OPENAI_API_KEY`는 로컬 설정에서 읽습니다. Codex가 제안 JSON을 생성할 때는 API 호출에 의존하지 않습니다.
 
 ## 상담과 설계 검증
 
@@ -200,4 +200,4 @@ $labPython = '.\.venv\Scripts\python.exe'
 .\.venv\Scripts\python.exe -m harness model-lab design-run --help
 ```
 
-D35 데이터 준비와 역할 도구는 `scripts/d35_data.py`, `scripts/d35_roles.py`에 있습니다. 모델 실행은 `design-run`의 Iterative Design Controller를 사용하며, 후보는 Components와 Ensembles로 구성합니다.
+D35 데이터 준비와 역할 도구는 `scripts/d35_data.py`, `scripts/d35_roles.py`에 있습니다. 모델 실행에는 `design-run`의 반복 설계 컨트롤러를 사용합니다.

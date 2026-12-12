@@ -1,0 +1,12 @@
+{
+  "task": "binary",
+  "target_col": "default_next_month",
+  "classes": [0, 1],
+  "row_id_col": "CLIENT_ID",
+  "split_mode": "stratified_kfold",
+  "objective_spec": {
+    "metric_id": "roc_auc",
+    "params": {}
+  },
+  "conservative_lag_assumption": "정적 과거 카드 이용 표본입니다. CLIENT_ID는 고객 구분에만 사용합니다. 기록된 납부 상태·청구액·납부액은 다음 달 미납 여부가 확정되기 전 자료로 가정합니다. 행별 조회 시각은 확인할 수 없습니다."
+}

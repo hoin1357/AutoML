@@ -19,6 +19,12 @@ pytestmark = pytest.mark.local_contract
     ("meter_id", "capacity_ratio", "float64", "rate"),
     ("line_id", "defect_count", "integer", "count"),
     ("cohort_id", "completion_rate", "number", "rate"),
+    ("line_id", "점검 건수", "integer", "count"),
+    ("line_id", "교체 횟수", "integer", "count"),
+    ("account_id", "결제 금액", "number", "amount"),
+    ("line_id", "반납 수량", "integer", "amount"),
+    ("line_id", "수리 비용", "number", "amount"),
+    ("cohort_id", "완료 비율", "number", "rate"),
 ])
 def test_domain_independent_dimensions_and_signals(dimension, measure, dtype, signal):
     raw = {"tables": [{

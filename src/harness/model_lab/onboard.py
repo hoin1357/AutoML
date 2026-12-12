@@ -4,17 +4,17 @@ import csv
 from dataclasses import dataclass
 from datetime import date
 import io
-from itertools import pairwise
+from itertools import chain, pairwise
 import math
 from pathlib import Path
 from statistics import median
 import tempfile
 from typing import Annotated, Literal, Self
 
-from pydantic import Field, StringConstraints, model_validator
+from pydantic import Field, StringConstraints, model_serializer, model_validator
 
 from harness.contracts.common import Contract, ID, ISODate, Text
-from harness._artifact_io import json_bytes, read_artifact_bytes, sha256
+from harness._artifact_io import json_bytes, publish_staged_directory, read_artifact_bytes, sha256
 from harness.service_ontology.catalog import Availability, ServiceOntology, SourceTable
 
 from . import rows
@@ -32,6 +32,14 @@ class ColumnMeaning(Contract):
     meaning: Text
     availability: Availability
     availability_basis: Text | None = None
+    data_type: rows.ColumnType | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize_meaning(self, handler):
+        value = handler(self)
+        if self.data_type is None:
+            value.pop("data_type", None)
+        return value
 
 
 class SourceMeaning(Contract):
@@ -56,7 +64,7 @@ class OnboardFeature(Contract):
     meaning: Text
     operation: Literal["value", "sum", "difference", "product", "ratio"] = "value"
     inputs: list[FeatureInput] = Field(min_length=1, max_length=8)
-    fill_value: _NUMBER | None = None
+    fill_value: _NUMBER | str | None = None
 
     @model_validator(mode="after")
     def check_inputs(self) -> Self:
@@ -68,7 +76,7 @@ class OnboardFeature(Contract):
         return self
 
 
-class OnboardRecipe(Contract):
+class _SourceMapping(Contract):
     service_id: ID
     service_name: Text
     scope: Text
@@ -88,20 +96,12 @@ class OnboardRecipe(Contract):
     temporal_features: list[transforms.TemporalFeature] | None = Field(default=None, max_length=rows.MAX_FEATURES)
     outcome_history: transforms.OutcomeHistory | None = None
     target_transform: transforms.TargetTransform | None = None
-    feature_groups: FeatureGroups | None = None
-    decision_policy: DecisionPolicy | None = None
-    rule_baselines: list[_FEATURE_NAME] | None = None
-    folds: list[LabFold] = Field(min_length=2, max_length=8)
     holdout_start: ISODate
     holdout_boundary: Literal["target_on"] | None = None
-    capacity: Annotated[int, Field(ge=1, le=100)] = 20
-    baseline_feature: _FEATURE_NAME | None = None
-    gate: LabGate
-    families: list[Family] = Field(min_length=2, max_length=5)
-    trials: Annotated[int, Field(ge=2, le=32)] = 12
 
     @model_validator(mode="after")
     def check_references(self) -> Self:
+        rows.columns_for(_csv_layout(self), "development")
         active = {name for name, source in self.sources.items() if not source.inventory_only}
         if self.observation_table not in active or _MODEL_ENTITY in self.sources:
             raise ValueError("Select a declared observation table and avoid reserved table ID model_input.")
@@ -140,6 +140,30 @@ class OnboardRecipe(Contract):
                 raise ValueError("Outcome history options require a declared outcome-derived temporal feature.")
             if self.outcome_history.origin_close_basis and intraday_origins:
                 raise ValueError("An intraday issue needs exact outcome release timestamps to use origin-day outcomes.")
+        return self
+
+
+class PreparationRecipe(_SourceMapping):
+    """Reviewed source mapping and holdout seal for v3 contract design."""
+
+    cohort_max_lead_days: Annotated[int, Field(ge=1, le=36500)] | None = None
+
+
+class OnboardRecipe(_SourceMapping):
+    """Compatibility contract for recorded pre-v3 onboarding requests."""
+
+    feature_groups: FeatureGroups | None = None
+    decision_policy: DecisionPolicy | None = None
+    rule_baselines: list[_FEATURE_NAME] | None = None
+    folds: list[LabFold] = Field(min_length=2, max_length=8)
+    capacity: Annotated[int, Field(ge=1, le=100)] = 20
+    baseline_feature: _FEATURE_NAME | None = None
+    gate: LabGate
+    families: list[Family] = Field(min_length=2, max_length=5)
+    trials: Annotated[int, Field(ge=2, le=32)] = 12
+
+    @model_validator(mode="after")
+    def check_legacy_experiment(self) -> Self:
         _lab_spec(self)
         return self
 
@@ -162,6 +186,8 @@ class _Table:
 def _classify(values):
     observed = [value for value in values if value is not None]
     if not observed:
+        return "text"
+    if any(rows.LEADING_ZERO_CODE.fullmatch(value) for value in observed):
         return "text"
     try:
         for value in observed:
@@ -275,6 +301,29 @@ def inspect_sources(sources: dict[str, Path], *, include_missing_rates: bool = F
     return {"schema_version": "model-lab-source-profile.v1", "tables": tables}
 
 
+def _source_type(recipe, columns, table, name):
+    declared = recipe.sources[table].columns.get(name)
+    if declared and declared.data_type:
+        return declared.data_type
+    return {"number": "numeric", "text": "string"}.get(columns[table][name].data_type)
+
+
+def _feature_type(recipe, columns, feature):
+    item = feature.inputs[0]
+    group = recipe.grain_aggregation
+    if feature.operation != "value" or (
+        group and item.table_id == recipe.observation_table and item.column in group.aggregations
+    ):
+        return "numeric"
+    return _source_type(recipe, columns, item.table_id, item.column)
+
+
+def _target_type(recipe, columns):
+    if _derived_outcome(recipe):
+        return "numeric"
+    return _source_type(recipe, columns, recipe.observation_table, recipe.target)
+
+
 def _check_inputs(recipe, tables):
     columns = {table_id: {col.name: col for col in table.columns} for table_id, table in tables.items()}
     obs = recipe.observation_table
@@ -287,12 +336,16 @@ def _check_inputs(recipe, tables):
         if not source.columns.keys() <= columns[table_id].keys():
             raise ValueError(f"Source {table_id} maps columns absent from its CSV.")
     target = recipe.sources[obs].columns.get(recipe.target)
-    if (
-        target is None
-        or target.availability != "after_outcome"
-        or columns[obs][recipe.target].data_type != "number"
-    ):
-        raise ValueError("Declare a numeric observed outcome with after_outcome availability.")
+    target_source_type = _source_type(recipe, columns, obs, recipe.target)
+    transform = recipe.target_transform
+    threshold = transform and transform.mode == "threshold_exceeded"
+    counted_target = recipe.grain_aggregation and recipe.grain_aggregation.aggregations[recipe.target] == "count"
+    needs_number = threshold or recipe.task in {"regression", "ranking"} or any(
+        feature.source == recipe.target for feature in recipe.temporal_features or ()
+    )
+    if (target is None or target.availability != "after_outcome" or target_source_type is None
+            or needs_number and not (counted_target or target_source_type == "numeric")):
+        raise ValueError("Declare an observed outcome compatible with the task and marked after_outcome.")
     if (
         recipe.outcome_history
         and recipe.outcome_history.origin_close_basis
@@ -319,7 +372,7 @@ def _check_inputs(recipe, tables):
         ):
             raise ValueError("Grain keys must be known at origin.")
         for name, op in group.aggregations.items():
-            if op != "count" and columns[obs][name].data_type != "number":
+            if op != "count" and _source_type(recipe, columns, obs, name) != "numeric":
                 raise ValueError("A numeric aggregation requires a numeric source.")
     if any(f.calendar_from == "target_on" for f in recipe.temporal_features or []) and not known_key(
         recipe.target_on, scheduled=True
@@ -369,6 +422,7 @@ def _check_inputs(recipe, tables):
             expected_type = "timestamp" if link.origin_time_column else "date"
             if clock is None or clock.data_type != expected_type:
                 raise ValueError("Publication and decision clocks need matching date or timestamp precision.")
+    feature_types = {}
     for feature in recipe.features:
         for item in feature.inputs:
             col = columns[item.table_id].get(item.column)
@@ -377,11 +431,13 @@ def _check_inputs(recipe, tables):
             clocked = item.table_id in asof and asof[item.table_id].availability_column
             if (
                 col is None
-                or (col.data_type != "number" and not counted)
                 or prop is None
                 or not (prop.availability in _MODEL_TIME or (clocked and prop.availability == "at_event"))
             ):
-                raise ValueError(f"Feature {feature.column} lacks a numeric source available at model time.")
+                raise ValueError(f"Feature {feature.column} lacks a source available at model time.")
+            source_type = _source_type(recipe, columns, item.table_id, item.column)
+            if not counted and (source_type is None or feature.operation != "value" and source_type != "numeric"):
+                raise ValueError(f"Feature {feature.column} needs a compatible source type for its operation.")
             if prop.availability == "after_close" and not (prop.availability_basis or clocked):
                 raise ValueError(
                     f"Feature {feature.column} requires evidence for closed-period availability."
@@ -395,6 +451,14 @@ def _check_inputs(recipe, tables):
                     )
             elif item.table_id != obs and (prop.availability != "static" or not prop.availability_basis):
                 raise ValueError(f"Lookup feature {feature.column} requires a documented static value.")
+        data_type = _feature_type(recipe, columns, feature)
+        if feature.fill_value is not None:
+            rows._value(feature.fill_value, data_type)
+        feature_types[feature.column] = data_type
+    for feature in recipe.temporal_features or ():
+        if feature.source in feature_types and feature_types[feature.source] != "numeric":
+            raise ValueError(f"Temporal feature {feature.column} requires numeric history.")
+    return feature_types | {rows.LABEL: _target_type(recipe, columns)}
 
 
 def _projection(recipe):
@@ -457,14 +521,15 @@ def _materialize(recipe, tables):
     return (dict(zip(projection, values[:len(projection)], strict=True)) for values in results)
 
 
-def _feature_value(feature, observation):
+def _feature_value(feature, observation, data_type="numeric"):
     samples = [observation[item.table_id, item.column] for item in feature.inputs]
-    values = [feature.fill_value if value is None else rows._number(value) for value in samples]
+    values = [feature.fill_value if value is None else value for value in samples]
     if any(value is None for value in values):
         raise ValueError(f"Feature {feature.column} has missing data and no approved fill value.")
+    values = [rows._value(value, data_type) for value in values]
     if feature.operation == "value":
-        result = values[0]
-    elif feature.operation == "sum":
+        return values[0]
+    if feature.operation == "sum":
         result = math.fsum(values)
     elif feature.operation == "difference":
         result = values[0] - values[1]
@@ -477,7 +542,8 @@ def _feature_value(feature, observation):
     return rows._number(result)
 
 
-def _split(recipe, observations, threshold=None):
+def _split(recipe, observations, threshold=None, column_types=None):
+    column_types = column_types or {}
     cutoff = date.fromisoformat(recipe.holdout_start)
     development, final, prediction = [], [], []
     blocked = 0
@@ -502,11 +568,14 @@ def _split(recipe, observations, threshold=None):
         if row_id in ids:
             raise ValueError("The generated observation identity is duplicated.")
         ids.add(row_id)
-        features = tuple(row[_MODEL_ENTITY,f.column] if recipe.temporal_features else _feature_value(f,row)
-                         for f in recipe.features) + tuple(row[_MODEL_ENTITY,f.column] for f in recipe.temporal_features or [])
+        features = tuple(
+            row[_MODEL_ENTITY, feature.column] if recipe.temporal_features else
+            _feature_value(feature, row, column_types.get(feature.column, "numeric"))
+            for feature in recipe.features
+        ) + tuple(row[_MODEL_ENTITY, feature.column] for feature in recipe.temporal_features or ())
         label = row[obs, recipe.target]
         if label is not None:
-            label = rows._number(label)
+            label = rows._value(label, column_types.get(rows.LABEL, "numeric"))
             if threshold is not None:
                 label = int(label > threshold)
         metadata = (row_id, origin.isoformat(), available.isoformat(), target_on.isoformat())
@@ -527,7 +596,7 @@ def _split(recipe, observations, threshold=None):
     return development, final, prediction, blocked
 
 
-def _lab_spec(recipe):
+def _lab_spec(recipe, column_types=None):
     return LabSpec.model_validate(
         {
             **recipe.model_dump(
@@ -558,6 +627,7 @@ def _lab_spec(recipe):
                 for item in [*recipe.features, *(recipe.temporal_features or [])]
             ],
             **({"holdout_boundary": recipe.holdout_boundary} if recipe.holdout_boundary else {}),
+            **({"column_types": column_types} if column_types else {}),
         }
     )
 
@@ -566,7 +636,16 @@ def _derived_outcome(recipe):
     return recipe.grain_aggregation or (recipe.target_transform and recipe.target_transform.mode != "identity")
 
 
-def _ontology(recipe, tables, target_receipt=None):
+def _csv_layout(recipe, column_types=None):
+    return {
+        "features": [{"column": field.column} for field in [*recipe.features, *(recipe.temporal_features or [])]],
+        "task": recipe.task, "holdout_start": recipe.holdout_start, "holdout_boundary": recipe.holdout_boundary,
+        "column_types": column_types,
+    }
+
+
+def _ontology(recipe, tables, target_receipt=None, *, column_types=None, prepared=False):
+    column_types = column_types or {}
     obs = recipe.observation_table
     links = [*recipe.joins, *(recipe.asof_joins or [])]
     external = {item.table_id: item for item in recipe.asof_joins or []}
@@ -590,17 +669,19 @@ def _ontology(recipe, tables, target_receipt=None):
         for col in table.columns:
             annotated = source.columns.get(col.name)
             meaning = annotated.meaning if annotated is not None else f"Unclassified source column {col.name}"
+            data_type = annotated.data_type if annotated and annotated.data_type else col.data_type
             columns.append(
                 {"name": col.name, "data_type": col.data_type, "meaning": meaning, "nullable": col.nullable}
             )
             properties.append(
                 {
                     "name": col.name,
-                    "data_type": col.data_type,
+                    "data_type": data_type,
                     "meaning": meaning,
                     "availability": annotated.availability if annotated else "unknown",
                     "availability_basis": annotated.availability_basis if annotated else None,
                     "sources": [{"table_id": table_id, "column": col.name}],
+                    **({"role": "key"} if prepared and col.name in keys.get(table_id, ()) else {}),
                 }
             )
         inventory.append(
@@ -636,6 +717,7 @@ def _ontology(recipe, tables, target_receipt=None):
             "meaning": "Stable opaque observation identifier",
             "data_type": "text",
             "availability": "static",
+            **({"role": "key"} if prepared else {}),
             "transformation": "Digest of service, task, observation key and origin",
             "derived_from": [
                 {"entity_id": obs, "property": k} for k in dict.fromkeys([*_identity(recipe), recipe.origin])
@@ -658,8 +740,9 @@ def _ontology(recipe, tables, target_receipt=None):
             {
                 "name": feature.column,
                 "meaning": feature.meaning,
-                "data_type": "number",
+                "data_type": column_types.get(feature.column, "number"),
                 "availability": use_time,
+                **({"role": "feature"} if prepared else {}),
                 "availability_basis": f"Validated by the row-level {recipe.available_on} cutoff and approved source roles",
                 "transformation": feature.operation
                 + (" with explicit missing-value fill" if feature.fill_value is not None else "")
@@ -702,6 +785,7 @@ def _ontology(recipe, tables, target_receipt=None):
                 "meaning": f.operation,
                 "data_type": "number",
                 "availability": "after_close" if f.source else "known_in_advance",
+                **({"role": "feature"} if prepared else {}),
                 "availability_basis": availability_basis,
                 "sources": refs,
                 "transformation": f.model_dump_json(exclude_none=True),
@@ -735,7 +819,7 @@ def _ontology(recipe, tables, target_receipt=None):
     entities.append(
         {
             "entity_id": _MODEL_ENTITY,
-            "description": "Selected, time-safe numeric model inputs",
+            "description": "Selected, time-safe model inputs",
             "grain": grain,
             "status": "materialized",
             "key": ["row_id"],
@@ -804,7 +888,7 @@ def _ontology(recipe, tables, target_receipt=None):
                         "provenance": [recipe.task_id, grain],
                     }
                 ]
-                if recipe.grain_aggregation or recipe.decision_policy or external
+                if recipe.grain_aggregation or getattr(recipe, "decision_policy", None) or external
                 else []
             ),
         }
@@ -812,25 +896,35 @@ def _ontology(recipe, tables, target_receipt=None):
     return ontology, inventory
 
 
-def _csv(spec, scope, data):
+def _csv(spec, scope, data, *, target_column=rows.LABEL, cohort_column=None):
     if not data:
         return None
+    plan = spec.model_dump(mode="json") if isinstance(spec, LabSpec) else spec
+    headers = rows.columns_for(plan, scope)
+    headings = tuple(target_column if name == rows.LABEL else name for name in headers)
+    if cohort_column:
+        headings = (*headings, cohort_column)
+        data = ((*row, row[3]) for row in data)
     stream = io.StringIO(newline="")
     writer = csv.writer(stream, lineterminator="\n")
-    writer.writerow(rows.columns_for(spec.model_dump(mode="json"), scope))
+    writer.writerow(headings)
     writer.writerows(data)
     content = stream.getvalue().encode("utf-8")
+    if not isinstance(spec, LabSpec):
+        rows.read_rows(content, plan, scope=scope, target_column=target_column, cohort_column=cohort_column)
+        return content
     parsed = read_rows(content, spec, scope=scope)
     if scope == "development":
         from ._onboard_validation import _partitions
 
-        _partitions(parsed, spec.model_dump(mode="json"))
+        _partitions(parsed, plan)
     return content
 
 
-def _prepare_rows(recipe, tables, *, include_final_history=False, development_only=False):
+def _prepare_rows(recipe, tables, *, include_final_history=False, development_only=False, column_types=None):
     """Apply the same registered clock and feature operations in onboarding and final replay."""
-    _check_inputs(recipe, tables)
+    if column_types is None:
+        column_types = _check_inputs(recipe, tables)
     observations = list(_materialize(recipe, tables))
     obs = recipe.observation_table
     cutoff = date.fromisoformat(recipe.holdout_start)
@@ -844,14 +938,82 @@ def _prepare_rows(recipe, tables, *, include_final_history=False, development_on
             raise ValueError("A development-only source includes a held-out or crossing observation.")
         if recipe.temporal_features:
             for feature in recipe.features:
-                row[_MODEL_ENTITY, feature.column] = _feature_value(feature, row)
+                row[_MODEL_ENTITY, feature.column] = _feature_value(feature, row, column_types[feature.column])
     threshold, target_receipt = transforms.threshold_for(recipe, observations)
     if recipe.temporal_features:
         history_keys = recipe.grain_aggregation.group_by if recipe.grain_aggregation else recipe.identity
         transforms.add_temporal(
             recipe, observations, history_keys, include_final_history=include_final_history
         )
-    return (*_split(recipe, observations, threshold), target_receipt)
+    return (*_split(recipe, observations, threshold, column_types), target_receipt)
+
+
+def _write_prepared(output, files):
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".onboard-", dir=output.parent, ignore_cleanup_errors=True) as temp:
+        staged = Path(temp) / "result"
+        staged.mkdir()
+        for name, content in files.items():
+            if content is not None:
+                path = staged / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(content)
+        publish_staged_directory(staged, output)
+
+
+def prepare_data(sources: dict[str, Path], recipe: PreparationRecipe | dict, output_dir: Path) -> dict:
+    """Materialize approved data and lineage for v3 split and contract design."""
+    recipe = recipe if isinstance(recipe, PreparationRecipe) else PreparationRecipe.model_validate(recipe)
+    output = Path(output_dir)
+    if output.exists():
+        raise ValueError("Use a new directory for each source materialization.")
+    if set(sources) != recipe.sources.keys():
+        raise ValueError("Supplied files must match the approved source names exactly.")
+    if recipe.target_transform and recipe.target_transform.train_quantile is not None:
+        raise ValueError("A training-quantile threshold requires registered folds before materialization.")
+    target = "decision_outcome" if _derived_outcome(recipe) else recipe.target
+    feature_cols = [item.column for item in [*recipe.features, *(recipe.temporal_features or [])]]
+    cohort = "cohort_on" if recipe.holdout_boundary == "target_on" else None
+    if (cohort is None) != (recipe.cohort_max_lead_days is None):
+        raise ValueError("A target-date holdout boundary requires cohort_max_lead_days.")
+    if target in rows.METADATA or target in feature_cols:
+        raise ValueError("The prepared outcome must have a distinct column name.")
+    if cohort in {target, *feature_cols}:
+        raise ValueError("The prepared cohort clock must have a distinct column name.")
+    tables = _load_sources(sources)
+    types = _check_inputs(recipe, tables)
+    development, final, prediction, blocked, target_receipt = _prepare_rows(recipe, tables, column_types=types)
+    if not development:
+        raise ValueError("Source materialization produced no development rows.")
+    if cohort and any((rows._date(row[3]) - rows._date(row[1])).days > recipe.cohort_max_lead_days
+                      for row in chain(development, prediction)):
+        raise ValueError("A prepared observation exceeds the registered cohort lead time.")
+    lexical = {name: kind for name, kind in types.items() if kind != "numeric"}
+    layout = _csv_layout(recipe, lexical)
+    ontology, inventory = _ontology(recipe, tables, target_receipt, column_types=lexical, prepared=True)
+    files = {
+        "ontology.json": json_bytes(ontology.model_dump(mode="json")), "inventory.json": json_bytes(inventory),
+        "development.csv": _csv(layout, "development", development, target_column=target, cohort_column=cohort),
+        "prediction.csv": _csv(layout, "prediction", prediction, cohort_column=cohort),
+        "private/holdout.csv": _csv(layout, "final", final, target_column=target, cohort_column=cohort),
+    }
+    digests = {name: sha256(content) for name, content in files.items() if content is not None}
+    receipt = {
+        "schema_version": "model-lab-prepared-data.v1", "status": "DATA_PREPARED", "task": recipe.task,
+        "service_id": recipe.service_id, "task_id": recipe.task_id, "ontology_sha256": ontology.digest(),
+        "target_col": target, "feature_cols": feature_cols,
+        "column_types": {(target if key == rows.LABEL else key): value for key, value in lexical.items()},
+        "row_id_col": "row_id", "origin_col": "origin", "available_on_col": "available_on", "target_on_col": "target_on",
+        "holdout_start": recipe.holdout_start, "holdout_sha256": digests.get("private/holdout.csv"),
+        "development_rows": len(development), "holdout_rows": len(final), "prediction_rows": len(prediction),
+        "crossing_rows_excluded": blocked, "files": digests,
+    }
+    if target_receipt:
+        receipt["target_transform"] = target_receipt
+    if cohort:
+        receipt.update(cohort_on_col=cohort, cohort_max_lead_days=recipe.cohort_max_lead_days)
+    _write_prepared(output, {**files, "materialization.json": json_bytes(receipt)})
+    return receipt
 
 
 def onboard(
@@ -888,9 +1050,13 @@ def onboard(
     }:
         raise ValueError("The source contents differ from the approved profile.")
     development_only = development_preregistration is not None
-    development, final, prediction, blocked, target_receipt = _prepare_rows(recipe, tables, development_only=development_only)
-    spec = _lab_spec(recipe)
-    ontology, inventory = _ontology(recipe, tables, target_receipt)
+    types = _check_inputs(recipe, tables)
+    development, final, prediction, blocked, target_receipt = _prepare_rows(
+        recipe, tables, development_only=development_only, column_types=types,
+    )
+    lexical = {name: kind for name, kind in types.items() if kind != "numeric"}
+    spec = _lab_spec(recipe, lexical)
+    ontology, inventory = _ontology(recipe, tables, target_receipt, column_types=lexical)
     digest = validate_ontology(spec, ontology, observed_inventory=inventory)
     if not development:
         raise ValueError("Source onboarding produced no development rows.")
@@ -914,14 +1080,5 @@ def onboard(
         require_closed_development(read_rows(files["development.csv"], spec, scope="development"), registration, recipe)
         receipt.update(execution_scope="development_only", operational_execution_ready=False,
                        preregistration_sha256=sha256(development_preregistration), review_conditions=review_conditions or {})
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".onboard-", dir=output.parent) as temp:
-        staged = Path(temp) / "result"
-        staged.mkdir()
-        for name, content in {**files, "onboarding.json": json_bytes(receipt)}.items():
-            if content is not None:
-                path = staged / name
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(content)
-        staged.rename(output)
+    _write_prepared(output, {**files, "onboarding.json": json_bytes(receipt)})
     return receipt

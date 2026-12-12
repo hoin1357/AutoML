@@ -5,12 +5,13 @@ import pandas as pd
 
 from .contracts import validate_state
 from .estimators import make_standard_estimator
-from .features import build_rolling_history_features
+from .features import _history_at_origin, build_rolling_history_features
 from .objectives import validate_combination
 from .postprocessing import apply_postprocessor, fit_postprocessor
+from ._prediction_view import prediction_views
 from .preprocessing import TabularPreprocessor
 from .targets import apply_target_transform, invert_target_transform
-from .tuning import fit_estimator, inner_splits, predict_estimator, tune_estimator
+from .tuning import _validate_selection_metric, fit_estimator, inner_splits, predict_estimator, tune_estimator
 
 
 def _anchor_values(features, frame, column, target=None, fallback=None):
@@ -45,6 +46,61 @@ def _split_config(config, context):
     return result
 
 
+def _history_rules(config, context):
+    split = _split_config(config, context)
+    options = config.get('history_config') or {}
+    rules = {key: split[key] for key in ('origin_col', 'target_on_col', 'available_on_col', 'group_col')
+             if split.get(key)}
+    for key in ('history_policy', 'history_enabled', 'history_max_origins', 'feature_available_on',
+                'cohort_on_col', 'row_id_col'):
+        if key in context:
+            rules[key] = context[key]
+    if 'history_max_origins' in options:
+        rules.setdefault('history_max_origins', options['history_max_origins'])
+    rules['strict_history'] = (rules.get('history_policy') == 'rolling_observed'
+                               or options.get('strict_history') is True
+                               or options.get('strict_history') is None and options.get('rolling_observed') is False)
+    rules['feature_available_on'] = {**(options.get('feature_available_on') or {}),
+                                     **(rules.get('feature_available_on') or {})}
+    return rules
+
+
+def _fold_context(frame, inner_train, config, context):
+    rules = _history_rules(config, context)
+    if rules.get('history_enabled') is False:
+        return {**context, 'history_df': inner_train.iloc[:0], '_feature_history_df': None}
+    if not rules.get('origin_col'):
+        # A static fold has only its training rows as a label source.
+        return {**context, 'history_df': inner_train, '_feature_history_df': None}
+    if context.get('history_df') is not None:
+        return context
+    history = frame if rules.get('history_policy') == 'rolling_observed' else inner_train
+    return {**context, 'history_df': history}
+
+
+def _visible_frame(frame, target_col, rules):
+    return next(prediction_views(
+        frame, target_col=target_col, origin_col=rules.get('origin_col'), group_col=rules.get('group_col'),
+        target_on_col=rules.get('target_on_col'), available_on_col=rules.get('available_on_col'),
+        feature_available_on=rules['feature_available_on'], hidden_cols=(rules.get('cohort_on_col'), rules.get('row_id_col')),
+    ))
+
+
+def _row_context(row, history, target_col, rules, context):
+    if rules.get('history_enabled') is False:
+        return {**context, 'history_df': None}
+    origin_col = rules.get('origin_col')
+    if history is None or not origin_col or origin_col not in row:
+        return dict(context)
+    origin = row[origin_col].iloc[0]
+    visible = _history_at_origin(history, origin=origin, origin_col=origin_col,
+                                 target_on_col=rules.get('target_on_col') or origin_col,
+                                 available_on_col=rules.get('available_on_col'), target_col=target_col,
+                                 feature_available_on=rules['feature_available_on'],
+                                 history_max_origins=rules.get('history_max_origins'), strict=rules['strict_history'])
+    return {**context, 'history_df': visible, 'history_cutoff': origin}
+
+
 def _replay_runner(state, feature_hook=None, postprocess_hook=None):
     runner = ModularPipeline.__new__(ModularPipeline)
     runner.config = state['config']
@@ -73,8 +129,10 @@ class ModularPipeline:
     closures/functions are never serialized. estimator_factory has the standard
     factory signature. Its result must satisfy validate_state's estimator contract.
 
-    context accepts origin_col, target_on_col, available_on_col, group_col and an
-    optional history_df. history_config uses build_rolling_history_features options.
+    Context accepts split clocks, a history policy, feature publication clocks
+    and an optional history_df. History is replayed independently at each origin.
+    history_config uses build_rolling_history_features options. The default
+    selection metric comes from the context objective when supplied.
     Calibration always uses held-out predictions from an internal training split.
     """
 
@@ -83,7 +141,7 @@ class ModularPipeline:
                  history_config=None, feature_hook=None, estimator_factory=None,
                  postprocess_hook=None, *, seed=42, params=None, preprocessing=None,
                  postprocess_params=None, anchor_col=None, split_options=None, postprocess_steps=None,
-                 recency_decay=None, selection_metric=None, early_stopping_rounds=None):
+                 recency_decay=None, selection_metric=None, early_stopping_rounds=None, execution_profile=None):
         validate_combination(task, estimator_id, objective, postprocess, custom_estimator=estimator_factory is not None)
         if 'mode' in (postprocess_params or {}):
             raise ValueError('Select the mode with postprocess, not postprocess_params.')
@@ -99,11 +157,9 @@ class ModularPipeline:
         if early_stopping_rounds is not None and (type(early_stopping_rounds) is not int or early_stopping_rounds < 1
                                                  or estimator_id not in {'lightgbm', 'xgboost', 'catboost'}):
             raise ValueError('early_stopping_rounds requires a positive integer and a supported boosting model.')
-        metrics = {'regression': {'mae', 'mse', 'huber', 'quantile'}, 'binary': {'brier', 'logloss'},
-                   'multiclass': {'logloss'}, 'ranking': {'ndcg'}}
         metric = selection_metric or (split_options or {}).get('selection_metric')
-        if metric is not None and metric not in metrics[task]:
-            raise ValueError('Unsupported selection_metric for task.')
+        if metric is not None:
+            _validate_selection_metric(task, metric)
         if target_transform not in {'identity', 'log1p', 'sqrt1p', 'anchor_residual', 'anchor_log_ratio'}:
             raise ValueError('Unknown target transform.')
         if task != 'regression' and target_transform != 'identity':
@@ -120,26 +176,37 @@ class ModularPipeline:
                            split_options=dict(split_options or {}),
                            postprocess_steps=None if postprocess_steps is None else [dict(step) for step in postprocess_steps],
                            recency_decay=recency_decay, selection_metric=selection_metric,
-                           early_stopping_rounds=early_stopping_rounds)
+                           early_stopping_rounds=early_stopping_rounds, execution_profile=execution_profile)
         self.param_grid = param_grid
         self.feature_hook = feature_hook
         self.estimator_factory = estimator_factory
         self.postprocess_hook = postprocess_hook
 
     def _features(self, frame, target_col, history, context):
+        rules = _history_rules(self.config, context)
         features = frame[self.config['feature_cols']].copy()
         if self.config['history_config'] is not None:
             options = {'target_col': target_col, **self.config['history_config']}
-            extra = build_rolling_history_features(frame, history, **options)
+            for key in ('origin_col', 'target_on_col', 'available_on_col', 'group_col'):
+                if key in rules:
+                    options.setdefault(key, rules[key])
+            if 'origin_col' in options:
+                options.setdefault('target_on_col', options['origin_col'])
+            options['feature_available_on'] = rules['feature_available_on']
+            options['history_max_origins'] = rules.get('history_max_origins')
+            options['strict_history'] = rules['strict_history']
+            feature_history = context.get('_feature_history_df')
+            extra = build_rolling_history_features(frame, history if feature_history is None else feature_history, **options)
             for col in extra:
                 if col in features:
                     raise ValueError(f'Duplicate history feature: {col}.')
                 features[col] = extra[col].to_numpy()
         if self.feature_hook:
-            safe = frame.drop(columns=[target_col], errors='ignore')
+            hook_context = {key: value for key, value in context.items() if key != '_feature_history_df'}
             rows = []
-            for pos in range(len(safe)):
-                extra = self.feature_hook(safe.iloc[[pos]].copy(), dict(context))
+            for pos in range(len(frame)):
+                row = frame.iloc[[pos]].copy()
+                extra = self.feature_hook(row, _row_context(row, history, target_col, rules, hook_context))
                 if not isinstance(extra, pd.DataFrame) or len(extra) != 1 or not extra.columns.is_unique:
                     raise ValueError('feature_hook must return one-row DataFrame with unique columns.')
                 rows.append(extra.reset_index(drop=True))
@@ -163,8 +230,14 @@ class ModularPipeline:
         history = context.get('history_df')
         if history is None:
             history = train_df
-        features = self._features(train_df, target_col, history, context)
-        anchor, anchor_fallback = _anchor_values(features, train_df, config['anchor_col'], train_df[target_col])
+        rules = _history_rules(config, context)
+        feature_history = context.get('_feature_history_df')
+        if rules.get('history_enabled') is False:
+            history = history.iloc[:0]
+            context['_feature_history_df'] = feature_history = None
+        visible_train = _visible_frame(train_df, target_col, rules)
+        features = self._features(visible_train, target_col, history, context)
+        anchor, anchor_fallback = _anchor_values(features, visible_train, config['anchor_col'], train_df[target_col])
         classes = None
         if config['task'] in {'binary', 'multiclass'}:
             if train_df[target_col].isna().any():
@@ -184,13 +257,16 @@ class ModularPipeline:
             y = apply_target_transform(train_df[target_col], config['target_transform'],
                                        anchor)
         split_config = _split_config(config, context)
-        selection_metric = config['selection_metric'] or split_config.pop('selection_metric', None)
+        selection_metric = config['selection_metric'] or split_config.get('selection_metric')
         split_config.pop('selection_metric', None)
+        primary_metric = split_config.pop('primary_metric', None)
         capacity = split_config.pop('capacity', None)
         group_col = split_config.get('group_col')
-        if config['task'] == 'ranking' and not group_col:
-            group_col = split_config.get('origin_col')
+        if config['task'] == 'ranking':
+            group_col = split_config.get('origin_col') or group_col
         groups = train_df[group_col].to_numpy() if group_col else None
+        row_id_col = context.get('row_id_col')
+        row_ids = train_df[row_id_col].to_numpy() if row_id_col in train_df else None
         if config['task'] == 'ranking' and groups is None:
             raise ValueError('Ranking requires group_col for query groups.')
         steps = config['postprocess_steps']
@@ -204,14 +280,16 @@ class ModularPipeline:
             splits = inner_splits(train_df, target_col, task=config['task'], seed=config['seed'], **split_config)
             def fold_builder(train, valid):
                 inner_train, inner_valid = train_df.iloc[train], train_df.iloc[valid]
-                # Validation labels never enter history, hooks, fallback statistics or preprocessing.
-                inner_context = {**context, 'history_df': inner_train}
-                train_features = self._features(inner_train, target_col, inner_train, inner_context)
-                valid_features = self._features(inner_valid.drop(columns=target_col), target_col, inner_train, inner_context)
+                inner_context = _fold_context(train_df, inner_train, config, context)
+                inner_history = inner_context['history_df']
+                visible_inner_train = visible_train.iloc[train]
+                visible_inner_valid = visible_train.iloc[valid]
+                train_features = self._features(visible_inner_train, target_col, inner_history, inner_context)
+                valid_features = self._features(visible_inner_valid, target_col, inner_history, inner_context)
                 train_y, valid_y, invert = y[train], y[valid], None
                 if config['task'] == 'regression':
-                    train_anchor, fallback = _anchor_values(train_features, inner_train, config['anchor_col'], inner_train[target_col])
-                    valid_anchor, _ = _anchor_values(valid_features, inner_valid, config['anchor_col'], fallback=fallback)
+                    train_anchor, fallback = _anchor_values(train_features, visible_inner_train, config['anchor_col'], inner_train[target_col])
+                    valid_anchor, _ = _anchor_values(valid_features, visible_inner_valid, config['anchor_col'], fallback=fallback)
                     train_y = apply_target_transform(inner_train[target_col], config['target_transform'], train_anchor)
                     valid_y = apply_target_transform(inner_valid[target_col], config['target_transform'], valid_anchor)
                     invert = lambda values: invert_target_transform(values, config['target_transform'], valid_anchor)
@@ -224,7 +302,12 @@ class ModularPipeline:
                                     preprocessing=config['preprocessing'], groups=groups,
                                     estimator_factory=self.estimator_factory,
                                     classes=None if classes is None else np.arange(len(classes)),
-                                    selection_metric=selection_metric, capacity=capacity, _fold_builder=fold_builder,
+                                    selection_metric=selection_metric, primary_metric=primary_metric, context=context,
+                                    capacity=capacity, row_ids=row_ids, _fold_builder=fold_builder,
+                                    split_frame=train_df, origin_col=split_config.get('origin_col'),
+                                    group_col=split_config.get('group_col'), target_on_col=split_config.get('target_on_col'),
+                                    available_on_col=split_config.get('available_on_col'),
+                                    execution_profile=config['execution_profile'],
                                     early_stopping_rounds=config['early_stopping_rounds'])
             best_params = tuning['best_params']
         truth, prediction = [], []
@@ -242,16 +325,20 @@ class ModularPipeline:
         postprocessor = ({'mode': 'chain', 'steps': fitted_steps} if config['postprocess_steps'] is not None else fitted_steps[0])
         processor = TabularPreprocessor(**config['preprocessing']).fit(features)
         factory = self.estimator_factory or make_standard_estimator
+        factory_options = {} if self.estimator_factory is not None else {'execution_profile': config['execution_profile']}
         estimator = factory(config['estimator_id'], task=config['task'], objective=config['objective'],
-                            seed=config['seed'], params=best_params)
+                            seed=config['seed'], params=best_params, **factory_options)
         fit_estimator(estimator, processor.transform(features), y, task=config['task'], groups=groups,
-                      sample_weight=_recency_weights(train_df, config['recency_decay'], split_config.get('origin_col')))
+                      sample_weight=_recency_weights(train_df, config['recency_decay'], split_config.get('origin_col')),
+                      execution_profile=config['execution_profile'])
+        history_needed = config['history_config'] is not None or bool(self.feature_hook and rules.get('origin_col'))
         state = {'config': config.copy(), 'target_col': target_col, 'feature_columns': list(features.columns),
                  'preprocessor': processor.state_, 'estimator': estimator, 'postprocessor': postprocessor,
                  'classes': classes, 'best_params': dict(best_params), 'tuning': tuning, 'anchor_fallback': anchor_fallback,
                  'requires_feature_hook': self.feature_hook is not None,
                  'requires_postprocess_hook': self.postprocess_hook is not None,
-                 'history': _pack_frame(history) if config['history_config'] is not None else None}
+                 'history_rules': rules, 'history': _pack_frame(history) if history_needed else None,
+                 'feature_history': _pack_frame(feature_history) if feature_history is not None else None}
         return validate_state(state)
 
     def predict(self, eval_df, state, context=None):
@@ -264,27 +351,39 @@ class ModularPipeline:
         # Artifact configuration owns replay, including when using the helper.
         runner = _replay_runner(state, self.feature_hook, self.postprocess_hook)
         config = state['config']
+        context = {**state.get('history_rules', {}), **context}
         if not len(eval_df):
             return np.empty((0, len(state['classes']))) if config['task'] == 'multiclass' else np.empty(0)
         history = context.get('history_df')
         if history is None and state['history'] is not None:
             history = pd.DataFrame(state['history'])
-        features = runner._features(eval_df, state['target_col'], history, context)
+        if context.get('_feature_history_df') is None and state.get('feature_history') is not None:
+            context['_feature_history_df'] = pd.DataFrame(state['feature_history'])
+        rules = _history_rules(config, context)
+        if rules.get('history_enabled') is False:
+            history = None if history is None else history.iloc[:0]
+            context['_feature_history_df'] = None
+        visible_eval = _visible_frame(eval_df, state['target_col'], rules)
+        features = runner._features(visible_eval, state['target_col'], history, context)
         if list(features.columns) != state['feature_columns']:
             raise ValueError('Prediction feature columns differ from training.')
         transformed = TabularPreprocessor.from_state(state['preprocessor']).transform(features)
         prediction = predict_estimator(state['estimator'], transformed, task=config['task'],
-                                       classes=None if state['classes'] is None else np.arange(len(state['classes'])))
+                                       classes=None if state['classes'] is None else np.arange(len(state['classes'])),
+                                       execution_profile=config.get('execution_profile'))
         if config['task'] == 'regression':
-            anchor, _ = _anchor_values(features, eval_df, config['anchor_col'], fallback=state.get('anchor_fallback'))
+            anchor, _ = _anchor_values(features, visible_eval, config['anchor_col'], fallback=state.get('anchor_fallback'))
             prediction = invert_target_transform(prediction, config['target_transform'],
                                                   anchor)
         prediction = apply_postprocessor(prediction, state['postprocessor'])
         if self.postprocess_hook:
             values = []
-            for row in prediction:
-                chunk = np.asarray([row], dtype=float)
-                value = np.asarray(self.postprocess_hook(chunk.copy(), dict(state['postprocessor']), dict(context)), dtype=float)
+            hook_context = {key: value for key, value in context.items() if key != '_feature_history_df'}
+            for pos, prediction_row in enumerate(prediction):
+                chunk = np.asarray([prediction_row], dtype=float)
+                row = visible_eval.iloc[[pos]]
+                visible_context = _row_context(row, history, state['target_col'], rules, hook_context)
+                value = np.asarray(self.postprocess_hook(chunk.copy(), dict(state['postprocessor']), visible_context), dtype=float)
                 if value.shape != chunk.shape:
                     raise ValueError('postprocess_hook must preserve prediction shape.')
                 values.append(value[0])

@@ -13,8 +13,8 @@ import pandas as pd
 from harness._append_ledger import append_jsonl, ledger_lock, read_jsonl
 
 from . import kitchen, referee
-from ._referee_data import ROLLING_OBSERVED, _view, candidate_batches, final_training, prepare_frame, resolve_classes
-from ._referee_metrics import SECONDARY_GATES, lower_is_better, predict_baselines
+from ._referee_data import ROLLING_OBSERVED, _view, candidate_batches, final_training, prepare_frame
+from ._referee_metrics import directed_score, lower_is_better, objective_for, predict_baselines
 from ._referee_temporal_rules import predict_temporal_rules
 
 
@@ -24,19 +24,17 @@ _REQUIRED_PROBES = frozenset({
 
 
 def _gate_gaps(recipe, metrics):
-    primary = referee._primary_metric(recipe)
-    worst = referee._worst_metric(recipe)
-    direction = "max" if lower_is_better(recipe.task) else "min"
+    gain_limit, _ = referee._gain_gate_spec(recipe)
     specs = {
-        f"mean_{direction}": (primary, direction), f"worst_{direction}": (worst, direction),
-        "min_gain": ("baseline_gain", "min"),
-        **{key: SECONDARY_GATES[recipe.task][key] for key in recipe.secondary_gates},
+        **referee._quality_gate_specs(recipe),
+        "min_gain": ("baseline_gain", "min", gain_limit),
     }
     gaps = {}
-    for gate, (metric, direction) in specs.items():
-        limit = recipe.gate[gate] if gate in recipe.gate else recipe.secondary_gates[gate]
+    for gate, (metric, direction, limit) in specs.items():
         value = metrics.get(metric)
-        gap = None if value is None else (value - limit if direction == "max" else limit - value)
+        gap = None if value is None or not math.isfinite(value) else (
+            value - limit if direction == "max" else limit - value
+        )
         gaps[gate] = {"metric": metric, "value": value, "limit": limit, "gap": gap}
     return gaps
 
@@ -72,8 +70,12 @@ class _Run:
         return referee._snapshot(self.path, self.files, name)
 
     @property
-    def deployed_ml(self):
-        return self.report["status"] == "QUALIFIED" and self.report["deployment_recommendation"] == "deploy_ml"
+    def pre_holdout_recommendation(self):
+        return self.report.get("pre_holdout_recommendation", self.report.get("deployment_recommendation"))
+
+    @property
+    def qualified_ml(self):
+        return self.report["status"] == "QUALIFIED" and self.pre_holdout_recommendation == "deploy_ml"
 
 
 def _open_run(path):
@@ -136,8 +138,19 @@ def _window(frame, recipe):
 
 
 def _compare_recipes(incumbent, challenger):
-    fields = ("task", "target_col", "classes", "gate_metric", "miss_cost", "false_alarm_cost", "capacity")
-    if any(getattr(incumbent, name) != getattr(challenger, name) for name in fields):
+    fields = ("task", "target_col", "classes", "miss_cost", "false_alarm_cost", "capacity")
+
+    def scoring_semantics(recipe):
+        objective = objective_for(recipe)
+        params = dict(objective.params)
+        if objective.metric_id == "avg_decision_cost":
+            params.update(miss_cost=recipe.miss_cost, false_alarm_cost=recipe.false_alarm_cost)
+        if recipe.task == "ranking":
+            params["k"] = recipe.capacity
+        return objective.metric_id, params
+
+    if (any(getattr(incumbent, name) != getattr(challenger, name) for name in fields)
+            or scoring_semantics(incumbent) != scoring_semantics(challenger)):
         raise ValueError("Frozen runs use different outcome or primary scoring semantics.")
 
 
@@ -162,10 +175,12 @@ def _thresholds(warning_ratio, degraded_ratio):
         raise ValueError("Drift thresholds must satisfy 1 < warning_ratio < degraded_ratio.")
 
 
-def _drift(score, reference, task, warning_ratio, degraded_ratio):
+def _drift(score, reference, objective, warning_ratio, degraded_ratio):
+    if score is None or reference is None:
+        return None, "degraded"
     if not all(math.isfinite(value) and value >= 0 for value in (score, reference)):
         raise ValueError("Drift needs finite nonnegative primary scores.")
-    worse, better = (score, reference) if lower_is_better(task) else (reference, score)
+    worse, better = (score, reference) if lower_is_better(objective) else (reference, score)
     if not better:
         return (None, "degraded") if worse else (1.0, "healthy")
     ratio = worse / better
@@ -177,17 +192,24 @@ def _drift(score, reference, task, warning_ratio, degraded_ratio):
 
 
 def _gate_failures(recipe, metrics):
-    return {name: entry for name, entry in _gate_gaps(recipe, metrics).items()
-            if entry["gap"] is None or entry["gap"] > 0}
+    return {
+        name: entry for name, entry in _gate_gaps(recipe, metrics).items()
+        if (not referee._passes_gain(recipe, metrics) if name == "min_gain"
+            else entry["gap"] is None or entry["gap"] > 0)
+    }
 
 
 def _frozen_predictions(run, recipe, evaluation, source, features, previous):
     batches, positions = candidate_batches(evaluation, source, recipe, features, strict_history=True)
     pipeline = run.read("candidate_pipeline.py").decode("utf-8-sig")
     artifact = run.read("model.joblib")
+    approved = referee._run_module_approvals(run.manifest_sha256)
 
     def predict():
-        output = kitchen.predict_frozen_batches(pipeline, artifact, batches, recipe.target_col, timeout=recipe.timeout)
+        output = kitchen.predict_frozen_batches(
+            pipeline, artifact, batches, recipe.target_col, timeout=recipe.timeout,
+            **({"extra_allowed_modules": approved} if approved else {}),
+        )
         return referee._restore_order(output, positions, recipe)
 
     predictions = predict() if previous is None else previous
@@ -195,10 +217,11 @@ def _frozen_predictions(run, recipe, evaluation, source, features, previous):
 
 
 def _score_frozen(run, actuals, history_actuals, validation_score, warning_ratio, degraded_ratio, *, previous=None):
-    if not run.deployed_ml:
+    if not run.qualified_ml:
         raise ValueError("Prospective scoring requires a qualified, frozen ML run.")
     development = pickle.loads(run.read("development.pkl"))
-    recipe = resolve_classes(run.recipe, referee._search_development(development, run.recipe))
+    policy = pickle.loads(run.read("policy.pkl"))
+    recipe = referee._frozen_recipe(run.recipe, policy, development)
     evaluation = _prepare(actuals, recipe, development.columns)
     _require_new_wave(run, evaluation, development, recipe)
     fixed_history = development
@@ -213,7 +236,6 @@ def _score_frozen(run, actuals, history_actuals, validation_score, warning_ratio
         fixed_history = pd.concat([development, supplemental], ignore_index=True)
     history = referee._evaluation_history(recipe, fixed_history, evaluation)
     subsets = referee.all_feature_subsets(development, recipe)
-    policy = pickle.loads(run.read("policy.pkl"))
     projected = _view(evaluation, recipe, subsets["all_features"], include_target=False)
     rules = predict_baselines(policy.get("monitoring_rules", policy["rules"]), projected)
     if recipe.temporal_rule_baselines and "temporal_rule_fallback" in policy:
@@ -226,7 +248,8 @@ def _score_frozen(run, actuals, history_actuals, validation_score, warning_ratio
     thresholds = policy.get("monitoring_rule_thresholds", policy["rule_thresholds"])
     rule_scores = {name: referee._score(recipe, evaluation, values, thresholds.get(name)) for name, values in rules.items()}
     primary = referee._primary_metric(recipe)
-    strongest = min(rule_scores, key=lambda name: (referee._direction(recipe.task, rule_scores[name][primary]), name))
+    objective = objective_for(recipe)
+    strongest = min(rule_scores, key=lambda name: (directed_score(objective, rule_scores[name][primary]), name))
     rule = rule_scores[strongest]
     predictions, parity = _frozen_predictions(
         run, recipe, evaluation, history, subsets[run.report["selected_feature_subset"]], previous,
@@ -244,7 +267,7 @@ def _score_frozen(run, actuals, history_actuals, validation_score, warning_ratio
         validation_score = (confirmation if source == "confirmation" else run.report)["metrics"][primary]
     else:
         source = "supplied_validation"
-    ratio, status = _drift(metrics[primary], validation_score, recipe.task, warning_ratio, degraded_ratio)
+    ratio, status = _drift(metrics[primary], validation_score, objective, warning_ratio, degraded_ratio)
     gate_failures = _gate_failures(recipe, metrics)
     safety_failures = sorted(gate_failures.keys() - {"min_gain"})
     if parity > referee.TOLERANCE:
@@ -320,7 +343,7 @@ def assess_retrain_trigger(
 
 
 def _development_failures(run):
-    if run is None or not run.deployed_ml:
+    if run is None or not run.qualified_ml:
         return ["challenger_has_no_qualified_deploy_ml"]
     report, recipe = run.report, run.recipe
     stages = {"search": report}
@@ -334,24 +357,6 @@ def _development_failures(run):
             failures.append(f"{name}_leakage_or_reload_parity")
         failures.extend(f"{name}_{gate}" for gate in sorted(_gate_failures(recipe, stage.get("metrics", {}))))
     return failures
-
-
-def _forward_receipt(challenger, holdout, compare, binding):
-    receipt = challenger.path / "holdout.json"
-    if receipt.is_file():
-        # A retry after an interrupted ledger append can use the same official
-        # result. It never reopens or rescores the one-time holdout.
-        encoded = receipt.read_bytes()
-        result = json.loads(encoded)
-        seal = result["seal"]
-        anchored_claim = referee._ledger() / "holdouts" / f"{challenger.recipe.holdout_sha256}.json"
-        if ((challenger.path / "evaluation.json").read_bytes() != encoded
-                or json.loads(anchored_claim.read_bytes()) != seal
-                or seal["manifest_sha256"] != challenger.manifest_sha256
-                or result.get("forward_evidence", {}).get("binding") != binding):
-            raise ValueError("The claimed holdout has no matching official lifecycle receipt.")
-        return result
-    return referee.freeze_and_evaluate_holdout(challenger.path, holdout, _forward_evidence=compare)
 
 
 def _ledger_records(path):
@@ -390,7 +395,9 @@ def _record_forward(
                 result["comparison_error"] = str(exc)
         return result
 
-    return _forward_receipt(challenger, holdout, compare, binding)
+    return referee.freeze_and_evaluate_holdout(
+        challenger.path, holdout, _forward_evidence=compare, _forward_binding=binding, _reuse_committed=True,
+    )
 
 
 def _gain_threshold(challenger, supplied):
@@ -416,13 +423,15 @@ def _choose(champion, challenger, incumbent, failures, comparison_error, min_gai
         return "promote_challenger", None, ["first_qualified_ml_passed_forward_gates"]
     primary = challenger["primary_metric"]
     before, after = champion["metrics"][primary], challenger["metrics"][primary]
-    gain = referee._direction(challenger["task"], before) - referee._direction(challenger["task"], after)
+    gain = None if before is None or after is None else (
+        directed_score(challenger["task"], before, primary) - directed_score(challenger["task"], after, primary)
+    )
     if champion and champion["safety_failures"]:
         return "promote_challenger", gain, [
             "incumbent_failed_forward_safety_gates",
             *(f"champion_{reason}" for reason in champion["safety_failures"]),
         ]
-    if gain > 0 and gain >= min_gain:
+    if gain is not None and gain > 0 and gain >= min_gain:
         return "promote_challenger", gain, ["strict_forward_improvement_meets_min_promotion_gain"]
     return "retain_champion", gain, ["forward_improvement_below_min_promotion_gain_or_tied"]
 
@@ -477,7 +486,7 @@ def decide_promotion(
         incumbent_sha = incumbent.manifest_sha256 if incumbent else None
         if prior and incumbent_sha != prior["active_manifest_sha256"]:
             raise ValueError("The proposed incumbent differs from the active promotion ledger record.")
-        if incumbent and not incumbent.deployed_ml:
+        if incumbent and not incumbent.qualified_ml:
             raise ValueError("The active incumbent is not a qualified frozen ML model.")
         if challenger and incumbent and challenger.manifest_sha256 == incumbent_sha:
             raise ValueError("The frozen incumbent cannot be its own Challenger.")
@@ -498,6 +507,8 @@ def decide_promotion(
             challenger_live = forward["challenger"]
             window = forward["window"]
             comparison_error = forward.get("comparison_error")
+            if official["deployment_recommendation"] != "deploy_ml":
+                failures.append("official_holdout_did_not_qualify_ml")
             fail_names = challenger_live["failed_forward_gates"]
             failures.extend(f"forward_{name}" for name in sorted(fail_names))
             if not challenger_live["reload_parity_passed"]:
@@ -529,7 +540,7 @@ def decide_promotion(
             "active_run_dir": str(active.path) if active else None, "fallback_rule": fallback,
             "challenger_run_dir": str(challenger.path) if challenger else None,
             "challenger_manifest_sha256": challenger.manifest_sha256 if challenger else None,
-            "challenger_development_report": challenger.report["deployment_recommendation"] if challenger else None,
+            "challenger_development_report": challenger.pre_holdout_recommendation if challenger else None,
             "official_holdout_seal": official["seal"] if official else None,
             "champion": champion_live, "challenger": challenger_live,
             "min_promotion_gain": gain_threshold, "promotion_gain": gain,

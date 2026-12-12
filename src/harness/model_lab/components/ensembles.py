@@ -1,14 +1,19 @@
 """Training-internal OOF ensembles with portable states and independent-row replay."""
 
 import numpy as np
+import pandas as pd
 from scipy.optimize import minimize
 from threadpoolctl import threadpool_limits
 
+from ._calibration import EMPIRICAL_CALIBRATION, calibration_folds
 from .contracts import validate_state
-from .objectives import validate_combination
-from .pipeline import ModularPipeline, _split_config, predict_modular_pipeline
+from .objectives import _binary_threshold, validate_combination
+from .pipeline import ModularPipeline, _fold_context, _split_config, predict_modular_pipeline
 from .postprocessing import apply_postprocessor, fit_postprocessor
-from .tuning import inner_splits, _selection_score
+from .tuning import (
+    _aggregate_selection, _selection_contract, _selection_costs, _selection_fold,
+    _selection_threshold_policy, inner_splits,
+)
 
 
 def _options(spec, task, seed, feature_cols=None):
@@ -16,7 +21,9 @@ def _options(spec, task, seed, feature_cols=None):
     if options.get('task') not in (None, task):
         raise ValueError('Base model task must match ensemble task.')
     options.pop('target_col', None)
-    options.update(task=task, seed=seed)
+    options['task'] = task
+    if options.get('seed') is None:
+        options['seed'] = seed
     if feature_cols is not None:
         if options.get('feature_cols') is not None and not set(options['feature_cols']) <= set(feature_cols):
             raise ValueError('Stage features must be a subset of feature_cols.')
@@ -37,6 +44,7 @@ def _folds(frame, target_col, task, seed, spec, split_options, context):
     options = _split_config(spec, context)
     options.update(split_options or {})
     options.pop('selection_metric', None)
+    options.pop('primary_metric', None)
     options.pop('capacity', None)
     return inner_splits(frame, target_col, task=task, seed=seed, **options)
 
@@ -53,17 +61,72 @@ def _shared_clocks(specs, context, split_options):
     return result
 
 
+def _fit_predict(frame, train, validation, target_col, options, context):
+    inner_context = _fold_context(frame, train, options, context)
+    model = ModularPipeline(**options)
+    state = model.fit(train, target_col, inner_context)
+    return model.predict(validation.drop(columns=target_col), state, inner_context)
+
+
 def _oof(frame, target_col, options, folds, context):
-    predictions, positions = [], []
-    for train, valid in folds:
-        inner_train = frame.iloc[train]
-        inner_context = {**context, 'history_df': inner_train}
-        model = ModularPipeline(**options)
-        state = model.fit(inner_train, target_col, inner_context)
-        prediction = model.predict(frame.iloc[valid].drop(columns=target_col), state, inner_context)
-        predictions.append(prediction)
-        positions.append(valid)
-    return np.concatenate(positions), np.concatenate(predictions)
+    return [_fit_predict(frame, frame.iloc[train], frame.iloc[valid], target_col, options, context)
+            for train, valid in folds]
+
+
+def _calibration_oof(train, target_col, specs, classes, context, *, seed, n_splits):
+    group_col = context.get('group_col')
+    clock_options = {
+        key: context[key] for key in ('origin_col', 'target_on_col', 'available_on_col', 'cohort_on_col')
+        if context.get('origin_col') and context.get(key) in train
+    }
+    clock_columns = list(dict.fromkeys(clock_options.values()))
+    columns = [target_col, *clock_columns, *([group_col] if group_col else [])]
+    geometry = train[list(dict.fromkeys(columns))].reset_index(drop=True)
+    for column in clock_columns:
+        geometry[column] = pd.to_datetime(geometry[column], utc=True, errors='raise', format='mixed')
+    folds = calibration_folds(
+        geometry, target_col=target_col, classes=classes, group_col=group_col,
+        n_splits=context.get('n_splits', n_splits), seed=context.get('seed', seed),
+        calibration_fraction=context.get('calibration_fraction', 0.3), **clock_options,
+    )
+    if not folds:
+        return None
+    labels = np.concatenate([fold.evaluation[target_col].to_numpy() for fold in folds])
+    partitions = [(train.iloc[fold.train.index], train.iloc[fold.evaluation.index]) for fold in folds]
+    predictions = [np.concatenate([_fit_predict(train, fit, held, target_col, spec, context)
+                                   for fit, held in partitions]) for spec in specs]
+    return labels, predictions
+
+
+def _with_split_clocks(context, split):
+    return {**context, **{key: split[key] for key in ('origin_col', 'target_on_col', 'available_on_col', 'group_col')
+                          if split.get(key)}}
+
+
+def _replay_member(frame, state, context, spec):
+    feature_hook = spec.get('feature_hook') if state['requires_feature_hook'] else None
+    postprocess_hook = spec.get('postprocess_hook') if state['requires_postprocess_hook'] else None
+    return predict_modular_pipeline(frame, state, context, feature_hook=feature_hook, postprocess_hook=postprocess_hook)
+
+
+def _residual_history(history, residuals, target_col, clocks):
+    """Project observed history onto genuine OOF residuals at matching clocks."""
+    origin = clocks.get('origin_col')
+    if history is residuals or not origin or origin not in history or origin not in residuals:
+        return residuals
+    date_cols = [column for column in dict.fromkeys((origin, clocks.get('target_on_col'),
+                                                   clocks.get('available_on_col')))
+                 if column in history and column in residuals]
+    group = clocks.get('group_col')
+    keys = date_cols + ([group] if group in history and group in residuals and group not in date_cols else [])
+    historical_keys, residual_values = history[keys].copy(), residuals[[*keys, target_col]].copy()
+    for key in date_cols:
+        historical_keys[key] = pd.to_datetime(historical_keys[key], utc=True, format='mixed')
+        residual_values[key] = pd.to_datetime(residual_values[key], utc=True, format='mixed')
+    # As in rolling features, duplicate observations at the same event are averaged.
+    residual_by_key = residual_values.groupby(keys, dropna=False, sort=False, observed=True)[target_col].mean()
+    known = historical_keys.join(residual_by_key, on=keys)[target_col]
+    return history.assign(**{target_col: known.to_numpy()})
 
 
 def _blend(predictions, weights):
@@ -74,11 +137,8 @@ def _blend(predictions, weights):
     return result
 
 
-def _simplex_weights(predictions, score):
-    count = len(predictions)
+def _simplex_weights(count, loss):
     uniform = np.full(count, 1 / count)
-    def loss(weights):
-        return score(_blend(predictions, weights))
     candidates = [uniform, *np.eye(count)]
     with threadpool_limits(limits=1):
         try:
@@ -117,15 +177,20 @@ class ConvexBlendEnsemble:
     """Fit 2..16 pipelines using aligned inner OOF predictions and simplex weights.
 
     specs are ModularPipeline option dictionaries including feature_cols. All
-    base models see the same outer inner folds; each model's own tuning remains
-    nested inside its training fold. Full-data refits happen after weight fitting.
+    base models use the same inner folds; member tuning remains nested in each
+    fold's training rows. Set ``split_options={'n_inner_folds': 3}`` (or higher)
+    to score every static training row once. Expanding time folds leave the
+    initial warm-up block unscored and apply the split clocks to each fit.
+    Weights use the mean of validation fold scores. Any empirical decision
+    thresholds use separate training-only OOF predictions. Full-data refits
+    happen after weight fitting.
     """
 
     def __init__(self, task, specs, *, seed=42, split_options=None, selection_metric=None,
                  postprocess='none', postprocess_params=None):
         if not 2 <= len(specs) <= 16:
             raise ValueError('ConvexBlendEnsemble requires 2..16 model specs.')
-        self.specs = [_options(spec, task, seed) for spec in specs]
+        self.specs = [_options(spec, task, seed + index) for index, spec in enumerate(specs)]
         validate_combination(task, self.specs[0]['estimator_id'], self.specs[0].get('objective'), postprocess)
         self.config = dict(task=task, seed=seed, split_options=dict(split_options or {}),
                            selection_metric=selection_metric, postprocess=postprocess,
@@ -136,27 +201,51 @@ class ConvexBlendEnsemble:
         task = config['task']
         context = _context(train_df, target_col, task, context)
         shared_split = _shared_clocks(self.specs, context, config['split_options'])
-        folds = _folds(train_df, target_col, task, config['seed'], self.specs[0], shared_split, context)
-        predictions = []
-        for spec in self.specs:
-            positions, prediction = _oof(train_df, target_col, spec, folds, context)
-            predictions.append(prediction)
-        truth = train_df.iloc[positions][target_col].to_numpy()
-        classes = context.get('classes')
-        if classes is not None:
-            truth = np.array([list(classes).index(value) for value in truth])
+        context = _with_split_clocks(context, shared_split)
         split = _split_config(self.specs[0], context)
         split.update(shared_split)
-        group_col = split.get('group_col') or (split.get('origin_col') if task == 'ranking' else None)
-        groups = train_df.iloc[positions][group_col].to_numpy() if group_col else None
-        metric = config['selection_metric'] or split.get('selection_metric') or {
-            'regression': 'mae', 'binary': 'brier', 'multiclass': 'logloss', 'ranking': 'ndcg'}[task]
-        def score(prediction):
-            return _selection_score(truth, prediction, task=task, metric=metric, groups=groups,
-                                    classes=None if classes is None else np.arange(len(classes)),
-                                    capacity=split.get('capacity'))
-        weights = _simplex_weights(predictions, score)
-        postprocessor = fit_postprocessor(truth, _blend(predictions, weights), mode=config['postprocess'],
+        metric, objective = _selection_contract(task, config['selection_metric'] or split.get('selection_metric'),
+                                                None, split.get('primary_metric'), context)
+        classes = context['classes'] if task in {'binary', 'multiclass'} else None
+        threshold_policy = _selection_threshold_policy(task, objective, context)
+        folds = _folds(train_df, target_col, task, config['seed'], self.specs[0], shared_split, context)
+        member_predictions = [_oof(train_df, target_col, spec, folds, context) for spec in self.specs]
+        query_col = (split.get('origin_col') or split.get('group_col')) if task == 'ranking' else None
+        row_id_col = context.get('row_id_col')
+        prepared = []
+        for (train, valid), predictions in zip(folds, zip(*member_predictions, strict=True), strict=True):
+            validation = train_df.iloc[valid]
+            groups = validation[query_col] if query_col else None
+            if query_col and query_col == split.get('origin_col'):
+                groups = pd.to_datetime(groups, utc=True, errors='raise', format='mixed')
+            row_ids = validation[row_id_col].to_numpy() if row_id_col in validation else None
+            calibration = None
+            if threshold_policy == EMPIRICAL_CALIBRATION:
+                calibration = _calibration_oof(train_df.iloc[train], target_col, self.specs, classes, context,
+                                               seed=config['seed'], n_splits=split.get('n_splits', 3))
+            prepared.append((validation[target_col].to_numpy(), predictions, groups, row_ids, calibration))
+
+        def loss(weights):
+            scores = []
+            for truth, predictions, groups, row_ids, calibration in prepared:
+                threshold = None
+                if calibration is not None:
+                    labels, calibration_predictions = calibration
+                    threshold = _binary_threshold(*_selection_costs(objective, context), classes=classes, labels=labels,
+                                                  predictions=_blend(calibration_predictions, weights))
+                scores.append(_selection_fold(
+                    truth, _blend(predictions, weights), task=task, metric=metric, spec=objective,
+                    groups=groups, classes=classes, capacity=split.get('capacity'), context=context,
+                    row_ids=row_ids, threshold=threshold,
+                ))
+            return _aggregate_selection(task, metric, objective, scores)
+
+        weights = _simplex_weights(len(self.specs), loss)
+        truth = np.concatenate([fold[0] for fold in prepared])
+        if classes is not None:
+            truth = pd.Index(classes).get_indexer(truth)
+        prediction = np.concatenate([_blend(fold[1], weights) for fold in prepared])
+        postprocessor = fit_postprocessor(truth, prediction, mode=config['postprocess'],
                                           **config['postprocess_params'])
         models = [ModularPipeline(**spec).fit(train_df, target_col, context) for spec in self.specs]
         return validate_state({'kind': 'convex_blend', 'config': config.copy(), 'models': models,
@@ -164,7 +253,8 @@ class ConvexBlendEnsemble:
 
     def predict(self, eval_df, state, context=None):
         validate_state(state)
-        predictions = [predict_modular_pipeline(eval_df, model, context) for model in state['models']]
+        predictions = [_replay_member(eval_df, model, context, self.specs[index] if index < len(self.specs) else {})
+                       for index, model in enumerate(state['models'])]
         return apply_postprocessor(_blend(predictions, state['blend_weights']), state['postprocessor'])
 
 
@@ -173,13 +263,15 @@ class TwoStageResidualPipeline:
 
     Chronological warm-up rows without OOF predictions are excluded from stage two.
     Stage one is refitted on all training rows. Stage two keeps the OOF residual
-    training fit. Optional calibration uses another held-out stage-two split.
+    training fit. The residual target history uses those OOF residuals. External
+    observed history still supplies exogenous features and feature hook inputs.
+    Optional calibration uses another held-out stage-two split.
     """
 
     def __init__(self, feature_cols, stage1_spec, stage2_spec, *, seed=42,
                  postprocess='none', postprocess_params=None, split_options=None):
         self.stage1 = _options(stage1_spec, 'regression', seed, feature_cols)
-        self.stage2 = _options(stage2_spec, 'regression', seed, feature_cols)
+        self.stage2 = _options(stage2_spec, 'regression', seed + 1, feature_cols)
         validate_combination('regression', self.stage1['estimator_id'], self.stage1.get('objective'), postprocess)
         self.config = dict(seed=seed, postprocess=postprocess, postprocess_params=dict(postprocess_params or {}),
                            split_options=dict(split_options or {}))
@@ -188,12 +280,20 @@ class TwoStageResidualPipeline:
         context = dict(context or {})
         config = self.config
         shared_split = _shared_clocks([self.stage1, self.stage2], context, config['split_options'])
+        context = _with_split_clocks(context, shared_split)
         folds = _folds(train_df, target_col, 'regression', config['seed'], self.stage1, shared_split, context)
-        positions, prediction = _oof(train_df, target_col, self.stage1, folds, context)
+        positions = np.concatenate([valid for _, valid in folds])
+        prediction = np.concatenate(_oof(train_df, target_col, self.stage1, folds, context))
         residual_frame = train_df.iloc[positions].copy()
         truth = residual_frame[target_col].to_numpy(dtype=float)
         residual_frame[target_col] = truth - prediction
-        residual_context = {**context, 'history_df': residual_frame}
+        actual_history = context.get('history_df')
+        if actual_history is None:
+            actual_history = train_df if context.get('history_policy') == 'rolling_observed' else residual_frame
+        residual_context = {**context, 'history_df': actual_history}
+        if (self.stage2.get('history_config') is not None and actual_history is not residual_frame
+                and context.get('history_enabled') is not False):
+            residual_context['_feature_history_df'] = _residual_history(actual_history, residual_frame, target_col, shared_split)
         if config['postprocess'] in {'none', 'clip_bounds'}:
             postprocessor = fit_postprocessor([], [], mode=config['postprocess'], **config['postprocess_params'])
         else:
@@ -202,7 +302,7 @@ class TwoStageResidualPipeline:
             calibration_truth, calibration_pred = [], []
             for train, valid in folds:
                 inner_train = train_df.iloc[train]
-                inner_context = {**context, 'history_df': inner_train}
+                inner_context = _fold_context(train_df, inner_train, self.stage1, context)
                 nested = TwoStageResidualPipeline(
                     list(dict.fromkeys([*self.stage1['feature_cols'], *self.stage2['feature_cols']])),
                     self.stage1, self.stage2, seed=config['seed'], split_options=shared_split)
@@ -218,8 +318,15 @@ class TwoStageResidualPipeline:
 
     def predict(self, eval_df, state, context=None):
         validate_state(state)
-        # Stage two's stored history contains residuals; raw target history must not replace it.
-        residual_context = {key: value for key, value in (context or {}).items() if key != 'history_df'}
-        prediction = predict_modular_pipeline(eval_df, state['stage1'], context)
-        prediction += predict_modular_pipeline(eval_df, state['stage2'], residual_context)
+        residual_context = dict(context or {})
+        actual_history = residual_context.get('history_df')
+        stage2 = state['stage2']
+        if (actual_history is not None and stage2['config']['history_config'] is not None
+                and residual_context.get('history_enabled') is not False):
+            residuals = stage2.get('feature_history') or stage2['history']
+            clocks = _split_config(stage2['config'], {**stage2.get('history_rules', {}), **residual_context})
+            residual_context['_feature_history_df'] = _residual_history(actual_history, pd.DataFrame(residuals),
+                                                                        stage2['target_col'], clocks)
+        prediction = _replay_member(eval_df, state['stage1'], context, self.stage1)
+        prediction += _replay_member(eval_df, stage2, residual_context, self.stage2)
         return apply_postprocessor(prediction, state['postprocessor'])

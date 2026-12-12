@@ -138,6 +138,7 @@
       "additionalProperties": false,
       "properties": {
         "reference_id": {
+          "description": "이 외부 자료를 가리키는 고유 ID입니다.",
           "title": "Reference Id",
           "type": "string"
         },
@@ -150,9 +151,11 @@
               "type": "null"
             }
           ],
+          "description": "입력으로 제공된 실제 외부 자료의 프로필 artifact_id만 씁니다. 커넥터 후보나 프로필이 없는 자료는 null입니다.",
           "title": "Source Artifact Id"
         },
         "status": {
+          "description": "커넥터로 제안하는 후보는 candidate를 씁니다. joined는 실제 조인과 검증을 마친 외부 자료에만 씁니다.",
           "enum": [
             "candidate",
             "joined",
@@ -171,6 +174,7 @@
               "type": "null"
             }
           ],
+          "description": "외부 값이 적용되는 날짜나 시각을 담은 열 이름입니다. 열을 모르면 null로 둡니다.",
           "title": "Effective At Column"
         },
         "published_at_column": {
@@ -182,9 +186,11 @@
               "type": "null"
             }
           ],
+          "description": "그 판본의 값을 처음 공개하거나 수신한 시각을 담은 열 이름입니다. 열을 모르면 null로 둡니다.",
           "title": "Published At Column"
         },
         "join_keys": {
+          "description": "외부 자료 쪽 조인 키 목록입니다. 외부 날짜 키는 public_holidays가 [\"calendar_date\"], weather_forecast가 [\"forecast_target_date\"], macro_indicator가 [\"observation_date\"]입니다. generic_public_table은 외부 표의 실제 키 열 이름을 씁니다. 커넥터 후보는 right_on을 그대로 복사하거나 []로 둡니다. 내장 커넥터는 left_on과 right_on을 모두 null로 두면 엔티티의 서비스 날짜나 이벤트 날짜에 자동으로 연결합니다.",
           "items": {
             "type": "string"
           },
@@ -192,6 +198,7 @@
           "type": "array"
         },
         "rationale": {
+          "description": "이 자료가 어떤 판단에 쓰이는지와 조인 가능 여부의 근거를 적습니다.",
           "title": "Rationale",
           "type": "string"
         },
@@ -201,7 +208,8 @@
               "enum": [
                 "public_holidays",
                 "weather_forecast",
-                "macro_indicator"
+                "macro_indicator",
+                "generic_public_table"
               ],
               "type": "string"
             },
@@ -209,6 +217,7 @@
               "type": "null"
             }
           ],
+          "description": "지원하는 커넥터인 public_holidays, weather_forecast, macro_indicator, generic_public_table 중 하나를 씁니다. 커넥터를 쓰지 않으면 connector, parameters, base_entity, left_on, right_on은 모두 null입니다.",
           "title": "Connector"
         },
         "parameters": {
@@ -219,7 +228,8 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "connector를 지정한 경우에만 필요한 조회 설정을 적습니다. 설정이 없으면 null입니다. generic은 generic_public_table에만 쓰고 다른 커넥터에서는 null로 둡니다."
         },
         "base_entity": {
           "anyOf": [
@@ -230,6 +240,7 @@
               "type": "null"
             }
           ],
+          "description": "커넥터를 붙일 실제 내부 원장의 엔티티 이름입니다. entities에서 source_status가 materialized인 이름을 씁니다. connector가 null이면 null입니다.",
           "title": "Base Entity"
         },
         "left_on": {
@@ -244,6 +255,7 @@
               "type": "null"
             }
           ],
+          "description": "base_entity의 조인 열 이름입니다. 예를 들어 [\"service_date\"]를 씁니다. right_on과 개수와 순서를 맞춥니다. 외부 날짜 키는 public_holidays가 [\"calendar_date\"], weather_forecast가 [\"forecast_target_date\"], macro_indicator가 [\"observation_date\"]입니다. generic_public_table은 외부 표의 실제 키 열 이름을 씁니다. 내장 커넥터는 left_on과 right_on을 모두 null로 두면 엔티티의 서비스 날짜나 이벤트 날짜에 자동으로 연결합니다. connector가 null이면 null입니다.",
           "title": "Left On"
         },
         "right_on": {
@@ -258,7 +270,50 @@
               "type": "null"
             }
           ],
+          "description": "외부 날짜 키는 public_holidays가 [\"calendar_date\"], weather_forecast가 [\"forecast_target_date\"], macro_indicator가 [\"observation_date\"]입니다. generic_public_table은 외부 표의 실제 키 열 이름을 씁니다. left_on과 개수를 맞추고 같은 위치의 열끼리 연결합니다. join_keys에는 right_on을 그대로 쓰거나 []를 씁니다. 내장 커넥터는 left_on과 right_on을 모두 null로 두면 엔티티의 서비스 날짜나 이벤트 날짜에 자동으로 연결합니다. connector가 null이면 null입니다.",
           "title": "Right On"
+        },
+        "url": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "generic_public_table의 공개 파일, API 또는 카탈로그 주소입니다. 그 외에는 null입니다.",
+          "title": "Url"
+        },
+        "name": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "generic_public_table의 자료 이름입니다. 그 외에는 null입니다.",
+          "title": "Name"
+        },
+        "source_identifiers": {
+          "anyOf": [
+            {
+              "items": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "generic_public_table의 출처를 식별하는 자료 ID나 별칭을 중복 없이 적습니다. 그 외에는 null입니다.",
+          "title": "Source Identifiers"
         }
       },
       "required": [
@@ -273,7 +328,10 @@
         "parameters",
         "base_entity",
         "left_on",
-        "right_on"
+        "right_on",
+        "url",
+        "name",
+        "source_identifiers"
       ],
       "title": "ExternalReferenceProposal",
       "type": "object"
@@ -417,6 +475,234 @@
       "title": "GapProposal",
       "type": "object"
     },
+    "GenericPublicParameters": {
+      "additionalProperties": false,
+      "properties": {
+        "data_format": {
+          "anyOf": [
+            {
+              "enum": [
+                "json",
+                "csv",
+                "catalog"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Data Format"
+        },
+        "dataset_id": {
+          "anyOf": [
+            {
+              "maxLength": 200,
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Dataset Id"
+        },
+        "catalog_url": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Catalog Url"
+        },
+        "access": {
+          "anyOf": [
+            {
+              "enum": [
+                "public",
+                "credentials",
+                "internal",
+                "stream"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Access"
+        },
+        "join_key_columns": {
+          "anyOf": [
+            {
+              "items": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "maxItems": 32,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Join Key Columns"
+        },
+        "feature_columns": {
+          "anyOf": [
+            {
+              "items": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "maxItems": 100,
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Feature Columns"
+        },
+        "published_at_column": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Published At Column"
+        },
+        "effective_at_column": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Effective At Column"
+        },
+        "availability_basis": {
+          "anyOf": [
+            {
+              "enum": [
+                "known_in_advance",
+                "after_close"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Availability Basis"
+        },
+        "json_rows_key": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Json Rows Key"
+        },
+        "license": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "License"
+        }
+      },
+      "title": "GenericPublicParameters",
+      "type": "object",
+      "required": [
+        "data_format",
+        "dataset_id",
+        "catalog_url",
+        "access",
+        "join_key_columns",
+        "feature_columns",
+        "published_at_column",
+        "effective_at_column",
+        "availability_basis",
+        "json_rows_key",
+        "license"
+      ]
+    },
+    "ObservationProposal": {
+      "additionalProperties": false,
+      "properties": {
+        "observation_id": {
+          "minLength": 1,
+          "title": "Observation Id",
+          "type": "string"
+        },
+        "topic": {
+          "minLength": 1,
+          "title": "Topic",
+          "type": "string"
+        },
+        "summary": {
+          "minLength": 1,
+          "title": "Summary",
+          "type": "string"
+        },
+        "evidence": {
+          "minLength": 1,
+          "title": "Evidence",
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "observed",
+            "hypothesis",
+            "quirk",
+            "caveat"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "related_properties": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "title": "Related Properties",
+          "type": "array"
+        }
+      },
+      "required": [
+        "observation_id",
+        "topic",
+        "summary",
+        "evidence",
+        "kind",
+        "related_properties"
+      ],
+      "title": "ObservationProposal",
+      "type": "object"
+    },
     "OntologyPayload": {
       "additionalProperties": false,
       "properties": {
@@ -507,6 +793,20 @@
             }
           ],
           "title": "Excluded Inputs"
+        },
+        "observations": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/ObservationProposal"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Observations"
         }
       },
       "required": [
@@ -517,7 +817,8 @@
         "external_references",
         "actions",
         "gaps",
-        "excluded_inputs"
+        "excluded_inputs",
+        "observations"
       ],
       "title": "OntologyPayload",
       "type": "object"
@@ -538,6 +839,7 @@
           "type": "string"
         },
         "availability": {
+          "description": "값을 사용할 수 있게 된 시점입니다. 등록된 시점을 따릅니다. input에는 static, known_in_advance, 또는 결정 전에 쓸 수 있다는 근거가 있는 at_event와 after_close를 씁니다. unknown과 after_outcome은 input에 쓸 수 없습니다.",
           "enum": [
             "known_in_advance",
             "at_event",
@@ -558,9 +860,11 @@
               "type": "null"
             }
           ],
+          "description": "값을 언제부터 쓸 수 있는지 뒷받침하는 자료나 상담 합의입니다. input이 at_event 또는 after_close이면 결정 전 조회 조건을 반드시 적습니다. 예를 들어 전일 마감까지 확정된 값만 사용합니다.",
           "title": "Availability Basis"
         },
         "role": {
+          "description": "열의 용도입니다. 결정 전에 쓸 수 있는 값만 input으로 둡니다. 시점 근거가 없는 보조 열은 metadata와 unknown으로 두고, 결과 이후에 확정되는 예측 후보는 excluded_inputs에 적습니다.",
           "enum": [
             "key",
             "input",
@@ -611,6 +915,7 @@
               "type": "null"
             }
           ],
+          "description": "public_holidays에 쓸 두 글자 ISO 국가 코드입니다. 예를 들어 KR 또는 US를 씁니다.",
           "title": "Country"
         },
         "latitude": {
@@ -624,6 +929,7 @@
               "type": "null"
             }
           ],
+          "description": "weather_forecast 대상 지점의 위도(도)입니다.",
           "title": "Latitude"
         },
         "longitude": {
@@ -637,6 +943,7 @@
               "type": "null"
             }
           ],
+          "description": "weather_forecast 대상 지점의 경도(도)입니다.",
           "title": "Longitude"
         },
         "date_start": {
@@ -649,6 +956,7 @@
               "type": "null"
             }
           ],
+          "description": "조회 범위의 시작일(포함)입니다. YYYY-MM-DD로 씁니다. 예보 아카이브는 open_meteo가 2022-01-01부터, gfs_archive가 2021-05-01부터 자료를 제공합니다.",
           "title": "Date Start"
         },
         "date_end": {
@@ -661,6 +969,7 @@
               "type": "null"
             }
           ],
+          "description": "조회 범위의 종료일(포함)입니다. date_start보다 이르지 않은 날짜를 YYYY-MM-DD로 씁니다.",
           "title": "Date End"
         },
         "macro_series": {
@@ -672,6 +981,7 @@
               "type": "null"
             }
           ],
+          "description": "macro_indicator에서 지원하는 ECB 일별 유로 기준 환율 계열입니다. 예를 들어 D.USD.EUR.SP00.A를 씁니다.",
           "title": "Macro Series"
         },
         "publication_lag_days": {
@@ -685,7 +995,64 @@
               "type": "null"
             }
           ],
+          "description": "macro_indicator에서 관측일 이후 값이 공개됐다고 볼 수 있는 최소 일수입니다. 1~30일로 씁니다.",
           "title": "Publication Lag Days"
+        },
+        "timezone": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "서비스 날짜의 기준이 되는 IANA 시간대입니다. 예를 들어 Asia/Seoul 또는 UTC를 씁니다.",
+          "title": "Timezone"
+        },
+        "weather_provider": {
+          "anyOf": [
+            {
+              "enum": [
+                "gfs_archive",
+                "open_meteo"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "weather_forecast의 예보 출처입니다. GFS 아카이브는 gfs_archive, Open-Meteo는 open_meteo를 씁니다. 예보 아카이브는 open_meteo가 2022-01-01부터, gfs_archive가 2021-05-01부터 자료를 제공합니다.",
+          "title": "Weather Provider"
+        },
+        "holiday_provider": {
+          "anyOf": [
+            {
+              "enum": [
+                "nager",
+                "us_opm"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "public_holidays의 휴일 출처입니다. Nager.Date는 nager, 미국 연방 휴일은 us_opm을 쓸 수 있습니다.",
+          "title": "Holiday Provider"
+        },
+        "generic": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GenericPublicParameters"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "generic_public_table의 형식, 출처, 키, 값 열, 가용 시각 설정입니다. 그 외 커넥터는 null로 둡니다."
         }
       },
       "title": "PublicParametersProposal",
@@ -697,7 +1064,11 @@
         "date_start",
         "date_end",
         "macro_series",
-        "publication_lag_days"
+        "publication_lag_days",
+        "timezone",
+        "weather_provider",
+        "holiday_provider",
+        "generic"
       ]
     },
     "RelationshipProposal": {

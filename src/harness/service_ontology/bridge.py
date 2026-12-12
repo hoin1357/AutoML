@@ -7,13 +7,17 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from json import loads
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeVar
 from urllib.parse import quote
+
+from pydantic import BaseModel, ValidationError
 
 from harness.broker.context import RoleArtifact, RoleScope
 from harness.broker.dto import EntityProposal, OntologyProposal
 from harness.broker.injection_guard import InjectionBlocked, validate_output
-from harness.broker.ontology_validation import OntologySource, OntologySources, _comparable
+from harness.broker.ontology_validation import (
+    OntologySource, OntologySources, _comparable, generic_source_aliases, validate_observations,
+)
 from harness.contracts.common import canonical_sha256
 
 from .catalog import ServiceOntology
@@ -24,6 +28,61 @@ if TYPE_CHECKING:
 
 _CATALOG_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}\Z")
 _CARDINALITIES = {"one_to_one": "1:1", "one_to_many": "1:N", "many_to_one": "N:1", "unknown": "unknown"}
+CONVERSION_FAILED = "ontology_conversion_invalid"
+_ENTITY = "ontology_entity_invalid"
+_ENTITY_KEY = "ontology_entity_key_invalid"
+_RELATIONSHIP_ENDPOINT = "ontology_relationship_endpoint_invalid"
+_RELATIONSHIP_KEY = "ontology_relationship_key_invalid"
+_EXTERNAL_REFERENCE = "ontology_external_reference_invalid"
+_PROPERTY_CLOCK = "ontology_property_clock_invalid"
+_PROPERTY_TYPE = "ontology_property_type_invalid"
+_Model = TypeVar("_Model", bound=BaseModel)
+
+
+class OntologyConversionError(ValueError):
+    """Local conversion detail paired with a static retry code."""
+
+    def __init__(self, message: str, *, code: str = CONVERSION_FAILED) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def _field_error_code(location: tuple[str | int, ...]) -> str:
+    if location[:1] == ("payload",):
+        location = location[1:]
+    collection, field = location[:1], location[2:3]
+    if collection == ("entities",):
+        if field in {("key",), ("key_columns",)}:
+            return _ENTITY_KEY
+        if field == ("available_at_column",):
+            return _PROPERTY_CLOCK
+        if field == ("properties",):
+            property_field = location[4:5]
+            if property_field in {("availability",), ("availability_basis",)}:
+                return _PROPERTY_CLOCK
+            if property_field == ("data_type",):
+                return _PROPERTY_TYPE
+        if field in {(), ("name",), ("entity_id",), ("source_artifact_id",), ("source_table_id",),
+                     ("source_status",), ("status",)}:
+            return _ENTITY
+    if collection == ("relationships",):
+        if field in {("left_entity",), ("right_entity",), ("from_entity",), ("to_entity",)}:
+            return _RELATIONSHIP_ENDPOINT
+        if field in {("left_columns",), ("right_columns",), ("keys",)}:
+            return _RELATIONSHIP_KEY
+    if collection == ("external_references",):
+        return _EXTERNAL_REFERENCE
+    return CONVERSION_FAILED
+
+
+def _validate_conversion(model: type[_Model], value: Mapping) -> _Model:
+    try:
+        return model.model_validate(value)
+    except ValidationError as error:
+        issues = error.errors(include_input=False, include_context=False, include_url=False)
+        codes = (_field_error_code(issue["loc"]) for issue in issues)
+        code = next((code for code in codes if code != CONVERSION_FAILED), CONVERSION_FAILED)
+        raise OntologyConversionError(str(error), code=code) from error
 
 
 def _catalog_id(value: str, kind: str) -> str:
@@ -144,11 +203,6 @@ def _source_column(name, meta):
 def _catalog_property(column, table_id, physical, declared, *, excluded):
     meta = physical.get(column, {})
     description = declared.meaning if declared else meta.get("meaning", f"Source column {column}")
-    notes = []
-    if declared:
-        notes.append(f"The ontology classifies this column as {declared.role}.")
-        if declared.special_values:
-            notes.append("Special values include " + " / ".join(declared.special_values) + ".")
     actual_availability = declared.availability if declared else "unknown"
     basis = declared.availability_basis if declared else None
     if excluded or (declared and declared.role == "outcome" and actual_availability != "after_outcome"):
@@ -158,10 +212,12 @@ def _catalog_property(column, table_id, physical, declared, *, excluded):
     return {
         "name": column,
         "data_type": declared.data_type if declared else meta.get("data_type", "unknown"),
-        "meaning": " ".join((description, *notes)),
+        "meaning": description,
         "availability": actual_availability,
         "availability_basis": basis,
         "sources": [{"table_id": table_id, "column": column}] if column in physical else [],
+        "role": declared.role if declared else None,
+        "special_values": (declared.special_values or []) if declared else [],
     }
 
 
@@ -175,6 +231,8 @@ class _EntityBinding:
 
 def _entity(binding, tables, related_columns, excluded):
     proposal = binding.proposal
+    if len(proposal.key_columns) != len(set(proposal.key_columns)):
+        raise OntologyConversionError(f"Invalid key for {binding.entity_id}", code=_ENTITY_KEY)
     table = tables.get(binding.table_id, {})
     physical = {column["name"]: column for column in table.get("columns", [])}
     declared = {prop.column: prop for prop in proposal.properties or []}
@@ -206,8 +264,16 @@ def _relationships(payload, bindings):
     links = []
     related_columns = {name: [] for name in bindings}
     for number, proposal in enumerate(payload.relationships, start=1):
-        left = bindings[proposal.left_entity]
-        right = bindings[proposal.right_entity]
+        try:
+            left = bindings[proposal.left_entity]
+            right = bindings[proposal.right_entity]
+        except KeyError as error:
+            raise OntologyConversionError("A relationship needs known endpoints", code=_RELATIONSHIP_ENDPOINT) from error
+        try:
+            keys = [{"from_property": first, "to_property": second}
+                    for first, second in zip(proposal.left_columns, proposal.right_columns, strict=True)]
+        except ValueError as error:
+            raise OntologyConversionError(str(error), code=_RELATIONSHIP_KEY) from error
         related_columns[proposal.left_entity].extend(proposal.left_columns)
         related_columns[proposal.right_entity].extend(proposal.right_columns)
         evidence = proposal.evidence
@@ -220,8 +286,7 @@ def _relationships(payload, bindings):
             "relationship_id": f"relationship-{number}", "from_entity": left.entity_id, "to_entity": right.entity_id,
             "meaning": description, "cardinality": _CARDINALITIES[proposal.expected_cardinality],
             "status": proposal.status if proposal.status in {"validated", "unavailable"} else "defined",
-            "keys": [{"from_property": first, "to_property": second}
-                     for first, second in zip(proposal.left_columns, proposal.right_columns, strict=True)],
+            "keys": keys,
             "evidence": evidence,
         })
     return links, related_columns
@@ -238,7 +303,7 @@ def _cover_unmapped_columns(tables, entities):
             continue
         entity_id = f"inventory-{canonical_sha256(table_id)[:24]}"
         if entity_id in existing:
-            raise ValueError("Source coverage would duplicate an entity identifier")
+            raise OntologyConversionError("Source coverage would duplicate an entity identifier", code=_ENTITY)
         existing.add(entity_id)
         entities.append({
             "entity_id": entity_id, "description": f"Unassigned source columns in {table['table']}",
@@ -257,7 +322,7 @@ def _accepted_proposal(proposal):
     payload = dict(proposal["payload"])
     # Broker receipts omit nullable fields, including this required provider field.
     payload["entities"] = [{"available_at_column": None, **item} for item in payload["entities"]]
-    return OntologyProposal.model_validate({"action": proposal["action"], "payload": payload})
+    return _validate_conversion(OntologyProposal, {"action": proposal["action"], "payload": payload})
 
 
 def _catalog_references(payload, reference_sources, approvals, table_ids, links, bindings, tables):
@@ -291,8 +356,8 @@ def _catalog_references(payload, reference_sources, approvals, table_ids, links,
             details.append("No physical join has been established.")
         references.append({
             "reference_id": reference_id,
-            "name": _safe_metadata_text(approved.get("name"), default=ref.reference_id),
-            "url": _safe_metadata_text(approved.get("url"), approved.get("source_url"), table.get("source_url"),
+            "name": _safe_metadata_text(approved.get("name"), ref.name, default=ref.reference_id),
+            "url": _safe_metadata_text(approved.get("url"), approved.get("source_url"), ref.url, table.get("source_url"),
                                        default=f"urn:harness:reference:{quote(ref.reference_id, safe='')}"),
             "status": ref.status,
             "rationale": ref.rationale,
@@ -304,6 +369,8 @@ def _catalog_references(payload, reference_sources, approvals, table_ids, links,
             "relationship_ids": relationship_ids,
         })
         if ref.connector:
+            if ref.base_entity and ref.base_entity not in bindings:
+                raise OntologyConversionError("An external reference needs a known base entity", code=_EXTERNAL_REFERENCE)
             references[-1].update({
                 "connector": ref.connector,
                 "parameters": ref.parameters.model_dump(exclude_none=True) if ref.parameters else None,
@@ -311,8 +378,24 @@ def _catalog_references(payload, reference_sources, approvals, table_ids, links,
                 "left_on": ref.left_on or [], "right_on": ref.right_on or [],
                 "source_identifiers": list(dict.fromkeys(filter(None, (
                     ref.reference_id, ref.source_artifact_id, source.table_id if source else None, table_id,
+                    *generic_source_aliases(ref),
                 )))),
             })
+        if ref.connector == "generic_public_table":
+            reference = references[-1]
+            parameters = reference["parameters"] or {}
+            generic = parameters.get("generic", {})
+            if ref.effective_at_column:
+                generic.setdefault("effective_at_column", ref.effective_at_column)
+            if ref.join_keys:
+                generic.setdefault("join_key_columns", ref.join_keys)
+            if generic:
+                parameters["generic"] = generic
+            if ref.left_on and ref.right_on is None:
+                reference["right_on"] = generic.get("join_key_columns", [])
+            reference.update(parameters=parameters or None,
+                             published_at_column=ref.published_at_column or generic.get("published_at_column"),
+                             availability_basis=generic.get("availability_basis"))
     return references
 
 
@@ -382,6 +465,8 @@ def ontology_proposal_to_service_ontology(
     if approved_proposal.action != "propose_ontology":
         raise ValueError("A clarification does not define a service ontology")
     payload = approved_proposal.payload
+    observations = payload.observations or []
+    validate_observations(observations)
     source_ids = {entity.source_artifact_id for entity in payload.entities} | {
         ref.source_artifact_id for ref in payload.external_references or [] if ref.source_artifact_id
     }
@@ -394,6 +479,7 @@ def ontology_proposal_to_service_ontology(
     service.update(service_approval)
 
     bindings = {}
+    entity_ids = set()
     table_ids = {}
     table_counts = Counter(source.table_id for source in sources.tables)
     for source in sources.tables:
@@ -402,15 +488,20 @@ def ontology_proposal_to_service_ontology(
         table_ids[_source_key(source)] = _catalog_id(name, "table")
     for entity in payload.entities:
         if entity.name in bindings:
-            raise ValueError("Duplicate proposal entity name")
+            raise OntologyConversionError("Duplicate proposal entity name", code=_ENTITY)
+        entity_id = _catalog_id(entity.name, "entity")
+        if entity_id in entity_ids:
+            raise OntologyConversionError("Duplicate ontology identifier", code=_ENTITY)
+        entity_ids.add(entity_id)
         table_id = entity.source_table_id
         if table_id is not None and not table_id.strip():
-            raise ValueError("A source table identifier must be nonempty")
+            raise OntologyConversionError("A source table identifier must be nonempty", code=_ENTITY)
         source = sources.resolve(entity.source_artifact_id, table_id or entity.name, exact=table_id is not None)
         if source is None and (table_id is not None or entity.source_status not in {"documented", "unavailable"}):
-            raise ValueError("An entity needs an unambiguous source profile")
-        bindings[entity.name] = _EntityBinding(entity, _catalog_id(entity.name, "entity"),
-                                              table_ids[_source_key(source)] if source else None, source)
+            raise OntologyConversionError("An entity needs an unambiguous source profile", code=_ENTITY)
+        bindings[entity.name] = _EntityBinding(
+            entity, entity_id, table_ids[_source_key(source)] if source else None, source,
+        )
     reference_sources = {}
     external_tables = {}
     for ref in payload.external_references or []:
@@ -419,7 +510,7 @@ def ontology_proposal_to_service_ontology(
         if source is not None:
             key = _source_key(source)
             if key in external_tables:
-                raise ValueError("A source table must have one external reference")
+                raise OntologyConversionError("A source table must have one external reference", code=_EXTERNAL_REFERENCE)
             external_tables[key] = _catalog_id(ref.reference_id, "reference")
     undeclared_external = {}
     for source in sources.tables:
@@ -443,6 +534,8 @@ def ontology_proposal_to_service_ontology(
         "join_or_blocker": "An approved join is required for decision inputs.",
         "license": tables[table_id]["license"],
     } for ref_id, table_id in undeclared_external.items())
+    if len(catalog_refs) != len({ref["reference_id"] for ref in catalog_refs}):
+        raise OntologyConversionError("Duplicate ontology identifier", code=_EXTERNAL_REFERENCE)
     gaps, actions = _gaps_and_actions(payload, bindings, entities)
 
     identity = _safe_metadata_text(service_id, service.get("service_id"), default="service")
@@ -458,11 +551,12 @@ def ontology_proposal_to_service_ontology(
         from .enrichment import _rejection_names
 
         rejected_sources = sorted(_rejection_names(design_agreement))
-    ontology = ServiceOntology.model_validate({
+    ontology = _validate_conversion(ServiceOntology, {
         "service_id": _catalog_id(identity, "service"),
         "service_name": _safe_metadata_text(service_name, service.get("service_name"), default=identity),
         "scope": " ".join(catalog_scope), "inventory": list(tables.values()), "entities": entities,
         "relationships": links, "external_references": catalog_refs, "gaps": gaps, "actions": actions,
+        "observations": [observation.model_dump(mode="json") for observation in observations],
         "rejected_sources": rejected_sources,
     })
     if enrichment_dir is not None:

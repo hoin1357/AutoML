@@ -6,13 +6,13 @@
 
 | 파일 | 이전 줄 | 현재 줄 | 줄 감소율 | 이전 글자 | 현재 글자 | 줄인 글자 | 글자 감소율 |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| [common_rules.md](../prompts/common_rules.md) | 7 | 7 | 0.00% | 466 | 379 | 87 | 18.67% |
-| [consultation.md](../prompts/consultation.md) | 36 | 28 | 22.22% | 5,045 | 2,774 | 2,271 | 45.01% |
-| [ontology.md](../prompts/ontology.md) | 32 | 21 | 34.38% | 4,779 | 2,498 | 2,281 | 47.73% |
-| [model_design.md](../prompts/model_design.md) | 70 | 44 | 37.14% | 9,041 | 4,597 | 4,444 | 49.15% |
+| [common_rules.md](../prompts/releases/2.4.0-prompt-compression.1/common_rules.md) | 7 | 7 | 0.00% | 466 | 379 | 87 | 18.67% |
+| [consultation.md](../prompts/releases/2.4.0-prompt-compression.1/consultation.md) | 36 | 28 | 22.22% | 5,045 | 2,774 | 2,271 | 45.01% |
+| [ontology.md](../prompts/releases/2.4.0-prompt-compression.1/ontology.md) | 32 | 21 | 34.38% | 4,779 | 2,498 | 2,281 | 47.73% |
+| [model_design.md](../prompts/releases/2.4.0-prompt-compression.1/model_design.md) | 70 | 44 | 37.14% | 9,041 | 4,597 | 4,444 | 49.15% |
 | **프롬프트 합계** | 145 | 100 | 31.03% | 19,331 | 10,248 | 9,083 | 46.99% |
 
-편집 전후에 같은 방식으로 UTF-8 텍스트를 읽었다. CRLF와 LF는 모두 줄바꿈 한 글자로 세고 마지막 줄바꿈도 포함했다. 줄 수는 `len(text.splitlines())`, 글자 수는 `len(text)`로 계산했다. 릴리스 메타데이터는 따로 측정했다. `manifest.json`은 41줄에서 41줄, 1,060자에서 1,032자로 28자(2.64%) 줄었다. [활성 매니페스트](../prompts/manifest.json)
+편집 전후에 같은 방식으로 UTF-8 텍스트를 읽었다. CRLF와 LF는 모두 줄바꿈 한 글자로 세고 마지막 줄바꿈도 포함했다. 줄 수는 `len(text.splitlines())`, 글자 수는 `len(text)`로 계산했다. 릴리스 메타데이터는 따로 측정했다. `manifest.json`은 41줄에서 41줄, 1,060자에서 1,032자로 28자(2.64%) 줄었다. [활성 매니페스트](../prompts/releases/2.4.0-prompt-compression.1/manifest.json)
 
 루트의 Markdown 9개 전체를 합치면 20,613자에서 11,530자로 44.06% 줄었다.
 
