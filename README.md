@@ -1,25 +1,34 @@
-# AutoML v3.3
+# AutoML v3.4
 
-고객이 **언제, 무엇을 보고, 어떤 행동을 결정할지**부터 정합니다. LLM이 데이터의 뜻과 모델을 설계하고, 프로그램이 같은 기준으로 규칙과 모델을 비교합니다. 자료가 부족하거나 모델이 필요하지 않으면 자료 보강이나 규칙 사용을 제안합니다.
+**일상적인 말로 고민을 설명하고 표 데이터를 맡기면, AI가 첫 상담에서 문제를 함께 정하고 스스로 연구합니다.** 다음 날 업무에 쓸 수 있게 한국어 보고서와 검증된 예측 방법을 제공하는 것이 목표입니다. 업종에 관계없이 CSV로 다룰 수 있는 예측 문제부터 지원합니다.
 
-- [서비스 비전과 작업 인계](docs/SERVICE_VISION_AND_HANDOFF.md) · 목표, v3.3 구조, 사람 개발자와의 비교, 다음 실험
+- [서비스 비전과 작업 인계](docs/SERVICE_VISION_AND_HANDOFF.md) · 목표, v3.4 구조, 사람 개발자와의 비교, 다음 실험
 - [벤치마크 자료와 실행법](benchmarks/README.md) · 입력 CSV, 실행 설정, 고객 카드, 실제 결과 예시
 - [설치와 빠른 확인](#windows-설치와-빠른-확인) · Python 환경과 검증 명령
 
-작업 흐름 버전은 **v3.3**입니다. Python 패키지 `shopping-research-harness`와 `prompts/manifest.json`의 릴리스 버전은 각각 **3.0.0**입니다.
+작업 흐름 버전은 **v3.4**입니다. Python 패키지 `shopping-research-harness`와 `prompts/manifest.json`의 릴리스 버전은 각각 **3.0.0**입니다.
 
-## 네 축으로 보는 구조
+## 의뢰부터 다음 날 사용까지
+
+1. 운영자가 아래 설치와 모델 설정을 마치면 Windows에서 [AutoML.cmd](AutoML.cmd)를 더블클릭합니다. **1. 새 의뢰**를 고르고 전송 범위를 확인한 후 UTF-8 CSV와 결과를 보관할 폴더를 선택합니다.
+2. “예약 취소가 많아 내일 누구에게 먼저 전화해야 할지 모르겠어요”처럼 설명합니다. 지금 하는 일, 확인 가능한 시점, 하루에 처리할 수 있는 양과 실수했을 때의 손해를 함께 정합니다. AI가 제안한 내용을 보고 수정할 조건을 말하거나 `원안 유지`, `수락`, `거절`을 입력합니다.
+3. 조건을 수정하면 새 제안을 확인하고 `수락`을 입력합니다. 프로그램이 수락한 조건을 그대로 넘기며, 이후 고객에게 다시 묻지 않습니다. **연구가 끝날 때까지 PC와 실행 창을 켜 둡니다.** 결과 폴더의 `08_report/customer_report.html`에서 결론, 기존 방법과의 차이, 사용 조건, 다음 행동을 확인합니다. 근거가 부족하면 적용을 보류한 이유와 필요한 자료를 알려 드립니다.
+4. 공식 평가를 통과한 경우 `08_report/input_template.csv`의 열에 새 자료를 채워 다른 이름으로 저장합니다. 다시 **2. 이전 보고서 확인 및 새 자료 예측**을 고르고 기존 결과 폴더와 새 CSV를 선택합니다. 별도 학습과 LLM 호출 없이 결과가 저장됩니다.
+
+결과 폴더에는 원본 자료, 상담 이력과 평가용 파일도 들어 있습니다. 전체 폴더를 공유하지 마세요. 예측은 기존 환경의 승인 기록과 같은 버전의 실행 파일을 사용합니다.
+
+## 세 가지 AI 역할과 실행 프로그램
 
 **상담 LLM → LinkML 온톨로지 LLM → 모델 설계 LLM → 프로그램(심판·실행기)**
 
-| 축 | 맡는 일 |
+| 역할 | 맡는 일 |
 | --- | --- |
 | 상담 LLM | 고객과 결정 대상·시점·행동·실수 비용·자료 사용 범위를 합의합니다. |
 | LinkML 온톨로지 LLM | 1차에서 데이터의 뜻·관계·시점을 기록하고 무료·무인증 공개 API와 승인된 외부 표를 검증합니다. 2차에서 Search 구간을 직접 분석합니다. |
-| 모델 설계 LLM | `source_code`에 `fit`과 `predict`가 있는 Python 후보를 제출합니다. `from mlkit import ...`로 도구를 쓰고, 필요한 라이브러리는 `request_library`로 요청합니다. |
+| 모델 설계 LLM | 연구자 한 명이 가설, 파생 변수, 교차 검증, 오류 분석과 종료를 결정합니다. `experiment`로 여러 후보를 함께 비교하거나 `mlkit`과 자유 Python 코드로 후보를 만듭니다. |
 | 프로그램 | 합의를 실행 계약으로 바꾸고 고정된 심판이 후보를 평가합니다. 기본 Windows 실행기가 별도 프로세스에서 후보를 실행합니다. |
 
-설계의 자유는 평가 기준을 바꿀 권한을 뜻하지 않습니다. 승인된 입력, 개발·확인·보류 구간, 통과 기준은 프로그램이 검사합니다. [전체 구조와 코드 위치](docs/architecture.md)
+분할 설계는 연구 전에 평가 조건을 고정하는 독립 호출입니다. 프로그램은 승인된 입력, 개발·확인·보류 구간, 통과 기준을 검사합니다. [전체 구조와 코드 위치](docs/architecture.md)
 
 ## Windows 설치와 빠른 확인
 
@@ -41,6 +50,8 @@ python -m harness prompts validate
 
 편집 가능 설치에서는 `mlkit.__file__`이 `src/mlkit/__init__.py`를 가리킵니다. `model-lab` 선택 의존성에는 scikit-learn, LightGBM, CatBoost, XGBoost, statsmodels와 Optuna, StatsForecast, SHAP, MAPIE, category_encoders가 들어 있습니다.
 
+운영자는 환경변수 또는 로컬 `.env.local`에 `AUTOML_PROVIDER`(`openai` 또는 `codex-cli`)와 `AUTOML_MODEL`(사용 가능한 모델명)을 지정합니다. 해당 공급자 인증이 필요합니다. 시간순·그룹 분할, 결과가 확정되는 시점, 열별 역할 등 사전 설정이 필요하면 `AUTOML_CONFIG`에 [설정 예시](benchmarks/configs/)와 같은 JSON의 경로를 지정합니다. 시간순 자료는 봉인 전에 시점과 결과 지연을 지정해야 합니다. 새 자료 예측만 할 때는 공급자 설정이 필요 없습니다.
+
 아래 예시는 저장소 `.venv`의 Python을 사용합니다.
 
 ```powershell
@@ -54,21 +65,38 @@ $serviceModel = 'gpt-6.2-sol' # 연결한 계정에서 사용할 수 있는 모�
 
 ### 전체 흐름 실행
 
+직접 상담은 `--interactive`로 시작합니다. 결과 폴더의 `pipeline_summary.json`에서 단계별 진행 상황과 LLM 사용량을 확인합니다. [실험과 사용량 해석](docs/model-lab.md)
+
+```powershell
+& $labPython -m harness run-pipeline --interactive --data decisions.csv `
+    --config pipeline-config.json --output-dir var/my-run `
+    --provider codex-cli --model $serviceModel --no-public-data
+
+# 공식 평가를 통과한 뒤 input_template.csv 형식으로 만든 새 파일에 적용
+& $labPython -m harness predict --run-dir var/my-run --data next.csv --output predictions.csv
+```
+
+예측 결과는 입력 순서대로 기록합니다. `row_number`는 원본 행 순서, `row_id`는 설정한 식별자입니다. `prediction`은 회귀 예측값, 이진 분류의 양성 확률, 다중 분류의 선택된 범주 또는 순위 점수입니다. 이진 분류와 순위 문제의 `priority`는 검토 순서이고 `action=1`은 합의한 기준에 따라 선별된 대상입니다. 시간순 이력에는 기존 개발 자료에서 확정·공개된 기록만 사용합니다.
+
+### 검증용 모의 상담
+
 모의 고객 카드 JSON과 서비스 원천을 준비한 뒤 아래처럼 실행합니다. `--config`에는 알고 있는 작업 유형, 정답 열, 시점 열, 입력 열을 지정합니다. 이 예시는 서비스 역할에 `gpt-6.2-sol`과 `ultra`, 모의 고객에 `gpt-6.1-terra`와 `max`를 지정합니다. 연결한 계정에서 각 모델과 추론 수준을 사용할 수 있어야 합니다.
 
 ```powershell
 & $labPython -m harness run-pipeline `
     --data decisions.csv --customer-card customer-card.json `
     --config pipeline-config.json --output-dir var/pipeline-run `
-    --provider openai --model gpt-6.2-sol --reasoning-effort ultra `
-    --customer-provider openai --customer-model gpt-6.1-terra --customer-reasoning-effort max
+    --provider codex-cli --model gpt-6.2-sol --reasoning-effort ultra `
+    --customer-provider codex-cli --customer-model gpt-6.1-terra --customer-reasoning-effort max --no-public-data
 ```
 
 기존 합의로 시작하려면 원래 상담 영수증과 대화가 포함된 `--agreement agreement.json`을 전달하고 `--customer-*` 옵션을 뺍니다. 여러 원천은 `--sources`에 표 ID와 CSV 경로를 매핑한 JSON으로 전달하고 모델링 기준 표를 `--primary-table`로 지정합니다.
 
-보류 자료를 먼저 분리한 뒤 개발 원천 프로파일, 고객 합의, 1차 온톨로지, 분할 설계, Search EDA, 모델 설계와 확인 평가를 연결합니다. 별도로 봉인한 보류 자료는 `--holdout`과 해당 분할 정보를 사용합니다. 새 폴더나 빈 폴더를 `--output-dir`에 지정합니다. 단계별 결과는 `pipeline_summary.json`에, 고객 보고서는 `08_report/customer_report.md`와 HTML·JSON에 저장합니다. `--pdf`로 PDF를 추가할 수 있습니다. `--skip-holdout`은 공식 보류 채점을 건너뜁니다. `--offline`은 공개 자료 HTTP 수집을 끄며 LLM 호출에는 지정한 연결을 사용합니다.
+보류 자료를 먼저 분리한 뒤 개발 원천 프로파일, 고객 합의, 1차 온톨로지, 분할 설계, Search EDA, 모델 설계와 확인 평가를 연결합니다. 별도로 봉인한 보류 자료는 `--holdout`과 해당 분할 정보를 사용합니다. 새 폴더나 빈 폴더를 `--output-dir`에 지정합니다. 고객 보고서는 Markdown·HTML·JSON으로 저장하고 `--pdf`로 PDF를 추가할 수 있습니다. `--skip-holdout`은 공식 채점을 생략하므로 새 파일 예측을 승인하지 않습니다.
 
-통합 실행의 보고서에는 식별자를 제외한 오차 예시를 정해진 수까지 포함할 수 있습니다. 예시를 빼려면 `--config` JSON에 `"release_error_examples": false`를 지정합니다.
+Windows 메뉴와 벤치마크에서 쓰는 `--no-public-data`는 공개 자료 조회와 추가 라이브러리 설치를 끕니다. 선택한 LLM 제공자에게는 상담 내용과 자료 요약, 실험 결과 등이 전달될 수 있습니다. 전송이 허용된 자료만 사용하세요. 통합 실행의 `--offline`은 원격 LLM까지 거부하므로 Python에서 모의 응답을 주입하는 로컬 검증용입니다.
+
+고객에게는 그림과 성능 비교가 담긴 HTML이나 PDF를 전달하세요. 검증 기록과 운영팀의 자료 요청은 `customer_report.json`에 남습니다. 이 파일에서 식별자를 제외한 오차 예시도 빼려면 `--config` JSON에 `"release_error_examples": false`를 지정합니다.
 
 고객이 사용에 동의한 로컬 외부 표를 연결하려면 `--approved-local-tables approved-tables.json`으로 표와 조인 명세를 전달합니다. 1차 온톨로지에 원천 식별자와 사용 허가 정보를 제공하려면 `--approved-source-metadata approved-sources.json`을 추가합니다. 메타데이터의 `tables`에는 표 ID별 `source_url`과 `license`를 기록합니다. 사용 동의는 고객 합의에서 확인하고, 등록한 공개 시각으로 결정 당시 사용할 수 있었던 판본을 고릅니다. [로컬 표 연결 명세](docs/service-ontology-research.md#공개-데이터-자동-연결)
 
@@ -136,7 +164,11 @@ $ready = Get-Content -Raw var/design-run/ready_for_holdout.json | ConvertFrom-Js
 
 Search 자료와 탐색 결과는 격리된 `search_workspace`에서 탐색합니다. Search와 확인 구간에서 통과한 후보의 상태는 `ready_for_holdout`입니다. 강한 단순 규칙을 권고하는 결과는 `deploy_rule`, 자료 보강이 필요한 결과는 `needs_enrichment`입니다. `design-run`을 이어갈 때는 입력과 출력 경로를 유지하고 `--resume`을 추가합니다.
 
-모델 설계의 턴·후보 수·전체 시간 등 선택 한도는 기본 `None`입니다. 연속 실패 8회에서 중단하고, 라이브러리 요청은 기본 10회까지 받습니다. 승인 목록의 신규 라이브러리는 기본 설치할 수 있습니다. 단계별 `design-run`에서는 `--no-allow-library-install`로 끕니다. 고객이 수치 기준을 합의한 경우에만 `gate`와 `secondary_gates`로 등록합니다. 누수·재현성 검사와 최강 단순 규칙 대비 개선 검사는 계속 적용합니다.
+첫 상담에서 고객이 수락한 범위를 확정합니다. 연구 중에는 고객에게 다시 묻지 않고, 확인하지 못한 조건과 필요한 자료를 보고서에 남깁니다. 첫 상담에서 규칙 사용이나 자료 보강을 선택하면 바로 상담 결과 보고서를 만듭니다.
+
+모델 설계 AI는 추가 실험의 가치와 남은 예산을 보고 종료 시점을 정합니다. 기본 예산은 모델 설계 단계에 24시간, 입력과 출력 합계 100만 토큰입니다. Codex CLI 사용 시 프로그램은 요청 전 예산을 확인하고 응답 후 사용량을 집계하므로 마지막 응답에서 한도를 넘길 수 있습니다. `run-pipeline`과 `model-lab design-run`에서 `--max-runtime-seconds`와 `--max-tokens`로 조정할 수 있습니다. [예산 계산과 제한](docs/model-lab.md)을 참고하세요.
+
+연속 실패 8회에서 중단하고, 라이브러리 요청은 기본 10회까지 받습니다. 승인 목록의 신규 라이브러리는 기본 설치할 수 있습니다. 단계별 `design-run`에서는 `--no-allow-library-install`로 끕니다. 고객이 수치 기준을 합의한 경우에만 `gate`와 `secondary_gates`로 등록합니다. 누수·재현성 검사와 최강 단순 규칙 대비 개선 검사는 계속 적용합니다.
 
 PDF에는 Chrome 또는 Edge가 필요합니다. 필요하면 `--browser`로 실행 파일을 지정합니다. HTML만 만들 때는 `--pdf`를 뺍니다. 기존 실행 결과에는 `--from-run`, 생애주기 결과에는 `--from-lifecycle`을 사용할 수 있습니다.
 
@@ -163,6 +195,8 @@ $env:HARNESS_KITCHEN_PYTHON = '/home/<user>/harness-venv/bin/python'
 
 ## OpenAI API 또는 Codex CLI 연결
 
+현재 개발과 벤치마크에는 Codex CLI를 사용합니다. 개별 실행에서는 OpenAI API도 선택할 수 있습니다. API 기반 서비스 배포는 향후 과제입니다.
+
 **OpenAI API:** `OPENAI_API_KEY`를 PC 환경변수나 저장소 루트의 `.env.local`에 직접 설정합니다. `.env.example`의 변수 이름을 참고하세요. `.env.local`은 Git에서 제외됩니다. 키를 코드나 실행 기록에 쓰지 마세요.
 
 ```powershell
@@ -187,7 +221,7 @@ codex login
 
 [Windows contracts](.github/workflows/windows-contracts.yml)는 Windows/Python 3.11에서 전체 의존성을 설치하고 핵심 계약 테스트를 실행합니다. 작업 제한은 10분입니다.
 
-- [전체 구조](docs/architecture.md): 네 축, 실행 계약, ML 구성요소, 반복 설계.
+- [전체 구조](docs/architecture.md) · 세 가지 AI 역할과 프로그램, 실행 계약, ML 구성요소, 반복 설계.
 - [Windows 실행](docs/windows-runtime.md): 보호 장치, Linux/WSL 전환, 보안 한계.
 - [Model Lab 상세 사용법](docs/model-lab.md): 데이터 준비와 심판 명령.
 - [상담과 온톨로지 지침](docs/service-ontology-research.md): 고객 합의와 자료 근거.

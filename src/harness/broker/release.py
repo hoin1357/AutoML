@@ -74,7 +74,8 @@ def _workflow_instruction(prompts_dir: Path, name: str) -> str:
         raise ValueError("Workflow instructions require the active prompt manifest")
     common = _read_prompt(root, manifest["common"])
     prompt = _read_workflow_prompt(root, manifest, name)
-    return common.decode("utf-8-sig") + "\n" + prompt.decode("utf-8-sig")
+    # Keep the release fingerprint byte-exact, but send the same text on Windows and Unix.
+    return (common.decode("utf-8-sig") + "\n" + prompt.decode("utf-8-sig")).replace("\r\n", "\n")
 
 
 def ontology_search_eda_instruction(prompts_dir: Path) -> str:

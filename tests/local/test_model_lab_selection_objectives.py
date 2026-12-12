@@ -58,6 +58,27 @@ def test_binary_metric_uses_registered_labels_and_frozen_threshold(metric_id, pa
     assert result[metric_id] == pytest.approx(expected)
 
 
+def test_binary_capacity_limits_actions_without_changing_probability_metrics():
+    args = ("binary", [1, 1, 1, 0], [.9, .8, .7, .6])
+    full = score_fold(*args, threshold=.5)
+    capped = score_fold(*args, threshold=.5, capacity=1)
+    assert full["error_diagnostics"]["confusion_matrix"] == [[0, 1], [0, 3]]
+    assert capped["error_diagnostics"]["confusion_matrix"] == [[1, 0], [2, 1]]
+    assert capped["avg_decision_cost"] == .5
+    assert capped["precision"] == 1 and capped["recall"] == pytest.approx(1 / 3)
+    for metric in ("roc_auc", "pr_auc", "brier"):
+        assert capped[metric] == full[metric]
+    assert score_objective("binary", {"metric_id": "avg_decision_cost"}, *args[1:], capacity=1) == .5
+
+
+def test_binary_capacity_ties_use_row_id_and_never_fill_below_threshold():
+    metrics = score_fold("binary", [0, 1, 1, 0], [.8, .8, .1, .2], origins=[1, 1, 2, 2],
+                         row_ids=["b", "a", "c", "d"], threshold=.5, capacity=1)
+    assert metrics["error_diagnostics"]["confusion_matrix"] == [[2, 0], [1, 1]]
+    # The high-scoring false alarm crowds out both positives at every threshold.
+    assert fit_cost_threshold([0, 1, 1], [.9, .8, .7], capacity=1) > .9
+
+
 def test_pr_auc_class_prior_matches_prevalence_and_ranked_scores_gain():
     objective = ObjectiveSpec(metric_id="pr_auc")
     recipe = SimpleNamespace(task="binary", objective_spec=objective)

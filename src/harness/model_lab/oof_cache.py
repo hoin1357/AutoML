@@ -145,6 +145,7 @@ class SearchOOFCache(_SearchRecord):
         if recipe.chronological:
             window = next((window for window in recipe.folds if window.fold_id == fold.fold_id), None)
             if (window is None or window.train_end != cutoff
+                    or not evaluation[recipe.target_on_col].lt(recipe.search_end).all()
                     or not evaluation[recipe.cohort_column].between(window.validation_start, window.validation_end).all()):
                 raise ValueError("OOF predictions must come from a registered Search validation window.")
             origins = evaluation[recipe.origin_col].map(lambda origin: origin.isoformat())
@@ -169,8 +170,7 @@ class SearchOOFCache(_SearchRecord):
         if recipe.history_enabled and recipe.history_policy == ROLLING_OBSERVED and recipe.history_max_origins != 0:
             if history_source is None:
                 raise ValueError("Search OOF needs the official rolling history source for provenance.")
-            search_end = recipe.confirmation_folds[0].validation_start if recipe.confirmation_folds else recipe.holdout_start
-            if not history_source[recipe.cohort_column].lt(search_end).all():
+            if not history_source[recipe.cohort_column].lt(recipe.search_end).all():
                 raise ValueError("Search OOF rolling history must stay in the Search partition.")
             clocks = list(dict.fromkeys((recipe.origin_col, recipe.target_on_col,
                                          recipe.available_on_col or recipe.origin_col)))

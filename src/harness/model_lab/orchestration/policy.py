@@ -20,14 +20,30 @@ class DesignBudget(BaseModel):
     max_consecutive_failures: int = Field(default=8, gt=0)
     near_tie_tolerance_ratio: float = Field(default=0.015, ge=0.0, le=0.2)
     max_library_requests: int = Field(default=10, ge=0)
-    max_runtime_seconds: float | None = Field(default=None, gt=0)
-    challenge_early_promote: bool = True
+    max_runtime_seconds: float | None = Field(default=86_400, gt=0)
+    max_tokens: int | None = Field(default=1_000_000, ge=0)
+    challenge_early_promote: bool = False
     allow_library_install: bool = True
     approved_installable_packages: tuple[str, ...] = (
         "torch", "imbalanced-learn", "skrub", "prophet", "tabpfn", "neuralforecast", "mlforecast",
         "pygam", "ngboost", "scikit-optimize", "boruta", "tsfresh", "pyod",
         "optuna", "statsforecast", "shap", "mapie", "category-encoders",
     )
+
+
+def budget_signal(remaining, *, turns, tokens_used, elapsed_seconds, prompt_reserve):
+    """Estimate whether another comparable turn will fit. This never ends research."""
+    reasons = []
+    if remaining["turns"] == 1:
+        reasons.append("turns")
+    seconds = elapsed_seconds / max(1, turns)
+    if remaining["runtime_seconds"] is not None and remaining["runtime_seconds"] <= max(30, 2 * seconds):
+        reasons.append("runtime_seconds")
+    tokens = math.ceil(tokens_used / max(1, turns))
+    if remaining["tokens"] is not None and remaining["tokens"] <= max(tokens, prompt_reserve) + tokens:
+        reasons.append("tokens")
+    return {"likely_last_turn": bool(reasons), "reasons": reasons,
+            "mean_turn_seconds": round(seconds, 1), "mean_turn_tokens": tokens}
 
 
 def passed_probe(result: dict) -> bool:

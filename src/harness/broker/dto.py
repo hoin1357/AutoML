@@ -39,16 +39,10 @@ _QUESTION_EMPTY_SCOPE_LISTS = (
 
 
 class ConsultationPayload(StrictDTO):
-    """propose_scope_adjustment와 submit_consultation_handoff에는 반드시 이 payload를 씁니다.
-    두 action 모두 decision_terms 객체와 비어 있지 않은 data_evidence_ids(예: ["data-profile"])가 필요합니다.
-    인계할 때는 수락받은 조건과 자료 근거를 그대로 옮깁니다.
-    ask_questions에서 자료를 인용할 때도 이 payload를 쓰며, 범위와 인계 필드는 null로 둡니다.
-    """
+    """제안·인계에는 decision_terms와 data_evidence_ids가 필수입니다. 질문에서는 범위와 인계 필드를 null로 둡니다."""
 
     source_turn_ids: list[str] = Field(
-        description=("대화 기록(dialogue 등)에서 role이 customer인 발언의 turn_id만 적습니다. 예시는 [\"customer-1\"]입니다. "
-                     "마지막 고객 발언과 근거로 쓴 고객 발언을 중복 없이 넣고, 인계에는 수락 발언도 포함합니다. "
-                     "data-profile 같은 자료 ID와 consultation-* 상담 발언 ID는 넣지 않습니다."),
+        description='최신 발언을 포함해 근거로 쓴 고객 발언 ID만 한 번씩 적습니다. 예시는 ["customer-1"]입니다.',
     )
     questions: list[str] | None = Field(
         default=None, description="확인하거나 제안에 대한 답을 구할 질문 한두 개입니다. 인계할 때는 null입니다.",
@@ -73,9 +67,7 @@ class ConsultationPayload(StrictDTO):
     )
     data_evidence_ids: list[str] | None = Field(
         default=None,
-        description=("입력의 데이터 프로필 등 데이터 자료의 artifact_id를 중복 없이 적습니다. 예시는 [\"data-profile\"]입니다. "
-                     "propose_scope_adjustment와 submit_consultation_handoff에는 한 개 이상 필수입니다. "
-                     "인계할 때 수락받은 제안의 ID를 그대로 씁니다. 질문에 인용할 자료가 없으면 null입니다."),
+        description='인용한 자료의 artifact_id 목록입니다. 예시는 ["data-profile"]입니다.',
     )
     proposed_grain: str | None = Field(default=None, description="제안·인계에서 고객이 판단할 단위입니다.")
     enrichment_suggestions: list[str] | None = Field(default=None, description="제안·인계에서 자료로 뒷받침되는 보조 활용입니다.")
@@ -97,8 +89,7 @@ class ConsultationPayload(StrictDTO):
     )
     decision_terms: DecisionTerms | None = Field(
         default=None,
-        description=("propose_scope_adjustment에서는 제안할 조건 객체, submit_consultation_handoff에서는 수락받은 조건 객체입니다. "
-                     "두 action에서는 null을 쓸 수 없습니다. ask_questions에서는 null입니다."),
+        description="제안한 조건 객체입니다. 질문에서는 null입니다.",
     )
     accepted_terms: list[Text] | None = Field(default=None, description="제안에서 확인할 조건과 인계에서 수락받은 조건입니다.")
     rejected_terms: list[Text] | None = Field(default=None, description="제안·인계에서 고객이 거절한 조건과 업무입니다.")
@@ -110,10 +101,7 @@ class ConsultationPayload(StrictDTO):
 
 class ConsultationStep(StrictDTO):
     action: Literal["ask_questions", "propose_scope_adjustment", "submit_consultation_handoff"] = Field(
-        description=("정보 확인에는 ask_questions를 씁니다. 자료를 인용하지 않으면 ConsultationQuestions, "
-                     "자료를 인용하면 ConsultationPayload를 씁니다. 범위 제안에는 propose_scope_adjustment, "
-                     "수락받은 범위의 인계에는 submit_consultation_handoff를 씁니다. "
-                     "두 action 모두 ConsultationPayload만 사용합니다."),
+        description="일반 질문은 ask_questions, 정식 제안은 propose_scope_adjustment, 수락 후 인계만 submit_consultation_handoff입니다.",
     )
     payload: ConsultationPayload
 
@@ -444,8 +432,7 @@ def provider_schema(actor: str, *, extended_ontology: bool = True) -> dict:
         questions["description"] = "고객에게 확인할 짧은 질문 한두 개입니다."
         definitions["ConsultationQuestions"] = {
             "type": "object",
-            "description": ("자료 ID를 인용하지 않는 ask_questions 전용입니다. "
-                            "propose_scope_adjustment와 submit_consultation_handoff에는 사용할 수 없습니다."),
+            "description": "자료 ID를 인용하지 않는 ask_questions 전용입니다.",
             "additionalProperties": False,
             "properties": question_fields,
             "required": list(question_fields),
@@ -468,6 +455,8 @@ def provider_schema(actor: str, *, extended_ontology: bool = True) -> dict:
             definition["required"] = [field for field in definition["required"] if field in fields]
 
     def normalize(node: dict) -> None:
+        if actor == "consultation" and node is not schema:
+            node.pop("title", None)
         if "const" in node:
             node["enum"] = [node.pop("const")]
         if node.get("type") == "object":
@@ -492,3 +481,41 @@ def provider_schema(actor: str, *, extended_ontology: bool = True) -> dict:
 
     normalize(schema)
     return schema
+
+
+def consultation_revision_schema(schema: dict) -> dict:
+    """A counteroffer changes individual fields. The full contract still validates the merged proposal."""
+    definitions = schema["$defs"]
+    fields = definitions["ConsultationPayload"]["properties"]
+    terms = definitions["DecisionTerms"]["properties"]
+    editable = [key for key in fields if key not in {
+        "source_turn_ids", "questions", "customer_brief", "ready_for_ontology", "ready_for_training",
+        "decision_terms", "proposed_direction", "adjustment_reason",
+    }]
+    editable.extend(f"decision_terms.{key}" for key in terms if key != "original_option")
+    change = {
+        "type": "object", "additionalProperties": False, "required": ["field", "value"],
+        "properties": {
+            "field": {"type": "string", "enum": editable},
+            "value": {"anyOf": [
+                {"type": kind} for kind in ("string", "number", "boolean", "null")
+            ] + [{"type": "array", "items": {"anyOf": [{"type": "string"}, {"$ref": "#/$defs/DecisionColumn"}]}}]},
+        },
+    }
+    revised = {
+        "type": "object", "additionalProperties": False,
+        "required": ["proposed_direction", "questions", "changes"],
+        "properties": {
+            "proposed_direction": {"type": "string"},
+            "questions": definitions["ConsultationQuestions"]["properties"]["questions"],
+            "changes": {"type": "array", "items": change, "description": "변경한 필드만 한 번씩 적습니다. 목록은 수정 후 전체 값입니다."},
+        },
+    }
+    return {
+        "type": "object", "additionalProperties": False, "required": ["action", "payload"],
+        "$defs": {key: definitions[key] for key in ("DecisionColumn", "ConsultationQuestions")},
+        "properties": {
+            "action": {"type": "string", "enum": ["propose_scope_adjustment", "ask_questions"]},
+            "payload": {"anyOf": [revised, {"$ref": "#/$defs/ConsultationQuestions"}]},
+        },
+    }

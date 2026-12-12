@@ -123,6 +123,234 @@ def _worker(payload, _timeout):
     return kitchen._WorkerResponse(predictions, artifact, None, {})
 
 
+@pytest.mark.parametrize("track", ["rule_first", "blocked_needs_data"])
+def test_accepted_non_model_track_ends_with_consultation_report(tmp_path, track):
+    from harness.contracts.common import canonical_sha256
+    from harness.pipeline import run_pipeline
+
+    data = tmp_path / "events.csv"
+    _write_dataset(data, model=False)
+    if track == "blocked_needs_data":
+        data.write_text("item,day\nonly,2025-01-01\n", encoding="utf-8")
+    prepared = evidence()
+    for call in prepared["consultation_receipt"]["calls"]:
+        call["envelope"]["payload"]["recommended_track"] = track
+        call["envelope_sha256"] = canonical_sha256(call["envelope"])
+    prepared["handoff"]["recommended_track"] = track
+    output = tmp_path / "closed"
+    service = RecordingTransport([])
+    summary = run_pipeline(data=data, agreement=prepared, output_dir=output, service_client=service,
+                           config=_config(model=False), offline=True)
+    assert summary["status"] == track and summary["holdout"]["status"] == "skipped"
+    assert summary["llm_usage"]["total"]["tokens"] == summary["llm_usage"]["total"]["calls"] == 0
+    assert summary["stages"]["customer_report"]["llm_usage"]["calls"] == 0
+    assert not service.contexts and not (output / "03_ontology").exists()
+    assert not (output / "05_splits").exists()
+    assert not (output / "07_design_run").exists()
+    report = _read_json(output / "08_report/customer_report.json")
+    assert not report["holdout_scored"] and not report["deployment_recommendation"]
+    for suffix in ("md", "html"):
+        text = (output / f"08_report/customer_report.{suffix}").read_text(encoding="utf-8")
+        assert prepared["handoff"]["proposed_direction"] in text and "성적표" not in text
+    prepared["handoff"]["proposed_direction"] = "Changed after acceptance"
+    with pytest.raises(ValueError, match="differs from the accepted consultation"):
+        run_pipeline(data=data, agreement=prepared, output_dir=tmp_path / "changed", service_client=service,
+                     config=_config(model=False), offline=True)
+
+
+def test_pipeline_accounts_for_failed_response_without_double_counting_usage(tmp_path):
+    from harness.broker import OpenAIResponsesTransport
+    from harness.broker.release import canonical_json
+    from harness.pipeline import run_pipeline
+
+    request = {}
+
+    def create(**kwargs):
+        request.update(kwargs)
+        return SimpleNamespace(status="incomplete", usage=SimpleNamespace(
+            input_tokens=51, output_tokens=14, input_tokens_details=SimpleNamespace(cached_tokens=31),
+            output_tokens_details=SimpleNamespace(reasoning_tokens=10),
+        ))
+
+    data = tmp_path / "events.csv"
+    _write_dataset(data, model=False)
+    output = tmp_path / "failed"
+    client = OpenAIResponsesTransport(
+        "test-model", max_output_tokens=100, client_factory=lambda **_: SimpleNamespace(
+            responses=SimpleNamespace(create=create)),
+    )
+    with pytest.raises(BrokerError, match="LLM_INCOMPLETE"):
+        run_pipeline(data=data, agreement=evidence(), output_dir=output, service_client=client,
+                     config=_config(model=False), no_public_data=True)
+    summary = _read_json(output / "pipeline_summary.json")
+    assert summary["status"] == "failed"
+    total = summary["llm_usage"]["total"]
+    assert total == summary["stages"]["intake"]["llm_usage"]
+    assert total["failed_calls"] == total["calls"] == 1
+    assert total["tokens"] == 65 and total["cached_input_tokens"] == 31 and total["reasoning_output_tokens"] == 10
+    assert total["request_bytes"] == len(canonical_json(request["input"]).encode())
+    assert total["schema_bytes"] == len(canonical_json(request["text"]["format"]["schema"]).encode())
+    assert total["schema_bytes"] < total["original_schema_bytes"]
+
+
+def test_offline_rejects_live_calls_before_reading_customer_data(tmp_path):
+    from harness.pipeline import run_pipeline
+
+    client = RecordingTransport([])
+    client.live = True
+    with pytest.raises(ValueError, match="--no-public-data"):
+        run_pipeline(data=tmp_path / "absent.csv", output_dir=tmp_path / "run", agreement=evidence(),
+                     service_client=client, offline=True)
+    assert not client.contexts and not (tmp_path / "run").exists()
+
+
+def test_auto_task_uses_development_labels_and_respects_explicit_regression(tmp_path):
+    from harness.pipeline import _execution_config
+
+    data = tmp_path / "events.csv"
+    data.write_text("count,resolved\n13,0\n7,1\n", encoding="utf-8")
+    package = SimpleNamespace(decision_terms={}, outcome_bindings={"resolved": {("events", "resolved"): {"integer"}}},
+                              feature_available_on={}, approved_inputs=["count"])
+    partition = SimpleNamespace(holdout_start=None, holdout_sha256="unread", metadata={
+        "strategy": "kfold", "outcome_sources": {"resolved": {"table_id": "events", "column": "resolved"}}})
+    assert _execution_config({}, package, partition, data)["task"] == "binary"
+    assert _execution_config({"task": "regression"}, package, partition, data)["task"] == "regression"
+
+
+def test_unmapped_critical_slice_reports_a_hold_without_another_consultation(tmp_path):
+    from harness.contracts.common import canonical_sha256
+    from harness.pipeline import run_pipeline
+
+    data = tmp_path / "events.csv"
+    _write_dataset(data, model=False)
+    prepared = evidence()
+    for call in prepared["consultation_receipt"]["calls"]:
+        call["envelope"]["payload"]["decision_terms"]["critical_slices"] = ["busy"]
+        call["envelope_sha256"] = canonical_sha256(call["envelope"])
+    prepared["handoff"]["decision_terms"]["critical_slices"] = ["busy"]
+    client = RecordingTransport([_ontology_response(), _split_response()])
+    output = tmp_path / "run"
+    summary = run_pipeline(data=data, agreement=prepared, service_client=client, output_dir=output,
+                           config=_config(model=False), max_attempts=1, offline=True)
+    assert summary["status"] == "evaluation_criteria_unresolved"
+    assert len(client.contexts) == 2 and summary["holdout"]["status"] == "skipped"
+    assert summary == _read_json(output / "pipeline_summary.json")
+    assert "busy" in (output / "08_report/customer_report.md").read_text(encoding="utf-8")
+    assert not (output / "07_design_run").exists()
+
+
+def test_ontology_cannot_reopen_customer_conversation(tmp_path):
+    from harness.pipeline import run_pipeline
+
+    data = tmp_path / "events.csv"
+    _write_dataset(data, model=False)
+    output = tmp_path / "closed"
+    customer = RecordingTransport([])
+    question = "Which review is approved?"
+    service = RecordingTransport([{"action": "request_clarification", "payload": {
+        "entities": [], "relationships": [], "open_questions": [question]}}])
+    prepared = evidence()
+    handoff = prepared.pop("handoff")  # The final broker envelope already contains the accepted terms.
+    summary = run_pipeline(data=data, agreement=prepared, output_dir=output, service_client=service,
+                           customer_client=customer, config=_config(model=False), offline=True)
+    assert summary["status"] == "blocked_needs_data" and summary["holdout"]["status"] == "skipped"
+    assert not customer.contexts and len(service.contexts) == 1
+    assert _read_json(output / "02_consultation/transcript.json") == evidence()["transcript"]
+    assert _read_json(output / "02_consultation/design_agreement.json")["handoff"] == handoff
+    assert question in _read_json(output / "08_report/customer_report.json")["limitations"]
+    assert not (output / "04_package").exists()
+
+
+def test_blocking_gap_prevents_recommendation_even_with_a_perfect_rule(tmp_path):
+    from harness.pipeline import run_pipeline
+
+    data = tmp_path / "events.csv"
+    _write_dataset(data, model=False)
+    proposal = _ontology_response()
+    payload = proposal["payload"]
+    payload["actions"] = [{"action_id": "inspect", "entity_name": "events", "decision_time": "07:00 Asia/Seoul",
+                           "description": "inspect queue", "target_property": "resolved"}]
+    payload["gaps"][0].update(blocks_decisions=["inspect"], description="Staffing is required for inspection.")
+    service = RecordingTransport([proposal])
+    output = tmp_path / "run"
+    summary = run_pipeline(data=data, agreement=evidence(), output_dir=output, service_client=service,
+                           config=_config(model=False), offline=True)
+    assert summary["status"] == "blocked_needs_data" and summary["holdout"]["status"] == "skipped"
+    assert len(service.contexts) == 1 and not (output / "07_design_run").exists()
+    report = _read_json(output / "08_report/customer_report.json")
+    assert not report["deployment_recommendation"]
+    assert any(payload["gaps"][0]["description"] in text for text in report["limitations"])
+
+
+@pytest.mark.parametrize("invalid_key", ["duplicate", "missing"])
+def test_materialized_entity_requires_real_composite_key(tmp_path, invalid_key):
+    from harness._pipeline_intake import run_intake
+
+    data = tmp_path / "events.csv"
+    _write_dataset(data, model=False)
+    records = list(csv.reader(data.read_text(encoding="utf-8").splitlines()))
+    records[2][:2] = records[1][:2] if invalid_key == "duplicate" else ["  ", records[2][1]]
+    with data.open("w", encoding="utf-8", newline="") as stream:
+        csv.writer(stream).writerows(records)
+    with pytest.raises(BrokerError) as error:
+        run_intake(source_paths={"events": data}, primary_table="events", agreement=evidence(),
+                   output_dir=tmp_path, root=project_root(), service_client=RecordingTransport([_ontology_response()]),
+                   offline=True, intake_max_attempts=1)
+    assert error.value.reason == "ontology_entity_key_invalid"
+    assert not (tmp_path / "03_ontology" / "service_ontology.yaml").exists()
+
+
+def test_validated_relationship_cannot_claim_unique_keys_when_values_repeat(tmp_path):
+    from harness._pipeline_intake import run_intake
+
+    data = tmp_path / "events.csv"
+    _write_dataset(data, model=False)
+    proposal = _ontology_response()
+    proposal["payload"]["relationships"] = [{
+        "left_entity": "events", "right_entity": "events", "left_columns": ["count"], "right_columns": ["count"],
+        "expected_cardinality": "one_to_one", "status": "validated", "evidence": "Claimed unique counts.",
+        "temporal_condition": None,
+    }]
+    with pytest.raises(BrokerError) as error:
+        run_intake(source_paths={"events": data}, primary_table="events", agreement=evidence(),
+                   output_dir=tmp_path, root=project_root(), service_client=RecordingTransport([proposal]),
+                   offline=True, intake_max_attempts=1)
+    assert error.value.reason == "ontology_relationship_key_invalid"
+
+
+def test_ontology_publication_clock_survives_linkml_and_masks_future_inputs(tmp_path, monkeypatch):
+    from harness.model_lab.design_package import build_execution_contract, load_design_package
+    from harness.pipeline import run_pipeline
+    from harness.service_ontology.linkml_store import load_linkml_ontology
+
+    data = tmp_path / "events.csv"
+    _write_dataset(data, model=False)
+    records = list(csv.reader(data.read_text(encoding="utf-8").splitlines()))
+    records[12][2] = "2025-01-17"  # the January 12 value arrived five days after prediction
+    with data.open("w", encoding="utf-8", newline="") as stream:
+        csv.writer(stream).writerows(records)
+    config = _config(model=False)
+    del config["available_on_col"]
+    transport = RecordingTransport([
+        _ontology_response(), _split_response(),
+        eda_turn("read_file", path="search_data.csv", end_line=3), eda_turn("finish"), {"action": "deploy_rule"},
+    ])
+    monkeypatch.setattr(design_context, "_runtime_context", lambda: ({}, [], "unavailable"))
+    output = tmp_path / "run"
+    run_pipeline(data=data, agreement=evidence(), output_dir=output, service_client=transport,
+                 config=config, offline=True, evaluate_holdout=False)
+    ontology = load_linkml_ontology(output / "03_ontology/service_ontology.yaml")
+    assert ontology.entities[0].available_at_column == "known_on"
+    package = load_design_package(output / "04_package/design_package.json")
+    contract = _read_json(output / "05_splits/execution_contract.json")
+    assert contract["feature_available_on"] == package.feature_available_on == {"count": "known_on"}
+    with (output / "07_design_run/search_workspace/search_data.csv").open(encoding="utf-8") as stream:
+        rows = list(csv.DictReader(stream))
+    assert rows[11]["count"] == "" and float(rows[10]["count"]) == float(records[11][4])
+    with pytest.raises(ValueError, match="cannot override agreed publication clocks"):
+        build_execution_contract(package, {**config, "feature_available_on": {"count": "day"}})
+
+
 @pytest.mark.parametrize("decision", ["deploy_ml", "deploy_rule"])
 @pytest.mark.parametrize("use_maturity_lag", [False, True])
 def test_run_pipeline_seals_scores_and_exports_a_customer_report(tmp_path, monkeypatch, decision, use_maturity_lag):
@@ -213,10 +441,22 @@ def test_run_pipeline_seals_scores_and_exports_a_customer_report(tmp_path, monke
     assert report_step["md"] == "08_report/customer_report.md"
     assert report_step["html"] == "08_report/customer_report.html"
     assert report_step["json"] == "08_report/customer_report.json"
+    if verdict == "deploy_rule":
+        assert report_step["input_template"] == "08_report/input_template.csv"
+        with (output / report_step["input_template"]).open(encoding="utf-8-sig", newline="") as stream:
+            header, = csv.reader(stream)
+        assert "count" in header and "resolved" not in header and "done_on" not in header
+        assert 'href="input_template.csv" download' in page
+        assert report["prediction_command"].startswith("harness predict")
+    else:
+        assert "input_template" not in report_step
+        assert not (reports / "input_template.csv").exists()
+        assert "input_template.csv" not in page
+        assert report["prediction_command"] is None
     markdown = (output / report_step["md"]).read_text(encoding="utf-8")
     assert markdown.startswith("# ")
-    assert "한눈에 보는 결론" in markdown
-    assert "성적표" in markdown
+    assert "다음 단계" in markdown and "평균 오차" in markdown
+    assert "성적표" not in markdown and "harness predict" not in page
     assert '<html lang="ko">' in page
     assert report["pre_holdout_recommendation"] == decision
     assert report["recommendation_code"] == report["deployment_recommendation"] == verdict
@@ -224,8 +464,8 @@ def test_run_pipeline_seals_scores_and_exports_a_customer_report(tmp_path, monke
     assert [request["priority"] for request in report["operator_requests"]] == ["high_value_enrichment"]
     settlement = "2일 후에 결과가 확정" if use_maturity_lag else "‘done_on’ 열"
     assert settlement in report["timestamp_notice"]
-    assert settlement in page
-    assert "published_at" in page
+    assert "done_on" not in page and "published_at" not in page
+    assert "published_at" in report["operator_requests"][0]["required_columns"]
     receipts = {item["label"]: item["value"] for item in report["audit_receipts"]}
     assert receipts["공식 봉인 평가"] == "채점 완료"
     assert receipts["개발 탐색"] == "통과"
@@ -263,8 +503,32 @@ def test_customer_report_cli_accepts_md_as_the_only_output(tmp_path):
     assert main(["customer-report", "--input", str(payload), "--md", str(markdown)]) == 0
     content = markdown.read_text(encoding="utf-8")
     assert content.startswith("# 수요 예측 결과")
-    assert "한눈에 보는 결론" in content
+    assert "최종 평가가 남았습니다" in content and "기존 절차를 유지하세요" in content
     assert list(markdown.parent.iterdir()) == [markdown]
+
+
+def test_design_token_limit_is_reported_separately_from_missing_data(tmp_path, monkeypatch):
+    from harness.pipeline import run_pipeline
+
+    data = tmp_path / "events.csv"
+    _write_dataset(data, model=True, outcome_delay=2)
+    transport = RecordingTransport([
+        _ontology_response(), _split_response(),
+        eda_turn("read_file", path="search_data.csv", end_line=3), eda_turn("finish"),
+    ])
+    monkeypatch.setenv("HARNESS_REFEREE_LEDGER", str(tmp_path / "ledger"))
+    monkeypatch.setattr(design_context, "_runtime_context", lambda: ({}, [], "unavailable"))
+    output = tmp_path / "pipeline"
+    summary = run_pipeline(
+        data=data, agreement=evidence(), output_dir=output, service_client=transport,
+        config=_config(model=True), offline=True, design_budget=DesignBudget(max_tokens=0),
+    )
+    assert len(transport.contexts) == 4
+    assert summary["holdout"] == {"status": "skipped", "reason": "token_budget_exhausted"}
+    assert summary["stages"]["design_run"]["tokens_used"] == 0
+    report = _read_json(output / summary["stages"]["customer_report"]["json"])
+    assert report["recommendation_code"] == "research_budget_exhausted"
+    assert any("토큰 한도" in reason for reason in report["limitations"])
 
 
 def test_run_pipeline_exports_the_reason_more_data_is_needed(tmp_path, monkeypatch):
@@ -372,8 +636,183 @@ def test_selected_finalization_failure_keeps_official_holdout_unclaimed(tmp_path
     assert receipts["재현성 검사"] == ("미달" if parity_failure else "통과")
     assert receipts["공식 봉인 평가"] == "채점 결과 없음"
     page = (output / "08_report" / "customer_report.html").read_text(encoding="utf-8")
-    assert "최종 모델 준비 실패" in page
+    assert "최종 예측을 준비하지 못했습니다" in page
+    assert "적용 보류" in page and "input_template.csv" not in page
     assert "private final fit detail" not in page
+
+
+def _customer_offer(turn, *, revised=False):
+    terms = evidence()["handoff"]["decision_terms"]
+    terms.update(original_option="점검할 대기열을 정하고 싶어요.", action="아침에 처리 건수 점검",
+                 comparison="전날 대기 건수와 비교", capacity=2 if revised else 3,
+                 error_asymmetry="놓침은 헛경보보다 4배 부담", critical_slices=["월요일"])
+    return {"action": "propose_scope_adjustment", "payload": {
+        "source_turn_ids": ["customer-1", turn] if turn != "customer-1" else [turn],
+        "data_evidence_ids": ["data-profile"], "recommended_track": "predictive_modeling",
+        "proposed_direction": ("점검 한도를 2건으로 바꾸고 오늘 처리량을 예측합니다."
+                               if revised else "오늘 처리량을 예측해 점검 순서를 정합니다."),
+        "proposed_grain": "품목별 하루", "decision_terms": terms,
+        "adjustment_reason": "customer_revision" if revised else "added_value",
+        "accepted_terms": ["점검 한도를 2건으로 설정합니다."] if revised else ["최대 3건을 점검합니다."],
+        "rejected_terms": ["자동 배정"], "excluded_inputs": ["done_on"],
+        "data_limitations": ["직원별 근무 시간은 기록되지 않음"], "open_hypotheses": ["점검에 따른 지연 감소"],
+        "questions": ["수정한 조건으로 진행할까요?" if revised else "이 범위로 진행할까요?"], "open_questions": [],
+    }}
+
+
+def _customer_handoff(offer, turn):
+    payload = dict(offer["payload"])
+    del payload["questions"]
+    payload.update(source_turn_ids=[*payload["source_turn_ids"], turn], customer_brief="대기열 점검",
+                   ready_for_training=False, ready_for_ontology=True)
+    return {"action": "submit_consultation_handoff", "payload": payload}
+
+
+def test_simulator_acceptance_is_bound_to_the_last_formal_offer(tmp_path):
+    from harness._pipeline_intake import run_intake
+
+    data = tmp_path / "events.csv"
+    _write_dataset(data, model=False)
+    offer = _customer_offer("customer-2")
+    offer["payload"]["recommended_track"] = "rule_first"
+    question = {"action": "ask_questions", "payload": {
+        "source_turn_ids": ["customer-1"], "open_questions": [],
+        "questions": ["점검이 필요합니다.\n아침에 확인하시나요?", "처리 한도가 있나요?"],
+    }}
+    service = RecordingTransport([question, offer])
+
+    def reply(text, proposal_id=None):
+        payload = {"utterance": text, "can_answer": True, "unknown_items": []}
+        if proposal_id:
+            payload["scope_response"] = {"proposal_turn_id": proposal_id, "choice": "accept"}
+        return {"action": "customer_turn", "payload": payload}
+
+    customer = RecordingTransport([
+        reply(offer["payload"]["decision_terms"]["original_option"]),
+        reply("네, 아침에 3건만 합니다.", "consultation-1"),
+        reply("네.", "consultation-1"), reply("수락합니다.", "consultation-2"),
+    ])
+    run_intake(source_paths={"events": data}, primary_table="events", output_dir=tmp_path, root=project_root(),
+               service_client=service, customer_client=customer, customer_card={"case_id": "events"},
+               offline=True, intake_max_attempts=2)
+    directory = tmp_path / "02_consultation"
+    turns = _read_json(directory / "transcript.json")
+    assert [turn["turn_id"] for turn in turns] == [
+        "customer-1", "consultation-1", "customer-2", "consultation-2", "customer-3",
+    ]
+    assert turns[1]["text"] == "점검이 필요합니다. 아침에 확인하시나요?\n처리 한도가 있나요?"
+    assert "scope_response" not in turns[2] and turns[2]["text"] == "네, 아침에 3건만 합니다."
+    assert turns[-1]["scope_response"] == {"proposal_turn_id": "consultation-2", "choice": "accept"}
+    assert len(service.contexts) == 2
+    contexts = [json.loads(ctx.messages[1][1]) for ctx in customer.contexts]
+    assert [ctx["proposal_turn_id"] for ctx in contexts] == [None, None, "consultation-2", "consultation-2"]
+    assert contexts[-1]["previous_validation_error"]["reason"] == "invalid_customer_scope_response"
+    receipt = _read_json(directory / "consultation_receipt.json")
+    assert receipt["handoff_accepted"] and receipt["calls"][-1]["envelope"]["source"] == "accepted_offer"
+
+
+def test_interactive_cli_revises_then_closes_consultation(tmp_path, monkeypatch, capsys):
+    from harness.cli import main
+    from harness.contracts.common import canonical_sha256
+    from harness.model_lab import cli
+    from harness.model_lab.design_agreement import bind_customer_decision
+
+    data, output = tmp_path / "events.csv", tmp_path / "run"
+    _write_dataset(data, model=False)
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps(_config(model=False)), encoding="utf-8")
+    question = "지금은 언제 몇 건을 점검하시나요?"
+    first = _customer_offer("customer-2")
+    first["payload"]["excluded_inputs"].append("count")
+    first["payload"]["decision_terms"]["signal_columns"] = []
+    changed = _customer_offer("customer-3", revised=True)
+    changed["payload"]["proposed_direction"] += " count를 입력에 포함합니다."
+    delta = {"action": "propose_scope_adjustment", "payload": {
+        "proposed_direction": changed["payload"]["proposed_direction"], "questions": changed["payload"]["questions"],
+        "changes": [
+            {"field": "decision_terms.capacity", "value": 2},
+            {"field": "decision_terms.signal_columns", "value": changed["payload"]["decision_terms"]["signal_columns"]},
+            {"field": "accepted_terms", "value": changed["payload"]["accepted_terms"]},
+            {"field": "excluded_inputs", "value": ["done_on"]},
+        ],
+    }}
+    service = RecordingTransport([
+        {"action": "ask_questions", "payload": {"source_turn_ids": ["customer-1"],
+                                               "questions": [question], "open_questions": []}},
+        first, delta,
+        {"action": "request_clarification", "payload": {"entities": [], "relationships": [],
+                                                       "open_questions": ["당시 조회 가능 시각 확인 필요"]}},
+    ])
+    prompts = []
+    replies = ["점검할 대기열을 정하고 싶어요.", "아침 7시에 최대 3건을 점검합니다.",
+               "점검 한도를 2건으로 바꿔 주세요. count를 입력에 포함해 주세요.", "수락"]
+
+    def answer(prompt):
+        prompts.append(prompt)
+        return replies[len(prompts) - 1]
+
+    monkeypatch.setattr("builtins.input", answer)
+    monkeypatch.setattr(cli, "_make_transport", lambda args, root: service)
+    assert main(["run-pipeline", "--data", str(data), "--config", str(config), "--interactive",
+                 "--provider", "codex-cli", "--model", "test", "--offline", "--output-dir", str(output)]) == 0
+    assert "customer_report.html" in capsys.readouterr().err
+    assert len(prompts) == 4 and "최근" in prompts[0] and question in prompts[1]
+    assert all(term in prompts[2] for term in (replies[0], "품목별 하루", "전날 대기 건수와 비교", "월요일",
+                                              "놓침 비용", "헛경보 비용", "자동 배정", "done_on", "기록되지 않음",
+                                              "점검에 따른 지연 감소", "원안 유지", "거절", "수락"))
+    assert "점검 한도를 2건으로" in prompts[3]
+    consult = output / "02_consultation"
+    receipt = _read_json(consult / "consultation_receipt.json")
+    assert receipt["handoff_accepted"] and receipt["customer_source"] == "human"
+    assert [ctx.role for ctx in service.contexts] == ["consultation"] * 3 + ["ontology"]
+    assert len(service.contexts[2].schema_json) < len(service.contexts[1].schema_json)
+    assert '"column_defaults"' in service.contexts[2].messages[1][1]
+    from jsonschema import Draft202012Validator
+    Draft202012Validator(json.loads(service.contexts[2].schema_json)).validate(delta)
+    merged = receipt["calls"][-2]["envelope"]["payload"]
+    assert merged["decision_terms"] == changed["payload"]["decision_terms"]
+    assert merged["rejected_terms"] == first["payload"]["rejected_terms"]
+    assert merged["source_turn_ids"] == ["customer-1", "customer-2", "customer-3"]
+    assert receipt["calls"][-1]["envelope"]["source"] == "accepted_offer"
+    assert "customer_calls" not in receipt and not (consult / "customer_attempts").exists()
+    turns = _read_json(consult / "transcript.json")
+    assert [turn["text"] for turn in turns[::2]] == replies
+    assert turns[4]["scope_response"] == {"proposal_turn_id": "consultation-2", "choice": "revise"}
+    assert turns[6]["scope_response"] == {"proposal_turn_id": "consultation-3", "choice": "accept"}
+    assert _read_json(consult / "design_agreement.json")["handoff"]["decision_terms"]["capacity"] == 2
+    assert _read_json(output / "pipeline_summary.json")["status"] == "blocked_needs_data"
+    turns[4]["text"] = "점검 한도만 바꿔 주세요."
+    receipt["transcript_prefix_sha256"] = canonical_sha256(turns)
+    with pytest.raises(ValueError, match="recorded customer turn"):
+        bind_customer_decision(None, consultation_receipt=receipt, transcript=turns)
+
+
+@pytest.mark.parametrize(("reply", "choice"), [
+    ("거절", "decline"), ("원안 유지", "keep_original"), ("수락, 다만 월요일은 빼주세요.", "revise"),
+])
+def test_customer_decision_requires_explicit_assent_to_last_offer(tmp_path, reply, choice):
+    from harness.pipeline import run_pipeline
+
+    data, output = tmp_path / "events.csv", tmp_path / "run"
+    _write_dataset(data, model=False)
+    offer = _customer_offer("customer-1")
+    service = RecordingTransport([offer, _customer_handoff(offer, "customer-2")])
+    responses = iter([offer["payload"]["decision_terms"]["original_option"], reply])
+    options = dict(data=data, output_dir=output, config=_config(model=False), offline=True,
+                   customer_client=lambda prompt: next(responses), service_client=service, intake_max_attempts=1)
+    if choice == "decline":
+        summary = run_pipeline(**options)
+        assert summary["status"] == "declined" and len(service.contexts) == 1
+        assert _read_json(output / "pipeline_summary.json") == summary
+        assert not (output / "08_report").exists()
+    else:
+        with pytest.raises(BrokerError) as exc:
+            run_pipeline(**options)
+        assert exc.value.reason == "handoff_not_accepted"
+    consult = output / "02_consultation"
+    assert _read_json(consult / "transcript.json")[-1]["scope_response"]["choice"] == choice
+    assert not _read_json(consult / "consultation_receipt.json")["handoff_accepted"]
+    assert not (consult / "design_agreement.json").exists() and not (output / "03_ontology").exists()
 
 
 def test_cli_keeps_customer_separate_and_leaves_supplied_holdout_unclaimed(tmp_path, monkeypatch):
@@ -397,10 +836,8 @@ def test_cli_keeps_customer_separate_and_leaves_supplied_holdout_unclaimed(tmp_p
     opening = "Keep the original count."
     saved_calls = evidence()["consultation_receipt"]["calls"]
     proposal = saved_calls[0]["envelope"]
-    final = saved_calls[1]["envelope"]
     proposal["payload"].update(source_turn_ids=["customer-1"], questions=["Accept this plan?"], open_questions=[],
                                data_evidence_ids=["data-profile"])
-    final["payload"].update(source_turn_ids=["customer-1", "customer-2"], data_evidence_ids=["data-profile"])
     rejected_offer = {**proposal["payload"], "source_turn_ids": ["invalid-provider-output"]}
     rejected_ontology = _ontology_response()
     rejected_ontology["payload"]["entities"][0]["meaning"] = ""
@@ -416,7 +853,6 @@ def test_cli_keeps_customer_separate_and_leaves_supplied_holdout_unclaimed(tmp_p
     service = RecordingTransport([
         {"action": proposal["action"], "payload": rejected_offer},
         {"action": proposal["action"], "payload": proposal["payload"]},
-        {"action": final["action"], "payload": final["payload"]},
         rejected_ontology,
         _ontology_response(), _split_response(),
         eda_turn("read_file", path="search_data.csv", end_line=3), eda_turn("finish"),
@@ -444,14 +880,33 @@ def test_cli_keeps_customer_separate_and_leaves_supplied_holdout_unclaimed(tmp_p
         "--customer-card", str(card), "--customer-provider", "openai", "--customer-model", "gpt-6.1-terra",
         "--customer-reasoning-effort", "max", "--provider", "codex-cli", "--model", "gpt-6.2-sol",
         "--reasoning-effort", "ultra", "--output-dir", str(output), "--offline", "--skip-holdout",
-        "--intake-max-attempts", "2",
+        "--intake-max-attempts", "2", "--max-tokens", "30000", "--max-runtime-seconds", "240",
     ]) == 0
     assert _read_json(output / "05_splits" / "execution_contract.json")["history_policy"] is None
     assert not transports
     customer_messages = json.dumps([context.messages for context in customer.contexts])
     service_messages = json.dumps([context.messages for context in service.contexts])
     assert len(customer.contexts) == 4
-    assert len(service.contexts) == 9
+    assert len(service.contexts) == 8
+    summary = _read_json(output / "pipeline_summary.json")
+    usage = summary["llm_usage"]
+    contexts = [*customer.contexts, *service.contexts]
+    assert usage["total"]["calls"] == len(contexts)
+    assert usage["total"]["unknown_usage_calls"] == len(contexts) - 1
+    assert usage["total"]["known_tokens"] == 13 and usage["total"]["tokens"] is None
+    assert usage["total"]["message_bytes"] == sum(len(text.encode()) for ctx in contexts for _, text in ctx.messages)
+    assert usage["total"]["schema_bytes"] == sum(len(ctx.schema_json.encode()) for ctx in contexts)
+    assert usage["by_schema"]["CustomerTurn"]["calls"] == 4
+    assert usage["by_schema"]["CandidateDesignTurn"]["calls"] == 1
+    assert summary["stages"]["design_run"]["tokens_used"] == 0
+    raw = (output / "llm_attempts.jsonl").read_text(encoding="utf-8")
+    attempts = [json.loads(line) for line in raw.splitlines()]
+    assert [row["call"] for row in attempts] == list(range(1, len(contexts) + 1))
+    assert attempts[0]["input_tokens"] == 9 and attempts[0]["output_tokens"] == 4
+    assert attempts[1]["input_tokens"] is None and all(row["seconds"] >= 0 for row in attempts)
+    assert all(value not in raw for value in ("customer-card-only", "invalid-provider-output", "retry-request"))
+    remaining = json.loads(service.contexts[-1].messages[1][1])["remaining_budget"]
+    assert remaining["tokens"] == 30000 and 0 < remaining["runtime_seconds"] <= 240
     assert "customer-card-only" in customer_messages
     assert "customer-card-only" not in service_messages
     assert "sealed-item" not in customer_messages + service_messages
@@ -465,7 +920,7 @@ def test_cli_keeps_customer_separate_and_leaves_supplied_holdout_unclaimed(tmp_p
          "LLM_SEMANTIC_INVALID", "empty_customer_utterance"),
         (service.contexts[:2], output / "02_consultation" / "service_attempts",
          "LLM_SEMANTIC_INVALID", "invalid_source_turn_ids"),
-        (service.contexts[3:5], output / "03_ontology" / "service_attempts",
+        (service.contexts[2:4], output / "03_ontology" / "service_attempts",
          "LLM_SEMANTIC_INVALID", "ontology_conversion_invalid"),
     ):
         original, retry = [json.loads(context.messages[1][1]) for context in contexts]

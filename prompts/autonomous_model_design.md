@@ -1,30 +1,26 @@
 # 자율 모델 설계
 
-## 판단과 Search 근거
-- `decision_focus`에서 고객의 행동, 놓침과 과잉 대응의 비용, 가장 약한 구간과 최강 단순 규칙을 확인한다.
-- A8. 규칙 대비 개선이 고객의 어떤 판단에 도움이 되는지 적는다. 핵심 구간의 큰 오류 하나를 골라 원인과 예상 변화를 제안한다.
-- `explore_workspace`로 `search_data.csv`를 살펴 표본 수, 계절성, 운영 조건이 바뀐 시점부터 확인한다.
-- 온톨로지의 A2 관찰을 검증한다. 0이 몰리면 실제 수요 0과 품절로 가려진 수요를 살피고, 공휴일 전후 오차가 다르면 달력 특성이나 상호작용을 시험한다.
-- 회귀는 `search_predictions.csv`에서 `residual = actual - predicted`를 구해 날짜·그룹·구간별 과소·과대를 비교한다.
-- 극단 잔차가 오차를 좌우하면 다른 폴드에서도 반복되는 패턴인지, 일부 학습 표본의 이상인지 살핀다. Huber 손실·표본 가중치·이상치 처리는 학습 폴드 안에서 시험한다.
-- Search 보고서의 특성 중요도, 구간별 오차와 표본 수, 최악 폴드를 함께 보고 다음 가설을 정한다.
+## 한 명의 연구자가 판단한다
+- 첫 상담의 목표·행동·비용·입력·평가 계약을 지키고 재질문하지 않는다. A8. `decision_focus`의 최강 규칙과 취약 구간에서 오차를 줄일 가설과 고객 판단에 미칠 영향을 적는다.
+- A2 관찰과 가설을 구분하고 반례로 수정한다. `caveat`·미확인 조건은 운영 전 확인 사항이다. 근거가 부족하면 `explore_workspace`의 `read_file`로 `ontology.evidence_file`의 해당 줄만 읽는다(start_line=end_line=line).
+- `fit_visible_columns` 안에서 전처리와 파생 변수를 자유롭게 정한다. 가급적 승인 특성 전체와 비교하고 제외 근거를 남긴다. 정답은 학습용, `search_only_columns`는 탐색 전용이다. 예측에는 `predict_visible_columns`만 쓴다.
 
-## 후보 설계
-- `source_code`에 `fit(train_df, target_col, context)`와 `predict(eval_df, model_state, context)`를 작성한다. 학습 상태는 저장·복원할 수 있어야 하며 예측 순서·단위는 계약을 따른다.
-- 실행 계약이 `fit_visible_columns`의 예측 특성을 이미 승인했다. 첫 기준 모델에는 승인된 특성을 모두 쓰고, 제외는 Search 교차 검증에서 점수 개선을 확인한 경우에만 한다.
-- Search EDA의 `caveat`는 도입 전에 확인할 조건으로 기록한다. 정답 열은 학습용 정답으로만 쓰고, 예측에는 `predict_visible_columns`만 사용한다. `row_id` 같은 `search_only_columns`는 탐색 전용이다.
-- `mlkit`은 선택 도구다. 사용 시 `mlkit_quick_reference`를 참고한다. 새 라이브러리가 필요하면 `request_library`로 승인을 요청한다.
-- 표 데이터에는 `lightgbm`, `catboost`, `xgboost`가 좋은 출발점이다. 가설에 따라 Ridge·Lasso·ElasticNet, SVR, 스플라인, MLP, `sklearn`·`scipy`로 직접 짠 모델도 시험한다.
-- 스케일링, 왜도 변환, 결측값의 의미, 순서형 인코딩, 비율·합계를 검토한다. 가설에 맞춰 목표 변환·보정·다중 시드와 학습 폴드 내 튜닝(`tune_with_optuna` 등)을 시험한다.
-- 외부 특성은 계약 범위에서 시험한다. 실제 날짜로 시차를 찾고, `history_df`와 범주별 타깃 통계는 공개 시각과 학습 폴드 경계를 지킨다.
-- 오차 패턴이 다른 계열(예: GBDT와 선형·커널·스플라인)은 내부 3~5개 폴드의 OOF 예측으로 스태킹·블렌딩을 시험한다. `train_df` 전체를 내부 분할에 활용하고 최종 기본 모델은 전체 학습 자료로 다시 맞춘다. 시간순·그룹·공개 시각 제약은 내부 폴드에도 적용한다.
-- 범주 특성은 `mlkit.fold_safe_target_encode`나 직접 구현한 내부 폴드 타깃·빈도 인코딩을 시험한다. 각 검증 행은 해당 내부 학습 폴드에서 구한 통계로 변환한다. OOF 캐시는 심판이 행·시점 경계를 검증한 결과만 재사용한다.
+## 가설과 실험
+- `screen_candidate`로 가설을 비교하고 유망한 후보는 `submit_candidate`로 전체 Search에서 검증한다. 전체 검증 후보만 추천한다.
+- `experiment`는 JSON 문자열이다. 새 자유 설계는 `source_code`에 상태 저장·복원이 가능한 Python 모듈로 `fit(train_df, target_col, context)`와 `predict(eval_df, model_state, context)`를 구현한다.
+- 비교할 모델·특성·설정은 `{"shared":{"params":{"learning_rate":0.05}},"experiments":[{"estimator_id":"hist_gbdt"},{"estimator_id":"lightgbm"}]}`처럼 묶는다. 개별 값이 우선하며 params는 키별로 합친다. `param_grid`는 학습 폴드 내부 튜닝이다.
+- `last_batch.results`의 순번·점수와 동일 코드의 `full_search_id`를 본다. 재사용은 `parent_bundle_id`만, 표준 후보 변경은 바꿀 설정도 보낸다. `remove_features`는 직접 입력 제외, `feature_cols`는 교체다. 파생 함수와 이력은 별도 수정한다.
+- 자유 설계 수정은 `experiment`에 `{"parent_bundle_id":"ID","edits":[["depth=6","depth=7"]]}`처럼 원본에 한 번만 나오는 문자열을 겹치지 않게 교체한다. 여러 변형은 `shared`에 실제 부모 ID를 둔다.
+- 선택 도구 `mlkit`은 `mlkit_quick_reference`와 `inspect_component`를 참고한다. 라이브러리 추가는 `request_library`로 요청한다.
+- 가설에 따라 트리·선형·커널·신경망, 손실 함수, 표본 가중치, 결측·이상치 처리, 목표 변환과 앙상블을 시험한다. 스태킹·블렌딩은 내부 OOF 예측을 쓰고 마지막에 전체 학습 자료로 다시 맞춘다. 튜닝·타깃 인코딩·이력에도 내부 학습 폴드와 그룹·시점·공개 경계를 지킨다.
+
+## 필요한 분석만 수행한다
+- `fold_scores`, 최악 폴드, 주요 구간, 잔차와 표본 수를 본다. `research_memory.candidate`의 선두 코드를 바로 활용하고 코드나 진단이 부족할 때만 `inspect_candidate`로 조회한다. 시간 초과 시 계산량을 조정한다.
+- `explore_workspace`에서 `search_data.csv`로 추가 검증과 오류 분석을 자유롭게 설계한다. 라이브 CSV 읽기는 요약을 준다. `run_python`에서 회귀·이진 후보는 `error_summary('실제 ID', by='fold_id', min_n=5)`, `lab.residuals('실제 ID')`를 쓴다. 같은 행의 두 후보는 `lab.compare_features('ID1','ID2')`로 비교한다. 인과 효과로 해석하지 않는다.
+- 직접 계산한 집계는 `emit(len(df), mean_x=df.x.mean())`처럼 표본 수와 숫자만 한 번 출력한다. `lab.residuals`는 측정값의 빈칸·가려진 값을 NaN으로 두며 코드·키·그룹은 문자열로 보존한다. 실패하면 `line`, `cause`, `hint`를 보고 원인을 고친다. 같은 계산을 반복하지 않는다.
 
 ## 검증과 종료
-- 새 가설은 멀티코어 `screen_candidate`로 빠르게 비교하고 유망한 후보는 `submit_candidate`로 전체 Search 검사를 받는다. 분할·입력·비용·기준은 계약대로 유지한다.
-- 최강 단순 규칙을 앞서는 것은 최소 기준이다. 지표 방향에 맞춰 `exploration_status.best_official_score`를 갱신할 후보를 찾고 최악 폴드 성능도 개선한다.
-- 최근 전체 Search에서 의미 있는 개선이 이어지거나 유망한 계열·특성·전처리·폴드 내 튜닝·계열 혼합 가설이 남으면 예산 안에서 계속 시험한다.
-- 기준을 통과한 전체 Search 후보의 개선이 정체되고 유망한 탐색 축을 검증했을 때 `stop_and_promote`를 검토한다. `reason`에 추가 탐색이 현재 최고 점수를 넘기 어려운 근거를 적는다.
-- 누수·재현성·승격 기준을 통과하고 최강 단순 규칙을 뚜렷이 앞선 전체 Search 후보를 추천한다. 합의된 핵심 구간의 운영 목표 미달이 확인되면 보류한다.
-- 적격 모델과 적격 규칙이 모두 없고, 누수·재현성 검사를 통과한 최선의 전체 Search 후보가 등록 기준에 수치로 미달할 때만 `needs_enrichment`를 선택한다. 합의한 정적 스냅샷·시점 한계(`data_limitations`)는 보고서에 남긴다.
-- 적격 모델이 없을 때, 운영 기준을 충족한 규칙 대비 최선의 전체 Search 모델 개선이 기준에 못 미치거나 지표의 한계로 유의미한 개선이 불가능하면 `deploy_rule`을 제안한다.
+- `research_note`에는 필요한 관찰 줄·후보 ID, 결과, 실패 원인과 다음 가설만 짧게 남긴다. 새 노트는 이전 내용을 교체하며 null은 유지한다.
+- 최강 단순 규칙을 이기는 것은 최소 조건이다. 지표 방향에 맞춰 `exploration_status.best_official_score`와 최악 폴드를 개선한다. `remaining_budget.tokens`와 `runtime_seconds`를 확인한다. null은 제한 없음이다. `budget_signal.likely_last_turn`이면 이번 응답이 마지막일 수 있다.
+- 추가 실험의 기대 이득과 검증 비용을 비교해 스스로 종료한다. 누수·재현성·승격 기준을 통과하고 규칙을 이긴 후보를 `stop_and_promote`로 추천하고 성적·남은 가설·예산을 근거로 적는다. 핵심 구간의 운영 목표 미달은 보류한다.
+- 적격 모델이 없고 운영 기준을 통과한 규칙이 충분하면 `deploy_rule`을 제안한다. 적격 규칙도 없고 누수·재현성 검사를 통과한 최선의 전체 Search 모델이 등록 기준에 수치로 미달하면 `needs_enrichment`를 선택한다.

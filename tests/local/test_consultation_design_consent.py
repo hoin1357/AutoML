@@ -478,6 +478,41 @@ def test_simulated_customer_can_only_choose_an_offer_on_the_visible_adviser_turn
         dispatch(broker_for(message), turns, scope=scope)
 
 
+def test_local_handoff_rejects_an_earlier_or_foreign_receipt_and_changed_display():
+    from harness.contracts.consultation import render_consultation_offer
+
+    first = offer()
+    revised = deepcopy(first)
+    revised["payload"].update(questions=["점검 한도 2건으로 진행할까요?"], source_turn_ids=["u1", "u2"],
+                              adjustment_reason="customer_revision", proposed_direction="점검 한도를 2건으로 바꿉니다.")
+    revised["payload"]["decision_terms"]["capacity"] = 2
+    broker = broker_for(first, revised)
+    earlier = dispatch(broker, [OPENING])
+    turns = [OPENING, *exchange(first, "revise", "점검 한도를 2건으로 바꿔 주세요.")]
+    current = dispatch(broker, turns)
+    foreign = broker_for(first, revised)
+    dispatch(foreign, [OPENING])
+    other = dispatch(foreign, turns)
+    turns.extend(exchange(current, index=2))
+    turns[-2]["text"] = render_consultation_offer(current["payload"])
+
+    def close(record, dialogue):
+        artifacts = tuple(RoleArtifact.freeze(name, kind, SCOPE.case_id, SCOPE.episode_id, frozenset({SCOPE.actor}), value)
+                          for name, kind, value in (("dialogue", "transcript", {"turns": dialogue}),
+                                                    ("meta", "data_profile", META)))
+        return broker.finalize_consultation(SCOPE, artifacts, record)
+
+    altered = deepcopy(turns)
+    altered[-2]["text"] = altered[-2]["text"].replace("검토 가능 건수 — 2", "검토 가능 건수 — 4")
+    for record, dialogue in ((earlier, turns), (other, turns), (current, altered)):
+        with pytest.raises(BrokerError) as error:
+            close(record, dialogue)
+        assert error.value.reason == "handoff_not_accepted"
+    assert close(current, turns)["payload"]["decision_terms"]["capacity"] == 2
+    with pytest.raises(BrokerError):
+        close(current, turns)
+
+
 @pytest.mark.parametrize("status,allowed", [
     ("profiled", False), ("documented", False), ("all_missing", True),
 ])

@@ -293,6 +293,31 @@ def public_run(tmp_path):
     return result, fetcher
 
 
+@pytest.mark.parametrize("approved", [(), ("public_holidays",)])
+def test_customer_scope_enforced_before_public_requests(tmp_path, approved):
+    fetcher = _PublicHTTP()
+    ontology = _ontology(_reference("public_holidays"), _reference("weather_forecast"))
+    result = enrich_ontology(ontology, tmp_path, country="US", latitude=40.7, longitude=-74.0,
+                             approved_public_sources=approved, fetcher=fetcher, **MODERN)
+    assert {urlsplit(url).hostname for url in fetcher.calls} == ({"date.nager.at"} if approved else set())
+    assert {ref.connector for ref in result.external_references if ref.status == "joined"} == set(approved)
+
+
+def test_permitted_catalog_cannot_authorize_its_own_data_url(tmp_path):
+    from test_generic_public_connector import CATALOG, _manifest, _params, _ref
+
+    visited = []
+    def fetch(url):
+        visited.append(url)
+        return _manifest()
+
+    ref = _ref(CATALOG, base_entity="decision", left_on=["decision_day"], right_on=["effective_date"],
+               parameters=_params(data_format="catalog", dataset_id="weekly"))
+    result = enrich_ontology(_ontology(ref), tmp_path, approved_public_sources=[CATALOG], fetcher=fetch)
+    assert visited == [CATALOG]
+    assert result.external_references[0].status == "blocked"
+
+
 def test_nager_materializes_advance_known_holidays(tmp_path, public_run):
     result, fetcher = public_run
     rows, provenance = _assert_attached(result, tmp_path, "public_holidays", (

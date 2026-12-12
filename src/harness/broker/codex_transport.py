@@ -9,7 +9,18 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from .context import RoleContext
-from .transport import TransportResult, TransportStatus
+from .transport import TransportResult, TransportStatus, wire_schema_json
+
+
+def _prompt_message(role: str, content: str, schema_name: str) -> str:
+    if role == "system":
+        return f"<system>\n{content}\n</system>"
+    if role == "user" and schema_name == "CandidateDesignTurn":
+        # The controller already serialized this object. Preserve its role boundary
+        # without escaping every JSON key and every line of inspected Python twice.
+        return json.dumps({"role": role, "content": json.loads(content)}, ensure_ascii=False,
+                          separators=(",", ":"), allow_nan=False)
+    return json.dumps({"role": role, "content": content}, ensure_ascii=False)
 
 
 def _failure_status(error: str) -> TransportStatus:
@@ -65,7 +76,6 @@ class CodexEphemeralTransport:
             workspace = root / "workspace"
             workspace.mkdir()
             schema = root / "schema.json"
-            schema.write_text(context.schema_json, encoding="utf-8")
             final_message = root / "reply.json"
             command = [
                 self._executable, "exec", "--ephemeral", "--skip-git-repo-check",
@@ -83,14 +93,15 @@ class CodexEphemeralTransport:
                 "--json", "-",
             ]
             prompt = "\n\n".join(
-                f"<{role}>\n{content}\n</{role}>" if role == "system" else
-                json.dumps({"role": role, "content": content}, ensure_ascii=False)
+                _prompt_message(role, content, context.schema_name)
                 for role, content in context.messages
             )
+            schema.write_bytes(wire_schema_json(context, prompt).encode("utf-8"))
             try:
                 process = subprocess.run(
                     command, input=prompt, capture_output=True, encoding="utf-8",
-                    errors="replace", timeout=self._timeout_seconds, check=False,
+                    errors="replace", timeout=min(self._timeout_seconds, context.timeout_seconds or self._timeout_seconds),
+                    check=False,
                     cwd=workspace,
                 )
             except subprocess.TimeoutExpired:
@@ -119,9 +130,13 @@ class CodexEphemeralTransport:
             if event.get("type") in ("error", "turn.failed"):
                 errors.append(json.dumps(event))
                 failed |= event["type"] == "turn.failed"
+        metadata = dict(provider_request_id=request_id, input_tokens=(usage or {}).get("input_tokens"),
+                        cached_input_tokens=(usage or {}).get("cached_input_tokens"),
+                        reasoning_output_tokens=(usage or {}).get("reasoning_output_tokens"),
+                        output_tokens=(usage or {}).get("output_tokens"))
         if process.returncode or failed:
             status = _failure_status("\n".join([*errors, process.stderr]))
-            return TransportResult(status, provider_request_id=request_id)
+            return TransportResult(status, **metadata)
         if usage is None:
             return TransportResult("incomplete", provider_request_id=request_id)
         try:
@@ -129,11 +144,10 @@ class CodexEphemeralTransport:
         except (FileNotFoundError, UnicodeError):
             output = ""
         except OSError:
-            return TransportResult("unavailable", provider_request_id=request_id)
+            return TransportResult("unavailable", **metadata)
         return TransportResult(
             "completed" if output else "missing_output", output or None,
-            provider_request_id=request_id, input_tokens=usage.get("input_tokens"),
-            output_tokens=usage.get("output_tokens"),
+            **metadata,
         )
 
 

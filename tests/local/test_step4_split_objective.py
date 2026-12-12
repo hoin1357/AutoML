@@ -54,10 +54,13 @@ def test_missing_objective_can_use_projected_consultation_terms(tmp_path, frame)
     }})
     proposed = wire(chronological_plan())
     proposed["objective_spec"] = json.dumps({"metric_id": "pinball", "params": {"quantile": .8}})
+    frame["x"] = (frame["origin"].dt.dayofweek >= 5).astype(int)
+    proposed["slice_specs"] = [{"slice_id": "Busy weekends", "column": "x", "op": "eq", "value": 1}]
 
     result, calls = _run_split(tmp_path, frame, package, {**chronological_config(), "objective_spec": {}}, [proposed])
 
     assert calls[0]["consultation"]["decision_terms"] == terms
+    assert result["recipe"]["slice_specs"] == proposed["slice_specs"]
     assert "private-annotation" not in json.dumps(calls)
     assert "objective_spec" not in calls[0]["base_config"]
     assert calls[0]["objective_options"]["pinball"] == {"params": ["alpha"], "lower_is_better": True}

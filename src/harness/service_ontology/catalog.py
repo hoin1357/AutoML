@@ -123,7 +123,7 @@ class ServiceProperty(_EnrichmentMetadata):
 
 
 class ServiceEntity(_EnrichmentMetadata):
-    _optional_metadata = frozenset({"name", "source_table_id"})
+    _optional_metadata = frozenset({"name", "source_table_id", "available_at_column"})
     entity_id: ID
     description: Text
     grain: Text
@@ -132,6 +132,7 @@ class ServiceEntity(_EnrichmentMetadata):
     properties: list[ServiceProperty] = Field(default_factory=list)
     name: Text | None = None
     source_table_id: ID | None = None
+    available_at_column: Text | None = None
 
 
 class JoinKey(Contract):
@@ -303,6 +304,8 @@ class ServiceOntology(_EnrichmentMetadata):
                 raise ValueError(f"Invalid key for {entity.entity_id}")
             if entity.status == "materialized" and not entity.key:
                 raise ValueError(f"Materialized entity needs a declared key: {entity.entity_id}")
+            if entity.available_at_column and (entity.entity_id, entity.available_at_column) not in properties:
+                raise ValueError(f"Missing publication clock for {entity.entity_id}")
             if entity.status == "unavailable" and entity.entity_id not in explicit_gaps:
                 raise ValueError(f"Unavailable entity needs a documented gap: {entity.entity_id}")
             for prop in entity.properties:

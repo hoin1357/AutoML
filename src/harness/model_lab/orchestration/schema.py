@@ -8,29 +8,28 @@ from ..candidates.contracts import SCHEMA_VERSION
 
 _MAP_FIELDS = ("params", "preprocessing", "postprocess_params", "history_config", "split_options")
 _ACTION_FIELD_DESCRIPTIONS = {
-    "action": (
-        "Use screen_candidate for fast Search and submit_candidate for full Search. Use stop_and_promote "
-        "for an eligible full Search candidate once gains stall and promising distinct approaches have been tested."
+    "action": "Set all unused fields to null. screen_candidate (fast) and submit_candidate (full) require exactly one of source_code or experiment.",
+    "workspace": "Only explore_workspace: list_files, read_file (relative path, optional lines) or run_python (code).",
+    "source_code": "Full Python module: fit(train_df, target_col, context), predict(eval_df, model_state, context).",
+    "experiment": (
+        "JSON string. Use estimator_id or parent_bundle_id. Standard: params, param_grid, feature_cols, "
+        "remove_features, preprocessing, target_transform, feature_transform(frame, context) returning new columns. "
+        "Custom parent: edits=[[old,new],...] on original Python. Batch: {shared,experiments:[...]}."
     ),
-    "workspace": "Required ONLY for explore_workspace: list_files, read_file with a relative path and optional line range, or run_python with code. MUST be null otherwise.",
-    "source_code": "Required for submit_candidate and screen_candidate. Full Python module with fit(train_df, target_col, context) and predict(eval_df, model_state, context). Public tools can be imported from mlkit. Null for other actions.",
-    "family_id": "Optional model-family label for submit_candidate and screen_candidate. Null for other actions.",
-    "required_libraries": "Optional list of Python distribution names for submit_candidate and screen_candidate. This records dependencies. Use request_library for an import that needs host approval.",
-    "bundle_ids": "Required ONLY when action='inspect_candidate': a nonempty list of this run's saved full Search or screened bundle IDs; MUST be null otherwise.",
-    "component_ids": "Required ONLY when action='inspect_component'; MUST be null otherwise.",
-    "package_name": "Required ONLY when action='request_library'; MUST be null otherwise.",
-    "import_name": "Required ONLY when action='request_library'; MUST be null otherwise.",
-    "expected_gain": "Required ONLY when action='request_library'; MUST be null otherwise.",
+    "research_note": "Optional short replacement note on hypotheses, failures and next steps. Null keeps it.",
+    "family_id": "Optional with source_code.",
+    "required_libraries": "Optional distribution names with source_code. Approval requires request_library.",
+    "bundle_ids": "Only inspect_candidate: saved screen or full IDs from this run.",
+    "component_ids": "Only inspect_component.",
+    "package_name": "Only request_library.",
+    "import_name": "Only request_library.",
+    "expected_gain": "Only request_library.",
     "missing_signals": (
-        "Required only for needs_enrichment. Must be null otherwise. Name the missing signals and the "
-        "promotion gate or critical-slice operational goal they prevent the best model from meeting. "
-        "An agreed data_limitations caveat alone is insufficient."
+        "Only needs_enrichment: missing signals and blocked gate or critical-slice goal. A caveat alone is insufficient."
     ),
-    "recommended_bundle_id": "Required ONLY when action='stop_and_promote'; MUST be null otherwise.",
+    "recommended_bundle_id": "Only stop_and_promote: eligible full Search ID.",
     "reason": (
-        "Required for request_library, needs_enrichment, and stop_and_promote. For stop_and_promote, "
-        "cite recent results and tested approaches to explain why further Search is unlikely to beat "
-        "the current best score. Optional for deploy_rule. Null otherwise."
+        "Required for request_library, needs_enrichment, stop_and_promote (results, expected gain, budget). Optional for deploy_rule."
     ),
 }
 
@@ -39,6 +38,9 @@ def candidate_design_schema() -> dict:
     schema = CandidateDesignTurn.model_json_schema()
     for field in ('execution_contract_id', 'schema_version'):
         schema['properties'].pop(field)
+    # Keep arbitrary estimator parameter maps out of the provider's closed schema.
+    schema["properties"]["experiment"] = {"type": ["string", "null"]}
+    schema["$defs"].pop("JsonValue", None)
 
     def normalize(node):
         node.pop("default", None)
@@ -65,6 +67,11 @@ def candidate_design_schema() -> dict:
 def decode_candidate_turn(raw: dict, *, execution_contract_id: str | None = None) -> dict:
     """Bind the active contract and decode old transport adapters and replay data."""
     raw = dict(raw)
+    if isinstance(raw.get("experiment"), str):
+        experiment = json.loads(raw["experiment"])
+        if not isinstance(experiment, dict):
+            raise ValueError("Experiment must encode an object.")
+        raw["experiment"] = experiment
     raw.setdefault('schema_version', SCHEMA_VERSION)
     if execution_contract_id is not None:
         supplied_id = raw.get('execution_contract_id')
@@ -84,3 +91,16 @@ def decode_candidate_turn(raw: dict, *, execution_contract_id: str | None = None
                 compose[field] = [json.loads(value) if isinstance(value, str) else value for value in compose[field]]
         raw["compose"] = compose
     return raw
+
+
+def batch_candidate(turn: dict, index: int) -> CandidateDesignTurn:
+    """Expand only the admitted item. Never let it override the action or contract."""
+    experiment = turn["experiment"]
+    shared = experiment.get("shared", {})
+    item = experiment["experiments"][index]
+    if not isinstance(item, dict) or "experiments" in item or "experiments" in shared:
+        raise ValueError("Expected one experiment object per item.")
+    spec = {**shared, **item}
+    if isinstance(shared.get("params"), dict) and isinstance(item.get("params"), dict):
+        spec["params"] = {**shared["params"], **item["params"]}
+    return CandidateDesignTurn.model_validate({**turn, "experiment": spec})

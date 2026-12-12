@@ -116,7 +116,7 @@ def prediction_errors(task, y_true, estimates, *, classes=(), origins=None):
 
 def score_fold(
     task, y_true, predictions, *, classes=(), threshold=None, miss_cost=1.0,
-    false_alarm_cost=1.0, capacity=1, origins=None, row_ids=None, baseline_cost=None,
+    false_alarm_cost=1.0, capacity=None, origins=None, row_ids=None, baseline_cost=None, capacity_mask=None,
     regression_large_shortfall_threshold=None, secondary_gates=(), objective=None,
 ):
     """Score one validation population with the policy selected from its training partition."""
@@ -127,7 +127,7 @@ def score_fold(
         false_alarm_cost=false_alarm_cost, capacity=capacity, origins=origins, row_ids=row_ids,
         baseline_cost=baseline_cost, regression_large_shortfall_threshold=regression_large_shortfall_threshold,
         secondary_gates=secondary_gates, metric_id=objective.metric_id if objective else None,
-        params=objective.params if objective else None,
+        params=objective.params if objective else None, capacity_mask=capacity_mask,
     )
 
 

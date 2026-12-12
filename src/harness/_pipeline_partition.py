@@ -97,6 +97,19 @@ def _static_mask(keys: list[str]) -> list[bool]:
     return [key in held for key in keys]
 
 
+def _input_vectors(header, records, columns):
+    positions = [header.index(name) for name in columns]
+    return (tuple(row[i] for i in positions) for row in records)
+
+
+def _duplicate_units(header, records, columns, keys):
+    # Stable representative per vector. A unique row keeps its previous split key.
+    representative = {}
+    for vector, key in zip(_input_vectors(header, records, columns), keys, strict=True):
+        representative[vector] = min(key, representative.get(vector, key))
+    return [representative[vector] for vector in _input_vectors(header, records, columns)]
+
+
 def _write_partitions(run_dir: Path, development: bytes, holdout: bytes) -> tuple[Path, Path]:
     split_dir = run_dir / "05_splits"
     private_dir = run_dir / "private"
@@ -127,6 +140,7 @@ def partition_dataset(
     origin_column: str | None = None,
     group_column: str | None = None,
     row_id_column: str | None = None,
+    duplicate_group_columns: list[str] | None = None,
     target_on_column: str | None = None,
     target_maturity_days: int | None = None,
     holdout_start: str | None = None,
@@ -164,6 +178,14 @@ def partition_dataset(
     use_groups = split_mode == "group_kfold" or (split_mode is None and group_column is not None)
     strategy = "chronological" if chronological else "group_kfold" if use_groups else "kfold"
     validate_static_ranking_split(task, strategy, group_column)
+    if duplicate_group_columns is not None:
+        if chronological or group_column is not None or target is None:
+            raise ValueError("duplicate_group_columns requires a registered target and an ungrouped static split.")
+        if (not isinstance(duplicate_group_columns, list) or not duplicate_group_columns
+                or not all(isinstance(name, str) and name in header for name in duplicate_group_columns)
+                or len(set(duplicate_group_columns)) != len(duplicate_group_columns)
+                or {target, row_id_column}.intersection(duplicate_group_columns)):
+            raise ValueError("duplicate_group_columns must name unique input columns excluding target and row ID.")
     static_ranking = task == "ranking" and not chronological
     groups = None
     if group_column is not None:
@@ -219,6 +241,7 @@ def partition_dataset(
             if any(tuple(row) in held_values for row in records):
                 raise ValueError("Development and holdout share CSV rows. Register distinct row IDs for repeated observations.")
     else:
+        held_header = header
         if chronological:
             if cutoff is None:
                 distinct = sorted(times.unique())
@@ -229,6 +252,8 @@ def partition_dataset(
             keys = (groups if strategy == "group_kfold" else row_ids)
             if keys is None:
                 keys = [str(index) for index in range(len(records))]
+            if duplicate_group_columns:
+                keys = _duplicate_units(header, records, duplicate_group_columns, keys)
             mask = _static_mask(keys)
         held_records = [row for row, held in zip(records, mask, strict=True) if held]
         records = [row for row, held in zip(records, mask, strict=True) if not held]
@@ -268,5 +293,14 @@ def partition_dataset(
         "development_sha256": sha256(development),
         "holdout_sha256": digest,
     }
+    if not chronological and target is not None:
+        columns = duplicate_group_columns or [c for c in header if c not in {row_id_column, group_column, target}]
+        if columns:
+            seen = set(_input_vectors(header, records, columns))
+            overlap = sum(vector in seen for vector in _input_vectors(held_header, held_records, columns))
+            if duplicate_group_columns and overlap:
+                raise ValueError("Development and holdout share inputs registered in duplicate_group_columns.")
+            metadata.update(overlap_columns=columns, overlapping_holdout_rows=overlap,
+                            duplicate_group_columns=duplicate_group_columns)
     development_path, sealed_path = _write_partitions(Path(run_dir), development, holdout)
     return ReservedDataset(development_path, sealed_path, digest, time_column, boundary, metadata)

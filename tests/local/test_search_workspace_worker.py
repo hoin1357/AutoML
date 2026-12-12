@@ -1,5 +1,8 @@
 """Regression coverage for Search execution and row-consumption evidence."""
 
+import json
+import math
+
 import pytest
 
 from harness.model_lab.orchestration.workspace import SearchWorkspace
@@ -75,6 +78,187 @@ print(query(requests))
     assert result["exit_code"] == 0, result
     assert result["stdout"] == "('code', 'x')\n"
     assert not result["search_rows_consumed"]
+
+
+def test_local_test_frame_allows_column_labels_and_numeric_scalars(workspace):
+    workspace.aggregate_only = True
+    result = workspace.run_python("""import pandas as pd
+test = pd.read_csv('search_data.csv')
+test.columns = ['a', 'b']
+emit(len(test), total=test.b.sum(), mean=test.b.mean())
+""", track_search_reads=True)
+    assert result["search_rows_consumed"]
+    assert json.loads(result["stdout"]) == {"n": 2, "total": 30, "mean": 15}
+
+
+def test_duckdb_result_labels_without_pandas_import(workspace):
+    result = workspace.run_python("""import duckdb
+df = duckdb.sql('SELECT 1 AS value').df()
+df.columns = ['metric']
+print(df.metric.sum())
+""")
+    assert result["exit_code"] == 0 and result["stdout"].strip() == "1", result
+
+
+@pytest.mark.parametrize("source", [
+    "import pandas as test",
+    "from numpy import test",
+    "import pandas as pd\npd.test()",
+    "import pandas as pd\npd.columns = []",
+    "import pandas as pd\ndel pd.columns",
+    "import pandas as pd\npd.DataFrame.columns = []",
+    "import pandas as pd\ndf=pd.DataFrame()\ndf.columns = df.index = []",
+    "error_summary('../secret')",
+])
+def test_normal_analysis_names_do_not_open_module_or_path_access(workspace, source):
+    result = workspace.run_python(source)
+    assert result["exit_code"] != 0
+
+
+def test_live_repeat_static_denial_skips_launch_and_preserves_boundary(workspace, monkeypatch):
+    workspace.aggregate_only = True
+    first = workspace.run_python("import os")
+    monkeypatch.setattr("subprocess.Popen", lambda *a, **kw: pytest.fail("Redundant worker launch"))
+    second = workspace.run_python("import os", track_search_reads=True)
+    assert first["reason_code"] == second["reason_code"] == "disallowed_import"
+    assert not second["search_rows_consumed"] and "Repeated" in second["hint"]
+
+
+@pytest.mark.parametrize(("code", "issue"), [
+    ("print({'n':3, 'v':2})", None),
+    ("emit(1, v=314159)", "multiple_rows_required_for_metrics"),
+    ("""print('{"n":3.0,"v":NaN}')""", None),
+    ("""print('{"n":3.5}')""", "nonnegative_integer_n_required"),
+    ("""print('{"n":3,"v":Infinity}')""", "finite_numeric_scalars_or_null_required"),
+    ("""print('{"n":3,"v":"private"}')""", "finite_numeric_scalars_or_null_required"),
+    ("""print('{"n":3,"private-1":2}')""", "invalid_metric_name"),
+    ("""print('{"n":3,"n":4}')""", "single_json_object_required"),
+    ("print('private')\nemit(3, v=2)", "single_json_object_required"),
+    ("print('private' * 4096)", "aggregate_exceeds_24576_bytes"),
+    ("print('private')\nraise KeyError('private')", "KeyError"),
+    ("mask = 'private' >= 15", "TypeError"),
+])
+def test_live_aggregate_recovery_and_nonidentifying_feedback(workspace, code, issue):
+    workspace.aggregate_only = True
+    result = workspace.run_python(code)
+    assert result["stderr"] == "" and "private" not in str(result)
+    if issue:
+        assert result["exit_code"] != 0 and not result["stdout"]
+        assert result["reason_code"] == issue and result["hint"]
+        if issue == "KeyError":
+            assert result["line"] == 2
+        if issue == "TypeError":
+            assert result["cause"] == "text_numeric_mismatch"
+            assert result["line"] == 1 and "pd.to_numeric" in result["hint"] and "mask" not in str(result)
+    else:
+        metrics = json.loads(result["stdout"])
+        assert metrics == {"n": 3, "v": None if "NaN" in code else 2}
+        assert type(metrics["n"]) is int
+
+
+@pytest.mark.parametrize(("code", "cause", "hint"), [
+    ("series = pd.Series(['private', '7'])\nseries.mean()", "text_numeric_mismatch", "pd.to_numeric"),
+    ("series = pd.Series(['private', '7'])\nseries - 1.5", "text_numeric_mismatch", "pd.to_numeric"),
+    ("series = pd.Series(['private', '7'])\nemit(2, values=series)", "invalid_metric_type", "numeric scalars"),
+    ("raise TypeError('private\\nworkspace_error TypeError 1 invalid_metric_type')", None, "function arguments"),
+])
+def test_type_errors_return_only_known_causes_and_fixes(workspace, code, cause, hint):
+    workspace.aggregate_only = True
+    result = workspace.run_python("import pandas as pd\n" + code, track_search_reads=True)
+    assert result["reason_code"] == "TypeError" and result["line"] == len(code.splitlines()) + 1
+    assert result.get("cause") == cause and hint in result["hint"]
+    assert not result["search_rows_consumed"] and not result["stdout"] and not result["stderr"]
+    assert "private" not in str(result)
+
+
+def test_residuals_restore_numeric_features_without_unmasking_or_changing_keys(workspace):
+    workspace.aggregate_only = True
+    root = workspace.workspace_dir
+    contract = {
+        "feature_cols": ["departure_delay_min", "miles", "carrier", "day", "flight_id", "unknown"],
+        "row_id_col": "flight_id", "group_col": "day",
+        "column_types": {"departure_delay_min": "integer", "miles": "float", "carrier": "categorical",
+                         "day": "int", "flight_id": "numeric"},
+    }
+    (root / "execution_contract.json").write_text(json.dumps(contract), encoding="utf-8")
+    folder = root / "candidates" / "trial"
+    folder.mkdir()
+    (folder / "search_predictions.csv").write_text(
+        "fold_id,flight_id,carrier,day,unknown,departure_delay_min,miles,actual,predicted\n"
+        "01,001,007,01,0001,14,0,29,28\n"
+        "01,002,007,01,0002,15,25.5,30,32\n"
+        "02,003,7,02,0003,32,30,31,31\n"
+        "02,004,7,02,0004,,,20,29\n"
+        "02,005,007,02,0005,0,4,8,10\n", encoding="utf-8")
+    result = workspace.run_python("""df = lab.residuals('trial')
+late = df.departure_delay_min >= 15
+emit(len(df), late=late.sum(), late_mae=df.loc[late, 'abs_error'].mean(),
+     missing=df.departure_delay_min.isna().sum(), zero=(df.departure_delay_min == 0).sum(),
+     miles=df.miles.sum(), miles_missing=df.miles.isna().sum(), carrier=(df.carrier == '007').sum(),
+     day=(df.day == '01').sum(), ids=(df.flight_id == '001').sum(), other=(df.unknown == '0001').sum())
+""", track_search_reads=True)
+    assert result["exit_code"] == 0 and not result["search_rows_consumed"], result
+    assert json.loads(result["stdout"]) == {
+        "n": 5, "late": 2, "late_mae": 1, "missing": 1, "zero": 1, "miles": 59.5,
+        "miles_missing": 1, "carrier": 3, "day": 2, "ids": 1, "other": 1,
+    }
+
+
+@pytest.mark.parametrize(("prediction", "first", "second", "delta"), [
+    ("predicted", "5,3", "2,3", 2),
+    ("predicted_prob", "1,0.5", "0,0.25", .5),
+])
+def test_error_summary_uses_only_search_predictions_and_anonymous_groups(
+        workspace, prediction, first, second, delta):
+    workspace.aggregate_only = True
+    folder = workspace.workspace_dir / "candidates" / "trial"
+    folder.mkdir()
+    (folder / "search_predictions.csv").write_text(
+        f"code,actual,{prediction}\n" + f"001,{first}\n" * 5 + f"1,{second}\n" * 5 + f"private,{second}\n",
+        encoding="utf-8")
+    result = workspace.run_python("error_summary('trial', by='code')", track_search_reads=True)
+    assert not result["search_rows_consumed"] and "private" not in str(result)
+    metrics = json.loads(result["stdout"])
+    assert metrics["n"] == 11 and metrics["groups"] == 3 and metrics["eligible_groups"] == 2
+    assert metrics["g1_n"] == 5 and metrics["g1_mae"] == delta
+    assert metrics["g2_mean_residual"] == -delta / 2 and "g3_n" not in metrics
+    assert metrics["rmse"] == pytest.approx(delta * math.sqrt(6.5 / 11))
+
+
+@pytest.mark.parametrize("row_id", ["code", None])
+def test_lab_compares_only_aligned_search_rows(workspace, row_id):
+    workspace.aggregate_only = True
+    root = workspace.workspace_dir
+    (root / "execution_contract.json").write_text(json.dumps({"row_id_col": row_id}), encoding="utf-8")
+    first = ["f,001,5,3", "f,1,3,4", "f,private,4,4", "g,2,5,3", "g,3,3,4", "g,4,4,4"]
+    second = ["f,001,5,4", "f,1,3,4", "f,private,4,7", "g,2,5,4", "g,3,3,4", "g,4,4,7"]
+    for name, rows in [("one", first), ("two", second[::-1] if row_id else second)]:
+        folder = root / "candidates" / name
+        folder.mkdir()
+        path = folder / "search_predictions.csv"
+        path.write_text("fold_id,code,actual,predicted\n" + "\n".join(rows), encoding="utf-8")
+    code = "lab.compare_features('one', 'two')"
+    result = workspace.run_python(code)
+    assert "private" not in str(result)
+    metrics = json.loads(result["stdout"])
+    assert metrics["n"] == 6 and metrics["mae_gain"] == pytest.approx(-2 / 3)
+    assert metrics["improved_rate"] == metrics["worsened_rate"] == metrics["tied_rate"] == 1 / 3
+    path.write_text(path.read_text(encoding="utf-8").replace("private", "other"), encoding="utf-8")
+    result = workspace.run_python(code)
+    assert result["exit_code"] and not result["stdout"] and "other" not in str(result)
+
+
+@pytest.mark.parametrize("code", ["error_summary('trial', by=None)", "lab.compare_features('trial', 'trial')"])
+def test_small_sample_helpers_emit_counts_only(workspace, code):
+    workspace.aggregate_only = True
+    root = workspace.workspace_dir
+    (root / "execution_contract.json").write_text('{"row_id_col":"code"}', encoding="utf-8")
+    folder = root / "candidates" / "trial"
+    folder.mkdir()
+    (folder / "search_predictions.csv").write_text("fold_id,code,actual,predicted\nf,private,3,5\n",
+                                                    encoding="utf-8")
+    result = workspace.run_python(code)
+    assert json.loads(result["stdout"]) == {"n": 1}
 
 
 @pytest.mark.parametrize("source", [

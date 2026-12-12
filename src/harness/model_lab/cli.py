@@ -22,6 +22,16 @@ def _transport_arguments(command):
     command.add_argument("--codex-executable", default="codex")
 
 
+def _design_limits(command):
+    from .orchestration import DesignBudget
+
+    defaults = DesignBudget()
+    command.add_argument("--max-runtime-seconds", type=float, default=defaults.max_runtime_seconds,
+                         help="Model design time budget in seconds (default %(default)s)")
+    command.add_argument("--max-tokens", type=int, default=defaults.max_tokens,
+                         help="Cumulative input and output token budget for model design (default %(default)s)")
+
+
 def add_parser(commands):
     lab = commands.add_parser("model-lab", help="Prepare service ontologies, data and model comparisons")
     actions = lab.add_subparsers(dest="action", required=True)
@@ -40,11 +50,11 @@ def add_parser(commands):
     from .orchestration import DesignBudget
 
     defaults = DesignBudget()
+    _design_limits(design_run)
     for name in ("max_turns", "max_candidates", "max_failed_attempts", "max_screen_attempts",
-                 "max_explore_turns", "max_inspect_turns", "max_runtime_seconds",
+                 "max_explore_turns", "max_inspect_turns",
                  "max_library_requests", "max_consecutive_failures"):
-        design_run.add_argument("--" + name.replace("_", "-"),
-                                type=float if name == "max_runtime_seconds" else int,
+        design_run.add_argument("--" + name.replace("_", "-"), type=int,
                                 default=getattr(defaults, name),
                                 help="Optional cap (unlimited when omitted)" if getattr(defaults, name) is None else None)
     design_run.add_argument("--allow-library-install", action=BooleanOptionalAction,

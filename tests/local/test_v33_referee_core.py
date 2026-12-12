@@ -53,6 +53,49 @@ def test_search_view_uses_official_masks_and_preserves_codes():
     pd.testing.assert_frame_equal(projected, pd.concat([part for part, _ in batches], ignore_index=True))
 
 
+@pytest.mark.parametrize("maturity_days", [None, 1, 2])
+def test_search_excludes_labels_not_settled_before_confirmation(maturity_days):
+    document = _chronological_recipe(final_fit_scope="search_only")
+    dates = pd.date_range("2025-01-01", periods=6)
+    frame = pd.DataFrame({"origin": dates, "released": dates, "code": "001",
+                          "x": range(6), "x_release": dates, "outcome": range(6)})
+    if maturity_days is None:
+        frame["target_on"] = dates
+        frame.loc[3, "target_on"] = pd.Timestamp("2025-01-07")
+    else:
+        document.pop("target_on_col")
+        document["target_maturity_days"] = maturity_days
+    recipe = referee.parse_recipe(document)
+    expected = [0, 1] if maturity_days == 2 else [0, 1, 2]
+    full = referee.prepare_frame(frame, recipe)
+    assert referee._search_development(full, recipe).outcome.tolist() == expected
+    assert referee.final_training(full, recipe).outcome.tolist() == expected
+    for source in (frame, frame.to_csv(index=False).encode()):
+        search = referee.prepare_frame(source, recipe, search_only=True)
+        assert search.outcome.tolist() == expected
+    if maturity_days == 2:
+        with pytest.raises(ValueError, match="eligible training and validation"):
+            referee.make_folds(full, recipe)
+    else:
+        assert referee.make_folds(full, recipe)[0].evaluation.outcome.tolist() == [2]
+    assert referee.make_confirmation_folds(full, recipe)[0].evaluation.outcome.tolist() == [4, 5]
+    refit = referee.parse_recipe({**document, "final_fit_scope": "full_development_before_holdout"})
+    assert referee.final_training(full, refit, deployment_refit=True).outcome.tolist() == list(range(6))
+
+
+def test_late_label_and_predictor_cannot_change_search_csv_types():
+    recipe = referee.parse_recipe(_chronological_recipe())
+    data = (b"origin,target_on,released,code,x,x_release,outcome\n"
+            b"2025-01-01,2025-01-01,2025-01-01,001,10,2025-01-01,1\n"
+            b"2025-01-02,2025-01-05,2025-01-02,002,hidden,2025-01-02,hidden\n"
+            b"2025-01-03,2025-01-04,2025-01-03,003,30,2025-01-03,3\n"
+            b"2025-01-05,locked,2025-01-05,004,locked,2025-01-05,locked\n")
+    search = referee.prepare_frame(data, recipe, search_only=True, preserve_source_rows=True)
+    assert search.index.tolist() == [0, 2]
+    assert search.x.tolist() == [10, 30]
+    assert search.outcome.tolist() == [1, 3]
+
+
 def test_contract_boolean_feature_keeps_dtype_across_fit_prediction_and_holdout():
     recipe = referee.parse_recipe(_chronological_recipe(
         feature_cols=["flag"], feature_available_on={"flag": "flag_release"}, column_types={"flag": "boolean"},

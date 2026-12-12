@@ -190,6 +190,22 @@ def test_search_slices_report_counts_and_scores_using_asof_features():
         _search(task="regression", slice_specs=[{**specs[0], "column": "y"}])
 
 
+def test_binary_slices_keep_allocations_from_full_decision_batch():
+    from harness.model_lab.referee import _score as official_score
+
+    recipe, frame = _search(capacity=1, gate_metric="avg_decision_cost",
+                            slice_specs=[{"slice_id": "subset", "column": "x", "op": "ge", "value": 4}])
+    first, _ = make_folds(prepare_frame(frame, recipe), recipe)
+    first.evaluation["origin"] = first.evaluation["origin"].max()
+    # Row 3 is outside the slice and uses the only model slot; the rule selects row 5.
+    model = [.9, .7, .8]
+    rule = [.6, .7, .9]
+    results = score_search_slices(recipe, first, recipe.slice_specs, model, rule, approved_features=("x",),
+                                  model_threshold=.5, rule_threshold=.5, strongest_rule="prior", score=official_score)
+    assert results[0]["model_score"] == .5 and results[0]["rule_score"] == 0
+    assert _search()[0].capacity is None
+
+
 def test_search_permutation_batches_same_origin_and_preserves_missingness():
     recipe, _ = _search(task="regression")
     context = {"history_df": pd.DataFrame({"y": [7]})}

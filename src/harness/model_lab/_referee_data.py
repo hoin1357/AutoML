@@ -79,7 +79,7 @@ class Recipe:
     feature_cols: tuple[str, ...] | None
     feature_subsets: dict[str, tuple[str, ...]]
     rule_baselines: tuple[str, ...]
-    capacity: int
+    capacity: int | None
     miss_cost: float
     false_alarm_cost: float
     timeout: float
@@ -142,6 +142,11 @@ class Recipe:
     @property
     def cohort_column(self) -> str | None:
         return self.cohort_on_col or self.origin_col
+
+    @property
+    def search_end(self) -> pd.Timestamp | None:
+        """Exclusive boundary for both Search cohorts and their settled labels."""
+        return self.confirmation_folds[0].validation_start if self.confirmation_folds else self.holdout_start
 
     @property
     def deployment_start(self) -> pd.Timestamp | None:
@@ -536,7 +541,8 @@ def parse_recipe(document: dict) -> Recipe:
         feature_cols=feature_cols,
         feature_subsets=subsets,
         rule_baselines=_names(document.get("rule_baselines", ()), "rule_baselines"),
-        capacity=_integer(document.get("capacity", params.get("capacity", params.get("k", 1))), "capacity", 1),
+        capacity=(None if task == "binary" and document.get("capacity") is None else
+                  _integer(document.get("capacity", params.get("capacity", params.get("k", 1))), "capacity", 1)),
         miss_cost=miss,
         false_alarm_cost=false_alarm,
         timeout=_number(document.get("timeout", DEFAULT_WORKER_TIMEOUT_SECONDS), "timeout", positive=True),
@@ -606,10 +612,16 @@ def _read_frame(
         # pandas' customary missing-value handling intact for untyped columns.
         converters = dict.fromkeys(text_columns, _lexical_value)
         if chrono_search:
-            position = headings.index(recipe.cohort_column)
-            cohort = pd.Series([row[position] for row in records], name=recipe.cohort_column)
+            # Read only the clocks before inferring any predictor or label types.
+            settlement = recipe.target_on_col if recipe.target_maturity_days is None else recipe.origin_col
+            if settlement not in headings:
+                raise ValueError(f"Referee data is missing registered columns: {settlement}")
+            clocks = pd.DataFrame({
+                name: [row[i] for row in records] for i, name in enumerate(headings)
+                if name in (recipe.cohort_column, settlement)
+            })
             selected = np.flatnonzero(_chronological_search_mask(
-                cohort, recipe, allow_holdout_rows=allow_chronological_holdout_rows,
+                clocks, recipe, allow_holdout_rows=allow_chronological_holdout_rows,
             ).to_numpy())
         elif static_search:
             stream.seek(0)
@@ -700,12 +712,50 @@ def _target_maturity_times(origins: pd.Series, days: int) -> pd.Series:
         raise ValueError("target_maturity_days places settlement outside the supported calendar range.") from None
 
 
-def _chronological_search_mask(cohort_column, recipe, *, allow_holdout_rows=False):
-    cohort = _timestamp_series(cohort_column, nullable=False)
+def _chronological_search_mask(frame, recipe, *, allow_holdout_rows=False):
+    cohort = _timestamp_series(frame[recipe.cohort_column], nullable=False)
     if not allow_holdout_rows and cohort.ge(recipe.holdout_start).any():
         boundary = "cohort" if recipe.cohort_on_col else "origin"
         raise ValueError(f"Table rows cross the registered holdout {boundary} boundary.")
-    return cohort.lt(recipe.confirmation_folds[0].validation_start)
+    selected = cohort.lt(recipe.search_end)
+    # Never consult the outcome clock of a locked row when preparing Search.
+    if recipe.target_maturity_days is None:
+        settled = _timestamp_series(frame.loc[selected, recipe.target_on_col], nullable=False)
+    else:
+        origins = _timestamp_series(frame.loc[selected, recipe.origin_col], nullable=False)
+        settled = _target_maturity_times(origins, recipe.target_maturity_days)
+    return selected & settled.lt(recipe.search_end).reindex(frame.index, fill_value=False)
+
+
+def _normalize_input_types(frame: pd.DataFrame, recipe: Recipe) -> None:
+    """Apply the same feature, identity and clock types to labelled and unlabelled rows."""
+    for name, kind in recipe.column_types.items():
+        if name not in frame or name in recipe.time_columns or (recipe.static_ranking and name == recipe.group_col):
+            continue
+        if kind in _TEXT_TYPES:
+            frame[name] = frame[name].astype("string")
+        elif kind in {"bool", "boolean"} and name not in {recipe.target_col, recipe.row_id_col}:
+            values = frame[name].astype("string").str.strip().str.lower()
+            parsed = values.map(_BOOLEAN_VALUES)
+            if (values.notna() & parsed.isna()).any():
+                raise ValueError(f"Column {name} requires boolean values.")
+            # A nullable dtype survives masking even if the input has no missing values.
+            frame[name] = parsed.astype("boolean")
+    if recipe.static_ranking:
+        frame[recipe.group_col] = static_ranking_query_keys(frame, recipe)
+    elif recipe.group_col and frame[recipe.group_col].isna().any():
+        raise ValueError("Group identifiers must not be missing.")
+    if recipe.row_id_col:
+        identifiers = frame[recipe.row_id_col].astype("string")
+        if identifiers.isna().any() or identifiers.str.strip().eq("").any() or not identifiers.is_unique:
+            raise ValueError("Registered row IDs must be present and unique.")
+        frame[recipe.row_id_col] = identifiers
+    if recipe.chronological:
+        nullable_columns = set(recipe.feature_available_on.values()) - {
+            recipe.origin_col, recipe.target_on_col, recipe.available_on_col, recipe.cohort_on_col,
+        }
+        for column in recipe.time_columns & set(frame.columns):
+            frame[column] = _timestamp_series(frame[column], nullable=column in nullable_columns)
 
 
 def prepare_frame(
@@ -747,38 +797,13 @@ def prepare_frame(
             frame = frame.iloc[train].copy()
         elif recipe.confirmation_folds:
             selected = _chronological_search_mask(
-                frame[recipe.cohort_column], recipe, allow_holdout_rows=allow_chronological_holdout_rows,
+                frame, recipe, allow_holdout_rows=allow_chronological_holdout_rows,
             )
             frame = frame.loc[selected].copy()
         if frame.empty:
             raise ValueError("The registered Search partition is empty.")
-    for name, kind in recipe.column_types.items():
-        if name not in frame or name in recipe.time_columns or (recipe.static_ranking and name == recipe.group_col):
-            continue
-        if kind in _TEXT_TYPES:
-            frame[name] = frame[name].astype("string")
-        elif kind in {"bool", "boolean"} and name not in {recipe.target_col, recipe.row_id_col}:
-            values = frame[name].astype("string").str.strip().str.lower()
-            parsed = values.map(_BOOLEAN_VALUES)
-            if (values.notna() & parsed.isna()).any():
-                raise ValueError(f"Column {name} requires boolean values.")
-            # A nullable dtype survives masking even if the input has no missing values.
-            frame[name] = parsed.astype("boolean")
-    if recipe.static_ranking:
-        frame[recipe.group_col] = static_ranking_query_keys(frame, recipe)
-    elif recipe.group_col and frame[recipe.group_col].isna().any():
-        raise ValueError("Group identifiers must not be missing.")
-    if recipe.row_id_col:
-        identifiers = frame[recipe.row_id_col].astype("string")
-        if identifiers.isna().any() or identifiers.str.strip().eq("").any() or not identifiers.is_unique:
-            raise ValueError("Registered row IDs must be present and unique.")
-        frame[recipe.row_id_col] = identifiers
+    _normalize_input_types(frame, recipe)
     if recipe.chronological:
-        nullable_columns = set(recipe.feature_available_on.values()) - {
-            recipe.origin_col, recipe.target_on_col, recipe.available_on_col, recipe.cohort_on_col,
-        }
-        for column in recipe.time_columns & set(frame.columns):
-            frame[column] = _timestamp_series(frame[column], nullable=column in nullable_columns)
         if recipe.target_maturity_days is not None:
             frame[recipe.target_on_col] = _target_maturity_times(frame[recipe.origin_col], recipe.target_maturity_days)
         if (frame[recipe.target_on_col] < frame[recipe.origin_col]).any():
@@ -947,7 +972,7 @@ def _make_time_folds(frame, recipe, windows, *, allow_empty=False):
             window.fold_id,
             _train_before(frame, recipe, window.train_end, strict=False),
             frame.loc[cohorts.between(window.validation_start, window.validation_end)
-                      & (outcomes < recipe.holdout_start)],
+                      & (outcomes < (recipe.search_end if window in recipe.folds else recipe.holdout_start))],
             window.train_end,
         )
         for window in windows
@@ -968,7 +993,7 @@ def final_training(frame: pd.DataFrame, recipe: Recipe, *, deployment_refit: boo
     train = _train_before(frame, recipe, recipe.deployment_start, strict=True)
     if recipe.final_fit_scope == "search_only":
         if recipe.confirmation_folds:
-            train = train.loc[train[recipe.cohort_column].lt(recipe.confirmation_folds[0].validation_start)]
+            train = train.loc[_chronological_search_mask(train, recipe)]
         else:
             boundary = recipe.folds[-1].validation_end
             train = _train_before(train, recipe, boundary, strict=False)

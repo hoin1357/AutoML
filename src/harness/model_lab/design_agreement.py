@@ -11,7 +11,7 @@ from typing import Literal
 from pydantic import Field
 
 from harness.contracts.common import Contract, ID, SHA256, Text, canonical_json, canonical_sha256
-from harness.contracts.consultation import ConsultationHandoff, DecisionTerms, Transcript, _scope_keys
+from harness.contracts.consultation import ConsultationHandoff, DecisionTerms, Transcript, _scope_keys, render_consultation_offer
 from harness.service_ontology.catalog import ColumnRef
 
 
@@ -297,7 +297,13 @@ def bind_customer_decision(handoff, *, consultation_receipt, transcript):
     sources = set(handoff["source_turn_ids"])
     _require(len(sources) == len(handoff["source_turn_ids"]) and sources <= {turn["turn_id"] for _, turn in customers},
              "The handoff must cite visible customer turns.")
-    if (customer_calls := receipt.get("customer_calls")) is not None:
+    customer_calls = receipt.get("customer_calls")
+    interactive = receipt.get("customer_source") == "human"
+    if interactive:
+        _require(customer_calls is None and receipt.get("customer_turn_hashes") == [
+            canonical_sha256(turn) for _, turn in customers
+        ], "The transcript differs from the recorded customer turn.")
+    elif customer_calls is not None:
         _require(isinstance(customer_calls, list) and len(customer_calls) == len(customers),
                  "The receipt must cover each recorded customer turn.")
         for call, (_, turn) in zip(customer_calls, customers, strict=True):
@@ -324,8 +330,14 @@ def bind_customer_decision(handoff, *, consultation_receipt, transcript):
     _require(all(isinstance(envelopes[i].get("payload"), dict) for i in offer_indices),
              "Supply the recorded consultation offers.")
     _check_rejected_scope(calls, offer_indices, _SCOPE_DETAIL_FIELDS, turns=turns, indices=indices,
-                          verified_customers=customer_calls is not None)
+                          verified_customers=interactive or customer_calls is not None)
     offer = envelopes[offer_indices[-1]]["payload"]
+    if final.get("source") == "accepted_offer":
+        _require(index == len(turns) - 1 and offer_indices[-1] == len(envelopes) - 2
+                 and response == {"proposal_turn_id": offer_id, "choice": "accept"}
+                 and final.get("offer_request_id") == envelopes[-2].get("request_id")
+                 and displayed == render_consultation_offer(offer),
+                 "The displayed offer differs from the accepted consultation.")
     terms = handoff.get("decision_terms")
     _require(isinstance(terms, dict)
              and all(canonical_sha256(offer.get(key)) == canonical_sha256(handoff.get(key)) for key in _SCOPE_FIELDS)

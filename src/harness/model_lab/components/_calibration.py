@@ -18,6 +18,18 @@ class CalibrationFold:
     evaluation: pd.DataFrame
 
 
+def calibration_capacity(folds, capacity, origin_col=None, row_id_col=None):
+    """Keep each scored origin or static validation batch separate when pooling OOF scores."""
+    if capacity is None or not folds:
+        return {"capacity": capacity}
+    origins = np.concatenate([
+        fold.evaluation[origin_col].to_numpy() if origin_col else np.full(len(fold.evaluation), index)
+        for index, fold in enumerate(folds)
+    ])
+    row_ids = np.concatenate([fold.evaluation[row_id_col].to_numpy() for fold in folds]) if row_id_col else None
+    return {"capacity": capacity, "origins": origins, "row_ids": row_ids}
+
+
 def training_before(frame, boundary, *, target_on_col, available_on_col, cohort_on_col=None, strict):
     """Return rows whose outcomes and inputs were available at the boundary."""
     clocks = [target_on_col, available_on_col]

@@ -113,7 +113,8 @@ def test_cli_executes_duckdb_and_design_automatically_reads_observations(inputs,
     assert [item.observation_id for item in catalog.observations] == ["initial-note", "search-variation"]
     assert catalog.observations[-1].related_properties == ["source.x", "rows.x", "x"]
     assert load_search_eda(output, package, contract, hashlib.sha256(development.read_bytes()).hexdigest()) == catalog
-    assert context["ontology"]["observations"] == [item.model_dump() for item in catalog.observations]
+    assert context["ontology"]["observations"] == [
+        item.model_dump(include={"kind", "summary", "evidence"}) for item in catalog.observations]
     assert context["ontology"]["observations"][-1]["evidence"].startswith("Search EDA (tool-03).")
     assert json.loads(package_path.read_bytes()) == package.model_dump(mode="json")
     assert json.loads(contract_path.read_bytes()) == contract.model_dump(mode="json")
@@ -126,8 +127,8 @@ def test_observation_retry_feedback_identifies_the_violated_constraint(inputs):
     duplicate_id = "repeated-draft-id"
     unknown_property = "rows.unrecognized-draft-value"
     unknown_tool = "unrecognized-draft-tool"
-    valid = observation(evidence_tool_ids=["tool-02"])
-    duplicate = observation(observation_id=duplicate_id, evidence_tool_ids=["tool-02"])
+    valid = observation(evidence_tool_ids=["tool-02"], kind="hypothesis")
+    duplicate = {**valid, "observation_id": duplicate_id}
     model = RecordingTransport([
         turn("list_files"),
         turn("read_file", path="search_data.csv", end_line=3),
@@ -197,6 +198,91 @@ def test_bad_evidence_is_rejected_and_does_not_publish(inputs):
     assert not (output / "search_eda").exists()
 
 
+def test_live_search_uses_summaries_and_keeps_unsupported_claims_out_of_ontology(inputs):
+    package, contract, development, output, search_rows = inputs
+    bad = observation(summary="Every row has x 9999.", evidence_tool_ids=["tool-01"])
+    model = RecordingTransport([
+        turn("read_file", path="search_data.csv", end_line=3),
+        turn("finish", observations=[bad]),
+        turn("run_python", code="import json, pandas as pd\ndf=pd.read_csv('search_data.csv')\n"
+             "print(json.dumps({'n': len(df), 'max_x': int(df.x.max())}))"),
+        turn("finish", observations=[observation(evidence="Unverified prose 9999")]),
+    ])
+    model.live = True
+    result = explore_search(model, design_package=package, execution_contract=contract, development_path=development,
+                            output_dir=output, prompts_dir=PROMPTS, max_turns=4)
+    contexts = [json.loads(c.messages[1][1]) for c in model.contexts]
+    preview = contexts[1]["recent_tool_results"][0]["result"]
+    assert json.loads(preview["content"])["rows"] == search_rows
+    assert "run_python" in contexts[2]["feedback"]
+    assert "9999" not in Path(result["ontology"]).read_text(encoding="utf-8")
+    catalog = load_search_eda(output, package, contract, hashlib.sha256(development.read_bytes()).hexdigest())
+    claim = catalog.observations[-1]
+    assert claim.kind == "hypothesis"
+    assert f'"n":{search_rows}' in claim.evidence and "max_x" in claim.evidence
+
+
+def test_live_eda_binds_named_metrics_from_large_outputs_and_rejects_invented_names(inputs):
+    package, contract, development, output, search_rows = inputs
+    code = """import pandas as pd
+test = pd.read_csv('search_data.csv')
+metrics = {'metric_' + str(i): i for i in range(300)}
+emit(len(test), **metrics, maximum_x=test.x.max())
+"""
+    cited = observation(evidence="tool-01.maximum_x", evidence_tool_ids=["tool-01"])
+    free = observation(observation_id="unverified", evidence="Unsupported 9999", kind="caveat",
+                       evidence_tool_ids=["tool-01", "tool-02"])
+    model = RecordingTransport([
+        turn("run_python", code=code),
+        turn("read_file", path="search_data.csv"),
+        turn("finish", observations=[{**cited, "evidence": "tool-01.n"}]),
+        turn("finish", observations=[{**cited, "evidence": "tool-01.nonexistent"}]),
+        turn("finish", observations=[cited, free]),
+    ])
+    model.live = True
+    result = explore_search(model, design_package=package, execution_contract=contract, development_path=development,
+                            output_dir=output, prompts_dir=PROMPTS, max_turns=5)
+    assert "metric beyond n" in json.loads(model.contexts[-2].messages[1][1])["feedback"]
+    first = json.loads(model.contexts[0].messages[1][1])
+    assert first["search_rows"] == search_rows and "x" in first["search_columns"]
+    assert first["column_count"] == len(first["search_columns"])
+    assert first["eligible_evidence_tool_ids"] == []
+    assert {file["path"] for file in first["workspace_files"]} == {
+        "search_data.csv", "ontology.yaml", "execution_contract.json"}
+    assert all(file["size_bytes"] > 0 for file in first["workspace_files"])
+    context = json.loads(model.contexts[-1].messages[1][1])
+    assert "metric_name" in context["feedback"] and "nonexistent" not in context["feedback"]
+    assert "request" not in context["recent_tool_results"][0]
+    receipt = json.loads(Path(result["receipt"]).read_bytes())
+    assert receipt["tools"][0]["request"]["code"] == code
+    merged = load_search_eda(output, package, contract, hashlib.sha256(development.read_bytes()).hexdigest())
+    claim, caveat = merged.observations[-2:]
+    assert claim.kind == "hypothesis" and "observed" in claim.evidence
+    assert f'"n":{search_rows}' in claim.evidence and '"maximum_x":' in claim.evidence
+    assert "metric_0" not in claim.evidence and "918273645" not in claim.evidence
+    assert caveat.kind == "caveat" and "metric_0" in caveat.evidence and "9999" not in caveat.evidence
+    assert caveat.evidence.count(f'"n":{search_rows}') == 2
+
+
+def test_live_workspace_omits_csv_rows_notes_and_unstructured_worker_output(tmp_path):
+    workspace = SearchWorkspace(tmp_path, aggregate_only=True)
+    for name in ("search_data.csv", "candidates/example/search_predictions.csv"):
+        path = tmp_path / name
+        path.parent.mkdir(exist_ok=True, parents=True)
+        path.write_text('x,y\n"private\ntext",3\n,5\n', encoding="utf-8")
+        result = workspace.read_file(name)
+        assert json.loads(result["content"]) == {"rows": 2, "missing_by_column": {"x": 1, "y": 0}}
+    (tmp_path / "notes/private.txt").write_text("private", encoding="utf-8")
+    with pytest.raises(ValueError):
+        workspace.read_file("notes/private.txt")
+    assert "private" not in str(workspace.list_files())
+    for code in ("print(open('search_data.csv').read())", "raise ValueError('private')",
+                 """print('{"n":2,"rows":[1,2]}')"""):
+        result = workspace.run_python(code)
+        assert result["exit_code"] != 0 and not result["stdout"] and not result["stderr"]
+        assert "private" not in str(result)
+
+
 def test_eda_finish_requires_actual_search_inspection(inputs):
     package, contract, development, output, _ = inputs
     model = RecordingTransport([turn("read_file", path="search_data.csv", end_line=1),
@@ -215,7 +301,7 @@ def test_observations_can_only_cite_tools_that_consumed_search_rows(inputs):
         turn("run_python", code="with open('search_data.csv') as source:\n    print(48)"),
         turn("read_file", path="search_data.csv", start_line=2, end_line=2),
         turn("finish", observations=[observation(evidence_tool_ids=["tool-03", "tool-04"])]),
-        turn("finish", observations=[observation(evidence_tool_ids=["tool-04"])]),
+        turn("finish", observations=[observation(evidence_tool_ids=["tool-04"], kind="hypothesis")]),
     ])
     result = explore_search(model, design_package=package, execution_contract=contract, development_path=development,
                             output_dir=output, prompts_dir=PROMPTS, max_turns=6)
@@ -268,7 +354,7 @@ def test_max_turn_receipt_stays_below_reader_byte_limit(inputs, monkeypatch):
     model = RecordingTransport([
         *[turn("run_python", code=code) for _ in range(22)],
         turn("read_file", path="search_data.csv", end_line=3),
-        turn("finish", observations=[observation(evidence_tool_ids=["tool-23"])]),
+        turn("finish", observations=[observation(evidence_tool_ids=["tool-23"], kind="hypothesis")]),
     ])
     result = explore_search(model, design_package=package, execution_contract=contract, development_path=development,
                             output_dir=output, prompts_dir=PROMPTS, max_turns=24)

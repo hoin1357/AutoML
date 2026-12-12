@@ -19,16 +19,25 @@ from .broker.context import _VALIDATION_REASONS, _validation_feedback
 from .broker.injection_guard import validate_output
 from .broker.transport import transport_retry_delay
 from .contracts.common import canonical_sha256
-from .contracts.consultation import _scope_keys
+from .contracts.consultation import _scope_keys, render_consultation_offer
 from .model_lab import rows
 from .model_lab.design_agreement import DesignAgreement, bind_customer_decision, prepare_design_agreement
 from .model_lab.design_package import _normalize_agreement
-from .model_lab.data_access import build_asof_view
-from .model_lab.onboard import inspect_sources
+from .model_lab.data_access import _read_source, build_asof_view
+from .model_lab.onboard import _ensure_key, inspect_sources
 from .service_ontology.bridge import CONVERSION_FAILED, OntologyConversionError, ontology_proposal_to_service_ontology
 from .service_ontology.catalog import ServiceOntology
 from .service_ontology.enrichment import ApprovedLocalTable, _verified_asof_sources, enrich_ontology
 from .service_ontology.linkml_store import save_linkml_ontology
+
+
+@dataclass(frozen=True)
+class IntakeConclusion:
+    """A verified consultation that ends without a modeling package."""
+
+    status: str
+    handoff: dict
+    unresolved: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -117,8 +126,12 @@ def _prepared_agreement(value) -> dict:
     value = _read_document(value)
     if not isinstance(value, dict) or not {"consultation_receipt", "transcript"} <= value.keys():
         raise ValueError("A prepared agreement requires its original consultation receipt and transcript.")
+    decision = bind_customer_decision(value.get("handoff"), consultation_receipt=value["consultation_receipt"],
+                                      transcript=value["transcript"])
+    if decision.handoff.get("recommended_track") in {"rule_first", "blocked_needs_data"}:
+        return decision.evidence
     _normalize_agreement(value)
-    return json.loads(json_bytes(value))
+    return json.loads(json_bytes({**value, "handoff": decision.handoff}))
 
 
 def _call_record(envelope: dict, *, consultation_turn_id: str | None = None) -> dict:
@@ -196,41 +209,42 @@ def _dispatch(broker, scope, artifacts, *, audit_dir, max_attempts, convert=None
             state["previous_validation_error"] = feedback
 
 
-def _offer_text(payload: dict) -> str:
-    terms = payload["decision_terms"]
-    lines = [payload["proposed_direction"], payload.get("proposed_grain")]
-    labels = {
-        "original_option": "처음 요청",
-        "action": "업무에서 할 일",
-        "decision_time": "결정 시점",
-        "comparison": "비교 방법",
-        "prediction_target": "예측 대상",
-        "prediction_horizon": "예측 범위",
-        "error_importance": "오차로 생기는 손해",
-        "error_asymmetry": "더 부담되는 오차",
-        "capacity": "검토 가능 건수",
-        "miss_cost": "놓침 비용",
-        "false_alarm_cost": "헛경보 비용",
-    }
-    lines.extend(f"{label} — {terms[key]}" for key, label in labels.items() if terms.get(key) is not None)
-    lines.append("처음 요청 유지" if terms["keep_original"] else "처음 요청의 범위를 조정")
-    for key, label in (("grain_columns", "판단 단위"), ("signal_columns", "입력"), ("outcome_columns", "결과")):
-        lines.append(f"{label} — " + ", ".join(f"{item['table_id']}.{item['column']}" for item in terms[key]))
-    for key, label in (("accepted_external_tables", "사용할 외부 자료"), ("rejected_external_tables", "제외할 외부 자료"),
-                       ("critical_slices", "중요한 구간")):
-        if terms.get(key):
-            lines.append(f"{label} — " + ", ".join(terms[key]))
-    for key, label in (
-        ("infeasible_requests", "현재 자료로 어려운 요청"), ("required_additional_data", "추가로 필요한 자료"),
-        ("enrichment_suggestions", "확인할 외부 자료"), ("accepted_terms", "포함 조건"),
-        ("rejected_terms", "제외 조건"), ("rejected_external_tables", "제외할 외부 자료"),
-        ("excluded_inputs", "제외할 입력"), ("open_hypotheses", "미확인 가설"),
-        ("data_limitations", "자료 한계"), ("open_questions", "남은 질문"),
-    ):
-        if payload.get(key):
-            lines.append(f"{label} — " + " / ".join(payload[key]))
-    lines.extend(payload["questions"])
-    return "\n".join(line for line in lines if line)
+def _validate_consultation_source(agreement, customer_card, customer_client):
+    if sum((agreement is not None, customer_card is not None, callable(customer_client))) != 1:
+        raise ValueError("Supply exactly one of an agreement, customer_card or customer input callback.")
+    if customer_card is not None and customer_client is None:
+        raise ValueError("A customer card requires its own customer transport.")
+
+
+_DECLINE = {"거절", "거절합니다"}
+
+
+def _customer_reply(customer_input, turns, *, offer):
+    prompt = turns[-1]["text"] if turns else (
+        "최근 어떤 결정을 내리기 어려우셨나요? 자료로 알아내고 싶은 일과 그 결과로 바꿀 일을 편하게 말씀해 주세요."
+    )
+    if offer:
+        prompt += ("\n이대로 진행하려면 ‘수락’, 처음 요청으로 돌아가려면 ‘원안 유지’, 그만두려면 ‘거절’을 입력해 주세요."
+                   "\n바꾸고 싶은 조건이 있으면 그대로 적어 주세요. 수락 후에는 추가 질문 없이 진행합니다.")
+    try:
+        text = customer_input(prompt + "\n> ")
+    except EOFError:
+        raise ValueError("상담 입력이 끝나 합의 없이 중단했습니다.") from None
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("상담 답변이 비어 있어 합의 없이 중단했습니다.")
+    response = {"utterance": text}
+    if offer:
+        command = text.strip()
+        if command in {"수락", "수락합니다", "동의", "동의합니다"}:
+            choice = "accept"
+        elif command == "원안 유지":
+            choice = "keep_original"
+        elif command in _DECLINE:
+            choice = "decline"
+        else:
+            choice = "revise"
+        response["scope_response"] = {"proposal_turn_id": turns[-1]["turn_id"], "choice": choice}
+    return response
 
 
 def _identity_register(decision, profile, local_tables) -> dict:
@@ -277,9 +291,8 @@ def _identity_register(decision, profile, local_tables) -> dict:
 
 def _run_consultation(*, card, profile_artifact, source_register, profile, directory, root, service_client,
                       customer_client, case_id, episode_id, max_consultation_turns, intake_max_attempts, local_tables):
-    if service_client is None or customer_client is None:
-        raise ValueError("Consultation needs separate service and customer clients.")
-    if not isinstance(card, dict) or not card:
+    interactive = callable(customer_client)
+    if not interactive and (not isinstance(card, dict) or not card):
         raise ValueError("Supply a nonempty customer-card JSON object.")
     if type(max_consultation_turns) is not int or not 1 <= max_consultation_turns <= 32:
         raise ValueError("Consultation call limit must be from 1 to 32.")
@@ -287,13 +300,18 @@ def _run_consultation(*, card, profile_artifact, source_register, profile, direc
     customer_attempts = directory / "customer_attempts"
     call_limit = max_consultation_turns * intake_max_attempts
     adviser = _broker(root, service_client, service_attempts, call_limit)
-    customer = _broker(root, customer_client, customer_attempts, call_limit)
     adviser_scope = RoleScope(case_id, episode_id, "consultation", "CONSULTING")
-    customer_scope = RoleScope(case_id, episode_id, "customer_simulator", "CONSULTING")
-    card_artifact = RoleArtifact.freeze("customer-card", "customer_card", case_id, episode_id,
-                                       frozenset({"customer_simulator"}), card)
-    turns, adviser_calls, customer_calls = [], [], []
-    receipt = {"handoff_accepted": False, "calls": adviser_calls, "customer_calls": customer_calls}
+    turns, adviser_calls = [], []
+    receipt = {"handoff_accepted": False, "calls": adviser_calls}
+    if interactive:
+        receipt["customer_source"] = "human"
+        receipt["customer_turn_hashes"] = []
+    else:
+        customer = _broker(root, customer_client, customer_attempts, call_limit)
+        customer_scope = RoleScope(case_id, episode_id, "customer_simulator", "CONSULTING")
+        card_artifact = RoleArtifact.freeze("customer-card", "customer_card", case_id, episode_id,
+                                           frozenset({"customer_simulator"}), card)
+        receipt["customer_calls"] = []
 
     def transcript():
         return RoleArtifact.freeze("dialogue", "transcript", case_id, episode_id,
@@ -304,39 +322,55 @@ def _run_consultation(*, card, profile_artifact, source_register, profile, direc
         _write_json(directory / "transcript.json", turns)
         _write_json(directory / "consultation_receipt.json", receipt)
 
-    for _ in range(max_consultation_turns):
-        customer_envelope, _ = _dispatch(
-            customer, customer_scope, (card_artifact, transcript()), audit_dir=customer_attempts,
-            max_attempts=intake_max_attempts, turn_count=len(turns),
-        )
-        customer_calls.append(_call_record(customer_envelope))
-        response = customer_envelope["payload"]
-        turn = {"turn_id": f"customer-{len(customer_calls)}", "role": "customer", "text": response["utterance"],
+    offer = None
+    for index in range(1, max_consultation_turns + 1):
+        if interactive:
+            response = _customer_reply(customer_client, turns, offer=offer is not None)
+        else:
+            customer_envelope, _ = _dispatch(
+                customer, customer_scope, (card_artifact, transcript()), audit_dir=customer_attempts,
+                max_attempts=intake_max_attempts, turn_count=len(turns),
+                proposal_turn_id=turns[-1]["turn_id"] if offer is not None else None,
+            )
+            receipt["customer_calls"].append(_call_record(customer_envelope))
+            response = customer_envelope["payload"]
+        turn = {"turn_id": f"customer-{index}", "role": "customer", "text": response["utterance"],
                 "received_at": datetime.now(UTC).isoformat()}
         if response.get("scope_response") is not None:
             turn["scope_response"] = response["scope_response"]
+        if interactive:
+            receipt["customer_turn_hashes"].append(canonical_sha256(turn))
         turns.append(turn)
         save_progress()
-        if (response.get("scope_response") or {}).get("choice") == "decline":
+        choice = (response.get("scope_response") or {}).get("choice")
+        if choice == "decline" or interactive and turn["text"].strip() in _DECLINE:
+            if interactive:
+                return IntakeConclusion("declined", {})
             raise ValueError("The customer declined the scope. No design agreement was issued.")
-        adviser_envelope, _ = _dispatch(
-            adviser, adviser_scope, (transcript(), profile_artifact), audit_dir=service_attempts,
-            max_attempts=intake_max_attempts, turn_count=len(turns),
-        )
+        if choice == "accept":
+            adviser_envelope = adviser.finalize_consultation(adviser_scope, (transcript(), profile_artifact), offer)
+        else:
+            adviser_envelope, _ = _dispatch(
+                adviser, adviser_scope, (transcript(), profile_artifact), audit_dir=service_attempts,
+                max_attempts=intake_max_attempts, turn_count=len(turns), awaiting_offer=True,
+            )
         action, payload = adviser_envelope["action"], adviser_envelope["payload"]
         turn_id = f"consultation-{len(adviser_calls) + 1}"
         adviser_calls.append(_call_record(adviser_envelope, consultation_turn_id=turn_id))
         if action == "submit_consultation_handoff":
             receipt["handoff_accepted"] = True
-            save_progress()
             decision = bind_customer_decision(payload, consultation_receipt=receipt, transcript=turns)
+            save_progress()
+            if decision.handoff.get("recommended_track") in {"rule_first", "blocked_needs_data"}:
+                return decision.evidence
             decision.require_model()
             if source_register is None:
                 source_register = _identity_register(decision, profile, local_tables)
             agreement = prepare_design_agreement(payload, consultation_receipt=receipt, transcript=turns,
                                                  source_profile=profile, source_register=source_register)
             return _prepared_agreement(agreement)
-        text = _offer_text(payload) if action == "propose_scope_adjustment" else "\n".join(payload["questions"])
+        offer = adviser_envelope if action == "propose_scope_adjustment" else None
+        text = render_consultation_offer(payload) if offer is not None else "\n".join(payload["questions"])
         turns.append({"turn_id": turn_id, "role": "consultation", "text": text,
                       "received_at": datetime.now(UTC).isoformat()})
         save_progress()
@@ -382,13 +416,47 @@ def _profile_development(source_paths, local_tables, primary_table) -> dict:
     return profile
 
 
+def _verify_development_keys(ontology, source_paths, local_tables):
+    """Check observed keys against the exact development snapshots used for profiling."""
+    paths = {**source_paths, **{table.table_id: table.path for table in local_tables}}
+    hashes = {table.table_id: table.sha256 for table in ontology.inventory}
+    frames, entities = {}, {}
+    for entity in ontology.entities:
+        if entity.status != "materialized":
+            continue
+        # The proposal bridge binds each materialized entity to one physical table.
+        table_ids = {ref.table_id for prop in entity.properties for ref in prop.sources}
+        if len(table_ids) != 1 or not table_ids <= paths.keys():
+            raise OntologyConversionError("Missing development table.", code="ontology_entity_key_invalid")
+        table_id, = table_ids
+        if table_id not in frames:
+            frames[table_id], _ = _read_source(paths[table_id], table_id, (), preserve_text=True,
+                                                expected_sha256=hashes[table_id])
+        frame = frames[table_id]
+        try:
+            _ensure_key(frame[entity.key].replace(r"^\s+$", None, regex=True), entity.key, table_id)
+        except ValueError as error:
+            raise OntologyConversionError(str(error), code="ontology_entity_key_invalid") from None
+        entities[entity.entity_id] = frame
+
+    for link in ontology.relationships:
+        if link.status != "validated":
+            continue
+        left = entities[link.from_entity][[key.from_property for key in link.keys]].dropna()
+        right = entities[link.to_entity][[key.to_property for key in link.keys]].dropna()
+        if ((link.cardinality in {"1:1", "1:N"} and left.duplicated().any())
+                or (link.cardinality in {"1:1", "N:1"} and right.duplicated().any())
+                or set(left.itertuples(index=False, name=None)).isdisjoint(right.itertuples(index=False, name=None))):
+            raise OntologyConversionError("Declared join does not match the observed keys.",
+                                          code="ontology_relationship_key_invalid")
+
+
 def run_intake(*, source_paths, primary_table, output_dir, root, service_client, customer_client=None,
                agreement=None, customer_card=None, offline=False, ontology_options=None, source_register=None,
                max_consultation_turns=8, intake_max_attempts=4, case_id=None, episode_id=None,
-               reserved_source_paths=()) -> IntakeResult:
+               reserved_source_paths=()) -> IntakeResult | IntakeConclusion:
     """Use development-only source paths and issue an ontology from a receipt-backed agreement."""
-    if (agreement is None) == (customer_card is None):
-        raise ValueError("Supply exactly one of a prepared agreement and customer card.")
+    _validate_consultation_source(agreement, customer_card, customer_client)
     if service_client is None:
         raise ValueError("The ontology stage requires a service client.")
     if type(intake_max_attempts) is not int or intake_max_attempts < 1:
@@ -398,7 +466,6 @@ def run_intake(*, source_paths, primary_table, output_dir, root, service_client,
                                               for name in ("01_profile", "02_consultation", "03_ontology"))
     profile_dir.mkdir(exist_ok=True)
     consult_dir.mkdir(exist_ok=True)
-    ontology_dir.mkdir(exist_ok=True)
     options = dict(ontology_options or {})
     local_tables = _local_tables(options.pop("approved_local_tables", ()))
     for table in local_tables:
@@ -453,6 +520,8 @@ def run_intake(*, source_paths, primary_table, output_dir, root, service_client,
                                       customer_client=customer_client, case_id=case_id, episode_id=episode_id,
                                       max_consultation_turns=max_consultation_turns, intake_max_attempts=intake_max_attempts,
                                       local_tables=local_tables)
+        if isinstance(agreement, IntakeConclusion):
+            return agreement
     else:
         agreement = _prepared_agreement(agreement)
         _write_json(consult_dir / "transcript.json", agreement["transcript"])
@@ -460,6 +529,10 @@ def run_intake(*, source_paths, primary_table, output_dir, root, service_client,
     _write_json(consult_dir / "design_agreement.json", agreement)
     decision = bind_customer_decision(agreement.get("handoff"), consultation_receipt=agreement["consultation_receipt"],
                                       transcript=agreement["transcript"])
+    track = decision.handoff.get("recommended_track")
+    if track in {"rule_first", "blocked_needs_data"}:
+        return IntakeConclusion(track, decision.handoff)
+    ontology_dir.mkdir(exist_ok=True)
     handoff = RoleArtifact.freeze("consultation-handoff", "consultation_handoff", case_id, episode_id,
                                  frozenset({"ontology"}), decision.handoff)
     metadata = ()
@@ -474,10 +547,12 @@ def run_intake(*, source_paths, primary_table, output_dir, root, service_client,
         if envelope["action"] == "request_clarification":
             return None
         try:
-            return ontology_proposal_to_service_ontology(
+            catalog = ontology_proposal_to_service_ontology(
                 envelope, profile_artifact, metadata or None, service_id=service_id or primary_table,
                 service_name=service_name, scope=scope, design_agreement=agreement,
             )
+            _verify_development_keys(catalog, source_paths, local_tables)
+            return catalog
         except OntologyConversionError as error:
             raise BrokerError("LLM_SEMANTIC_INVALID", reason=error.code) from None
         except (ValueError, TypeError, KeyError):
@@ -489,9 +564,13 @@ def run_intake(*, source_paths, primary_table, output_dir, root, service_client,
     )
     _write_json(ontology_dir / "ontology_receipt.json", _call_record(envelope))
     if envelope["action"] == "request_clarification":
-        raise ValueError("The ontology role requested clarification. See the recorded ontology receipt.")
+        # The accepted consultation is closed. Neither ask again nor invent missing consent.
+        return IntakeConclusion("blocked_needs_data", decision.handoff, tuple(envelope["payload"]["open_questions"]))
     _write_json(ontology_dir / "initial_ontology.json", initial.model_dump(mode="json"))
-    ontology = enrich_ontology(initial, ontology_dir, design_agreement=agreement, offline=offline, **options)
+    ontology = enrich_ontology(
+        initial, ontology_dir, design_agreement=agreement, offline=offline,
+        approved_public_sources=decision.terms.get("approved_public_sources") or (), **options,
+    )
     save_linkml_ontology(ontology, ontology_dir / "service_ontology.yaml")
     return IntakeResult(agreement, ontology, profile, primary_table, ontology_dir,
                         ontology_dir / "operator_data_requests.json", local_tables, base_entity, required_sources,

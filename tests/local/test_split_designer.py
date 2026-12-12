@@ -18,7 +18,7 @@ from harness.model_lab.design_package import (
     execution_contract_to_referee_recipe, save_design_package,
 )
 from harness.model_lab.split_designer import (
-    FoldWindowSpec, SplitPlanProposal, build_split_metadata, decode_split_plan,
+    FoldWindowSpec, SplitPlanProposal, UnresolvedEvaluationCriteria, build_split_metadata, decode_split_plan,
     design_splits_with_llm, split_plan_wire_schema, validate_split_plan,
 )
 from test_design_package import agreement, config, ontology
@@ -534,6 +534,108 @@ def test_regression_terms_reach_split_and_lock_weighted_cost_rules_and_slices(fr
     assert result["recipe"]["history_policy"] == "rolling_observed"
 
 
+def test_typed_regression_costs_lock_the_objective_without_llm_guesswork(frame, tmp_path):
+    costs = {"under_cost": 3.0, "over_cost": 1.0}
+    package = build_design_package(ontology=ontology(), design_agreement={**agreement(), "decision_terms": costs})
+    objective = {"metric_id": "asymmetric_cost", "params": costs}
+    assert build_execution_contract(package, config()).objective_spec.model_dump() == objective
+    plan = chronological_plan()
+    inverted = plan.model_copy(update={"objective_spec": ObjectiveSpec(
+        metric_id="asymmetric_cost", params={"under_cost": 1., "over_cost": 3.},
+    )})
+    path = tmp_path / "data.csv"
+    frame.to_csv(path, index=False)
+    transport = RecordingTransport([wire(inverted), wire(plan)])
+    result = design_splits_with_llm(transport, package=package, data_path=path, base_config=chronological_config(),
+                                    prompts_dir=PROMPTS, max_attempts=2)
+    first, retry = [json.loads(context.messages[-1][1]) for context in transport.contexts]
+    assert first["consultation"]["decision_terms"] == costs
+    assert "under_cost" in retry["validation_error"]
+    assert result["recipe"]["objective_spec"] == objective
+    assert result["contract"].prediction_spec.primary_metric == "asymmetric_cost"
+
+
+@pytest.mark.parametrize("fixed", [
+    {"objective_spec": {"metric_id": "mae"}},
+    {"gate_metric": "mae"},
+    {"gate_metric": "mae", "objective_spec": {"metric_id": "asymmetric_cost",
+                                             "params": {"under_cost": 1, "over_cost": 1}}},
+])
+def test_unit_costs_accept_fixed_mae_without_a_retry(frame, tmp_path, fixed):
+    terms = {"under_cost": 1., "over_cost": 1., "error_asymmetry": "과소·과대 비용 1:1"}
+    package = build_design_package(ontology=ontology(), design_agreement={**agreement(), "decision_terms": terms})
+    settings = {**chronological_config(), **fixed}
+    original = deepcopy(settings), package.model_dump_json()
+    path = tmp_path / "data.csv"
+    frame.to_csv(path, index=False)
+    transport = RecordingTransport([wire(chronological_plan())])
+    result = design_splits_with_llm(transport, package=package, data_path=path, base_config=settings,
+                                    prompts_dir=PROMPTS)
+    assert len(transport.contexts) == result["attempts"] == 1
+    request = json.loads(transport.contexts[0].messages[-1][1])
+    assert set(request["objective_options"]) == {"mae"}
+    assert request["base_config"]["objective_spec"] == result["plan"]["objective_spec"] == {
+        "metric_id": "mae", "params": {}}
+    assert result["contract"].prediction_spec.primary_metric == "mae"
+    assert result["recipe"]["objective_spec"] == result["plan"]["objective_spec"]
+    assert result["recipe"]["gate"] == settings["gate"]
+    assert (settings, package.model_dump_json()) == original
+
+
+def test_agreed_cost_spec_and_mae_config_keep_the_registered_gate(frame):
+    objective = {"metric_id": "asymmetric_cost", "params": {"under_cost": 1, "over_cost": 1}}
+    package = build_design_package(ontology=ontology(), design_agreement={
+        **agreement(), "decision_terms": {"objective_spec": objective, "gate_metric": "asymmetric_cost"},
+    })
+    settings = {**chronological_config(), "objective_spec": {"metric_id": "mae"}}
+    contract = validate_split_plan(chronological_plan(), frame, package, settings)
+    assert contract.gate_metric == contract.prediction_spec.primary_metric == "asymmetric_cost"
+    assert contract.objective_spec.model_dump() == objective
+
+
+@pytest.mark.parametrize("costs,metric", [((3, 1), "mae"), ((2, 2), "mae"), ((1, 1), "rmse")])
+def test_locked_regression_conflict_never_calls_split_designer(frame, tmp_path, costs, metric):
+    terms = {"under_cost": costs[0], "over_cost": costs[1]}
+    package = build_design_package(ontology=ontology(), design_agreement={**agreement(), "decision_terms": terms})
+    settings = {**chronological_config(), "objective_spec": {"metric_id": metric}}
+    path = tmp_path / "data.csv"
+    frame.to_csv(path, index=False)
+    transport = RecordingTransport([])
+    with pytest.raises(UnresolvedEvaluationCriteria, match="under_cost") as error:
+        design_splits_with_llm(transport, package=package, data_path=path, base_config=settings, prompts_dir=PROMPTS)
+    assert "실행 설정" in error.value.limitations[0]
+    assert not transport.contexts
+
+
+@pytest.mark.parametrize("description", ["과소 비용 3배", "Under:over = 3:1", "3 versus 1", "비용 비율 1:1"])
+def test_old_numeric_costs_do_not_silently_default_to_mae(frame, description):
+    package = build_design_package(ontology=ontology(), design_agreement={
+        **agreement(), "decision_terms": {"error_asymmetry": description},
+    })
+    with pytest.raises(UnresolvedEvaluationCriteria, match="asymmetric_cost"):
+        validate_split_plan(chronological_plan(), frame, package, chronological_config())
+
+
+def test_critical_slice_must_match_visible_search_evaluation_data(frame, tmp_path):
+    package = build_design_package(ontology=ontology(), design_agreement={
+        **agreement(), "decision_terms": {"critical_slices": ["Busy", "Quiet"]},
+    })
+    plan = chronological_plan()
+    plan.slice_specs = [{"slice_id": "busy", "column": "x", "op": "eq", "value": 1}]
+    with pytest.raises(UnresolvedEvaluationCriteria, match="critical_slices"):
+        validate_split_plan(plan, frame, package, chronological_config())
+    plan.slice_specs.append({"slice_id": "quiet", "column": "x", "op": "eq", "value": 0})
+    frame.loc[frame.origin.dt.year == 2024, "x"] = 0  # Only Confirmation has the requested value.
+    path = tmp_path / "data.csv"
+    frame.to_csv(path, index=False)
+    with pytest.raises(UnresolvedEvaluationCriteria) as error:
+        design_splits_with_llm(RecordingTransport([wire(plan)]), package=package, data_path=path,
+                               base_config=chronological_config(), prompts_dir=PROMPTS, max_attempts=1)
+    assert "중요 구간" in error.value.limitations[0]
+    frame.loc[frame.origin.dt.month == 4, "x"] = 0
+    assert validate_split_plan(plan, frame, package, chronological_config()).slice_specs == plan.slice_specs
+
+
 def test_binary_customer_cost_cannot_be_changed_by_split_designer(frame, tmp_path):
     frame = frame.loc[:, ["x", "outcome"]].copy()
     frame["outcome"] = ["no", "yes"] * (len(frame) // 2) + ["no"] * (len(frame) % 2)
@@ -767,12 +869,14 @@ def test_real_transport_adapters_use_same_closed_schema(package, frame, tmp_path
     from harness.broker import codex_transport
 
     output = json.dumps(wire(chronological_plan()))
+    expected = json.loads(json.dumps(split_plan_wire_schema()),
+                          object_hook=lambda node: {key: value for key, value in node.items() if key != "title"})
     calls = []
     if provider == "openai":
         def create(**kwargs):
             calls.append(kwargs)
             assert kwargs["text"]["format"]["strict"] is True
-            assert kwargs["text"]["format"]["schema"] == split_plan_wire_schema()
+            assert kwargs["text"]["format"]["schema"] == expected
             assert kwargs["store"] is False
             return SimpleNamespace(status="completed", output=[SimpleNamespace(
                 type="message", status="completed", content=[SimpleNamespace(type="output_text", text=output)],
@@ -784,7 +888,7 @@ def test_real_transport_adapters_use_same_closed_schema(package, frame, tmp_path
         def run(command, **kwargs):
             calls.append(command)
             schema = Path(command[command.index("--output-schema") + 1])
-            assert json.loads(schema.read_text(encoding="utf-8")) == split_plan_wire_schema()
+            assert json.loads(schema.read_text(encoding="utf-8")) == expected
             assert "private-group" not in kwargs["input"] and "918273645" not in kwargs["input"]
             Path(command[command.index("--output-last-message") + 1]).write_text(output, encoding="utf-8")
             return SimpleNamespace(returncode=0, stdout='{"type":"turn.completed","usage":{}}', stderr="")

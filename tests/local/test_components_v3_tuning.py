@@ -54,7 +54,8 @@ def test_tuning_defaults_use_registered_classification_metric(task, expected_sco
     assert result['score'] == pytest.approx(expected_score)
 
 
-def test_tuning_uses_registered_binary_costs_to_rank_candidates():
+@pytest.mark.parametrize("capacity,expected", [(None, [1, .75]), (1, [1, 1.25])])
+def test_tuning_uses_registered_binary_costs_to_rank_candidates(capacity, expected):
     class ConstantClassifier(_ConstantModel):
         classes_ = np.array([0, 1])
 
@@ -67,11 +68,11 @@ def test_tuning_uses_registered_binary_costs_to_rank_candidates():
         candidates=[{'value': .1}, {'value': .3}], split=(np.arange(4), np.arange(4, 8)),
         estimator_factory=lambda _id, *, params, **_: ConstantClassifier(params['value']),
         objective_spec=ObjectiveSpec(metric_id='avg_decision_cost', params={'miss_cost': 4, 'false_alarm_cost': 1}),
-        context={'threshold_policy': 'bayes_cost', 'miss_cost': 1, 'false_alarm_cost': 1},
+        context={'threshold_policy': 'bayes_cost', 'miss_cost': 1, 'false_alarm_cost': 1, 'capacity': capacity},
     )
 
-    assert result['best_params'] == {'value': .3}
-    assert [trial['score'] for trial in result['trials']] == pytest.approx([1, .75])
+    assert result['best_params'] == {'value': .3 if capacity is None else .1}
+    assert [trial['score'] for trial in result['trials']] == pytest.approx(expected)
 
 
 @pytest.mark.parametrize('metric', ['f1', 'avg_decision_cost'])

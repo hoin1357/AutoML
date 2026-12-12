@@ -1,6 +1,8 @@
 """Explicit Search projections and bounded results from the isolated workspace."""
 
 from functools import lru_cache
+import hashlib
+import json
 import math
 import os
 import re
@@ -13,6 +15,7 @@ from .. import _kitchen_sandbox as sandbox, components, kitchen, referee
 from .._kitchen_worker import DIAGNOSTIC_STAGES, TRACEBACK_ERROR_TYPES, safe_exception_message
 from .._referee_data import _history_clock_columns, _view_columns, candidate_prediction_columns, history_features
 from .._referee_metrics import METRIC_REGISTRY
+from ..candidates.assembler import editable_custom_source
 from ..components.estimators import _FACTORY_CONTROLLED_PARAMS
 from ..components.objectives import DEFAULT_OBJECTIVES, OBJECTIVES
 from ..kitchen import KitchenSecurityError, validate_extra_allowed_modules
@@ -124,7 +127,7 @@ _FEEDBACK_FIELDS = (
     "action", "status", "code", "error_type", "phase", "fold_id", "candidate_error_type",
     "worker_mode", "candidate_error_message", "candidate_traceback", "traceback", "contract_field",
     "reason_code", "line", "allowed_modules", "blocked_module", "blocked_symbol", "blocked_attribute",
-    "message", "recommended_bundle_id",
+    "message", "recommended_bundle_id", "bundle_id", "batch_index",
 )
 
 PROMOTE_REVIEW_FIELDS = (
@@ -311,6 +314,12 @@ def safe_error(error: Exception) -> str:
         return "unknown_patch_parent_bundle"
     if text == "Unknown saved candidate bundle.":
         return "unknown_candidate_bundle"
+    if text == "Invalid source edits.":
+        return "use_edits_list_of_old_new_pairs_for_custom_parent"
+    if text == "Source edit requires a unique match.":
+        return "edit_must_match_original_source_exactly_once"
+    if text == "Overlapping source edits.":
+        return "edits_must_not_overlap"
     return "invalid_request_or_execution_failed"
 
 
@@ -545,7 +554,7 @@ def project_decision_summary(package) -> dict:
                "recommended_track": package.recommended_track, "decision_grain": package.decision_grain,
                "decision_time": package.decision_time}
     for key in ("action", "comparison", "prediction_target", "prediction_horizon", "error_importance",
-                "error_asymmetry", "capacity", "miss_cost", "false_alarm_cost"):
+                "error_asymmetry", "capacity", "miss_cost", "false_alarm_cost", "under_cost", "over_cost"):
         value = terms.get(key)
         if type(value) in (str, int, float, bool):
             summary[key] = value
@@ -577,6 +586,12 @@ def _candidate_context(candidate, *, include_source=False):
     return summary
 
 
+def _best_screen(entries, lower):
+    scored = (entry for entry in entries if entry.get("evaluation_status") == "completed"
+              and entry.get("quick_screen", {}).get("primary_score") is not None)
+    return min(scored, key=lambda entry: (1 if lower else -1) * entry["quick_screen"]["primary_score"], default=None)
+
+
 def _evaluated_candidate_contexts(candidates, recipe, report_key, project_report, inspected_ids):
     entries = []
     for candidate in candidates:
@@ -593,9 +608,7 @@ def _evaluated_candidate_contexts(candidates, recipe, report_key, project_report
     if report_key == "search":
         leader = search_leader(entries, referee._primary_metric(recipe), lower)
     else:
-        scored = (entry for entry in entries if entry.get("evaluation_status") == "completed"
-                  and entry.get(report_key, {}).get("primary_score") is not None)
-        leader = min(scored, key=lambda entry: (1 if lower else -1) * entry[report_key]["primary_score"], default=None)
+        leader = _best_screen(entries, lower)
 
     recent_start = len(entries) - _RECENT_CANDIDATE_DETAIL_LIMIT
     for index, (entry, candidate) in enumerate(zip(entries, candidates)):
@@ -603,22 +616,98 @@ def _evaluated_candidate_contexts(candidates, recipe, report_key, project_report
             entry.update(_candidate_context(candidate))
             if report_key in entry:
                 entry[report_key] = project_report(candidate[report_key], recipe)
-    return entries
+    # Retain the leader and requested experiments even when a long search rolls
+    # older summaries out of the prompt. The journal keeps the complete history.
+    return [item for index, item in enumerate(entries) if index >= len(entries) - 24
+            or item is leader or item.get("bundle_id") in inspected_ids]
 
 
 def _workspace_result_context(results):
     recent = list(results)[-_RECENT_WORKSPACE_RESULT_LIMIT:]
     return [
         {"operation": item["operation"], "result": _pick(item["result"], (
-            "exit_code", "reason_code", "line", "path", "start_line", "end_line", "total_lines",
+            "exit_code", "reason_code", "line", "cause", "path", "start_line", "end_line", "total_lines",
             "truncated", "overflow_file", "total_output_lines",
         ))}
         for item in recent[:-1]
     ] + recent[-1:]
 
 
+def _reviewed_observation(ontology, result):
+    """Match a single-line read to the approved catalog, never replay workspace text."""
+    line = result.get("start_line")
+    rows = ontology["observations"]
+    if (result.get("path") != "observations.jsonl" or type(line) is not int
+            or line != result.get("end_line") or not 1 <= line <= len(rows)):
+        return None
+    # A complete line is also marked truncated when more rows follow in the file.
+    content = result.get("content", "")
+    if not content.endswith("\n") or len(content.encode("utf-8")) > 2048:
+        return None
+    row = _pick(rows[line - 1], ("topic", "kind", "summary", "evidence", "related_properties"))
+    try:
+        if json.loads(content) == row:
+            return {"line": line, **_pick(row, ("kind", "summary", "evidence"))}
+    except (ValueError, RecursionError):
+        pass
+    return None
+
+
+def recent_research_memory(context, workspace_results, inspected_candidates):
+    """Carry one reviewed observation and one relevant source across adjacent decisions."""
+    feedback = context["feedback"]
+    last = feedback[-1] if feedback else {}
+    code = last.get("code")
+    screened = code == "screen_feedback_available"
+    if not screened and code not in ("candidate_source_available", "workspace_result_available", "search_feedback_available"):
+        return {}
+
+    memory = {}
+    # Successful workspace reads and failed runs both occupy a workspace result slot.
+    results = iter(reversed(workspace_results))
+    reading_observation = False
+    for age, event in enumerate(reversed(feedback)):
+        if event.get("code") not in ("workspace_result_available", "workspace_execution_failed"):
+            continue
+        item = next(results, {})
+        if item.get("operation") != "read_file":
+            continue
+        observation = _reviewed_observation(context["ontology"], item["result"])
+        if observation:
+            if age == 0:
+                reading_observation = True  # Already present in the current tool response.
+            elif not screened:
+                memory["observation"] = observation
+            break
+
+    # Screens, including long batches, do not replace the full Search leader.
+    leader = (context["decision_focus"]["current_leader"] or {}).get("bundle_id")
+    comparing = leader and (screened or (code == "search_feedback_available" and leader != last.get("bundle_id")))
+    if not (reading_observation or comparing):
+        return memory
+    if not screened and not any(event.get("code") == "candidate_source_available" for event in feedback):
+        return memory
+    active = {row["bundle_id"]: row.get("source_sha256")
+              for row in context["previous_candidates"] + context["screened_candidates"]
+              if row.get("evaluation_status") == "completed"}
+    for item in sorted(inspected_candidates, key=lambda row: row["bundle_id"] != leader):
+        bundle_id, source = item["bundle_id"], item.get("source_code", "")
+        if bundle_id != leader and (comparing or feedback[-2].get("code") != "candidate_source_available"):
+            continue
+        raw = source.encode("utf-8")
+        if not 0 < len(raw) <= 8192 or hashlib.sha256(raw).hexdigest() != active.get(bundle_id):
+            continue
+        if screened and item.get("implementation_kind") == "custom":
+            source = editable_custom_source(source)
+        memory["candidate"] = {"bundle_id": bundle_id, "source_code": source}
+        break
+    return memory
+
+
 def _feedback_context(feedback):
     entry = _pick(feedback, _FEEDBACK_FIELDS)
+    if feedback.get("cause") in ("text_numeric_mismatch", "invalid_metric_type"):
+        entry["cause"] = feedback["cause"]
     transport_status = feedback.get("transport_status")
     if type(transport_status) is str and transport_status in TRANSPORT_STATUSES:
         entry["transport_status"] = transport_status
@@ -855,7 +944,7 @@ def build_model_design_context(design_package, execution_contract, *, extra_allo
     summary = project_decision_summary(package)
     entities = []
     for entity in ontology["entities"]:
-        entry = _pick(entity, ("entity_id", "description", "grain", "status", "key"))
+        entry = _pick(entity, ("entity_id", "description", "grain", "status", "key", "available_at_column"))
         entry["properties"] = [_pick(prop, ("name", "data_type", "meaning", "availability",
                                            "availability_basis", "role", "special_values", "transformation"))
                                for prop in entity["properties"]]
@@ -899,9 +988,7 @@ def build_model_design_context(design_package, execution_contract, *, extra_allo
         "libraries": {"base": list(BASE_ML_LIBRARIES),
                       "installed": installed, "installed_status": installed_status,
                       "extra_allowed_modules": list(validate_extra_allowed_modules(extra_allowed_modules))},
-        "components": [_pick(c, ("component_id", "category", "summary", "supported_tasks", "source_sha256",
-                                 "parameter_schema", "required_libraries"))
-                       for c in components.list_components()],
+        "components": [c["component_id"] for c in components.list_components(task=recipe.task)],
         "inspected_components": [_pick(c, ("component_id", "source_sha256", "source_code", "example"))
                                  for c in inspected_components],
         "previous_candidates": previous,
@@ -909,7 +996,7 @@ def build_model_design_context(design_package, execution_contract, *, extra_allo
         "inspected_candidates": [_candidate_context(candidate, include_source=True) for candidate in inspected_candidates],
         "remaining_budget": _pick(remaining_budget or {}, ("turns", "candidates", "inspect_turns",
                                                            "failed_attempts", "consecutive_failures", "screen_attempts",
-                                                           "explore_turns", "library_requests", "runtime_seconds")),
+                                                           "explore_turns", "library_requests", "runtime_seconds", "tokens")),
         "feedback": [_feedback_context(item) for item in list(feedback)[-_RECENT_FEEDBACK_LIMIT:]],
         "workspace_results": _workspace_result_context(workspace_results),
         "workspace_files": list(workspace_files)[:200],
@@ -918,3 +1005,143 @@ def build_model_design_context(design_package, execution_contract, *, extra_allo
         context['search_data_profile'] = search_data_profile
     validate_output(context, system_instruction)
     return context
+
+
+def _compact_experiments(entries, report_key, leader, inspected_ids, *, promoted_sources=None,
+                         just_evaluated=None):
+    """Keep the latest comparisons and the best result. Expand only explicit inspections."""
+    result = []
+    for index, entry in enumerate(entries):
+        if entry.get("bundle_id") in inspected_ids:
+            # Source, design and rationale are already in inspected_candidates.
+            result.append(_pick(entry, ("bundle_id", "evaluation_status", report_key)))
+            continue
+        if index < len(entries) - _RECENT_CANDIDATE_DETAIL_LIMIT and entry.get("bundle_id") != leader:
+            continue
+        item = _pick(entry, ("bundle_id", "family_id", "parent_bundle_id", "implementation_kind",
+                             "evaluation_status", "hypothesis"))
+        if report_key == "search" and entry.get("bundle_id") == leader and leader != just_evaluated:
+            item.pop("hypothesis", None)  # already in decision_focus.current_leader
+        if report_key == "search" and (index == len(entries) - 1 or entry.get("bundle_id") == leader):
+            item.update(_pick(entry, ("target_weakness", "expected_gain_note")))
+        elif index == len(entries) - 1:
+            item.update(_pick(entry, ("target_weakness",)))
+        if promoted_sources and entry.get("source_sha256") in promoted_sources:
+            item = _pick(item, ("bundle_id", "family_id", "evaluation_status"))
+            item["full_search_id"] = promoted_sources[entry["source_sha256"]]
+        design = entry.get("design_summary", {})
+        if isinstance(design.get("pipeline_spec"), dict):
+            item["design_summary"] = {"pipeline_spec": _pick(design["pipeline_spec"], ("estimator_id", "objective"))}
+        elif design.get("patches"):
+            item["design_summary"] = {"patches": design["patches"]}
+        if report_key in entry:
+            report = entry[report_key]
+            summary = _pick(report, ("metrics", "primary_score", "gain", "baseline_score", "strongest_baseline",
+                                     "worst_fold", "search_qualified", "gates", "gate_shortfalls"))
+            if report_key == "quick_screen" and index == len(entries) - 1 and "full_search_id" not in item:
+                summary["folds"] = [_pick(fold, ("fold_id", "primary_score")) for fold in report.get("folds", [])]
+                summary["error_diagnostics"] = _decision_residuals(report)
+            if report_key == "search" and just_evaluated and entry["bundle_id"] == just_evaluated:
+                # Answer the common fold comparison without an inspect turn or the candidate source.
+                primary = report["primary_metric"]
+                summary["fold_scores"] = [
+                    {"fold_id": fold["fold_id"], "model": fold["metrics"].get(primary),
+                     "rule": fold["strongest_baseline_metrics"].get(primary)}
+                    for fold in report.get("folds", [])
+                ]
+            item[report_key] = summary
+        result.append(item)
+    return result
+
+
+def _compact_ontology(ontology, *, indexed=False, after_trial=False):
+    """Always preserve operational warnings. Indexed evidence is retrievable by line."""
+    entities = []
+    for entity in ontology["entities"]:
+        item = _pick(entity, ("entity_id", "description", "grain", "key", "status", "available_at_column"))
+        item["properties"] = [
+            {key: value for key, value in prop.items() if value is not None
+             and key in ("name", "meaning", "role", "availability", "special_values", "transformation")}
+            for prop in entity["properties"]
+        ]
+        entities.append(item)
+    observations = [_pick(row, ("kind", "summary", "evidence")) for row in ontology["observations"]]
+    catalog = {
+        "scope": ontology["scope"], "entities": entities, "relationships": ontology["relationships"],
+        "observations": observations,
+        "gaps": [_pick(gap, ("gap_id", "description", "blocks_tasks", "resolution")) for gap in ontology["gaps"]],
+        "full_catalog": {"action": "explore_workspace", "workspace": {"operation": "read_file", "path": "ontology.yaml"}},
+    }
+    if indexed:
+        catalog["evidence_file"] = "observations.jsonl"
+        for line, (row, original) in enumerate(zip(observations, ontology["observations"]), 1):
+            row["line"] = line
+            row.pop("evidence", None)
+            if after_trial and row.get("kind") in ("observed", "hypothesis") and original.get("topic"):
+                row["topic"] = original["topic"]
+                row.pop("summary", None)
+    return catalog
+
+
+def compact_model_design_context(context):
+    """Reduce an already validated Search projection for transport only, without changing controller evidence."""
+    focus = dict(context["decision_focus"])
+    # The ontology contains the observations or their index.
+    focus.pop("ontology_observations")
+    focus.pop("mlkit_tool_summary")
+    focus["weakest_slices"] = [_pick(row, ("slice_id", "fold_id", "row_count", "query_count",
+                                         "model_score", "rule_score", "improvement"))
+                               for row in focus["weakest_slices"]]
+    agreement = {key: value for key, value in context["consultation_agreement"].items()
+                 if key not in focus["customer_decision"]}
+    contract = {key: value for key, value in context["execution_contract"].items()
+                if key not in ("package_sha256", "agreement_sha256", "ontology_sha256", "holdout_sha256",
+                               "decision_time", "decision_grain")}
+    quick = _pick(context["mlkit_quick_reference"], ("import_path", "estimator_ids", "default_objective",
+                                                    "forbidden_params"))
+    quick["inspect_component"] = "component_ids → source and example"
+    quick["inspect_candidate"] = "bundle_ids → source, design and Search or screen details by fold"
+    inspected = {item["bundle_id"] for item in context["inspected_candidates"] if item.get("bundle_id")}
+    leader = (focus["current_leader"] or {}).get("bundle_id")
+    screens = context["screened_candidates"]
+    screen_leader = _best_screen(screens, focus["objective"]["lower_is_better"])
+    last = context["feedback"][-1] if context["feedback"] else {}
+    # The candidate tables already show completed evaluations. Keep the latest
+    # transition, diagnostics and other actions. The controller retains the full log.
+    feedback = [item for item in context["feedback"][:-1]
+                if item.get("code") not in ("screen_feedback_available", "search_feedback_available")]
+    feedback.extend(context["feedback"][-1:])
+    last_search = last.get("bundle_id") if last.get("code") == "search_feedback_available" else None
+    previous = _compact_experiments(context["previous_candidates"], "search", leader, inspected,
+                                    just_evaluated=last_search)
+    promoted = {row["source_sha256"]: row["bundle_id"] for row in context["previous_candidates"]
+                if row.get("source_sha256") and row.get("evaluation_status") == "completed"}
+    screened = _compact_experiments(screens, "quick_screen", (screen_leader or {}).get("bundle_id"),
+                                    inspected, promoted_sources=promoted)
+    shown = {item.get("bundle_id") for item in previous + screened}
+    earlier = [item["bundle_id"] for key in ("previous_candidates", "screened_candidates")
+               for item in context[key] if item.get("bundle_id") and item["bundle_id"] not in shown]
+    files = [item for item in context["workspace_files"]
+             if not item["path"].startswith("candidates/") or item["path"].split("/")[1] in shown]
+    ontology = context["ontology"]
+    paths = {item["path"] for item in files}
+    if "ontology.yaml" in paths:
+        # Provide all evidence while choosing the initial strategy, then use the index.
+        tried = bool(screens or previous)
+        indexed = "observations.jsonl" in paths and (tried or bool(context["workspace_results"]))
+        ontology = _compact_ontology(ontology, indexed=indexed, after_trial=tried)
+    # Workspace output may be large. Once the researcher has acted on it,
+    # retain the research note instead of replaying the same stdout on every evaluation.
+    results = context["workspace_results"]
+    last_action = last.get("action")
+    if last_action in (
+        "submit_candidate", "screen_candidate", "inspect_candidate", "inspect_component",
+    ) or (results and results[-1]["result"].get("path") in ("ontology.yaml", "observations.jsonl")
+          and last_action != "explore_workspace"):
+        results = []
+    return {
+        **context, "decision_focus": focus, "consultation_agreement": agreement, "feedback": feedback,
+        "ontology": ontology, "execution_contract": contract, "mlkit_quick_reference": quick,
+        "previous_candidates": previous, "screened_candidates": screened,
+        "earlier_bundle_ids": earlier, "workspace_files": files, "workspace_results": results,
+    }

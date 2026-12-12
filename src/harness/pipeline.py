@@ -7,9 +7,10 @@ import csv
 import json
 from pathlib import Path
 
+from . import _dashboard
 from ._artifact_io import read_json, require_plain
 from .broker import BrokerError
-from .broker.transport import TransportFailure
+from .broker.transport import TransportFailure, observe_attempts
 from .model_lab.orchestration.journal import atomic_json
 from .paths import project_root
 
@@ -29,6 +30,43 @@ def _objective_task(objective):
 
     metric = METRIC_REGISTRY.get((objective or {}).get("metric_id"))
     return next(iter(metric.tasks)) if metric is not None and len(metric.tasks) == 1 else None
+
+
+def _infer_task(path, target, kind, classes):
+    if classes:
+        return "binary" if len(classes) == 2 else "multiclass"
+    categorical = kind in {"text", "string", "categorical", "identifier", "bool", "boolean"}
+    # Only inspect label vocabulary on the development side. Never use Holdout.
+    labels = set()
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        rows = csv.reader(stream)
+        index = next(rows).index(target)
+        for row in rows:
+            value = row[index].strip()
+            if value:
+                labels.add(value if categorical else float(value))
+            if len(labels) > 2:
+                break
+    if labels == {0, 1} or (categorical and len(labels) == 2):
+        return "binary"
+    return "multiclass" if categorical else "regression"
+
+
+def _blocking_conditions(intake):
+    ontology = intake.ontology
+    # A single action may be recorded under a technical ID rather than its
+    # customer-facing description. For multiple actions, match the agreed scope.
+    terms = intake.agreement["handoff"]["decision_terms"]
+    action = terms["action"].casefold().strip()
+    matches = [a for a in ontology.actions
+               if action in {a.action_id.casefold(), a.description.casefold().strip()}]
+    if not matches:
+        targets = {item["column"] for item in terms["outcome_columns"]}
+        matches = [a for a in ontology.actions if targets.intersection(a.required_properties)] or ontology.actions
+    ids = {a.action_id for a in matches}
+    blocked = {gap for a in matches for gap in a.blocked_by_gaps}
+    return tuple(gap.description for gap in ontology.gaps
+                 if gap.gap_id in blocked or ids.intersection(gap.blocks_tasks))
 
 
 def _execution_config(config, package, partition, development_path):
@@ -56,9 +94,9 @@ def _execution_config(config, package, partition, development_path):
         objective_task = _objective_task(config.get("objective_spec") or terms.get("objective_spec"))
         source = (target_source["table_id"], target_source["column"])
         kind = _target_type(package.outcome_bindings[target][source])
-        config["task"] = objective_task or (
-            "multiclass" if kind in {"text", "string", "categorical", "identifier"} else "regression"
-        )
+        if terms.get("under_cost") is not None:
+            objective_task = "regression"
+        config["task"] = objective_task or _infer_task(development_path, target, kind, config.get("classes"))
 
     if partition.holdout_start is not None:
         config.update(split_mode="chronological", holdout_start=partition.holdout_start)
@@ -87,14 +125,61 @@ def _execution_config(config, package, partition, development_path):
     return config
 
 
+_TOKEN_FIELDS = ("input_tokens", "output_tokens", "cached_input_tokens", "reasoning_output_tokens")
+_BYTE_FIELDS = ("message_bytes", "request_bytes", "original_schema_bytes", "schema_bytes")
+
+
+def _empty_usage():
+    return dict.fromkeys((*_TOKEN_FIELDS, *_BYTE_FIELDS, "calls", "failed_calls", "unknown_usage_calls",
+                          "known_tokens", "tokens", "seconds"), 0)
+
+
+def _add_attempt(usage, attempt):
+    usage["calls"] += 1
+    usage["failed_calls"] += attempt["transport_status"] != "completed"
+    usage["seconds"] = round(usage["seconds"] + attempt["seconds"], 6)
+    # Cached input and reasoning output are subsets, never additional charges.
+    for field in (*_TOKEN_FIELDS, *_BYTE_FIELDS):
+        if attempt[field] is None:
+            usage[field] = None
+        elif usage[field] is not None:
+            usage[field] += attempt[field]
+    usage["known_tokens"] += (attempt["input_tokens"] or 0) + (attempt["output_tokens"] or 0)
+    usage["unknown_usage_calls"] += attempt["input_tokens"] is None or attempt["output_tokens"] is None
+    usage["tokens"] = None if usage["unknown_usage_calls"] else usage["known_tokens"]
+
+
 @contextmanager
 def _stage(summary, name, directory):
     steps = summary["stages"]
-    record = steps[name] = {"status": "running", "directory": directory.name}
+    record = steps[name] = {"status": "running", "directory": directory.name, "llm_usage": _empty_usage()}
     path = directory.parent / "pipeline_summary.json"
     atomic_json(path, summary)
+    _dashboard.update()
+
+    def record_attempt(context, result, seconds, wire_sizes):
+        usage = summary["llm_usage"]
+        original_bytes = len(context.schema_json.encode("utf-8"))
+        attempt = {
+            "call": usage["total"]["calls"] + 1, "stage": name, "role": context.role, "schema": context.schema_name,
+            "transport_status": result.status if result is not None else "exception", "seconds": round(seconds, 6),
+            # UTF-8 content lengths before provider-specific framing.
+            "message_bytes": sum(len(content.encode("utf-8")) for _, content in context.messages),
+            "request_bytes": wire_sizes.get("request_bytes"),
+            "original_schema_bytes": original_bytes,
+            "schema_bytes": wire_sizes.get("schema_bytes", original_bytes),
+            **{field: getattr(result, field, None) for field in _TOKEN_FIELDS},
+        }
+        schema_usage = usage["by_schema"].setdefault(context.schema_name, _empty_usage())
+        for counters in (usage["total"], schema_usage, record["llm_usage"]):
+            _add_attempt(counters, attempt)
+        with (directory.parent / "llm_attempts.jsonl").open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(attempt, separators=(",", ":")) + "\n")
+        _dashboard.update()
+
     try:
-        yield record
+        with observe_attempts(record_attempt):
+            yield record
     except Exception as error:
         record.update(status="failed", error_type=type(error).__name__)
         if isinstance(error, (BrokerError, TransportFailure)) and error.transport_status is not None:
@@ -105,37 +190,70 @@ def _stage(summary, name, directory):
         record["status"] = "completed"
     finally:
         atomic_json(path, summary)
+        _dashboard.update()
 
 
+def _finish_pipeline(output, summary, status, build_report, pdf):
+    from .reporting.customer_report import render_and_export_customer_report
+
+    report_dir = output / "08_report"
+    with _stage(summary, "customer_report", report_dir) as step:
+        report_dir.mkdir()
+        report = build_report()
+        if summary.get("deployment_recommendation") in {"deploy_ml", "deploy_rule"}:
+            from .model_lab.prediction import prediction_columns
+
+            columns = prediction_columns(output, summary["deployment_recommendation"])
+            with (report_dir / "input_template.csv").open("x", encoding="utf-8-sig", newline="") as stream:
+                csv.writer(stream).writerow(columns)
+            step["input_template"] = "08_report/input_template.csv"
+        render_and_export_customer_report(
+            report, md_path=report_dir / "customer_report.md", html_path=report_dir / "customer_report.html",
+            json_path=report_dir / "customer_report.json", pdf_path=report_dir / "customer_report.pdf" if pdf else None,
+        )
+        step.update(md="08_report/customer_report.md", html="08_report/customer_report.html",
+                    json="08_report/customer_report.json")
+        if pdf:
+            step["pdf"] = "08_report/customer_report.pdf"
+    summary["status"] = status
+    atomic_json(output / "pipeline_summary.json", summary)
+    return summary
+
+
+@_dashboard.monitor()
 def run_pipeline(
     *, output_dir: str | Path, service_client, data=None, sources=None, customer_card=None,
     customer_client=None, agreement=None, config=None, primary_table=None, holdout=None,
-    holdout_start=None, holdout_sha256=None, offline=False, pdf=False, evaluate_holdout=True,
+    holdout_start=None, holdout_sha256=None, offline=False, no_public_data=False, pdf=False, evaluate_holdout=True,
     ontology_options=None, design_budget=None, max_attempts=3, intake_max_attempts=4, search_eda_max_turns=12,
     split_min_train_rows=20, split_min_val_rows=5, root=None,
 ) -> dict:
     """Run one new forecast case and return the persisted JSON summary.
 
-    Clients implement the broker's APITransport protocol. Config may be an execution
+    The customer can answer via a prompt -> text callback or a simulated card
+    transport. The service implements APITransport. Config may be an execution
     settings dict or JSON path. A new run directory is required so earlier stage
     receipts and one-time evaluation claims can't be replaced by a retry.
     """
-    from ._pipeline_intake import attach_modeling_tables, resolve_sources, run_intake
+    from ._pipeline_intake import (IntakeConclusion, _prepared_agreement, _validate_consultation_source,
+                                   attach_modeling_tables, resolve_sources, run_intake)
     from ._pipeline_partition import partition_dataset
     from .model_lab import referee
     from .model_lab.design_package import build_design_package, save_design_package
-    from .model_lab.orchestration import IterativeDesignController
-    from .model_lab.split_designer import design_splits_with_llm
-    from .reporting.customer_report import build_report_from_run, render_and_export_customer_report
+    from .model_lab.orchestration import DesignBudget, IterativeDesignController
+    from .model_lab.split_designer import UnresolvedEvaluationCriteria, design_splits_with_llm
+    from .reporting.customer_report import build_consultation_report, build_report_from_run
     from .service_ontology.search_eda import explore_search
 
     config = _config_object(config)
+    if offline:
+        if any(getattr(client, "live", False) for client in (service_client, customer_client)):
+            raise ValueError("Offline runs require local scripted transports. Use --no-public-data for remote LLMs.")
+    if offline or no_public_data:
+        design_budget = (design_budget or DesignBudget()).model_copy(update={"allow_library_install": False})
     if "holdout_identity_sha256" in config:
         raise ValueError("The pipeline derives the Holdout identity from the reserved input.")
-    if (customer_card is None) == (agreement is None):
-        raise ValueError("Supply exactly one customer_card or agreement.")
-    if customer_card is not None and customer_client is None:
-        raise ValueError("A customer card requires its own customer transport.")
+    _validate_consultation_source(agreement, customer_card, customer_client)
     root = Path(root) if root is not None else project_root()
     paths, primary_table = resolve_sources(data=data, sources=sources, primary_table=primary_table)
     holdout = Path(holdout) if holdout is not None else None
@@ -151,6 +269,7 @@ def run_pipeline(
     if any(output.iterdir()):
         raise ValueError("run-pipeline requires a new or empty output directory.")
     summary = {"schema_version": "pipeline-summary.v1", "status": "running",
+               "llm_usage": {"total": _empty_usage(), "by_schema": {}},
                "output_dir": str(output), "stages": {}}
     summary_path = output / "pipeline_summary.json"
     # Claim this output directory once, including when two backend requests arrive together.
@@ -159,6 +278,32 @@ def run_pipeline(
             stream.write(json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
     except FileExistsError:
         raise ValueError("A pipeline already owns this output directory.") from None
+    _dashboard.begin(root, output, summary, service_client)
+
+    def conclude(result):
+        summary["holdout"] = {"status": "skipped", "reason": result.status}
+        summary["deployment_recommendation"] = None
+        if result.status == "declined":
+            summary["status"] = result.status
+            atomic_json(summary_path, summary)
+            return summary
+        return _finish_pipeline(output, summary, result.status, lambda: build_consultation_report(
+            primary_table, result.status, result.handoff, result.unresolved), pdf)
+
+    # A verified decision against modeling doesn't require any trainable rows.
+    if agreement is not None:
+        agreement = _prepared_agreement(agreement)
+        track = agreement["handoff"]["recommended_track"]
+        if track in {"rule_first", "blocked_needs_data"}:
+            directory = output / "02_consultation"
+            with _stage(summary, "intake", directory) as step:
+                directory.mkdir()
+                for name in ("transcript", "consultation_receipt"):
+                    atomic_json(directory / f"{name}.json", agreement[name])
+                atomic_json(directory / "design_agreement.json", agreement)
+                step["consultation"] = directory.name
+            return conclude(IntakeConclusion(track, agreement["handoff"]))
+
     split_dir = output / "05_splits"
     with _stage(summary, "reserve_data", split_dir) as step:
         partition = partition_dataset(
@@ -167,6 +312,7 @@ def run_pipeline(
             origin_column=config.get("origin_col"), target_maturity_days=config.get("target_maturity_days"),
             target_on_column=config.get("target_on_col"), group_column=config.get("group_col"),
             row_id_column=config.get("row_id_col"),
+            duplicate_group_columns=config.pop("duplicate_group_columns", None),
             holdout_start=holdout_start or config.get("holdout_start"), holdout_path=holdout,
             holdout_sha256=holdout_sha256 or config.get("holdout_sha256"), split_mode=config.get("split_mode"),
             task=config.get("task") or _objective_task(config.get("objective_spec")),
@@ -174,14 +320,20 @@ def run_pipeline(
         atomic_json(split_dir / "data_partition.json", partition.metadata)
         step["partition_receipt"] = "05_splits/data_partition.json"
     paths = {**paths, primary_table: partition.development_path}
-    with _stage(summary, "intake", output / "03_ontology") as step:
+    with _stage(summary, "intake", output / "02_consultation") as step:
         intake = run_intake(
             source_paths=paths, primary_table=primary_table, agreement=agreement, customer_card=customer_card,
             service_client=service_client, customer_client=customer_client, output_dir=output, root=root,
-            offline=offline, ontology_options=ontology_options, reserved_source_paths=reserved_paths,
+            offline=offline or no_public_data, ontology_options=ontology_options, reserved_source_paths=reserved_paths,
             intake_max_attempts=intake_max_attempts,
         )
-        step.update(profile="01_profile", consultation="02_consultation", ontology="03_ontology")
+        step.update(profile="01_profile", consultation="02_consultation")
+        if (output / "03_ontology").is_dir():
+            step.update(directory="03_ontology", ontology="03_ontology")
+    if isinstance(intake, IntakeConclusion):
+        return conclude(intake)
+    if blockers := _blocking_conditions(intake):
+        return conclude(IntakeConclusion("blocked_needs_data", intake.agreement["handoff"], blockers))
     package_dir = output / "04_package"
     package_path = package_dir / "design_package.json"
     with _stage(summary, "build_package", package_dir) as step:
@@ -202,11 +354,15 @@ def run_pipeline(
         if holdout_identity != partition.holdout_sha256:
             base["holdout_identity_sha256"] = holdout_identity
             atomic_json(split_dir / "modeling_partition.json", partition.metadata)
-        result = design_splits_with_llm(
-            service_client, package=package, data_path=development_path, base_config=base,
-            prompts_dir=root / "prompts", max_attempts=max_attempts,
-            min_train_rows=split_min_train_rows, min_val_rows=split_min_val_rows,
-        )
+        try:
+            result = design_splits_with_llm(
+                service_client, package=package, data_path=development_path, base_config=base,
+                prompts_dir=root / "prompts", max_attempts=max_attempts,
+                min_train_rows=split_min_train_rows, min_val_rows=split_min_val_rows,
+            )
+        except UnresolvedEvaluationCriteria as error:
+            step["outcome"] = "evaluation_criteria_unresolved"
+            return conclude(IntakeConclusion(step["outcome"], intake.agreement["handoff"], error.limitations))
         contract = result["contract"]
         contract_path = split_dir / "execution_contract.json"
         recipe_path = split_dir / "recipe.json"
@@ -234,6 +390,8 @@ def run_pipeline(
         )
         atomic_json(run_dir / "design_result.json", design)
         step.update(outcome=design["status"], selected_bundle_id=design.get("selected_bundle_id"),
+                    stop_reason=design.get("stop_reason"), elapsed_seconds=design.get("elapsed_seconds"),
+                    tokens_used=design.get("tokens_used"), token_usage=design.get("token_usage"),
                     result="07_design_run/design_result.json")
         if design.get("transport_status") not in {None, "completed"}:
             step["transport_status"] = design["transport_status"]
@@ -266,24 +424,7 @@ def run_pipeline(
         holdout_fields = ("status", "reason", "pre_holdout_recommendation", "deployment_recommendation", "official_gate_results")
         summary["holdout"] = {key: receipt[key] for key in holdout_fields if key in receipt}
 
-    report_dir = output / "08_report"
-    with _stage(summary, "customer_report", report_dir) as step:
-        report_dir.mkdir()
-        report = build_report_from_run(
-            run_dir, design_package_path=package_path, ontology_path=eda_path,
-            operator_requests_path=intake.operator_requests_path,
-        )
-        render_and_export_customer_report(
-            report,
-            md_path=report_dir / "customer_report.md",
-            html_path=report_dir / "customer_report.html",
-            json_path=report_dir / "customer_report.json",
-            pdf_path=report_dir / "customer_report.pdf" if pdf else None,
-        )
-        step.update(md="08_report/customer_report.md", html="08_report/customer_report.html",
-                    json="08_report/customer_report.json")
-        if pdf:
-            step["pdf"] = "08_report/customer_report.pdf"
-    summary["status"] = status
-    atomic_json(summary_path, summary)
-    return summary
+    return _finish_pipeline(output, summary, status, lambda: build_report_from_run(
+        run_dir, design_package_path=package_path, ontology_path=eda_path,
+        operator_requests_path=intake.operator_requests_path,
+    ), pdf)

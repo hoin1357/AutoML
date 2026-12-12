@@ -30,6 +30,64 @@ from .context import _CONTRACT_FIELDS, project_search_feedback, runtime_column_v
 
 _PIPE_CAPTURE_LIMIT = 1_000_000
 _OUTPUT_PREVIEW_LIMIT = 24576
+_RUNTIME_HINTS = {
+    "KeyError": "Check column names using read_file on the Search CSV.",
+    "FileNotFoundError": "Check the relative path using list_files.",
+    "PermissionError": "Use approved imports and workspace files. Only notes are writable.",
+    "NameError": "Define variables and imports in this call. Python state is not shared.",
+    "TypeError": "Check operand types and function arguments on the indicated line.",
+    "ValueError": "Check shapes, numeric conversions and missing values.",
+    "IndexError": "Check array bounds and empty subsets.",
+    "AttributeError": "Check object type and attribute names.",
+    "SyntaxError": "Correct Python syntax on the indicated line.",
+    "IndentationError": "Correct indentation on the indicated line.",
+    "ZeroDivisionError": "Check for empty groups and zero denominators.",
+    "ModuleNotFoundError": "Use installed modules from the allowed list.",
+    "ImportError": "Check the imported symbol and module.",
+    "MemoryError": "Reduce input columns or intermediate arrays.",
+}
+_TYPE_ERROR_HINTS = {
+    "text_numeric_mismatch": "Text used in a numeric operation. For measurements, import pandas as pd and use "
+                             "x = pd.to_numeric(series, errors='coerce') before the operation. "
+                             "Check x.isna().sum(). Compare IDs as text.",
+    "invalid_metric_type": "Use numeric scalars in emit. For a series or boolean condition, "
+                           "try emit(len(df), mean_x=df.x.mean(), count=(df.x > 0).sum()).",
+}
+
+
+def _unique_metrics(pairs):
+    metrics = dict(pairs)
+    if len(metrics) != len(pairs):
+        raise ValueError("Duplicate metric names.")
+    return metrics
+
+
+def _aggregate_stdout(output):
+    """Limit accidental row dumps. This does not verify the submitted aggregation."""
+    try:
+        metrics = json.loads(output, object_pairs_hook=_unique_metrics)
+    except (ValueError, RecursionError):
+        return None, "single_json_object_required"
+    if not isinstance(metrics, dict):
+        return None, "single_json_object_required"
+    normalized = False
+    n = metrics.get("n")
+    if type(n) is float and n.is_integer() and 0 <= n < 2**53:
+        metrics["n"] = int(n)
+        normalized = True
+    if type(metrics.get("n")) is not int or metrics["n"] < 0:
+        return None, "nonnegative_integer_n_required"
+    if metrics["n"] < 2 and len(metrics) > 1:
+        return None, "multiple_rows_required_for_metrics"
+    for name, value in metrics.items():
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", name):
+            return None, "invalid_metric_name"
+        if type(value) is float and math.isnan(value):
+            metrics[name] = None
+            normalized = True
+        elif not (value is None or type(value) is int or type(value) is float and math.isfinite(value)):
+            return None, "finite_numeric_scalars_or_null_required"
+    return json.dumps(metrics, separators=(",", ":")), normalized
 
 
 def _contains_complete_search_row(path, start, end):
@@ -68,7 +126,10 @@ class _PipeCapture:
 
 
 class SearchWorkspace:
-    def __init__(self, workspace_dir, development_path=None, package=None, contract=None, *, ontology=None):
+    def __init__(self, workspace_dir, development_path=None, package=None, contract=None, *,
+                 ontology=None, aggregate_only=False):
+        self.aggregate_only = aggregate_only
+        self._last_static_denial = None
         self.workspace_dir = Path(workspace_dir).resolve()
         self.workspace_dir.mkdir(parents=True, exist_ok=True)
         for name in ("notes", "candidates", "notes/.tmp"):
@@ -109,6 +170,15 @@ class SearchWorkspace:
         from harness.service_ontology.linkml_store import to_linkml_yaml
 
         self._resolve("ontology.yaml").write_text(self.sanitize(to_linkml_yaml(ontology)), encoding="utf-8")
+
+    def write_observations(self, ontology):
+        """One approved observation per physical line, for targeted read_file calls."""
+        rows = (item.model_dump(mode="json", include={"topic", "kind", "summary", "evidence",
+                                                       "related_properties"})
+                for item in ontology.observations)
+        with self._resolve("observations.jsonl").open("w", encoding="utf-8", newline="\n") as stream:
+            for row in rows:
+                stream.write(json.dumps(self.sanitize(row), ensure_ascii=False, separators=(",", ":")) + "\n")
 
     def initialize(self, development_path, package, contract, *, ontology=None):
         import pandas as pd
@@ -163,7 +233,7 @@ class SearchWorkspace:
         for directory, dirs, names in os.walk(self.workspace_dir, followlinks=False):
             safe_dirs = []
             for name in sorted(dirs):
-                if name.startswith("."):
+                if name.startswith(".") or (self.aggregate_only and name.casefold() == "notes"):
                     continue
                 try:
                     self._resolve((Path(directory) / name).relative_to(self.workspace_dir).as_posix())
@@ -188,6 +258,29 @@ class SearchWorkspace:
         end = start + 199 if end_line is None else end_line
         if type(start) is not int or type(end) is not int or start < 1 or end < start:
             raise ValueError("Invalid line range.")
+        if self.aggregate_only:
+            relative = resolved.relative_to(self.workspace_dir)
+            if not resolved.is_file() or relative.parts[0].casefold() == "notes":
+                raise ValueError("Read a published Search workspace file. Notes are local only.")
+            if resolved.suffix.casefold() == ".csv":
+                # Count logical records, including quoted fields spanning physical lines.
+                with resolved.open(encoding="utf-8-sig", newline="") as stream:
+                    reader = csv.reader(stream)
+                    columns = next(reader, [])
+                    missing = dict.fromkeys(columns, 0)
+                    count = 0
+                    for row in reader:
+                        if row:
+                            count += 1
+                            for name, value in zip(columns, row, strict=True):
+                                missing[name] += not value
+                summary = json.dumps({"rows": count, "missing_by_column": missing}, ensure_ascii=False)
+                if len(summary.encode("utf-8")) > max_bytes:
+                    raise ValueError("CSV summary too large. Select aggregate metrics using run_python.")
+                result = {"path": relative.as_posix(), "content": summary, "aggregate_only": True}
+                if track_search_reads:
+                    result["search_rows_consumed"] = count > 0 and resolved == self.workspace_dir / "search_data.csv"
+                return result
         limit, content, size, last, last_complete, total = min(end, start + 399), [], 0, start - 1, start - 1, 0
         clipped = False
         with resolved.open(encoding="utf-8", errors="replace") as stream:
@@ -217,6 +310,10 @@ class SearchWorkspace:
             raise ValueError("Python code must contain 1 to 65536 characters.")
         if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
             raise ValueError("Invalid workspace timeout.")
+        if self.aggregate_only and self._last_static_denial and self._last_static_denial[0] == code:
+            # Static denials do not depend on files or prior executions. Runtime errors may change.
+            return {**self._last_static_denial[1], "hint": "Repeated denial. Change the blocked operation or name.",
+                    **({"search_rows_consumed": False} if track_search_reads else {})}
         worker = str(Path(__file__).resolve().with_name("_workspace_worker.py"))
         temp = self._resolve("notes/.tmp")
         env = {key: os.environ[key] for key in ("SYSTEMROOT", "WINDIR") if key in os.environ}
@@ -231,7 +328,7 @@ class SearchWorkspace:
         readers, writer = [], None
         read_marker = secrets.token_hex(16) if track_search_reads else None
         stdout_capture = _PipeCapture()
-        stderr_capture = _PipeCapture(tail_size=len(read_marker) + 2 if read_marker else 0)
+        stderr_capture = _PipeCapture(tail_size=128 if self.aggregate_only or read_marker else 0)
         started = time.monotonic()
         try:
             if sys.platform == "win32":
@@ -259,7 +356,7 @@ class SearchWorkspace:
                 try:
                     with process.stdin:
                         process.stdin.write(b"GO\n" + json.dumps({
-                            "code": code, "search_read_marker": read_marker,
+                            "code": code, "search_read_marker": read_marker, "aggregate_only": self.aggregate_only,
                         }).encode("utf-8"))
                 except OSError:
                     pass
@@ -322,6 +419,41 @@ class SearchWorkspace:
                 else:
                     extra.update(tokens)
             stdout, stderr = b"", b""
+        if self.aggregate_only:
+            # Worker tracebacks may contain raw cell values. Keep only host diagnostics.
+            metrics = None
+            if exit_code == 0:
+                if stdout_capture.size > _OUTPUT_PREVIEW_LIMIT:
+                    issue = "aggregate_exceeds_24576_bytes"
+                else:
+                    metrics, issue = _aggregate_stdout(stdout)
+                if metrics is None:
+                    exit_code = 1
+                    extra.update(reason_code=issue, hint="Print once using emit(len(df), mean_x=df.x.mean()). "
+                                 "Use short ASCII metric names starting with a letter. No lists or strings.")
+                    if issue == "multiple_rows_required_for_metrics":
+                        extra["hint"] = "Use a larger group or report only n for an empty or single-row sample."
+                elif issue:
+                    extra["normalized_output"] = True
+            elif exit_code == 124:
+                extra.update(reason_code="workspace_timeout", hint="Reduce the work per call.")
+            elif not denied:
+                diagnostic = re.search(rb"\nworkspace_error ([A-Za-z]+) ([0-9]{1,6}) ([a-z_]*)\r?\n\Z",
+                                       stderr_capture.tail)
+                extra["reason_code"] = "workspace_runtime_error"
+                if diagnostic:
+                    kind = diagnostic[1].decode("ascii")
+                    if kind in _RUNTIME_HINTS:
+                        extra.update(reason_code=kind, hint=_RUNTIME_HINTS[kind])
+                    cause = diagnostic[3].decode("ascii")
+                    if kind == "TypeError" and cause in _TYPE_ERROR_HINTS:
+                        extra.update(cause=cause, hint=_TYPE_ERROR_HINTS[cause])
+                    if 1 <= int(diagnostic[2]) <= len(code.splitlines()):
+                        extra["line"] = int(diagnostic[2])
+            result = {"exit_code": exit_code, "stdout": metrics or "", "stderr": "", "aggregate_only": True, **extra}
+            if denied:
+                self._last_static_denial = (code, {k: v for k, v in result.items() if k != "search_rows_consumed"})
+            return result
         stdout = self.sanitize(stdout.decode("utf-8", errors="replace").replace("\r\n", "\n"))
         stderr = self.sanitize(stderr.decode("utf-8", errors="replace").replace("\r\n", "\n"))
         overflow = len(stdout) > _OUTPUT_PREVIEW_LIMIT

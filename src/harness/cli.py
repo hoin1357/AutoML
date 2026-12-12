@@ -17,7 +17,7 @@ def create_parser():
     setup.add_parser("questions").add_argument("--format", choices=("json",), default="json")
     setup.add_parser("openai-check").add_argument("--model", required=True)
 
-    from .model_lab.cli import _transport_arguments
+    from .model_lab.cli import _design_limits, _transport_arguments
 
     pipeline = commands.add_parser("run-pipeline", help="Run consultation, model design and the customer report")
     _transport_arguments(pipeline)
@@ -25,6 +25,7 @@ def create_parser():
     inputs.add_argument("--data", type=Path, help="One UTF-8 source CSV")
     inputs.add_argument("--sources", type=Path, help="JSON mapping source table IDs to CSV paths")
     customer = pipeline.add_mutually_exclusive_group(required=True)
+    customer.add_argument("--interactive", action="store_true", help="첫 상담에서 직접 의뢰하고 연구 방향을 확정합니다")
     customer.add_argument("--customer-card", type=Path, help="Customer simulation input JSON")
     customer.add_argument("--agreement", type=Path, help="Previously accepted agreement with original receipt and transcript")
     pipeline.add_argument("--customer-provider", choices=("openai", "codex-cli"),
@@ -43,7 +44,10 @@ def create_parser():
                           help="Maximum attempts per customer, consultation or first ontology turn (default 4)")
     pipeline.add_argument("--search-eda-max-turns", type=int, default=12, help="Maximum Search EDA turns (default 12)")
     pipeline.add_argument("--max-turns", type=int, help="Optional cap on model design turns")
-    pipeline.add_argument("--offline", action="store_true", help="Skip public data HTTP; model calls use the selected provider")
+    _design_limits(pipeline)
+    network = pipeline.add_mutually_exclusive_group()
+    network.add_argument("--offline", action="store_true", help="Disallow live LLMs, library installs and public data HTTP")
+    network.add_argument("--no-public-data", action="store_true", help="Skip public data HTTP and library installs, keep the selected LLM provider")
     pipeline.add_argument("--pdf", action="store_true", help="Also export a print-ready PDF")
     pipeline.add_argument("--country")
     pipeline.add_argument("--lat", type=float)
@@ -54,6 +58,11 @@ def create_parser():
     pipeline.add_argument("--approved-local-tables", type=Path, help="JSON array of approved local ASOF table bindings")
     pipeline.add_argument("--approved-source-metadata", type=Path,
                           help="JSON object with approved source identities and licenses")
+
+    predict = commands.add_parser("predict", help="승인된 모델 또는 규칙을 새 CSV에 적용합니다")
+    predict.add_argument("--run-dir", type=Path, required=True, help="Completed pipeline output directory")
+    predict.add_argument("--data", type=Path, required=True, help="New CSV matching 08_report/input_template.csv")
+    predict.add_argument("--output", type=Path, required=True, help="New prediction CSV path")
 
     customer_report = commands.add_parser(
         "customer-report",
@@ -152,6 +161,10 @@ def execute(args, root):
         return {"prompt_release_id": PromptRelease.load(root / "prompts").release_id}
     if args.command == "run-pipeline":
         return _run_pipeline(args, root)
+    if args.command == "predict":
+        from .model_lab.prediction import predict_new_data
+
+        return predict_new_data(args.run_dir, args.data, args.output)
     if args.command == "ontology":
         if args.action == "export-linkml":
             from .service_ontology.catalog import ServiceOntology
@@ -275,7 +288,7 @@ def _run_pipeline(args, root):
     from .model_lab.orchestration import DesignBudget
     from .pipeline import run_pipeline
 
-    customer = None
+    customer = input if args.interactive else None
     if args.customer_card is not None:
         if args.customer_model is None:
             raise ValueError("--customer-card requires --customer-model.")
@@ -290,15 +303,29 @@ def _run_pipeline(args, root):
         "approved_local_tables": args.approved_local_tables,
         "approved_source_metadata": args.approved_source_metadata,
     }
-    return run_pipeline(
+    if args.interactive:
+        print("첫 상담에서 목표와 조건을 정합니다. 개인정보나 원본 행은 대화에 적지 마세요.\n"
+              "합의 후에는 이 창을 열어 두세요. 진행 상황은 실행 폴더의 pipeline_summary.json에 기록됩니다.",
+              file=sys.stderr)
+    summary = run_pipeline(
         data=args.data, sources=args.sources, agreement=args.agreement, customer_card=args.customer_card,
         service_client=_make_transport(args, root), customer_client=customer, output_dir=args.output_dir,
         config=args.config, primary_table=args.primary_table, holdout=args.holdout, holdout_start=args.holdout_start,
-        holdout_sha256=args.holdout_sha256, offline=args.offline, pdf=args.pdf, evaluate_holdout=not args.skip_holdout,
+        holdout_sha256=args.holdout_sha256, offline=args.offline, no_public_data=args.no_public_data,
+        pdf=args.pdf, evaluate_holdout=not args.skip_holdout,
         ontology_options={name: value for name, value in options.items() if value is not None},
-        design_budget=DesignBudget(max_turns=args.max_turns), max_attempts=args.max_attempts,
+        design_budget=DesignBudget(max_turns=args.max_turns, max_runtime_seconds=args.max_runtime_seconds,
+                                   max_tokens=args.max_tokens), max_attempts=args.max_attempts,
         intake_max_attempts=args.intake_max_attempts, search_eda_max_turns=args.search_eda_max_turns, root=root,
     )
+    if args.interactive and summary["status"] == "declined":
+        print("제안을 거절해 상담을 종료했습니다. 연구는 시작하지 않았습니다.", file=sys.stderr)
+    elif args.interactive:
+        delivery = summary["stages"]["customer_report"]
+        print(f"결과와 권고사항을 확인하세요.\n{args.output_dir / delivery['html']}", file=sys.stderr)
+        if "input_template" in delivery:
+            print(f"새 데이터 입력 양식\n{args.output_dir / delivery['input_template']}", file=sys.stderr)
+    return summary
 
 
 def main(argv=None):

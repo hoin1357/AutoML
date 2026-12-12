@@ -599,6 +599,161 @@ def test_provider_contract_and_source_bindings():
         CandidateDesignTurn.model_validate({**decoded, 'source_code': MINIMAL})
 
 
+def test_compact_experiment_retains_features_and_merges_parameters(contract, tmp_path):
+    from harness.model_lab.orchestration.schema import candidate_design_schema, decode_candidate_turn
+
+    assert "experiment" in candidate_design_schema()["properties"]
+    raw = {"action": "screen_candidate", "experiment": json.dumps({
+        "estimator_id": "hist_gbdt", "params": {"max_iter": 3, "learning_rate": .2},
+        "feature_transform": FEATURE,
+    })}
+    parent = assemble_candidate(CandidateDesignTurn.model_validate(decode_candidate_turn(raw)), contract)
+    save_bundle(parent, tmp_path)
+    revision = turn(contract, action="submit_candidate", experiment={
+        "parent_bundle_id": parent.bundle_id, "params": {"learning_rate": .1}, "feature_cols": ["x"],
+    })
+    child = assemble_candidate(revision, contract, parent_bundle=load_bundle(tmp_path))
+    assert child.parent_bundle_id == parent.bundle_id
+    state, _ = run_and_reload(child)
+    assert state["feature_columns"] == ["x", "square"]
+    assert state["best_params"] == {"max_iter": 3, "learning_rate": .1}
+    assert parent.design["pipeline_spec"]["params"]["learning_rate"] == .2
+
+
+def test_batch_expansion_preserves_inner_tuning_and_bundle_identity(contract):
+    from harness.model_lab.orchestration.schema import batch_candidate, decode_candidate_turn
+
+    shared = {"estimator_id": "hist_gbdt", "params": {"learning_rate": .1, "max_iter": 3}}
+    grid = [{"max_depth": 1}, {"max_depth": 2}]
+    raw = {"action": "screen_candidate", "research_note": "Check depth.",
+           "experiment": json.dumps({"shared": shared, "experiments": [
+               {"params": {"learning_rate": .2}, "feature_cols": ["x"], "param_grid": grid},
+               {"params": {"max_iter": 4}},
+           ]})}
+    decoded = decode_candidate_turn(raw, execution_contract_id=contract.contract_id)
+    proposal = CandidateDesignTurn.model_validate(decoded)
+    first = batch_candidate(decoded, 0)
+    assert first.experiment == {**shared, "feature_cols": ["x"], "param_grid": grid,
+                                "params": {"learning_rate": .2, "max_iter": 3}}
+    assert batch_candidate(decoded, 1).experiment["params"] == {"learning_rate": .1, "max_iter": 4}
+    assert proposal.experiment["shared"] == shared
+    bundle = assemble_candidate(first, contract)
+    assert bundle.design["pipeline_spec"]["param_grid"] == grid
+    assert assemble_candidate(first.model_copy(update={"research_note": None}), contract) == bundle
+
+
+@pytest.mark.parametrize("experiment", [
+    {"experiments": []}, {"experiments": {}}, {"experiments": [{}], "shared": []},
+    {"experiments": [{}], "estimator_id": "hist_gbdt"},
+])
+def test_batch_envelope_requires_explicit_items(experiment):
+    with pytest.raises(ValidationError):
+        CandidateDesignTurn(action="submit_candidate", experiment=experiment)
+
+
+def test_remove_features_revises_current_direct_inputs_only():
+    approved = agreement()
+    approved["approved_inputs"].append("published")
+    package = build_design_package(ontology=ontology(), design_agreement=approved)
+    contract = build_execution_contract(package, config())
+    parent = compose(contract)
+    child = assemble_candidate(turn(contract, action="screen_candidate", experiment={
+        "parent_bundle_id": parent.bundle_id, "remove_features": ["published"], "params": {"alpha": .1},
+    }), contract, parent_bundle=parent)
+    assert child.design["pipeline_spec"]["feature_cols"] == ["x"]
+    assert child.design["pipeline_spec"]["params"] == {"alpha": .1}
+    assert parent.design["pipeline_spec"]["feature_cols"] is None
+    for changes in ({"remove_features": ["published"]}, {"remove_features": ["x"]},
+                    {"remove_features": ["outcome"]}, {"feature_cols": ["x"], "remove_features": ["x"]}):
+        with pytest.raises(ValueError):
+            assemble_candidate(turn(contract, action="submit_candidate", experiment={
+                "parent_bundle_id": child.bundle_id, **changes,
+            }), contract, parent_bundle=child)
+
+
+@pytest.mark.parametrize("options", [{"source_code": MINIMAL}, {"experiment": {"estimator_id": "hist_gbdt"}}])
+def test_full_evaluation_reuses_exact_screened_module(contract, options):
+    parent = assemble_candidate(turn(contract, action="screen_candidate", **options), contract)
+    reuse = turn(contract, action="submit_candidate", experiment={"parent_bundle_id": parent.bundle_id})
+    child = assemble_candidate(reuse, contract, parent_bundle=parent)
+    assert child.source_code == parent.source_code
+    assert child.parent_bundle_id == parent.bundle_id
+    with pytest.raises(ValueError, match="requires parent_bundle"):
+        assemble_candidate(reuse, contract)
+    parent.design["turn"]["family_id"] = "changed"
+    with pytest.raises(ValueError, match="bundle ID"):
+        assemble_candidate(reuse, contract, parent_bundle=parent)
+
+
+def test_custom_edits_rebuild_the_authored_module_only_and_can_be_chained(contract, tmp_path):
+    module = "# 실험\n" + MINIMAL.replace("def fit(", "def   fit (").replace("return {}", "return {'a': 2}")
+    first = assemble_candidate(turn(contract, action="screen_candidate", source_code=module,
+                                    family_id="test", required_libraries=["numpy"]), contract)
+    promote = turn(contract, action="submit_candidate", experiment={"parent_bundle_id": first.bundle_id})
+    parent = assemble_candidate(promote, contract, parent_bundle=first)
+    save_bundle(parent, tmp_path)
+
+    def revise(bundle, edits):
+        request = turn(contract, action="screen_candidate",
+                       experiment={"parent_bundle_id": bundle.bundle_id, "edits": edits})
+        return assemble_candidate(request, contract, parent_bundle=bundle)
+
+    # The second match is resolved on the original, even when the first edit inserts that text.
+    child = revise(load_bundle(tmp_path), [["'a': 2", "'a': [0.]"], ["[0.]", "[1.]"]])
+    expected = module.replace("[0.]", "[1.]").replace("'a': 2", "'a': [0.]")
+    direct = assemble_candidate(turn(contract, action="screen_candidate", source_code=expected), contract)
+    assert child.source_code == direct.source_code and child.source_sha256 == direct.source_sha256
+    assert child.parent_bundle_id == parent.bundle_id and child.family_id == "test"
+    assert child.required_libraries == ["numpy"] and parent.source_code == first.source_code
+    grandchild = revise(child, [["[1.]", "[2.]"]])
+    assert grandchild.source_code == child.source_code.replace("[1.]", "[2.]")
+
+
+@pytest.mark.parametrize("edits", [
+    [], "bad", [["", "x"]], [["x", 1]], [["return", "pass"]], [["missing", "x"]],
+    [["return {}", "pass"], ["{}", "None"]], [["_checked_context", "unknown"]],
+    [["def predict(", "def renamed("]], [["return {}", "import os\n    return {}"]],
+])
+def test_custom_edits_reject_invalid_ambiguous_or_protected_targets(contract, edits):
+    parent = assemble_candidate(turn(contract, action="screen_candidate", source_code=MINIMAL), contract)
+    change = turn(contract, action="submit_candidate", experiment={"parent_bundle_id": parent.bundle_id,
+                                                                   "edits": edits})
+    with pytest.raises(ValueError):
+        assemble_candidate(change, contract, parent_bundle=parent)
+
+
+def test_edit_metadata_can_change_but_never_grants_imports(contract):
+    parent = assemble_candidate(turn(contract, action="submit_candidate", source_code=MINIMAL), contract)
+
+    def revise(**spec):
+        request = turn(contract, action="screen_candidate", experiment={
+            "parent_bundle_id": parent.bundle_id, "family_id": "alternate",
+            "required_libraries": ["numpy"], "edits": [["[0.]", "[1.]"]], **spec})
+        return assemble_candidate(request, contract, parent_bundle=parent)
+
+    child = revise()
+    assert child.family_id == "alternate" and child.required_libraries == ["numpy"]
+    with pytest.raises(kitchen.KitchenSecurityError):
+        revise(required_libraries=["torch"], edits=[["return {}", "import torch\n    return {}"]])
+    with pytest.raises(ValueError):
+        revise(target_col="other")
+    with pytest.raises(ValueError):
+        revise(edits=None)
+
+
+def test_experiment_keeps_contract_and_module_boundaries(contract):
+    parent = compose(contract)
+    for changes in ({"feature_cols": ["outcome"]}, {"params": {"target_col": "x"}},
+                    {"feature_transform": "def predict(frame, context): return frame"}):
+        proposal = turn(contract, action="submit_candidate", experiment={"parent_bundle_id": parent.bundle_id, **changes})
+        with pytest.raises(ValueError):
+            assemble_candidate(proposal, contract, parent_bundle=parent)
+    with pytest.raises(ValidationError):
+        turn(contract, action="screen_candidate", source_code=MINIMAL, experiment={"estimator_id": "hist_gbdt"})
+    with pytest.raises(ValidationError):
+        turn(contract, action="deploy_rule", experiment={"estimator_id": "hist_gbdt"})
+
+
 def test_free_python_dependencies_do_not_grant_import_access(contract):
     candidate = CandidateDesignTurn(action='submit_candidate', source_code='import torch\n' + MINIMAL,
                                     required_libraries=['torch'])

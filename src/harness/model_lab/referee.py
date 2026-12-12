@@ -23,7 +23,7 @@ from harness._artifact_io import publish_staged_directory, write_atomic_bytes
 
 from . import kitchen
 from ._referee_data import (
-    BAYES_COST, EMPIRICAL_CALIBRATION, ROLLING_OBSERVED, Fold, _view,
+    BAYES_COST, EMPIRICAL_CALIBRATION, ROLLING_OBSERVED, Fold, _chronological_search_mask, _view,
     all_feature_subsets, batch_mutation_probes, candidate_batches, candidate_context,
     candidate_train, final_parity_probe, final_training, future_probes, make_folds, parse_recipe, prepare_frame,
     delivery_disclosure, history_features, make_confirmation_folds, resolve_classes, static_confirmation_indices,
@@ -31,7 +31,7 @@ from ._referee_data import (
 )
 from ._referee_journal import append_search_journal
 from ._referee_evidence import (
-    released_error_examples, score_search_slices, search_feature_importance, search_native_importance,
+    binary_capacity_masks, released_error_examples, score_search_slices, search_feature_importance, search_native_importance,
     search_permutation_importance,
 )
 from ._referee_metrics import (
@@ -42,7 +42,7 @@ from ._referee_metrics import (
     score_fold, secondary_gate_metrics, worst_metric,
 )
 from ._referee_temporal_rules import predict_temporal_rules
-from .components._calibration import calibration_folds
+from .components._calibration import calibration_capacity, calibration_folds
 from .components.objectives import _binary_threshold
 from .oof_cache import SearchOOFCache
 
@@ -349,23 +349,24 @@ def _secondary_results(recipe, scores):
     return results
 
 
-def _score(recipe, evaluation, predictions, threshold=None, baseline_cost=None):
-    origin = recipe.query_col
+def _score(recipe, evaluation, predictions, threshold=None, baseline_cost=None, *, capacity_mask=None):
+    origin = recipe.origin_col if recipe.task == "binary" else recipe.query_col
     return score_fold(
         recipe.task, evaluation[recipe.target_col], predictions, classes=recipe.classes,
         threshold=threshold, miss_cost=recipe.miss_cost, false_alarm_cost=recipe.false_alarm_cost,
         capacity=recipe.capacity, origins=evaluation[origin] if origin is not None else None,
         row_ids=evaluation[recipe.row_id_col] if recipe.row_id_col is not None else None,
-        baseline_cost=baseline_cost,
+        baseline_cost=baseline_cost, capacity_mask=capacity_mask,
         regression_large_shortfall_threshold=recipe.regression_large_shortfall_threshold,
         secondary_gates=recipe.secondary_gates,
         objective=objective_for(recipe),
     )
 
 
-def _threshold(recipe, labels=None, predictions=None):
+def _threshold(recipe, labels=None, predictions=None, folds=()):
     return _binary_threshold(
         recipe.miss_cost, recipe.false_alarm_cost, classes=recipe.classes, labels=labels, predictions=predictions,
+        **calibration_capacity(folds, recipe.capacity, recipe.origin_col, recipe.row_id_col),
     )
 
 
@@ -422,7 +423,7 @@ def _rule_thresholds(recipe, states, raw_train, features):
         for name in states:
             predictions[name].append(held[name])
     labels = np.concatenate(labels)
-    cutoffs = {name: _threshold(recipe, labels, np.concatenate(parts)) for name, parts in predictions.items()}
+    cutoffs = {name: _threshold(recipe, labels, np.concatenate(parts), folds) for name, parts in predictions.items()}
     if recipe.chronological:
         # There is one disjoint calibration window. Translate its decisions, without
         # fitting another threshold to its labels, when full-data prior estimates shift.
@@ -516,7 +517,7 @@ def _candidate_calibration(source, train, recipe, features, *, quick=False, fold
                 parity = max(parity, _parity(fitted))
     labels, estimates = np.concatenate(labels), np.concatenate(estimates)
     with _timed_phase("threshold_selection", fold_id):
-        threshold = _threshold(recipe, labels, estimates)
+        threshold = _threshold(recipe, labels, estimates, folds)
     return threshold, parity, labels, estimates
 
 
@@ -845,9 +846,7 @@ def _search_development(development, recipe):
         return development.iloc[train]
     if not recipe.confirmation_folds:
         return development
-    boundary = recipe.confirmation_folds[0].validation_start
-    # Even synthetic search probes must not read rows from the locked cohort.
-    return development.loc[development[recipe.cohort_column].lt(boundary)]
+    return development.loc[_chronological_search_mask(development, recipe)]
 
 
 def _frozen_recipe(recipe, policy, development):
@@ -1552,10 +1551,13 @@ def _binary_period_stability(recipe, evaluation, predictions, rule_predictions, 
     """Compare the frozen action policies on fixed calendar periods in one scoring pass."""
     months = evaluation[recipe.cohort_column].dt.strftime("%Y-%m")
     periods = []
+    model_slots, rule_slots = binary_capacity_masks(recipe, evaluation, predictions, rule_predictions)
     for month, positions in months.groupby(months, sort=True).indices.items():
         rows = evaluation.iloc[positions]
-        model = _score(recipe, rows, predictions[positions], policy["ml_threshold"])
-        rule = _score(recipe, rows, rule_predictions[positions], policy["rule_thresholds"][baseline])
+        model = _score(recipe, rows, predictions[positions], policy["ml_threshold"],
+                       capacity_mask=model_slots[positions] if model_slots is not None else None)
+        rule = _score(recipe, rows, rule_predictions[positions], policy["rule_thresholds"][baseline],
+                      capacity_mask=rule_slots[positions] if rule_slots is not None else None)
         periods.append({
             "month": month, "rows": len(positions),
             "model_avg_decision_cost": model["avg_decision_cost"],

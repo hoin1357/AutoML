@@ -74,11 +74,10 @@ def test_offline_pipeline_attaches_only_customer_approved_published_versions(tmp
     consultation = []
     customer = None
     if simulate_customer:
-        offer, handoff = (call["envelope"]["payload"] for call in calls)
+        offer = calls[0]["envelope"]["payload"]
         offer.update(source_turn_ids=["customer-1"], data_evidence_ids=["data-profile"],
                      questions=["Accept this plan?"], open_questions=[])
-        handoff.update(source_turn_ids=["customer-1", "customer-2"], data_evidence_ids=["data-profile"])
-        consultation = [{"action": call["envelope"]["action"], "payload": call["envelope"]["payload"]} for call in calls]
+        consultation = [{"action": "propose_scope_adjustment", "payload": offer}]
         customer = RecordingTransport([
             {"action": "customer_turn", "payload": {"utterance": "Keep the original count and use released rates.",
                                                    "can_answer": True, "unknown_items": []}},

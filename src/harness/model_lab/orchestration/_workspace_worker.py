@@ -9,6 +9,8 @@ import builtins
 import csv
 import io
 import json
+import math
+import numbers
 import os
 from pathlib import Path, PureWindowsPath
 import re
@@ -53,7 +55,7 @@ BLOCKED = {
 }
 # Bare identifiers can name ordinary values. Keep import paths, import aliases,
 # attribute access, and the builtin namespace under the full policy.
-_ALLOWED_LOCAL_NAMES = {"requests", "group", "query", "_"}
+_ALLOWED_LOCAL_NAMES = {"requests", "group", "query", "test", "_"}
 
 
 class _StaticDenial(PermissionError):
@@ -120,11 +122,17 @@ def validate(source):
                 members.update(alias.name for alias in node.names if alias.asname is None
                                and alias.name in _GUARDED_MEMBERS.get(node.module, ()))
 
+    column_writes = set()
     for node in nodes:
+        if (isinstance(node, ast.Assign) and len(node.targets) == 1
+                and isinstance(target := node.targets[0], ast.Attribute)
+                and isinstance(target.value, ast.Name) and target.attr == "columns"):
+            column_writes.add(target)
         if isinstance(node, ast.Attribute):
             # Prevent tampering with imported modules and guard objects.
             guarded = isinstance(node.value, ast.Name) and node.attr in receivers.get(node.value.id, ())
-            if isinstance(node.ctx, (ast.Store, ast.Del)) or (_unsafe_name(node.attr) and not guarded):
+            if ((isinstance(node.ctx, (ast.Store, ast.Del)) and node not in column_writes)
+                    or (_unsafe_name(node.attr) and not guarded)):
                 raise _StaticDenial("unsafe_attribute_access", node.end_lineno, blocked_attribute=node.attr)
         elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
               and _unsafe_local_name(node.func.id) and node.func.id not in members):
@@ -134,6 +142,13 @@ def validate(source):
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and _unsafe_local_name(node.name):
             raise _StaticDenial("unsafe_name", node.lineno, blocked_symbol=node.name)
     class GuardMembers(ast.NodeTransformer):
+        def visit_Assign(self, node):
+            if node.targets[0] in column_writes:
+                target = node.targets[0]
+                call = ast.Call(ast.Name("_set_columns", ast.Load()), [self.visit(node.value), target.value], [])
+                return ast.copy_location(ast.Expr(call), node)
+            return self.generic_visit(node)
+
         def visit_Attribute(self, node):
             if _unsafe_name(node.attr):
                 return ast.copy_location(ast.Call(ast.Name("_guarded_member", ast.Load()),
@@ -229,8 +244,38 @@ def _header_as_row(options):
     return int(header is None or (header == "infer" and options.get("names") is not None))
 
 
-def main():
-    payload = json.loads(sys.stdin.read())
+_INVALID_METRIC_TYPE = "Expected numeric aggregates."
+
+
+def _type_error_cause(error):
+    # pandas may quote the entire input series. Never format or forward its message.
+    if type(error) is not TypeError or len(error.args) != 1 or type(error.args[0]) is not str:
+        return ""
+    message = error.args[0]
+    if message == _INVALID_METRIC_TYPE:
+        return "invalid_metric_type"
+    if (re.fullmatch(r"(?:'[<>]=?' not supported between instances of |unsupported operand type\(s\) for [^:]+: )"
+                     r"(?:'str' and '(?:int|float)'|'(?:int|float)' and 'str')", message)
+            or message in ('can only concatenate str (not "int") to str', 'can only concatenate str (not "float") to str')
+            or message.startswith("Could not convert string ") and message.endswith(" to numeric")
+            or message.startswith("Cannot perform reduction ") and message.endswith(" with string dtype")):
+        return "text_numeric_mismatch"
+    return ""
+
+
+def emit(n, **metrics):
+    """Print one numeric summary, including numpy scalar results."""
+    def scalar(value):
+        if isinstance(value, numbers.Integral) and not isinstance(value, bool):
+            return int(value)
+        if value is None or isinstance(value, numbers.Real) and not isinstance(value, bool):
+            return None if value is None or math.isnan(value) else float(value)
+        raise TypeError(_INVALID_METRIC_TYPE)
+
+    print(json.dumps({key: scalar(value) for key, value in dict(n=n, **metrics).items()}, allow_nan=False))
+
+
+def main(payload):
     source = payload["code"]
     try:
         tree = validate(source)
@@ -468,6 +513,109 @@ def main():
             return getattr(sql_api, name)
         raise PermissionError("Unsafe attribute access is blocked.")
 
+    def set_columns(labels, frame):
+        pandas = sys.modules.get("pandas")
+        if pandas is None or type(frame) is not pandas.DataFrame:
+            raise PermissionError("Only DataFrame column labels can be assigned.")
+        frame.columns = labels
+
+    def aggregate_print(*args, **kwargs):
+        # A bare print(metrics) can be serialized without evaluating Python reprs.
+        if not kwargs and len(args) == 1 and type(args[0]) is dict and "n" in args[0]:
+            emit(**args[0])
+        else:
+            print(*args, **kwargs)
+
+    def prediction_rows(bundle_id):
+        if type(bundle_id) is not str or not re.fullmatch(r"[A-Za-z0-9_-]+", bundle_id):
+            raise ValueError("Expected a candidate ID.")
+        pd = approved_import("pandas")
+        path = f"candidates/{bundle_id}/search_predictions.csv"
+        data = pd.read_csv(path, dtype=str, keep_default_na=False)
+        prediction_columns = {"predicted", "predicted_prob"}.intersection(data)
+        if len(prediction_columns) != 1 or {"predicted_class", "predicted_score"}.intersection(data):
+            raise ValueError("Expected regression predictions or binary probabilities.")
+        column = prediction_columns.pop()
+        actual = data["actual"] = data["actual"].astype(float)
+        prediction = data[column] = data[column].astype(float)
+        if column == "predicted_prob" and (not actual.isin([0, 1]).all() or not prediction.between(0, 1).all()):
+            raise ValueError("Expected binary labels and probabilities.")
+        residual = actual - prediction
+        if not len(residual) or not residual.abs().lt(math.inf).all():
+            raise ValueError("Expected finite prediction errors.")
+        data["residual"], data["abs_error"] = residual, residual.abs()
+        return data
+
+    def residuals(bundle_id):
+        data = prediction_rows(bundle_id)
+        with open("execution_contract.json", encoding="utf-8") as stream:
+            contract = json.load(stream)
+        # Convert only declared measurements in the already masked Search snapshot.
+        # Keep the exact CSV keys for grouping and paired row checks in the other helpers.
+        pd = approved_import("pandas")
+        numeric = {"integer", "int", "int32", "int64", "float", "float32", "float64", "double",
+                   "decimal", "number", "numeric", "ratio", "count"}
+        keys = {"fold_id", contract.get("group_col"), contract.get("row_id_col")}
+        types = contract.get("column_types", {})
+        for name in contract.get("feature_cols", []):
+            if name in data and name not in keys and types.get(name) in numeric:
+                data[name] = pd.to_numeric(data[name].replace("", float("nan")), errors="raise")
+        return data
+
+    def compare_features(first, second, min_n=5):
+        if type(min_n) is not int or min_n < 5:
+            raise ValueError("Expected min_n >= 5.")
+        left, right = prediction_rows(first), prediction_rows(second)
+        if len(left) != len(right) or ("predicted" in left) != ("predicted" in right):
+            raise ValueError("Search row counts or prediction types differ.")
+        with open("execution_contract.json", encoding="utf-8") as stream:
+            row_id = json.load(stream).get("row_id_col")
+        if row_id:
+            keys = ["fold_id", row_id]
+            if left[keys].eq("").any().any() or right[keys].eq("").any().any():
+                raise ValueError("Expected complete Search keys.")
+            left = left.set_index(keys, verify_integrity=True)
+            right = right.set_index(keys, verify_integrity=True).reindex(left.index)
+        else:
+            # Without an ID only unambiguous, identical public rows in the same order qualify.
+            outputs = ["predicted" if "predicted" in left else "predicted_prob", "residual", "abs_error"]
+            rows = left.drop(columns=outputs)
+            if ("fold_id" not in rows or len(rows.columns) <= 2 or rows.duplicated().any()
+                    or not rows.equals(right.drop(columns=outputs))):
+                raise ValueError("Expected identical Search rows.")
+        if not left.actual.equals(right.actual):
+            raise ValueError("Search rows or labels differ.")
+        if len(left) < min_n:
+            return emit(len(left))
+        gain = left.abs_error - right.abs_error
+        emit(len(left), first_mae=left.abs_error.mean(), second_mae=right.abs_error.mean(), mae_gain=gain.mean(),
+             first_mean_residual=left.residual.mean(), second_mean_residual=right.residual.mean(),
+             improved_rate=(gain > 0).mean(), tied_rate=(gain == 0).mean(), worsened_rate=(gain < 0).mean(),
+             both_under_rate=((left.residual > 0) & (right.residual > 0)).mean(),
+             both_over_rate=((left.residual < 0) & (right.residual < 0)).mean())
+
+    def error_summary(bundle_id, by="fold_id", min_n=5):
+        if (by is not None and type(by) is not str) or type(min_n) is not int or min_n < 5:
+            raise ValueError("Expected a column name or None, and min_n >= 5.")
+        data = prediction_rows(bundle_id)
+        if len(data) < min_n:
+            return emit(len(data))
+        pd = approved_import("pandas")
+        residual = data.residual
+        errors = pd.DataFrame({"mean_residual": residual, "mae": residual.abs(), "mse": residual ** 2})
+        metrics = {"mean_residual": residual.mean(), "mae": errors.mae.mean(), "rmse": math.sqrt(errors.mse.mean())}
+        if by is not None:
+            grouped = errors.groupby(data[by], sort=False)
+            stats = grouped.mean()
+            stats["n"] = grouped.size()
+            eligible = stats[stats.n >= min_n]
+            metrics.update(groups=len(stats), eligible_groups=len(eligible))
+            # Rank only. Never use category values or IDs as output keys.
+            for rank, row in enumerate(eligible.nlargest(8, "mae").itertuples(index=False), 1):
+                metrics.update({f"g{rank}_n": row.n, f"g{rank}_mean_residual": row.mean_residual,
+                                f"g{rank}_mae": row.mae, f"g{rank}_rmse": math.sqrt(row.mse)})
+        emit(len(errors), **metrics)
+
     original_open = io.open
     header_end = None
 
@@ -486,25 +634,36 @@ def main():
     safe_builtins = {name: value for name, value in vars(builtins).items()
                      if name not in BLOCKED and not name.startswith("_")}
     safe_builtins["__import__"] = approved_import
+    if payload.get("aggregate_only"):
+        safe_builtins["print"] = aggregate_print
     if search_read_marker:
         safe_builtins["open"] = io.open = tracked_open
-    scope = {"__builtins__": safe_builtins, "__name__": "workspace", "_guarded_member": guarded_member}
+    lab = types.SimpleNamespace(residuals=residuals, error_summary=error_summary, compare_features=compare_features)
+    scope = {"__builtins__": safe_builtins, "__name__": "workspace", "_guarded_member": guarded_member, "lab": lab,
+             "_set_columns": set_columns, "emit": emit, "error_summary": error_summary}
     exec(compile(tree, "workspace_code.py", "exec"), scope, scope)
     if search_rows_consumed:
         print(search_read_marker, file=sys.stderr)
 
 
 if __name__ == "__main__":
+    payload = json.loads(sys.stdin.read())
     try:
-        exit_code = main()
+        exit_code = main(payload)
     except BaseException as error:
         # Do not invoke traceback/linecache: those would read runtime source files.
         trace = error.__traceback__
         lines = []
         while trace:
             if trace.tb_frame.f_code.co_filename == "workspace_code.py":
-                lines.append(f'  File "workspace_code.py", line {trace.tb_lineno}')
+                lines.append(trace.tb_lineno)
             trace = trace.tb_next
-        print("\n".join([*lines, type(error).__name__ + ": " + str(error)]), file=sys.stderr)
+        if payload.get("aggregate_only"):
+            line = lines[-1] if lines else error.lineno if isinstance(error, SyntaxError) else 0
+            cause = _type_error_cause(error)
+            print(f"\nworkspace_error {type(error).__name__} {line} {cause}", file=sys.stderr)
+        else:
+            locations = [f'  File "workspace_code.py", line {line}' for line in lines]
+            print("\n".join([*locations, type(error).__name__ + ": " + str(error)]), file=sys.stderr)
         sys.exit(1)
     sys.exit(exit_code)

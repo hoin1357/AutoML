@@ -2,7 +2,7 @@
 
 ## 고객 판단
 - `consultation.customer_brief`, `decision_terms`, `accepted_terms`를 읽고 결정 시점과 행동, 비교 방식, 손해가 큰 오차와 중요 구간을 확인한다.
-- 제안에 없는 주 지표는 `objective_options`에서 결정에 맞게 고른다. 회귀에서 과소·과대 비용이 3:1이면 `asymmetric_cost`의 `under_cost=3`, `over_cost=1`을 쓴다.
+- 제안에 없는 주 지표는 `objective_options`에서 결정에 맞게 고른다. 회귀의 합의된 `under_cost`·`over_cost`는 고정한다. 과소·과대 비용이 3:1이면 `asymmetric_cost`의 `under_cost=3`, `over_cost=1`을 쓴다.
 - 이진 분류에서 놓침·헛경보 비용이 5:1이면 `avg_decision_cost`의 `miss_cost=5`, `false_alarm_cost=1`을 쓴다. 고객이 수치를 정하지 않았으면 임의로 만들지 않는다.
 - 합의된 지표·합격선·비용·용량·기준 규칙·`slice_specs`가 있으면 그대로 쓴다. `rationale`에 새 선택의 근거와 한계를 적는다.
 
@@ -20,9 +20,9 @@
 - `comparison`에 언급된 운영 규칙을 먼저 검토한다. 지난주 같은 요일 값은 `lag` 7일, 과거 N회 평균은 `trailing_mean`, 같은 요일의 과거 N회 평균은 `same_weekday_mean`으로 표현한다.
 - 시간순 회귀의 `temporal_rule_baselines`에는 기록 주기와 가용 시각에 맞는 규칙을 고른다. `rolling_observed`에서는 세 시각(결정·결과 발생·공개)이 현재 예측보다 앞선 과거값만 쓴다.
 - `rule_baselines`는 원시 값을 그대로 예측값으로 쓰므로 이진 분류에는 원시 `age`를 제외하고 `[0, 1]` 범위의 확률 점수 열만 넣으며, `poutcome` 같은 범주는 `categorical_rule_baselines`에 넣고 쓸 점수 열이 없으면 `rule_baselines: []`로 둔다.
-- `consultation.decision_terms.critical_slices`가 승인된 열의 구체적인 그룹을 가리키면 해당 열에 `slice_specs`를 등록한다. 예를 들어 도심 호텔·리조트는 `hotel` 열에서 확인한 실제 값으로 표현한다.
+- `consultation.decision_terms.critical_slices`의 각 항목을 그대로 `slice_id`로 써서 `slice_specs`를 등록한다. 예를 들어 도심 호텔·리조트는 `hotel` 열에서 확인한 실제 값으로 각각 표현한다.
 - 결정 전 알 수 있는 값이나 근거가 있는 구조 조건으로 구간을 정한다. 확인되지 않은 범주 표기는 추정하지 않는다.
-- `slice_specs`의 `column`은 `metadata.approved_inputs`에서 고른다. 목록에 없으면 승인된 열로 조건을 표현하거나 그 구간을 빼고 `rationale`에 이유를 적는다.
+- `slice_specs`의 `column`은 `metadata.approved_inputs`에서 고른다. 승인된 값과 Search 검증 표본으로 확인할 수 없는 필수 구간은 임의로 대체하지 말고 `rationale`에 이유를 남긴다.
 - `slice_specs`는 `slice_id`, `column`, `op`, `value`를 담는다. `in`은 값 목록, `is_missing`은 `null`을 쓴다.
 - 목표·입력 권한·봉인 범위·시드·최종 학습 범위는 합의한 그대로 유지한다.
 - 검증 오류가 나면 `validation_error`와 `fold_row_counts`를 보고 제안서를 고친다.

@@ -4,8 +4,11 @@ import json
 import math
 import re
 from collections.abc import Callable, Iterable
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from importlib.metadata import PackageNotFoundError, version
+from time import monotonic
 from typing import Literal, Protocol, get_args
 
 from .context import RoleContext
@@ -37,6 +40,8 @@ class TransportResult:
     actual_model: str | None = None
     input_tokens: int | None = None
     output_tokens: int | None = None
+    cached_input_tokens: int | None = None
+    reasoning_output_tokens: int | None = None
 
 
 class APITransport(Protocol):
@@ -66,7 +71,7 @@ def normalize_transport_result(result: TransportResult) -> TransportResult:
             validate_output({field: value}, "")
         except InjectionBlocked:
             metadata[field] = None
-    for field in ("input_tokens", "output_tokens"):
+    for field in ("input_tokens", "output_tokens", "cached_input_tokens", "reasoning_output_tokens"):
         value = getattr(result, field)
         if value is not None and (type(value) is not int or not 0 <= value <= 2**31 - 1):
             metadata[field] = None
@@ -75,15 +80,67 @@ def normalize_transport_result(result: TransportResult) -> TransportResult:
     return replace(result, **metadata) if metadata else result
 
 
+_attempt_observer = ContextVar("attempt_observer", default=None)
+_wire_sizes = ContextVar("wire_sizes", default=None)
+
+
+def wire_schema_json(context: RoleContext, request: str | list) -> str:
+    """Omit redundant schema labels on the wire only. Never traverse instance values."""
+    def compact(node, label=None):
+        if not isinstance(node, dict):
+            return
+        if label and node.get("title") in (label, label.replace("_", " ").title()):
+            node.pop("title")
+        for key in ("properties", "$defs"):
+            for name, child in node.get(key, {}).items():
+                compact(child, name)
+        for key in ("anyOf", "oneOf", "allOf", "prefixItems"):
+            for child in node.get(key, ()):
+                compact(child)
+        for key in ("items", "additionalProperties"):
+            compact(node.get(key))
+
+    schema = json.loads(context.schema_json)
+    compact(schema, context.schema_name)
+    encoded = json.dumps(schema, ensure_ascii=False, separators=(",", ":"))
+    sizes = _wire_sizes.get()
+    if sizes is not None:
+        # CLI stdin or compact API input array, excluding SDK and provider framing.
+        text = request if isinstance(request, str) else canonical_json(request)
+        sizes.update(request_bytes=len(text.encode("utf-8")), schema_bytes=len(encoded.encode("utf-8")))
+    return encoded
+
+
+@contextmanager
+def observe_attempts(record: Callable):
+    """Observe sends only in this pipeline stage, including nested stages and retries."""
+    token = _attempt_observer.set(record)
+    try:
+        yield
+    finally:
+        _attempt_observer.reset(token)
+
+
 def send_attempt(transport: APITransport, context: RoleContext) -> TransportResult:
     """Make one attempt and normalize its status before handling or recording it."""
+    record = _attempt_observer.get()
+    sizes = {}
+    token = _wire_sizes.set(sizes if record else None)
+    started = monotonic()
+    result = None
     try:
-        result = transport.send(context)
-    except TimeoutError:
-        return TransportResult("timeout")
-    except OSError:
-        return TransportResult("unavailable")
-    return normalize_transport_result(result)
+        try:
+            response = transport.send(context)
+        except TimeoutError:
+            response = TransportResult("timeout")
+        except OSError:
+            response = TransportResult("unavailable")
+        result = normalize_transport_result(response)
+        return result
+    finally:
+        _wire_sizes.reset(token)
+        if record:
+            record(context, result, monotonic() - started, sizes)
 
 
 def transport_retry_delay(status: TransportStatus, failures: int) -> int | None:
@@ -178,17 +235,19 @@ class OpenAIResponsesTransport:
             create = self._client.responses.create
 
         try:
+            messages = [{"role": role, "content": content} for role, content in context.messages]
             response = create(
                 model=self._model,
-                input=[{"role": role, "content": content} for role, content in context.messages],
+                input=messages,
                 text={"format": {
                     "type": "json_schema",
                     "name": context.schema_name,
                     "strict": True,
-                    "schema": json.loads(context.schema_json),
+                    "schema": json.loads(wire_schema_json(context, messages)),
                 }},
                 store=False,
-                max_output_tokens=self._max_output_tokens,
+                max_output_tokens=min(self._max_output_tokens, context.max_output_tokens or self._max_output_tokens),
+                **({"timeout": min(self._timeout_seconds, context.timeout_seconds)} if context.timeout_seconds else {}),
                 **({"reasoning": {"effort": self._reasoning_effort}} if self._reasoning_effort else {}),
             )
         except Exception as error:
@@ -215,6 +274,8 @@ class OpenAIResponsesTransport:
             "actual_model": getattr(response, "model", None),
             "input_tokens": getattr(usage, "input_tokens", None),
             "output_tokens": getattr(usage, "output_tokens", None),
+            "cached_input_tokens": getattr(getattr(usage, "input_tokens_details", None), "cached_tokens", None),
+            "reasoning_output_tokens": getattr(getattr(usage, "output_tokens_details", None), "reasoning_tokens", None),
         }
         status = getattr(response, "status", None)
         if status == "incomplete":

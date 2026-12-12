@@ -32,15 +32,29 @@ class DecisionTerms(Contract):
     signal_columns: list[DecisionColumn]
     outcome_columns: list[DecisionColumn]
     accepted_external_tables: list[str]
+    approved_public_sources: list[Text] | None = Field(
+        default=None, description="첫 상담에서 조회를 허용한 public_holidays, weather_forecast, macro_indicator 또는 공개 CSV·JSON의 정확한 HTTPS 주소. 미합의 시 null.",
+    )
     rejected_external_tables: list[str]
     capacity: int | None = None
     miss_cost: float | None = None
     false_alarm_cost: float | None = None
+    under_cost: float | None = Field(default=None, description="고객이 합의한 수량 1단위 과소 예측 비용 또는 상대 가중치입니다.")
+    over_cost: float | None = Field(default=None, description="같은 단위의 과대 예측 비용 또는 상대 가중치입니다. 수치 합의가 없으면 둘 다 null입니다.")
     prediction_target: Text | None = Field(default=None, description="고객이 예측하려는 대상을 일상 언어로 적습니다.")
     prediction_horizon: Text | None = Field(default=None, description="결정 시점에서 얼마나 앞선 때를 예측하는지 적습니다.")
     error_importance: Text | None = Field(default=None, description="어떤 오차가 업무에 어떤 손해를 주는지 고객의 말로 적습니다.")
     error_asymmetry: Text | None = Field(default=None, description="과소·과대 예측 또는 놓침·헛경보 중 더 부담되는 방향을 적습니다.")
     critical_slices: list[Text] | None = Field(default=None, description="고객이 특히 중시하는 날짜, 상황 또는 집단입니다.")
+
+    @model_validator(mode="after")
+    def check_regression_costs(self) -> Self:
+        under, over = self.under_cost, self.over_cost
+        if under is None and over is None:
+            return self
+        if under is None or over is None or min(under, over) < 0 or under + over == 0:
+            raise ValueError("Regression costs must be paired, nonnegative and not both zero.")
+        return self
 
 
 def _scope_keys(values: Iterable[str]) -> set[str]:
@@ -70,7 +84,7 @@ def validate_consultation_scope(
             terms.original_option if terms.keep_original else None,
             *(terms.critical_slices or ()),
         ) if value is not None))
-        accepted_tables = _scope_keys(terms.accepted_external_tables)
+        accepted_tables = _scope_keys([*terms.accepted_external_tables, *(terms.approved_public_sources or ())])
         columns = (*terms.grain_columns, *terms.signal_columns, *terms.outcome_columns)
         if (accepted_tables | _scope_keys(ref.table_id for ref in columns)) & rejected_sources:
             raise ValueError("An accepted decision term references a rejected source.")
@@ -163,3 +177,62 @@ class ConsultationHandoff(Contract):
             open_hypotheses=self.open_hypotheses,
         )
         return self
+
+
+def render_consultation_offer(payload: dict) -> str:
+    terms = payload["decision_terms"]
+    track = {
+        "predictive_modeling": "처음 요청한 결과를 예측합니다.",
+        "reframed_prediction": "예측할 대상이나 판단 단위를 조정합니다.",
+        "rule_first": "현장 규칙으로 판단합니다.",
+        "blocked_needs_data": "자료가 더 모일 때까지 판단을 보류합니다.",
+    }[payload["recommended_track"]]
+    reason = {
+        "feasibility_limit": "현재 자료로 확인할 수 있는 범위에 맞췄습니다.",
+        "added_value": "업무에 도움이 될 추가 활용을 제안합니다.",
+        "customer_revision": "요청하신 변경 사항을 반영했습니다.",
+    }.get(payload.get("adjustment_reason"))
+    lines = [f"처음 요청 — {terms['original_option']}", track, reason, f"제안 — {payload['proposed_direction']}",
+             f"판단 단위 — {payload['proposed_grain']}"]
+    labels = {
+        "action": "업무에서 할 일",
+        "decision_time": "결정 시점",
+        "comparison": "비교 방법",
+        "prediction_target": "예측 대상",
+        "prediction_horizon": "예측 범위",
+        "error_importance": "오차로 생기는 손해",
+        "error_asymmetry": "더 부담되는 오차",
+        "capacity": "검토 가능 건수",
+        "miss_cost": "놓침 비용",
+        "false_alarm_cost": "헛경보 비용",
+        "under_cost": "과소 예측 비용",
+        "over_cost": "과대 예측 비용",
+    }
+    lines.extend(f"{label} — {terms[key]}" for key, label in labels.items() if terms.get(key) is not None)
+    if terms.get("capacity") is None:
+        lines.append("검토 가능 건수 — 정하지 않음")
+    if all(terms.get(key) is None for key in ("miss_cost", "false_alarm_cost", "under_cost", "over_cost")):
+        lines.append("오차별 비용 수치 — 정하지 않음")
+    lines.append("처음 요청 유지" if terms["keep_original"] else "처음 요청의 범위를 조정")
+    for key, label in (("grain_columns", "단위를 구분할 열"), ("signal_columns", "입력"), ("outcome_columns", "결과")):
+        if terms[key]:
+            lines.append(f"{label} — " + ", ".join(f"{item['table_id']}.{item['column']}" for item in terms[key]))
+    for key, label in (("accepted_external_tables", "사용할 외부 자료"), ("rejected_external_tables", "제외할 외부 자료"),
+                       ("critical_slices", "중요한 구간")):
+        if terms.get(key):
+            lines.append(f"{label} — " + ", ".join(terms[key]))
+    sources = {"public_holidays": "공휴일", "weather_forecast": "날씨 예보", "macro_indicator": "경제 지표"}
+    allowed = [sources.get(item, item) for item in terms.get("approved_public_sources") or ()]
+    lines.append("공개 자료 조회 허용 — " + (", ".join(allowed) or "없음"))
+    for key, label in (
+        ("infeasible_requests", "현재 자료로 어려운 요청"), ("required_additional_data", "추가로 필요한 자료"),
+        ("enrichment_suggestions", "확인할 외부 자료"), ("accepted_terms", "포함 조건"),
+        ("rejected_terms", "제외 조건"), ("rejected_external_tables", "제외할 외부 자료"),
+        ("excluded_inputs", "제외할 입력"), ("open_hypotheses", "미확인 가설"),
+        ("data_limitations", "자료 한계"), ("unobserved_signals", "자료에서 확인되지 않은 항목"),
+        ("open_questions", "남은 질문"),
+    ):
+        if payload.get(key):
+            lines.append(f"{label} — " + " / ".join(payload[key]))
+    lines.extend(payload["questions"])
+    return "\n".join(line for line in lines if line)

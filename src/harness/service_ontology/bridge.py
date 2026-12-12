@@ -253,6 +253,7 @@ def _entity(binding, tables, related_columns, excluded):
         "grain": _first_text(proposal.grain, table.get("grain"), default="Entity grain is unverified."),
         "status": status,
         "key": proposal.key_columns,
+        "available_at_column": proposal.available_at_column,
         "properties": [_catalog_property(column, binding.table_id, physical, declared.get(column),
                                           excluded=bool(excluded & ({_comparable(column)} | {
                                               _comparable(f"{name}.{column}") for name in source_names

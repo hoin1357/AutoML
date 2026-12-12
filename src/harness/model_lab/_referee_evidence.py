@@ -9,6 +9,7 @@ import pandas as pd
 
 from ._referee_data import _view
 from ._referee_metrics import _class_order, _label_indices, _numeric_targets, lower_is_better, normalize_predictions, objective_for
+from .components.objectives import _binary_capacity_mask
 
 
 _COMPARISONS = {
@@ -109,6 +110,17 @@ def _slice_mask(values, spec):
     return (values.notna() & matches).fillna(False).to_numpy(dtype=bool)
 
 
+def binary_capacity_masks(recipe, evaluation, model_predictions, rule_predictions):
+    """Allocate on the full population before selecting diagnostic slices or periods."""
+    if recipe.task != "binary" or recipe.capacity is None:
+        return None, None
+    origins = evaluation[recipe.origin_col] if recipe.origin_col else None
+    row_ids = evaluation[recipe.row_id_col] if recipe.row_id_col else None
+    return tuple(_binary_capacity_mask(
+        normalize_predictions("binary", predictions, len(evaluation), recipe.classes), recipe.capacity, origins, row_ids,
+    ) for predictions in (model_predictions, rule_predictions))
+
+
 def score_search_slices(recipe, fold, specs, model_predictions, rule_predictions, *, approved_features,
                         model_threshold, rule_threshold, strongest_rule, score):
     """Use only values visible at prediction time and the strongest rule's original scores."""
@@ -125,6 +137,7 @@ def score_search_slices(recipe, fold, specs, model_predictions, rule_predictions
     visible = _view(fold.evaluation, recipe, columns, include_target=False)
     query_col = recipe.origin_col or recipe.group_col
     model_predictions, rule_predictions = np.asarray(model_predictions), np.asarray(rule_predictions)
+    model_slots, rule_slots = binary_capacity_masks(recipe, fold.evaluation, model_predictions, rule_predictions)
     for spec in specs:
         mask = _slice_mask(visible[spec.column], spec)
         sliced = fold.evaluation.iloc[mask]
@@ -141,8 +154,10 @@ def score_search_slices(recipe, fold, specs, model_predictions, rule_predictions
                 if len(fold.evaluation.loc[fold.evaluation[query_col].isin(queries)]) != len(sliced):
                     result["status"] = "partial_ranking_queries"
             if result["status"] == "scored":
-                rule = score(recipe, sliced, rule_predictions[mask], rule_threshold)
-                model = score(recipe, sliced, model_predictions[mask], model_threshold, rule.get("avg_decision_cost"))
+                rule = score(recipe, sliced, rule_predictions[mask], rule_threshold,
+                             **({"capacity_mask": rule_slots[mask]} if rule_slots is not None else {}))
+                model = score(recipe, sliced, model_predictions[mask], model_threshold, rule.get("avg_decision_cost"),
+                              **({"capacity_mask": model_slots[mask]} if model_slots is not None else {}))
                 result.update(model_score=model[metric], rule_score=rule[metric])
                 if model[metric] is None or rule[metric] is None:
                     result["status"] = "undefined_metric"

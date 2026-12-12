@@ -216,13 +216,41 @@ def _bayes_cost_threshold(miss_cost, false_alarm_cost):
     return false_alarm_cost / (miss_cost + false_alarm_cost)
 
 
-def _fit_cost_threshold(y_train, train_scores, miss_cost=1.0, false_alarm_cost=1.0, positive_class=1):
+def _binary_capacity_mask(scores, capacity, origins=None, row_ids=None):
+    """Reserve at most K slots per decision instant, or per batch without a clock."""
+    if capacity is None:
+        return None
+    if type(capacity) is not int or capacity < 1:
+        raise ValueError("Binary action capacity must be a positive integer.")
+    count = len(scores)
+    keys = np.arange(count) if row_ids is None else np.asarray(row_ids, dtype=str)
+    if keys.shape != (count,):
+        raise ValueError("Row identifiers must match the scored rows.")
+    order = np.lexsort((keys, -np.asarray(scores)))
+    if origins is None:
+        selected = order[:capacity]
+    else:
+        if len(origins) != count or pd.isna(origins).any():
+            raise ValueError("Binary capacity needs an origin on every row.")
+        batches = pd.Series(np.asarray(origins)[order])
+        selected = order[batches.groupby(batches, sort=False).cumcount().to_numpy() < capacity]
+    mask = np.zeros(count, dtype=bool)
+    mask[selected] = True
+    return mask
+
+
+def _fit_cost_threshold(y_train, train_scores, miss_cost=1.0, false_alarm_cost=1.0, positive_class=1,
+                        *, capacity=None, origins=None, row_ids=None):
     """Find the minimum-cost threshold on training scores, preferring fewer alerts on ties."""
     _check_costs(miss_cost, false_alarm_cost)
     scores = _normalize_predictions("binary", train_scores, len(y_train))
     if miss_cost == 0:
         return _NO_ALERT_THRESHOLD
     labels = np.array([label == positive_class for label in y_train], dtype=bool)
+    allowed = _binary_capacity_mask(scores, capacity, origins, row_ids)
+    if allowed is not None:
+        # Misses outside the capacity limit add the same cost at every threshold.
+        scores, labels = scores[allowed], labels[allowed]
     order = np.argsort(-scores, kind="stable")
     scores, labels = scores[order], labels[order]
     block_ends = np.flatnonzero(np.r_[scores[1:] != scores[:-1], True])
@@ -240,12 +268,14 @@ def _fit_cost_threshold(y_train, train_scores, miss_cost=1.0, false_alarm_cost=1
     return float(scores[block_ends[best]])
 
 
-def _binary_threshold(miss_cost, false_alarm_cost, *, classes=(), labels=None, predictions=None):
+def _binary_threshold(miss_cost, false_alarm_cost, *, classes=(), labels=None, predictions=None,
+                      capacity=None, origins=None, row_ids=None):
     """Use independent calibration predictions when available, otherwise the registered costs."""
     if predictions is None:
         return _bayes_cost_threshold(miss_cost, false_alarm_cost)
     positive_class = _class_order("binary", classes)[1]
-    return _fit_cost_threshold(labels, predictions, miss_cost, false_alarm_cost, positive_class=positive_class)
+    return _fit_cost_threshold(labels, predictions, miss_cost, false_alarm_cost, positive_class=positive_class,
+                               capacity=capacity, origins=origins, row_ids=row_ids)
 
 
 def _ratio(numerator, denominator):
@@ -395,12 +425,14 @@ def _f1(tp, fp, fn):
 
 
 def _binary(y_true, estimates, classes, threshold, miss_cost, false_alarm_cost, baseline_cost, secondary_gates=(),
-            metric_id=None):
+            metric_id=None, capacity_mask=None):
     _check_costs(miss_cost, false_alarm_cost)
     if threshold is None or not math.isfinite(threshold) or threshold < 0:
         raise ValueError("Binary evaluation needs a pre-fitted decision threshold.")
     labels = _label_indices(y_true, _class_order("binary", classes)).astype(bool)
     alerts = estimates >= threshold
+    if capacity_mask is not None:
+        alerts &= capacity_mask
     tp = int(np.sum(alerts & labels))
     fp = int(np.sum(alerts & ~labels))
     fn = int(np.sum(~alerts & labels))
@@ -586,7 +618,7 @@ METRIC_REGISTRY = {
 
 def _score_fold(
     task, y_true, predictions, *, classes=(), threshold=None, miss_cost=1.0,
-    false_alarm_cost=1.0, capacity=1, origins=None, row_ids=None, baseline_cost=None,
+    false_alarm_cost=1.0, capacity=None, origins=None, row_ids=None, baseline_cost=None, capacity_mask=None,
     regression_large_shortfall_threshold=None, secondary_gates=(), metric_id=None, params=None,
 ):
     """Score one validation population with the policy selected from its training partition."""
@@ -598,11 +630,13 @@ def _score_fold(
     if task == "regression":
         return _regression(y_true, estimates, regression_large_shortfall_threshold, secondary_gates, metric_id, params)
     if task == "binary":
+        if capacity_mask is None:
+            capacity_mask = _binary_capacity_mask(estimates, capacity, origins, row_ids)
         return _binary(y_true, estimates, classes, threshold, miss_cost, false_alarm_cost, baseline_cost,
-                       secondary_gates, metric_id)
+                       secondary_gates, metric_id, capacity_mask)
     if task == "multiclass":
         return _multiclass(y_true, estimates, classes, metric_id)
-    return _ranking(y_true, estimates, capacity, origins, row_ids, metric_id)
+    return _ranking(y_true, estimates, 1 if capacity is None else capacity, origins, row_ids, metric_id)
 
 
 def _score_objective(task, objective, y_true, predictions, *, threshold=None, **kwargs):

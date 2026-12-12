@@ -8,7 +8,7 @@ import pandas as pd
 from sklearn.metrics import mean_pinball_loss, mean_squared_error
 from sklearn.model_selection import GroupKFold, KFold, StratifiedKFold, train_test_split
 
-from ._calibration import BAYES_COST, EMPIRICAL_CALIBRATION, calibration_folds
+from ._calibration import BAYES_COST, EMPIRICAL_CALIBRATION, calibration_capacity, calibration_folds
 from ._prediction_view import prediction_views
 from .estimators import _estimator_thread_scope, _thread_limit, make_standard_estimator
 from .objectives import _aggregate_folds, _binary_threshold, _mean, _metric_definition, _score_fold, _validate_metric
@@ -276,7 +276,7 @@ def _selection_fold(y, prediction, *, task, metric, spec, params=None,
         return _score_fold(
             score_task, y, prediction, metric_id=spec['metric_id'], params=spec['params'],
             classes=classes, threshold=threshold,
-            capacity=1 if capacity is None else capacity, origins=groups, row_ids=row_ids,
+            capacity=capacity, origins=groups, row_ids=row_ids,
             miss_cost=miss_cost, false_alarm_cost=false_alarm_cost,
         )
     params = params or {}
@@ -398,6 +398,10 @@ def tune_estimator(frame, y, *, estimator_id='hist_gbdt', task='regression', obj
             raise ValueError('Query groups must match feature rows.')
     if task == 'ranking' and (groups is None or pd.isna(groups).any()):
         raise ValueError('Ranking requires a decision origin or query group on every row.')
+    # A group used for splitting (e.g. a customer) does not reset the binary action budget.
+    batches = groups
+    if task == 'binary':
+        batches = None if origins is None else origins.to_numpy()
     row_id_col = _context_value(context, 'row_id_col')
     if row_ids is None and row_id_col in split_source:
         row_ids = split_source[row_id_col]
@@ -414,6 +418,8 @@ def tune_estimator(frame, y, *, estimator_id='hist_gbdt', task='regression', obj
             empirical = groups is not None
     if empirical or needs_splits:
         geometry = pd.DataFrame({'target': y})
+        if empirical and row_ids is not None:
+            geometry['row_id'] = row_ids
         geometry_options = {}
         if group_col and not origin_col and groups is None:
             raise ValueError('group_col must be present to build a group split.')
@@ -471,17 +477,20 @@ def tune_estimator(frame, y, *, estimator_id='hist_gbdt', task='regression', obj
         if task == 'ranking' and set(groups[train]) & set(groups[valid]):
             raise ValueError('Ranking queries cannot cross inner training and validation.')
         seen.update(valid.tolist())
-        calibration = []
+        calibration, limits = [], {}
         if empirical:
-            for fold in calibration_folds(
+            calibration_sets = calibration_folds(
                 geometry.iloc[train], target_col='target', classes=classes,
                 n_splits=_context_value(context, 'n_splits', n_splits),
                 seed=_context_value(context, 'seed', seed),
                 calibration_fraction=_context_value(context, 'calibration_fraction', 0.3),
                 **geometry_options,
-            ):
+            )
+            limits = calibration_capacity(calibration_sets, capacity, geometry_options.get('origin_col'),
+                                          'row_id' if row_ids is not None else None)
+            for fold in calibration_sets:
                 calibration.append(prepare(fold.train.index.to_numpy(), fold.evaluation.index.to_numpy()))
-        prepared.append((train, valid, prepare(train, valid), calibration))
+        prepared.append((train, valid, prepare(train, valid), calibration, limits))
     if not prepared:
         raise ValueError('At least one inner split is required.')
     factory = estimator_factory or make_standard_estimator
@@ -498,7 +507,7 @@ def tune_estimator(frame, y, *, estimator_id='hist_gbdt', task='regression', obj
                 return factory(estimator_id, task=task, objective=objective, seed=seed,
                                params=dict(trial_params), **factory_options)
 
-            for train, valid, (xt, xv, yt, yv, invert, weight), calibration in prepared:
+            for train, valid, (xt, xv, yt, yv, invert, weight), calibration, limits in prepared:
                 model = new_model()
                 train_groups = None if groups is None else groups[train]
                 if early_stopping_rounds is not None:
@@ -528,10 +537,11 @@ def tune_estimator(frame, y, *, estimator_id='hist_gbdt', task='regression', obj
                                                            execution_profile=execution_profile))
                         labels.append(cal_truth)
                     threshold = _binary_threshold(*_selection_costs(spec, context), classes=classes,
-                                                  labels=np.concatenate(labels), predictions=np.concatenate(estimates))
+                                                  labels=np.concatenate(labels), predictions=np.concatenate(estimates),
+                                                  **limits)
                 fold_scores.append(_selection_fold(
                     truth, prediction, task=task, metric=metric, spec=spec, params=trial_params,
-                    classes=classes, capacity=capacity, groups=None if groups is None else groups[valid],
+                    classes=classes, capacity=capacity, groups=None if batches is None else batches[valid],
                     context=context, row_ids=None if row_ids is None else row_ids[valid], threshold=threshold,
                 ))
                 predictions.append(prediction)

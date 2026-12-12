@@ -5,7 +5,7 @@ import pandas as pd
 from scipy.optimize import minimize
 from threadpoolctl import threadpool_limits
 
-from ._calibration import EMPIRICAL_CALIBRATION, calibration_folds
+from ._calibration import EMPIRICAL_CALIBRATION, calibration_capacity, calibration_folds
 from .contracts import validate_state
 from .objectives import _binary_threshold, validate_combination
 from .pipeline import ModularPipeline, _fold_context, _split_config, predict_modular_pipeline
@@ -81,6 +81,11 @@ def _calibration_oof(train, target_col, specs, classes, context, *, seed, n_spli
     }
     clock_columns = list(dict.fromkeys(clock_options.values()))
     columns = [target_col, *clock_columns, *([group_col] if group_col else [])]
+    row_id_col = context.get('row_id_col')
+    if row_id_col in train:
+        columns.append(row_id_col)
+    else:
+        row_id_col = None
     geometry = train[list(dict.fromkeys(columns))].reset_index(drop=True)
     for column in clock_columns:
         geometry[column] = pd.to_datetime(geometry[column], utc=True, errors='raise', format='mixed')
@@ -95,7 +100,9 @@ def _calibration_oof(train, target_col, specs, classes, context, *, seed, n_spli
     partitions = [(train.iloc[fold.train.index], train.iloc[fold.evaluation.index]) for fold in folds]
     predictions = [np.concatenate([_fit_predict(train, fit, held, target_col, spec, context)
                                    for fit, held in partitions]) for spec in specs]
-    return labels, predictions
+    return labels, predictions, calibration_capacity(
+        folds, context.get('capacity'), clock_options.get('origin_col'), row_id_col,
+    )
 
 
 def _with_split_clocks(context, split):
@@ -210,7 +217,11 @@ class ConvexBlendEnsemble:
         threshold_policy = _selection_threshold_policy(task, objective, context)
         folds = _folds(train_df, target_col, task, config['seed'], self.specs[0], shared_split, context)
         member_predictions = [_oof(train_df, target_col, spec, folds, context) for spec in self.specs]
-        query_col = (split.get('origin_col') or split.get('group_col')) if task == 'ranking' else None
+        query_col = split.get('origin_col') if task in {'ranking', 'binary'} else None
+        if task == 'ranking' and not query_col:
+            query_col = split.get('group_col')
+        if task == 'binary' and split.get('capacity') is not None:
+            context['capacity'] = split['capacity']
         row_id_col = context.get('row_id_col')
         prepared = []
         for (train, valid), predictions in zip(folds, zip(*member_predictions, strict=True), strict=True):
@@ -230,9 +241,9 @@ class ConvexBlendEnsemble:
             for truth, predictions, groups, row_ids, calibration in prepared:
                 threshold = None
                 if calibration is not None:
-                    labels, calibration_predictions = calibration
+                    labels, calibration_predictions, limits = calibration
                     threshold = _binary_threshold(*_selection_costs(objective, context), classes=classes, labels=labels,
-                                                  predictions=_blend(calibration_predictions, weights))
+                                                  predictions=_blend(calibration_predictions, weights), **limits)
                 scores.append(_selection_fold(
                     truth, _blend(predictions, weights), task=task, metric=metric, spec=objective,
                     groups=groups, classes=classes, capacity=split.get('capacity'), context=context,

@@ -205,8 +205,10 @@ def test_live_transport_builds_strict_independent_calls_and_never_retries():
     assert len(calls) == 1
     assert not ({"previous_response_id", "conversation", "tools"} & calls[0].keys())
     assert calls[0]["store"] is False
+    transmitted = provider_schema("consultation")
+    transmitted.pop("title", None)
     assert calls[0]["text"] == {"format": {
-        "type": "json_schema", "name": "ConsultationStep", "strict": True, "schema": provider_schema("consultation"),
+        "type": "json_schema", "name": "ConsultationStep", "strict": True, "schema": transmitted,
     }}
 
 
@@ -504,6 +506,54 @@ def test_customer_revision_restores_adviser_excluded_inputs_to_an_accepted_hando
     assert {(signal["table_id"], signal["column"]) for signal in signals} == {
         ("t", name) for name in _HOUSE_PRICE_INPUTS
     }
+
+
+@pytest.mark.parametrize("change", ["valid", "count", "vague", "partial", "duplicate", "excluded", "negative"])
+def test_customer_can_name_excluded_signals_in_korean_without_column_ids(change):
+    opening = {"turn_id": "u1", "role": "customer", "text": "소요 시간을 예측해 주세요."}
+    columns = [f"attr_{i}" for i in range(7)]
+    added = ["scheduled_departure_local_min", "scheduled_arrival_local_min"]
+    sources = {"meta": {"tables": [{"table_id": "t", "columns": ["Id", *columns, *added, "target"]}]}}
+    first = offer()
+    first["payload"].update(
+        recommended_track="predictive_modeling", proposed_direction="현재 입력으로 소요 시간을 예측합니다.",
+        excluded_inputs=[f"t.{name}" for name in ["Id", "target", *added]], adjustment_reason=None,
+    )
+    first["payload"]["decision_terms"].update(
+        original_option=opening["text"], grain_columns=[ref("Id", "t")], outcome_columns=[ref("target", "t")],
+        signal_columns=[ref(name, "t") for name in columns],
+    )
+    if change == "excluded":
+        opening["text"] += " 예정 출발 시각은 제외해 주세요."
+    revision = ("입력에서 빠진 예정 출발 시각과 예정 도착 시각도 각 공항 현지 자정부터 센 분 단위로 "
+                "포함해서 총 9개 항목을 써 주세요.")
+    revision = {"count": revision.replace("9개", "8개"), "vague": "빠진 항목도 포함해 총 9개 항목을 써 주세요.",
+                "partial": "예정 출발 시각을 써 주세요.", "negative": "예정 출발 시각과 예정 도착 시각을 쓰지 마세요."
+                }.get(change, revision)
+    revised = deepcopy(first)
+    direction = ("“예정 출발 시각”(t.scheduled_departure_local_min)과 “예정 도착 시각”(t.scheduled_arrival_local_min)을 "
+                 "추가해 총 9개 항목으로 소요 시간을 예측합니다.")
+    if change == "duplicate":
+        direction = direction.replace("예정 도착 시각", "예정 출발 시각")
+    revised["payload"].update(questions=["두 시각을 추가한 안으로 진행할까요?"], source_turn_ids=["u1", "u2"],
+                              proposed_direction=direction, adjustment_reason="customer_revision",
+                              excluded_inputs=["t.Id", "t.target"])
+    revised["payload"]["decision_terms"]["signal_columns"].extend(ref(name, "t") for name in added)
+    final = handoff(revised, "u3")
+    final["payload"]["ready_for_ontology"] = True
+    broker = broker_for(first, revised, final)
+    draft = dispatch(broker, [opening], sources=sources)
+    turns = [opening, *exchange(draft, "revise", revision)]
+    if change != "valid":
+        with pytest.raises(BrokerError) as failure:
+            dispatch(broker, turns, sources=sources)
+        assert failure.value.detail_code == "invalid_scope_revision_excluded_restore"
+        return
+    updated = dispatch(broker, turns, sources=sources)
+    turns.extend(exchange(updated, index=2, text="수락합니다."))
+    accepted = dispatch(broker, turns, sources=sources)
+    decision = _bind_house_price_decision(turns, (draft, "q1"), (updated, "q2"), (accepted, "c3"))
+    assert decision.handoff["decision_terms"]["signal_columns"] == [ref(name, "t") for name in [*columns, *added]]
 
 
 @pytest.mark.parametrize(("detail", "hint_field"), [

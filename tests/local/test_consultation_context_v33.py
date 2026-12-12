@@ -71,6 +71,15 @@ def test_handoff_rejects_contradictory_sections(changes, message):
         ConsultationHandoff.model_validate({**handoff, **changes})
 
 
+@pytest.mark.parametrize("costs", [{"under_cost": 3}, {"under_cost": -1, "over_cost": 1},
+                                   {"under_cost": 0, "over_cost": 0}])
+def test_consultation_rejects_incomplete_or_invalid_regression_costs(costs):
+    handoff = _handoff()
+    handoff["decision_terms"].update(costs)
+    with pytest.raises(ValidationError, match="Regression costs"):
+        ConsultationHandoff.model_validate(handoff)
+
+
 def test_design_context_keeps_nested_customer_terms_and_open_hypotheses(monkeypatch):
     monkeypatch.setattr(context, "_runtime_context", lambda: ({}, [], "unavailable"))
     handoff = _handoff()
@@ -95,6 +104,7 @@ def test_design_context_keeps_nested_customer_terms_and_open_hypotheses(monkeypa
 def test_spoken_acceptance_goes_from_broker_receipt_to_design_package():
     handoff = {**_handoff(), "source_turn_ids": ["u1", "u2"], "data_evidence_ids": ["meta"],
                "proposed_direction": "내일 방문자 수를 예상해 안내 인력을 배치하고, 할인 효과는 다루지 않습니다."}
+    handoff["decision_terms"].update(under_cost=3, over_cost=1)
     offer = {key: value for key, value in handoff.items()
              if key not in {"customer_brief", "ready_for_ontology", "ready_for_training"}}
     offer.update(source_turn_ids=["u1"], questions=["이 범위로 진행할까요?"])
@@ -121,7 +131,7 @@ def test_spoken_acceptance_goes_from_broker_receipt_to_design_package():
                                    frozenset({scope.actor}), final)
     broker_context = ContextBuilder(PromptRelease.load(ROOT / "prompts")).build(scope, (artifact,))
     forwarded = json.loads(broker_context.messages[1][1])["artifacts"][0]["content"]["payload"]
-    for field in ("error_importance", "error_asymmetry", "critical_slices"):
+    for field in ("error_importance", "error_asymmetry", "critical_slices", "under_cost", "over_cost"):
         assert package.decision_terms[field] == forwarded["decision_terms"][field] == handoff["decision_terms"][field]
     for field in ("open_hypotheses", "data_limitations", "rejected_terms"):
         assert getattr(package, field) == forwarded[field] == handoff[field]

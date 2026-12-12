@@ -1,17 +1,17 @@
-# 4세대 하네스 구조
+# AutoML v3.4 서비스 구조
 
-고객의 결정을 정의하는 일, 데이터의 뜻을 정리하는 일, 모델을 설계하는 일, 결과를 판단하는 일을 나눕니다. LLM은 제안하고 프로그램은 계약과 실행 결과를 검사합니다.
+AI는 상담, 온톨로지 연구, 모델 설계의 세 역할을 맡습니다. 모델 연구자는 한 명입니다. 분할 설계는 독립된 호출로 평가 방식을 제안하고, 프로그램이 계약과 실행 결과를 검사합니다.
 
-## 네 축과 데이터 흐름
+## AI 역할과 데이터 흐름
 
 ```text
 프로그램: 보류 자료 분리·봉인
     ↓ 개발 자료만 프로파일링
 상담 LLM: 결정 대상·시점·행동·비용·자료 사용 합의
-    ↓ 고객 합의 + 원천 구조 요약
+    ↓ 직전 제안에 대한 명시적 수락 → 프로그램이 합의와 원천 구조 요약 인계
 온톨로지 1단계: 열·시점·조인 검증, 공개 API와 승인된 외부 표 연결
     ↓ ServiceOntology / 승인된 입력 / 가공 자료
-분할 설계 LLM + 프로그램: Search, Hidden Confirmation, Final Holdout 확정
+독립 분할 설계 호출과 프로그램: Search, Hidden Confirmation, Final Holdout 확정
     ↓ ValidatedDesignPackage / ExecutionContract / 심판 레시피
 온톨로지 2단계: Search 전용 EDA와 관찰 기록
     ↓
@@ -20,16 +20,18 @@
 프로그램: 고정 심판 + windows_guarded 실행기
     ↓ 개발 집계 피드백
 반복 설계 → 선정 후보 확인 평가 → 봉인한 보류 파일 평가 → 고객 보고서
+    ↓ 공식 평가 통과 시
+입력 양식 → 새 CSV → 검증한 모델 또는 규칙으로 예측
 ```
 
-| 축 | 책임 | 주요 코드 |
+| 역할 | 책임 | 주요 코드 |
 | --- | --- | --- |
 | 상담 LLM | 고객과 결정·행동·자료 사용을 합의하고 모델링 필요성 검토 | `broker/`, `model_lab/design_agreement.py` |
 | 온톨로지 LLM | 열의 뜻·관계·공개 시점 확인, 외부 자료 연결, Search 관찰 기록 | `service_ontology/catalog.py`, `linkml_store.py`, `enrichment.py`, `search_eda.py` |
 | 모델 설계 LLM | Search 결과로 가설을 세우고 승인된 입력을 쓰는 Python 후보 작성 | `model_lab/components/`, `candidates/`, `src/mlkit/` |
 | 프로그램 | 계약 검증, 평가 기준 고정, 보호 실행, 반복 관리 | `model_lab/design_package.py`, `referee.py`, `runtime/`, `orchestration/` |
 
-Python 경로는 `src/harness/` 기준입니다. `harness run-pipeline`은 이 흐름을 실행합니다. 모의 상담에서는 모의 고객과 서비스 역할의 LLM 연결을 각각 설정할 수 있습니다. 예시의 모의 고객은 `gpt-6.1-terra`와 `max`, 서비스 역할은 `gpt-6.2-sol`과 `ultra`입니다. 단계 상태는 `pipeline_summary.json`에 저장하고 `08_report/`에 한 장짜리 고객 보고서를 만듭니다. `model-lab design-run`은 확정된 계약과 개발 자료를 받아 후보 탐색부터 실행합니다. [실행 예시](../README.md#전체-흐름-실행)
+Python 경로는 `src/harness/` 기준입니다. `harness run-pipeline`은 전 과정을 실행합니다. 모의 고객은 벤치마크에서 실제 고객의 응답을 대신하며 서비스와 별도 모델을 지정할 수 있습니다. `pipeline_summary.json`에 단계와 LLM 사용량을 저장하고 `08_report/`에 고객 보고서를 만듭니다. `model-lab design-run`은 확정된 계약과 개발 자료를 받아 후보 탐색부터 실행합니다. [실행 예시](../README.md#전체-흐름-실행)
 
 ## LinkML 온톨로지와 LLM 조작 도구
 
@@ -53,6 +55,8 @@ LLM은 `OntologyToolkit`의 도구 스키마와 `dispatch`로 초안을 조작�
 분할을 확정한 뒤 온톨로지 2단계의 `ontology explore-search`를 실행합니다. LLM은 격리된 작업공간에서 `list_files`, `read_file`, `run_python`으로 Search 데이터만 확인합니다. 검증된 관찰에는 사용한 파일과 실행 근거를 연결합니다. 모델 설계는 검증한 EDA 결과와 별도의 Search 전용 `search_workspace`에서 이어갑니다. 확인·보류 행과 원천 폴더는 작업공간에서 접근할 수 없습니다.
 
 ## 합의에서 실행 계약까지
+
+`_pipeline_intake.py`는 마지막 정식 제안에 대한 수락을 `broker/service.py`의 `finalize_consultation`에 전달합니다. 프로그램이 제안 ID와 수락 발언을 대조해 조건을 그대로 넘기고 상담 영수증에 `source=accepted_offer`를 남깁니다. 수정 요청에는 새 제안을 보여 주고 다시 수락을 받습니다. 인계 후 연구 중에는 고객을 다시 호출하지 않습니다.
 
 `model-lab build-contract`는 세 입력을 받습니다.
 
@@ -84,7 +88,7 @@ LLM은 `OntologyToolkit`의 도구 스키마와 `dispatch`로 초안을 조작�
 | `postprocessing.py`, `pipeline.py` | 후처리와 전체 파이프라인 |
 | `registry.py`, `contracts.py` | 구성요소 조회·소스 검사와 상태 계약 |
 
-설계 LLM은 `inspect_component`와 `inspect_candidate`로 구현과 저장된 후보를 읽습니다. `screen_candidate` 또는 `submit_candidate`의 `source_code`에 `fit(train_df, target_col, context)`와 `predict(eval_df, model_state, context)`가 있는 Python 모듈을 제출합니다. 전체 Search 평가를 마친 후보만 확인 평가 대상이 됩니다.
+설계 LLM은 `inspect_component`와 `inspect_candidate`로 구현과 저장된 후보를 읽습니다. `screen_candidate`와 `submit_candidate`는 `experiment`로 단일 후보나 여러 실험을 받고, `source_code`로 `fit`과 `predict`를 구현한 Python 후보도 받습니다. 프로그램은 각 후보를 같은 평가 단계에서 차례로 검사합니다. 전체 Search를 통과한 후보만 확인 평가 대상이 됩니다.
 
 후보는 `candidates/`의 계약·소스 검증과 고정 심판을 거칩니다. 실행기에는 공개 구성요소가 있는 최소 `mlkit`를 복사합니다. 후보의 import와 평가 자료 접근은 실행 계약과 작업공간으로 제한합니다. 기존 `compose`, `patch`, `custom` 데이터의 처리는 후보 계약 호환용으로 유지합니다.
 
@@ -98,9 +102,11 @@ LLM은 패키지명, import 이름, 필요한 이유와 기대 효과를 요청�
 
 ## 반복 컨트롤러
 
-`orchestration/`의 `IterativeDesignController`는 문맥 구성, 설계 요청, 후보 검증, Search 평가와 피드백을 반복합니다. 턴·후보·실패·빠른 평가·탐색·조회 횟수와 전체 시간 한도는 기본 `None`입니다. 연속 실패 8회에서 중단하며 라이브러리 요청 한도는 10회입니다. 전체 시간 한도를 지정하면 새 작업을 시작할 때 확인합니다.
+`orchestration/`의 `IterativeDesignController`는 문맥 구성, 설계 요청, 후보 검증, Search 평가와 피드백을 반복합니다. 모델 설계 AI가 남은 시간과 토큰을 보고 종료를 판단하며, 프로그램은 작업 시작 전에 시간과 호출 예산을 확인합니다. 기본 한도는 24시간과 입력·출력 합계 100만 토큰입니다. 연속 실패 8회에서 중단하며 라이브러리 요청 한도는 10회입니다.
 
-문맥은 허용 필드로 구성하며 원본 행과 보류 결과를 다음 제안에 넘기지 않습니다. 프로그램은 고정 레시피로 통과 여부를 다시 계산합니다. LLM의 ‘통과했다’는 주장을 채택 근거로 쓰지 않습니다.
+`orchestration/context.py`는 전송 직전에 고객의 결정·평가 기준, 승인 입력과 제한, 관찰 근거를 묶습니다. 빠른 평가와 전체 Search 각각에서 선두와 최근 두 후보를 요약합니다. 이전 후보는 `earlier_bundle_ids`에서 찾아 상세 조회합니다. 연구자가 `research_note`에 남긴 가설과 다음 계획은 다음 요청에도 전달합니다. 원본 행과 보류 결과는 전달하지 않습니다.
+
+`budget_signal`은 남은 예산과 턴당 평균 비용으로 다음 실험의 여유를 알려 줍니다. 연구자가 종료를 판단하고, 프로그램은 고정 레시피로 후보 통과 여부를 다시 계산합니다. [실험·연구 노트·사용량](model-lab.md)
 
 고객이 합의한 수치 기준은 `gate`와 `secondary_gates`로 적용합니다. 기본적으로 누수·재현성 검사와 최강 규칙 대비 양의 개선폭을 요구합니다. 탐색에서 선택한 ML 후보 한 개를 확인 구간에서 평가합니다. 통과하면 후보를 고정하고 `ready_for_holdout.json`을 남깁니다. Search에서 적합한 ML을 찾지 못하면 규칙의 적용 기준을 확인해 `deploy_rule`을 권고할 수 있습니다. 필요한 자료가 부족하면 `needs_enrichment`를 반환합니다.
 

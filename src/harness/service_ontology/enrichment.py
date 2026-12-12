@@ -239,9 +239,11 @@ class _RejectedSource(PublicFetchError):
     pass
 
 
-def _guarded_fetch(fetcher, denied):
+def _guarded_fetch(fetcher, denied, *, approved_urls=None):
     def fetch(url, **kwargs):
         _reject_named_sources((url,), denied)
+        if approved_urls is not None and url not in approved_urls:
+            raise PublicFetchError("The initial consultation did not authorize this public URL.")
         try:
             check_public_url(url)
         except PublicHTTPError as error:
@@ -602,6 +604,7 @@ def enrich_ontology(
     rejected_external_tables: Sequence[str] = (),
     design_agreement=None,
     offline: bool = False,
+    approved_public_sources: Sequence[str] | None = None,
     fetcher: HTTPFetcher | None = None,
 ) -> ServiceOntology:
     """Resolve declared public candidates and emit both operator artifacts in one stage."""
@@ -619,7 +622,7 @@ def enrich_ontology(
     denied = sorted(_denied_names(ontology, design_agreement, rejected_sources, rejected_external_tables))
     denied_aliases = {_alias(name) for name in denied}
     guarded_fetch = _guarded_fetch(fetcher or fetch_https, denied_aliases)
-    generic_fetch = _guarded_fetch(fetcher or fetch_pinned_https, denied_aliases)
+    generic_fetch = _guarded_fetch(fetcher or fetch_pinned_https, denied_aliases, approved_urls=approved_public_sources)
     directory = Path(output_dir).resolve()
     refs = _candidate_refs(ontology, defaults)
     if len({ref.reference_id.casefold() for ref in refs}) != len(refs):
@@ -683,6 +686,8 @@ def enrich_ontology(
                                     None)
                     raise PublicFetchError("Offline enrichment has no verified local copy for these parameters.",
                                            data_category=category)
+                if not generic and approved_public_sources is not None and ref.connector not in approved_public_sources:
+                    raise PublicFetchError("The initial consultation did not authorize this public source.")
                 if generic:
                     params, spec = resolve_generic(
                         ref, params, generic_fetch,

@@ -2,14 +2,13 @@
   "$defs": {
     "ConsultationPayload": {
       "additionalProperties": false,
-      "description": "propose_scope_adjustment와 submit_consultation_handoff에는 반드시 이 payload를 씁니다.\n두 action 모두 decision_terms 객체와 비어 있지 않은 data_evidence_ids(예: [\"data-profile\"])가 필요합니다.\n인계할 때는 수락받은 조건과 자료 근거를 그대로 옮깁니다.\nask_questions에서 자료를 인용할 때도 이 payload를 쓰며, 범위와 인계 필드는 null로 둡니다.",
+      "description": "제안·인계에는 decision_terms와 data_evidence_ids가 필수입니다. 질문에서는 범위와 인계 필드를 null로 둡니다.",
       "properties": {
         "source_turn_ids": {
-          "description": "대화 기록(dialogue 등)에서 role이 customer인 발언의 turn_id만 적습니다. 예시는 [\"customer-1\"]입니다. 마지막 고객 발언과 근거로 쓴 고객 발언을 중복 없이 넣고, 인계에는 수락 발언도 포함합니다. data-profile 같은 자료 ID와 consultation-* 상담 발언 ID는 넣지 않습니다.",
+          "description": "최신 발언을 포함해 근거로 쓴 고객 발언 ID만 한 번씩 적습니다. 예시는 [\"customer-1\"]입니다.",
           "items": {
             "type": "string"
           },
-          "title": "Source Turn Ids",
           "type": "array"
         },
         "questions": {
@@ -24,8 +23,7 @@
               "type": "null"
             }
           ],
-          "description": "확인하거나 제안에 대한 답을 구할 질문 한두 개입니다. 인계할 때는 null입니다.",
-          "title": "Questions"
+          "description": "확인하거나 제안에 대한 답을 구할 질문 한두 개입니다. 인계할 때는 null입니다."
         },
         "customer_brief": {
           "anyOf": [
@@ -36,8 +34,7 @@
               "type": "null"
             }
           ],
-          "description": "인계할 때 합의한 내용을 요약합니다. 그 전에는 null입니다.",
-          "title": "Customer Brief"
+          "description": "인계할 때 합의한 내용을 요약합니다. 그 전에는 null입니다."
         },
         "ready_for_ontology": {
           "anyOf": [
@@ -48,8 +45,7 @@
               "type": "null"
             }
           ],
-          "description": "인계할 때 자료 구조를 검토할 수 있는지 표시합니다. 질문과 제안에서는 null입니다.",
-          "title": "Ready For Ontology"
+          "description": "인계할 때 자료 구조를 검토할 수 있는지 표시합니다. 질문과 제안에서는 null입니다."
         },
         "ready_for_training": {
           "anyOf": [
@@ -63,15 +59,13 @@
               "type": "null"
             }
           ],
-          "description": "인계할 때 false이며 그 전에는 null입니다.",
-          "title": "Ready For Training"
+          "description": "인계할 때 false이며 그 전에는 null입니다."
         },
         "open_questions": {
           "description": "고객 확인이 남은 질문 목록입니다. 없으면 []입니다.",
           "items": {
             "type": "string"
           },
-          "title": "Open Questions",
           "type": "array"
         },
         "recommended_track": {
@@ -89,8 +83,7 @@
               "type": "null"
             }
           ],
-          "description": "제안·인계에서 선택한 진행 방식입니다.",
-          "title": "Recommended Track"
+          "description": "제안·인계에서 선택한 진행 방식입니다."
         },
         "infeasible_requests": {
           "anyOf": [
@@ -104,8 +97,7 @@
               "type": "null"
             }
           ],
-          "description": "현재 자료로 실행할 수 없어 제안 범위에서 빼거나 보류한 고객 요청입니다. feasibility_limit이면 한 개 이상 적고, adjustment_reason이 null이거나 added_value이면 []로 둡니다.",
-          "title": "Infeasible Requests"
+          "description": "현재 자료로 실행할 수 없어 제안 범위에서 빼거나 보류한 고객 요청입니다. feasibility_limit이면 한 개 이상 적고, adjustment_reason이 null이거나 added_value이면 []로 둡니다."
         },
         "proposed_direction": {
           "anyOf": [
@@ -116,8 +108,7 @@
               "type": "null"
             }
           ],
-          "description": "제안할 범위와 조건입니다. 인계할 때 수락받은 제안문을 그대로 씁니다.",
-          "title": "Proposed Direction"
+          "description": "제안할 범위와 조건입니다. 인계할 때 수락받은 제안문을 그대로 씁니다."
         },
         "required_additional_data": {
           "anyOf": [
@@ -131,8 +122,7 @@
               "type": "null"
             }
           ],
-          "description": "좁히거나 보류한 판단을 다시 검토하는 데 필요한 추가 자료를 적습니다. 원안을 진행할 수 있으면 별도로 확인할 자료를 기록할 수 있습니다. 없으면 []입니다.",
-          "title": "Required Additional Data"
+          "description": "좁히거나 보류한 판단을 다시 검토하는 데 필요한 추가 자료를 적습니다. 원안을 진행할 수 있으면 별도로 확인할 자료를 기록할 수 있습니다. 없으면 []입니다."
         },
         "data_evidence_ids": {
           "anyOf": [
@@ -146,8 +136,7 @@
               "type": "null"
             }
           ],
-          "description": "입력의 데이터 프로필 등 데이터 자료의 artifact_id를 중복 없이 적습니다. 예시는 [\"data-profile\"]입니다. propose_scope_adjustment와 submit_consultation_handoff에는 한 개 이상 필수입니다. 인계할 때 수락받은 제안의 ID를 그대로 씁니다. 질문에 인용할 자료가 없으면 null입니다.",
-          "title": "Data Evidence Ids"
+          "description": "인용한 자료의 artifact_id 목록입니다. 예시는 [\"data-profile\"]입니다."
         },
         "proposed_grain": {
           "anyOf": [
@@ -158,8 +147,7 @@
               "type": "null"
             }
           ],
-          "description": "제안·인계에서 고객이 판단할 단위입니다.",
-          "title": "Proposed Grain"
+          "description": "제안·인계에서 고객이 판단할 단위입니다."
         },
         "enrichment_suggestions": {
           "anyOf": [
@@ -173,8 +161,7 @@
               "type": "null"
             }
           ],
-          "description": "제안·인계에서 자료로 뒷받침되는 보조 활용입니다.",
-          "title": "Enrichment Suggestions"
+          "description": "제안·인계에서 자료로 뒷받침되는 보조 활용입니다."
         },
         "adjustment_reason": {
           "anyOf": [
@@ -190,8 +177,7 @@
               "type": "null"
             }
           ],
-          "description": "null은 원안을 그대로 유지할 때 씁니다. decision_terms.keep_original은 true, recommended_track은 predictive_modeling 또는 rule_first, infeasible_requests는 []로 둡니다. 원안 실행을 막지 않는 미관찰 신호나 추가 확인 자료는 기록할 수 있습니다. feasibility_limit은 자료가 부족해 범위를 좁히거나 보류할 때 씁니다. infeasible_requests를 채우고 해당 unobserved_signals 또는 required_additional_data를 적습니다. added_value는 원안을 유지하고 근거 있는 보조 활용을 한 가지까지 더할 때 씁니다. decision_terms.keep_original은 true, infeasible_requests는 []로 둡니다. customer_revision은 제안에 대한 고객의 변경 요청을 반영할 때 씁니다.",
-          "title": "Adjustment Reason"
+          "description": "null은 원안을 그대로 유지할 때 씁니다. decision_terms.keep_original은 true, recommended_track은 predictive_modeling 또는 rule_first, infeasible_requests는 []로 둡니다. 원안 실행을 막지 않는 미관찰 신호나 추가 확인 자료는 기록할 수 있습니다. feasibility_limit은 자료가 부족해 범위를 좁히거나 보류할 때 씁니다. infeasible_requests를 채우고 해당 unobserved_signals 또는 required_additional_data를 적습니다. added_value는 원안을 유지하고 근거 있는 보조 활용을 한 가지까지 더할 때 씁니다. decision_terms.keep_original은 true, infeasible_requests는 []로 둡니다. customer_revision은 제안에 대한 고객의 변경 요청을 반영할 때 씁니다."
         },
         "unobserved_signals": {
           "anyOf": [
@@ -205,8 +191,7 @@
               "type": "null"
             }
           ],
-          "description": "인용한 자료에 미확인(not_identified) 또는 전부 결측(all_missing)으로 표시된 신호 ID를 중복 없이 적습니다. 원안 실행을 막지 않는 미확인 신호도 기록할 수 있습니다. 없으면 []입니다.",
-          "title": "Unobserved Signals"
+          "description": "인용한 자료에 미확인(not_identified) 또는 전부 결측(all_missing)으로 표시된 신호 ID를 중복 없이 적습니다. 원안 실행을 막지 않는 미확인 신호도 기록할 수 있습니다. 없으면 []입니다."
         },
         "decision_terms": {
           "anyOf": [
@@ -217,7 +202,7 @@
               "type": "null"
             }
           ],
-          "description": "propose_scope_adjustment에서는 제안할 조건 객체, submit_consultation_handoff에서는 수락받은 조건 객체입니다. 두 action에서는 null을 쓸 수 없습니다. ask_questions에서는 null입니다."
+          "description": "제안한 조건 객체입니다. 질문에서는 null입니다."
         },
         "accepted_terms": {
           "anyOf": [
@@ -232,8 +217,7 @@
               "type": "null"
             }
           ],
-          "description": "제안에서 확인할 조건과 인계에서 수락받은 조건입니다.",
-          "title": "Accepted Terms"
+          "description": "제안에서 확인할 조건과 인계에서 수락받은 조건입니다."
         },
         "rejected_terms": {
           "anyOf": [
@@ -248,8 +232,7 @@
               "type": "null"
             }
           ],
-          "description": "제안·인계에서 고객이 거절한 조건과 업무입니다.",
-          "title": "Rejected Terms"
+          "description": "제안·인계에서 고객이 거절한 조건과 업무입니다."
         },
         "rejected_external_tables": {
           "anyOf": [
@@ -264,8 +247,7 @@
               "type": "null"
             }
           ],
-          "description": "제안·인계에서 사용하지 않기로 한 외부 표 ID입니다.",
-          "title": "Rejected External Tables"
+          "description": "제안·인계에서 사용하지 않기로 한 외부 표 ID입니다."
         },
         "excluded_inputs": {
           "anyOf": [
@@ -280,8 +262,7 @@
               "type": "null"
             }
           ],
-          "description": "제안·인계에서 뺀 입력의 열 이름이나 표.열 이름입니다.",
-          "title": "Excluded Inputs"
+          "description": "제안·인계에서 뺀 입력의 열 이름이나 표.열 이름입니다."
         },
         "open_hypotheses": {
           "anyOf": [
@@ -296,8 +277,7 @@
               "type": "null"
             }
           ],
-          "description": "제안·인계에서 확인과 검증이 남은 가설입니다.",
-          "title": "Open Hypotheses"
+          "description": "제안·인계에서 확인과 검증이 남은 가설입니다."
         },
         "data_limitations": {
           "anyOf": [
@@ -312,8 +292,7 @@
               "type": "null"
             }
           ],
-          "description": "제안·인계에서 결정이나 확인을 막는 자료의 한계입니다.",
-          "title": "Data Limitations"
+          "description": "제안·인계에서 결정이나 확인을 막는 자료의 한계입니다."
         }
       },
       "required": [
@@ -340,18 +319,15 @@
         "open_hypotheses",
         "data_limitations"
       ],
-      "title": "ConsultationPayload",
       "type": "object"
     },
     "DecisionColumn": {
       "additionalProperties": false,
       "properties": {
         "table_id": {
-          "title": "Table Id",
           "type": "string"
         },
         "column": {
-          "title": "Column",
           "type": "string"
         }
       },
@@ -359,7 +335,6 @@
         "table_id",
         "column"
       ],
-      "title": "DecisionColumn",
       "type": "object"
     },
     "DecisionTerms": {
@@ -368,58 +343,63 @@
       "properties": {
         "original_option": {
           "description": "고객의 원래 요청이 담긴 발언 한 개에서 의미가 완결된 연속 구간을 그대로 복사합니다. 요약, 바꿔 쓰기, 여러 구간을 이어 붙이기는 허용하지 않습니다.",
-          "title": "Original Option",
           "type": "string"
         },
         "keep_original": {
-          "title": "Keep Original",
           "type": "boolean"
         },
         "action": {
-          "title": "Action",
           "type": "string"
         },
         "decision_time": {
-          "title": "Decision Time",
           "type": "string"
         },
         "comparison": {
-          "title": "Comparison",
           "type": "string"
         },
         "grain_columns": {
           "items": {
             "$ref": "#/$defs/DecisionColumn"
           },
-          "title": "Grain Columns",
           "type": "array"
         },
         "signal_columns": {
           "items": {
             "$ref": "#/$defs/DecisionColumn"
           },
-          "title": "Signal Columns",
           "type": "array"
         },
         "outcome_columns": {
           "items": {
             "$ref": "#/$defs/DecisionColumn"
           },
-          "title": "Outcome Columns",
           "type": "array"
         },
         "accepted_external_tables": {
           "items": {
             "type": "string"
           },
-          "title": "Accepted External Tables",
           "type": "array"
+        },
+        "approved_public_sources": {
+          "anyOf": [
+            {
+              "items": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "첫 상담에서 조회를 허용한 public_holidays, weather_forecast, macro_indicator 또는 공개 CSV·JSON의 정확한 HTTPS 주소. 미합의 시 null."
         },
         "rejected_external_tables": {
           "items": {
             "type": "string"
           },
-          "title": "Rejected External Tables",
           "type": "array"
         },
         "capacity": {
@@ -430,8 +410,7 @@
             {
               "type": "null"
             }
-          ],
-          "title": "Capacity"
+          ]
         },
         "miss_cost": {
           "anyOf": [
@@ -441,8 +420,7 @@
             {
               "type": "null"
             }
-          ],
-          "title": "Miss Cost"
+          ]
         },
         "false_alarm_cost": {
           "anyOf": [
@@ -452,8 +430,29 @@
             {
               "type": "null"
             }
+          ]
+        },
+        "under_cost": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
           ],
-          "title": "False Alarm Cost"
+          "description": "고객이 합의한 수량 1단위 과소 예측 비용 또는 상대 가중치입니다."
+        },
+        "over_cost": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "같은 단위의 과대 예측 비용 또는 상대 가중치입니다. 수치 합의가 없으면 둘 다 null입니다."
         },
         "prediction_target": {
           "anyOf": [
@@ -465,8 +464,7 @@
               "type": "null"
             }
           ],
-          "description": "고객이 예측하려는 대상을 일상 언어로 적습니다.",
-          "title": "Prediction Target"
+          "description": "고객이 예측하려는 대상을 일상 언어로 적습니다."
         },
         "prediction_horizon": {
           "anyOf": [
@@ -478,8 +476,7 @@
               "type": "null"
             }
           ],
-          "description": "결정 시점에서 얼마나 앞선 때를 예측하는지 적습니다.",
-          "title": "Prediction Horizon"
+          "description": "결정 시점에서 얼마나 앞선 때를 예측하는지 적습니다."
         },
         "error_importance": {
           "anyOf": [
@@ -491,8 +488,7 @@
               "type": "null"
             }
           ],
-          "description": "어떤 오차가 업무에 어떤 손해를 주는지 고객의 말로 적습니다.",
-          "title": "Error Importance"
+          "description": "어떤 오차가 업무에 어떤 손해를 주는지 고객의 말로 적습니다."
         },
         "error_asymmetry": {
           "anyOf": [
@@ -504,8 +500,7 @@
               "type": "null"
             }
           ],
-          "description": "과소·과대 예측 또는 놓침·헛경보 중 더 부담되는 방향을 적습니다.",
-          "title": "Error Asymmetry"
+          "description": "과소·과대 예측 또는 놓침·헛경보 중 더 부담되는 방향을 적습니다."
         },
         "critical_slices": {
           "anyOf": [
@@ -520,8 +515,7 @@
               "type": "null"
             }
           ],
-          "description": "고객이 특히 중시하는 날짜, 상황 또는 집단입니다.",
-          "title": "Critical Slices"
+          "description": "고객이 특히 중시하는 날짜, 상황 또는 집단입니다."
         }
       },
       "required": [
@@ -535,34 +529,34 @@
         "outcome_columns",
         "accepted_external_tables",
         "rejected_external_tables",
+        "approved_public_sources",
         "capacity",
         "miss_cost",
         "false_alarm_cost",
+        "under_cost",
+        "over_cost",
         "prediction_target",
         "prediction_horizon",
         "error_importance",
         "error_asymmetry",
         "critical_slices"
       ],
-      "title": "DecisionTerms",
       "type": "object"
     },
     "ConsultationQuestions": {
       "type": "object",
-      "description": "자료 ID를 인용하지 않는 ask_questions 전용입니다. propose_scope_adjustment와 submit_consultation_handoff에는 사용할 수 없습니다.",
+      "description": "자료 ID를 인용하지 않는 ask_questions 전용입니다.",
       "additionalProperties": false,
       "properties": {
         "source_turn_ids": {
-          "description": "대화 기록(dialogue 등)에서 role이 customer인 발언의 turn_id만 적습니다. 예시는 [\"customer-1\"]입니다. 마지막 고객 발언과 근거로 쓴 고객 발언을 중복 없이 넣고, 인계에는 수락 발언도 포함합니다. data-profile 같은 자료 ID와 consultation-* 상담 발언 ID는 넣지 않습니다.",
+          "description": "최신 발언을 포함해 근거로 쓴 고객 발언 ID만 한 번씩 적습니다. 예시는 [\"customer-1\"]입니다.",
           "items": {
             "type": "string"
           },
-          "title": "Source Turn Ids",
           "type": "array"
         },
         "questions": {
           "description": "고객에게 확인할 짧은 질문 한두 개입니다.",
-          "title": "Questions",
           "items": {
             "type": "string"
           },
@@ -573,7 +567,6 @@
           "items": {
             "type": "string"
           },
-          "title": "Open Questions",
           "type": "array"
         }
       },
@@ -587,13 +580,12 @@
   "additionalProperties": false,
   "properties": {
     "action": {
-      "description": "정보 확인에는 ask_questions를 씁니다. 자료를 인용하지 않으면 ConsultationQuestions, 자료를 인용하면 ConsultationPayload를 씁니다. 범위 제안에는 propose_scope_adjustment, 수락받은 범위의 인계에는 submit_consultation_handoff를 씁니다. 두 action 모두 ConsultationPayload만 사용합니다.",
+      "description": "일반 질문은 ask_questions, 정식 제안은 propose_scope_adjustment, 수락 후 인계만 submit_consultation_handoff입니다.",
       "enum": [
         "ask_questions",
         "propose_scope_adjustment",
         "submit_consultation_handoff"
       ],
-      "title": "Action",
       "type": "string"
     },
     "payload": {

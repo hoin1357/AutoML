@@ -118,7 +118,7 @@ _LEGACY_BRANCHES = {
     ("screen_candidate", "patch"): {"patch"},
     ("screen_candidate", "custom"): {"custom"},
 }
-_PUBLIC_PAYLOAD_FIELDS = set().union(*_PUBLIC_BRANCHES.values(), _SOURCE_OPTIONS)
+_PUBLIC_PAYLOAD_FIELDS = set().union(*_PUBLIC_BRANCHES.values(), _SOURCE_OPTIONS, {"experiment"})
 _PAYLOAD_FIELDS = _PUBLIC_PAYLOAD_FIELDS | (_LEGACY_PAYLOAD_FIELDS - {"implementation_kind"})
 SCHEMA_VERSION = "candidate-design-turn.v1"
 
@@ -132,13 +132,16 @@ def _optional_fields(action):
 
 
 def _action_schema(schema):
-    """Advertise source submissions; old shapes remain valid for internal replay."""
+    """Advertise Python and short experiments; old shapes remain valid for replay."""
     for field in _LEGACY_PAYLOAD_FIELDS:
         schema["properties"].pop(field, None)
     schema["oneOf"] = []
-    for action, required in _PUBLIC_BRANCHES.items():
+    branches = list(_PUBLIC_BRANCHES.items())
+    branches.extend((action, {"experiment"}) for action in sorted(_SUBMISSION_ACTIONS))
+    for action, required in branches:
         properties = {"action": {"const": action}}
-        disallowed = _PUBLIC_PAYLOAD_FIELDS - required - _optional_fields(action)
+        optional = set() if "experiment" in required else _optional_fields(action)
+        disallowed = _PUBLIC_PAYLOAD_FIELDS - required - optional
         properties.update({name: {"type": "null"} for name in sorted(disallowed)})
         properties.update({name: {"not": {"type": "null"}} for name in sorted(required)})
         schema["oneOf"].append({"properties": properties, "required": sorted({"action", *required})})
@@ -151,6 +154,7 @@ class DesignAction(CandidateDTO):
                     "request_library", "needs_enrichment", "stop_and_promote", "explore_workspace", "deploy_rule"]
     workspace: WorkspaceAction | None = None
     source_code: str | None = Field(default=None, min_length=1, max_length=131072)
+    experiment: dict[str, JsonValue] | None = Field(default=None, min_length=1)
     family_id: str | None = Field(default=None, min_length=1, max_length=128)
     required_libraries: list[str] | None = None
     implementation_kind: Literal["compose", "patch", "custom"] | None = None
@@ -168,7 +172,22 @@ class DesignAction(CandidateDTO):
 
     @model_validator(mode="after")
     def check_action(self):
-        if self.implementation_kind is None:
+        if self.implementation_kind is None and self.action in _SUBMISSION_ACTIONS and self.experiment is not None:
+            required, optional = {"experiment"}, set()
+            if "experiments" in self.experiment:
+                # Validate individual proposals only when their evaluation is admitted.
+                items = self.experiment["experiments"]
+                if (set(self.experiment) - {"shared", "experiments"}
+                        or not isinstance(self.experiment.get("shared", {}), dict)
+                        or not isinstance(items, list) or not items):
+                    raise ValueError("Use a nonempty experiments list with an optional shared object.")
+            elif "parent_bundle_id" in self.experiment:
+                parent_id = self.experiment["parent_bundle_id"]
+                if not isinstance(parent_id, str) or not parent_id.strip():
+                    raise ValueError("Experiment parent_bundle_id must identify a saved candidate.")
+            elif "estimator_id" not in self.experiment:
+                raise ValueError("New experiments require estimator_id.")
+        elif self.implementation_kind is None:
             required = _PUBLIC_BRANCHES[self.action]
             optional = _optional_fields(self.action)
         else:
@@ -190,3 +209,4 @@ class CandidateDesignTurn(DesignAction):
     hypothesis: str | None = Field(default=None, min_length=1)
     target_weakness: str | None = Field(default=None, min_length=1)
     expected_gain_note: str | None = Field(default=None, min_length=1)
+    research_note: str | None = Field(default=None, min_length=1, max_length=1200)

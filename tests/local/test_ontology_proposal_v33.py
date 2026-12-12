@@ -69,7 +69,17 @@ def test_observations_and_property_metadata_survive_broker_linkml_and_design(mon
         "decision_time": "Prior day", "approved_inputs": ["planned_units"],
         "outcome_columns": ["confirmed_units"],
     })
-    execution = build_execution_contract(package, {**config(), "target_col": "confirmed_units"})
+    assert package.feature_available_on == {"planned_units": "availability_at"}
+    settings = {**config(), "target_col": "confirmed_units", "group_col": "asset"}
+    with pytest.raises(ValueError, match="Dated tables require"):
+        build_execution_contract(package, settings)
+    settings.pop("confirmation_fraction")
+    settings.update(
+        split_mode="chronological", origin_col="day", target_maturity_days=1, holdout_start="2025-01-15",
+        folds=[dict(fold_id="search", train_end="2025-01-02", validation_start="2025-01-04", validation_end="2025-01-06")],
+        confirmation_folds=[dict(fold_id="confirm", train_end="2025-01-08", validation_start="2025-01-10", validation_end="2025-01-12")],
+    )
+    execution = build_execution_contract(package, settings)
     monkeypatch.setattr(context, "_runtime_context", lambda: ({}, [], "unavailable"))
     design = context.build_model_design_context(package, execution)["ontology"]
     assert design["observations"] == payload["observations"]

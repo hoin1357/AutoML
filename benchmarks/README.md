@@ -47,12 +47,16 @@ $customerModel = 'gpt-6.1-terra'
     --output-dir var/benchmark-uci-bank `
     --provider codex-cli --model $serviceModel `
     --customer-provider codex-cli --customer-model $customerModel `
-    --offline
+    --no-public-data
 ```
 
-다른 사례는 표에서 해당하는 CSV, 설정, 모의 고객 카드를 골라 함께 바꾸고 새 출력 폴더를 지정합니다. `--offline`은 공개 데이터 HTTP 조회를 끕니다. LLM 호출은 지정한 연결을 사용합니다. 시애틀이나 NYC 사례에서 고객이 허용한 공개 자료 보강을 시험할 때는 이 옵션을 뺍니다.
+다른 사례는 표에서 해당하는 CSV, 설정, 모의 고객 카드를 함께 바꾸고 새 출력 폴더를 지정합니다. `--no-public-data`는 외부 자료 조회와 추가 라이브러리 설치를 끕니다. 지정한 LLM에는 상담 내용과 자료 요약 등이 전달되며, 웹 검색 도구는 제공하지 않습니다. Kaggle·GitHub 해답이나 비교 대상 코드를 입력하지 마세요. 사전학습으로 이미 알려진 지식의 영향은 분리할 수 없습니다. 원격 LLM도 금지하는 검증에는 Python 모의 응답과 `offline=True`를 사용합니다.
+
+실험 비용은 `pipeline_summary.json`의 `llm_usage.total`과 `stages.design_run.llm_usage`를 나눠 확인합니다. 전체에는 모의 고객과 상담, 온톨로지, 분할 설계 호출도 포함됩니다. 기본 24시간·100만 토큰은 모델 설계 단계에만 적용됩니다. 일부 호출의 사용량이 빠졌다면 `tokens`는 `null`이며 `known_tokens`는 확인된 부분합입니다. [사용량과 재시도 기록](../docs/model-lab.md#통합-실행의-llm-사용량)
+
+호텔 예약의 `duplicate_group_columns`는 결정 전 입력 29개가 모두 같은 행을 같은 쪽에 둡니다. 119,390행 중 기존 최종 평가 23,878행에서 개발 자료와 입력이 겹친 행은 7,733개였고 새 최종 평가 24,128행에서는 0개였습니다. 이는 동일한 관측 입력을 묶은 결과이며 실제 예약의 동일 여부는 알 수 없습니다. 내부 교차 검증 분할은 그대로입니다. 아래 run4 점수는 이전 분할의 기록이므로 새 조건에서는 모델과 기준 규칙 모두 다시 평가해야 합니다.
 
 ## 결과 예시
 
-- 호텔 예약 `run4` 고객 보고서입니다. 보류 평가에서 평균 의사결정 비용이 기준 규칙의 0.2516점/건에서 0.1646점/건으로 낮아졌습니다. 확인 전화의 현장 효과는 별도 검증 대상입니다. [호텔 고객 보고서](sample_reports/hotel_booking_customer_report.md)
+- [호텔 고객 보고서](sample_reports/hotel_booking_customer_report.md)는 기존 `run4` 평가 결과를 새 양식으로 옮긴 예시입니다. 건당 평균 점수는 보증금 유형별 과거 취소율 규칙 0.251570점, 새 예측 0.164587점입니다. 23,878건에 대해 놓침 1점, 헛경보 2점을 적용한 총점과 놓친 건수로 헛경보 건수를 계산했습니다. 확인 전화의 실제 효과는 별도 검증이 필요합니다.
 - 신용카드 실상담 합의 예시입니다. 상담에서는 개발 표본 24,000명의 자료 요약을 보고, 과거 기준월에 연체한 고객의 이후 3개월 납부 총액을 집계하기로 했습니다. 3개월 뒤 미납 잔액 예측은 보류했습니다. 위 모의 고객 카드는 별도로 추가한 다음 달 미납 분류 예제입니다. 합의 예시 JSON에는 상담 원본 영수증과 전체 대화가 없어 `--agreement`로 실행할 수 없습니다. [신용카드 실상담 합의](sample_reports/credit_card_live_consultation_handoff.json)

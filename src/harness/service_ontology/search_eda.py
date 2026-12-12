@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 from pathlib import Path
+import re
 from tempfile import TemporaryDirectory
 from time import sleep
 from typing import Literal, Self
@@ -26,7 +27,7 @@ from harness.model_lab.design_package import (
 )
 from harness.model_lab.orchestration.context import project_decision_summary
 from harness.model_lab.orchestration.journal import DesignJournal, atomic_json
-from harness.model_lab.orchestration.workspace import SearchWorkspace
+from harness.model_lab.orchestration.workspace import SearchWorkspace, _aggregate_stdout
 
 from .catalog import OntologyObservation, ServiceOntology
 
@@ -36,7 +37,8 @@ _LOG = logging.getLogger(__name__)
 _DIRECTORY = "search_eda"
 _RECEIPT = "search_eda.json"
 _ONTOLOGY = "ontology.json"
-_SCHEMA_VERSION = "ontology-search-eda.v2"
+_SCHEMA_VERSION = "ontology-search-eda.v3"
+_PRIOR_SCHEMA = "ontology-search-eda.v2"
 _MAX_RECEIPT_BYTES = 3_999_999
 # Leave room for 23 tool records and a finish response of up to 256 KiB.
 _TOOL_TEXT_BYTES = 30_000
@@ -53,6 +55,15 @@ _MERGE_FEEDBACK = {
     "invalid_evidence_tool_ids": (
         "Cite only eligible_evidence_tool_ids in evidence_tool_ids. list_files cannot be cited. "
         "Eligible tools must show results from reading Search rows."
+    ),
+    "calculation_required": (
+        "A file preview cannot establish a pattern. Cite a successful run_python aggregation "
+        "with positive n and a numeric metric beyond n, "
+        "or mark an untested idea as hypothesis or caveat."
+    ),
+    "unknown_metric": (
+        "Cite exact tool-NN.metric_name keys from numeric run_python results listed in evidence_tool_ids. "
+        "Include the sample size and only the few metrics needed for this observation."
     ),
 }
 _TOOL_REJECTION_REASONS = {
@@ -131,22 +142,82 @@ def _eligible_evidence_tool_ids(evidence) -> set[str]:
     return {tool["tool_id"] for tool in evidence if _inspected_search(tool)}
 
 
-def _merge(ontology, observations, evidence):
+def _numeric_evidence(item, refs, eligible):
+    """Keep exact numeric references, even when a whole tool output exceeds the evidence budget."""
+    outputs = {}
+    for ref in refs:
+        tool = eligible[ref]
+        result = tool["result"]
+        if not result.get("aggregate_only"):
+            continue
+        if tool["action"] == "read_file":
+            rows = json.loads(result["content"])["rows"]
+            if type(rows) is int and rows > 0:
+                outputs[ref] = {"n": rows}
+        else:
+            text, _ = _aggregate_stdout(result["stdout"])
+            if not text:
+                raise _MergeRejected("calculation_required")
+            outputs[ref] = json.loads(text)
+    cited = re.findall(r"(tool-[0-9]{2})\.([A-Za-z][A-Za-z0-9_]*)", item.evidence)
+    selected = {ref: {"n": metrics["n"]} for ref, metrics in outputs.items()}
+    for ref, key in cited:
+        if ref not in outputs or key not in outputs[ref]:
+            raise _MergeRejected("unknown_metric")
+        selected[ref][key] = outputs[ref][key]
+    if item.kind in {"observed", "quirk"} and outputs:
+        values = selected if cited else outputs
+        if not any(eligible[ref]["action"] == "run_python" and metrics["n"] > 0
+                   and any(key != "n" and value is not None for key, value in metrics.items())
+                   for ref, metrics in values.items()):
+            raise _MergeRejected("calculation_required")
+    if len(canonical_json(selected)) > 2_000:
+        raise _MergeRejected("unknown_metric")
+    if not cited:
+        # Preserve complete key/value pairs and all sample sizes for free-text citations.
+        remaining = 2_000 - len(canonical_json(selected))
+        for ref, values in outputs.items():
+            budget = remaining // len(outputs)
+            for key, value in values.items():
+                if key != "n":
+                    budget -= len(canonical_json({key: value})) - 1
+                    if budget < 0:
+                        break
+                    selected[ref][key] = value
+    return canonical_json(selected) if selected else ""
+
+
+def _merge(ontology, observations, evidence, *, legacy=False):
     additions = []
     observation_ids = {item.observation_id for item in ontology.observations}
     properties = _known_ontology_properties(ontology)
-    eligible = _eligible_evidence_tool_ids(evidence)
+    eligible = {tool["tool_id"]: tool for tool in evidence if _inspected_search(tool)}
     for item in observations:
         if item.observation_id in observation_ids:
             raise _MergeRejected("duplicate_observation_id")
         if not set(item.related_properties) <= properties:
             raise _MergeRejected("unknown_related_properties")
         refs = list(dict.fromkeys(item.evidence_tool_ids))
-        if not set(refs) <= eligible:
+        if not set(refs) <= eligible.keys():
             raise _MergeRejected("invalid_evidence_tool_ids")
+        calculations = [eligible[ref]["result"] for ref in refs if eligible[ref]["action"] == "run_python"]
+        if item.kind in {"observed", "quirk"} and not calculations:
+            raise _MergeRejected("calculation_required")
         observation_ids.add(item.observation_id)
         draft = item.model_dump(exclude={"evidence_tool_ids"})
-        draft["evidence"] = f"Search EDA ({', '.join(refs)}). {item.evidence}"
+        # A successful read proves access, not the truth of free-form model claims.
+        # Keep the submitted evidence in the receipt. Forward only numeric tool output.
+        draft["kind"] = "caveat" if item.kind in {"caveat", "quirk"} else "hypothesis"
+        draft["evidence"] = f"Search EDA ({', '.join(refs)}). LLM 해석은 미검증입니다."
+        if legacy:
+            # Replay existing v2 receipts exactly against their published ontology digest.
+            outputs = " ".join(_json_prefix(
+                [result["stdout"] for result in calculations if result.get("aggregate_only")], 2_000))
+        else:
+            outputs = _numeric_evidence(item, refs, eligible)
+            draft["evidence"] += f" 제출 유형 {item.kind}."
+        if outputs:
+            draft["evidence"] += " 집계 코드 출력 " + outputs
         additions.append(OntologyObservation.model_validate(draft).model_dump(mode="json"))
     document = ontology.model_dump(mode="json")
     if additions:
@@ -207,7 +278,7 @@ def _record_tool(entry, turn, result):
     return {**entry, "status": status, "result": result, "request": request}
 
 
-def _run_agent(transport, instruction, workspace, ontology, decision_summary, contract_id, max_turns):
+def _run_agent(transport, instruction, workspace, ontology, decision_summary, contract_id, max_turns, inventory):
     schema = canonical_json(SearchEDATurn.model_json_schema())
     known_properties = sorted(_known_ontology_properties(ontology))
     existing_ids = sorted(item.observation_id for item in ontology.observations)
@@ -229,9 +300,14 @@ def _run_agent(transport, instruction, workspace, ontology, decision_summary, co
             "must_finish_now": remaining_turns <= 1,
             "tool_history": [{key: value for key, value in item.items() if key not in {"request", "result"}}
                              for item in tools],
-            "recent_tool_results": tools[-4:],
+            # Retain the last request for follow-up edits. Older code stays in the receipt.
+            "recent_tool_results": [
+                {key: value for key, value in tool.items() if key != "request"} for tool in tools[-4:-1]
+            ] + tools[-1:],
             "feedback": feedback,
         }
+        if not tools:
+            context.update(inventory)
         if transport_status is not None:
             context["transport_status"] = transport_status
         validate_output({"feedback": feedback, "transport_status": transport_status}, instruction)
@@ -330,13 +406,19 @@ def explore_search(
             raise ValueError("Search EDA requires a run directory without prior EDA or model design.")
         with TemporaryDirectory(dir=output, prefix=".search-eda-", ignore_cleanup_errors=True) as temporary:
             staging = Path(temporary) / _DIRECTORY
-            workspace = SearchWorkspace(staging / "search_workspace", source, package, contract)
+            workspace = SearchWorkspace(staging / "search_workspace", source, package, contract,
+                                        aggregate_only=transport.live)
             with (workspace.workspace_dir / "search_data.csv").open(encoding="utf-8", newline="") as stream:
-                search_rows = sum(1 for row in csv.reader(stream) if row) - 1
+                reader = csv.reader(stream)
+                columns = next(reader, [])
+                search_rows = sum(1 for row in reader if row)
             if search_rows <= 0:
                 raise ValueError("The locked Search workspace contains no usable rows.")
+            inventory = {"workspace_files": workspace.list_files()["files"], "search_rows": search_rows,
+                         "search_columns": _json_prefix(columns, _FILE_READ_BYTES), "column_count": len(columns)}
+            validate_output(inventory, instruction)
             merged, tools, observations, attempts = _run_agent(
-                transport, instruction, workspace, ontology, decision_summary, contract.contract_id, max_turns,
+                transport, instruction, workspace, ontology, decision_summary, contract.contract_id, max_turns, inventory,
             )
             workspace.write_ontology(merged)
             atomic_json(staging / _ONTOLOGY, merged.model_dump(mode="json"))
@@ -368,7 +450,7 @@ def load_search_eda(output_dir, package, contract, development_sha256, *, search
     try:
         require_plain(directory)
         receipt = json.loads(read_artifact_bytes(directory / _RECEIPT, limit=_MAX_RECEIPT_BYTES))
-        if (receipt.get("schema_version") != _SCHEMA_VERSION or receipt.get("status") != "completed"
+        if (receipt.get("schema_version") not in (_SCHEMA_VERSION, _PRIOR_SCHEMA) or receipt.get("status") != "completed"
                 or receipt.get("binding") != _binding(package, contract, development_sha256)
                 or receipt.get("confirmation_rows_exposed") != 0 or receipt.get("holdout_rows_exposed") != 0):
             raise ValueError("Invalid or mismatched Search EDA binding.")
@@ -376,7 +458,8 @@ def load_search_eda(output_dir, package, contract, development_sha256, *, search
         tools = receipt["tools"]
         if canonical_sha256(tools) != receipt.get("tools_sha256") or not any(_inspected_search(tool) for tool in tools):
             raise ValueError("No audited Search inspection in the EDA evidence.")
-        merged = _merge(ServiceOntology.model_validate(package.ontology), drafts, tools)
+        merged = _merge(ServiceOntology.model_validate(package.ontology), drafts, tools,
+                        legacy=receipt["schema_version"] == _PRIOR_SCHEMA)
         document = read_artifact_bytes(directory / _ONTOLOGY)
         if merged != ServiceOntology.model_validate_json(document) or merged.digest() != receipt["ontology_sha256"]:
             raise ValueError("Invalid Search EDA ontology digest.")

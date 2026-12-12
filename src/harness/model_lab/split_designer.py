@@ -8,6 +8,7 @@ from io import BytesIO
 import json
 import logging
 from pathlib import Path
+import re
 from time import sleep
 from typing import Literal
 
@@ -19,14 +20,15 @@ from harness.broker.injection_guard import InjectionBlocked, validate_output
 from harness.broker.release import canonical_json, split_design_instruction
 from harness.broker.transport import APITransport, TransportFailure, send_attempt, transport_retry_delay
 from harness.contracts.common import Contract, Text
+from harness.contracts.consultation import _scope_keys
 from harness.contracts.modeling import ObjectiveSpec
 
 from . import _referee_data, referee
-from ._referee_evidence import _COMPARISONS, parse_search_slice_specs
+from ._referee_evidence import _COMPARISONS, _slice_mask, parse_search_slice_specs
 from ._referee_metrics import METRIC_REGISTRY, validate_objective
 from .design_package import (
-    ExecutionContract, ValidatedDesignPackage, build_execution_contract,
-    execution_contract_to_referee_recipe,
+    ExecutionContract, RegressionCostConflict, ValidatedDesignPackage, build_execution_contract,
+    execution_contract_to_referee_recipe, regression_cost_objective,
 )
 
 _BASELINE_FIELDS = ("temporal_rule_baselines", "rule_baselines", "categorical_rule_baselines")
@@ -205,7 +207,7 @@ def _consultation_summary(package, terms):
     decision = {name: terms[name] for name in (
         "action", "decision_time", "prediction_target", "prediction_horizon", "comparison", "error_importance", "error_asymmetry",
     ) if isinstance(terms.get(name), str)}
-    for name in ("capacity", "miss_cost", "false_alarm_cost"):
+    for name in ("capacity", "miss_cost", "false_alarm_cost", "under_cost", "over_cost"):
         if type(terms.get(name)) in (int, float):
             decision[name] = terms[name]
     critical_slices = terms.get("critical_slices")
@@ -284,6 +286,43 @@ class _InvalidSplit(ValueError):
     def __init__(self, code: str, fold_row_counts: list[dict] | None = None):
         super().__init__(code)
         self.fold_row_counts = fold_row_counts
+
+
+class UnresolvedEvaluationCriteria(_InvalidSplit):
+    """The accepted terms could not be translated into a usable evaluation."""
+
+    def __init__(self, guidance: str, limitation: str):
+        super().__init__(guidance)
+        self.limitations = (limitation,)
+
+
+def _check_critical_slices(terms, recipe, folds):
+    labels = terms.get("critical_slices") or []
+    required = _scope_keys(labels)
+    if not required:
+        return
+    # Use the referee's own visibility mask, and only Search validation rows.
+    # Confirmation values must never determine a revised slice definition.
+    for spec in recipe.slice_specs:
+        key = _scope_keys([spec.slice_id])
+        if not required.intersection(key):
+            continue
+        for fold in folds:
+            if fold.fold_id not in recipe.search_fold_ids:
+                continue
+            visible = _referee_data._view(fold.evaluation, recipe, (spec.column,), include_target=False)
+            try:
+                if _slice_mask(visible[spec.column], spec).any():
+                    required -= key
+                    break
+            except (TypeError, ValueError):
+                break
+    if required:
+        missing = ", ".join(label for label in labels if _scope_keys([label]) & required)
+        raise UnresolvedEvaluationCriteria(
+            "Each critical_slices label needs a matching slice_id and a condition with visible Search rows.",
+            f"합의한 중요 구간({missing})을 승인된 입력과 개발 검증 표본으로 평가할 수 없습니다.",
+        )
 
 
 def _windows(windows):
@@ -389,7 +428,19 @@ def validate_split_plan(
             merged["objective_spec"] = plan.objective_spec.model_dump(mode="json")
     try:
         contract = build_execution_contract(package, merged)
+        # Old receipts may carry explicit ratios in prose only. Flag unhandled
+        # ratios without inferring which direction costs more from word order.
+        if (contract.task == "regression" and contract.prediction_spec.primary_metric != "asymmetric_cost"
+                and terms.get("under_cost") is None and terms.get("over_cost") is None
+                and re.search(r"\d\s*(?:배|times\b|(?:[:：]|대|vs\.?|versus)\s*\d)",
+                              terms.get("error_asymmetry") or "", re.IGNORECASE)):
+            raise RegressionCostConflict()
         recipe_document = execution_contract_to_referee_recipe(contract)
+    except RegressionCostConflict:
+        raise UnresolvedEvaluationCriteria(
+            "Use asymmetric_cost with the agreed under_cost and over_cost, or null for locked numeric costs.",
+            "합의한 과소·과대 예측 비용을 반영한 평가 기준을 확정하지 못했습니다.",
+        ) from None
     except (ValueError, TypeError, KeyError) as exc:
         raise _InvalidSplit(_contract_error_reason(
             exc, ExecutionContract, fallback="build_execution_contract_failed",
@@ -429,6 +480,7 @@ def validate_split_plan(
     ]
     if insufficient:
         raise _InvalidSplit("insufficient_fold_rows", insufficient)
+    _check_critical_slices(terms, recipe, folds)
     if recipe.task in {"binary", "multiclass"}:
         if recipe.chronological:
             recipe = _resolve_classes(recipe, search)
@@ -482,13 +534,22 @@ def design_splits_with_llm(
         terms, ("gate_metric", "capacity", "miss_cost", "false_alarm_cost", "slice_specs", *_BASELINE_FIELDS),
     ).items() if value is not None})
     task = base_config.get("task")
-    agreed_objective = terms.get("objective_spec") or base_config.get("objective_spec")
+    # A split proposal cannot resolve a conflict between two immutable settings.
+    try:
+        cost_objective = regression_cost_objective(terms, base_config)
+    except RegressionCostConflict:
+        raise UnresolvedEvaluationCriteria(
+            "The configured objective conflicts with the agreed under_cost and over_cost.",
+            "실행 설정의 평가 지표와 합의한 과소·과대 예측 비용이 일치하지 않습니다.",
+        ) from None
+    agreed_objective = cost_objective or terms.get("objective_spec") or base_config.get("objective_spec")
     if agreed_objective not in (None, {}):
         summary["objective_spec"] = validate_objective(task, agreed_objective).model_dump(mode="json")
     payload = {
         "metadata": metadata, "base_config": summary, "consultation": _consultation_summary(package, terms),
         "objective_options": {metric_id: {"params": list(metric.params), "lower_is_better": metric.lower_is_better}
-                              for metric_id, metric in METRIC_REGISTRY.items() if task in metric.tasks},
+                              for metric_id, metric in METRIC_REGISTRY.items() if task in metric.tasks
+                              and (not agreed_objective or metric_id == summary["objective_spec"]["metric_id"])},
         "min_train_rows": min_train_rows, "min_val_rows": min_val_rows,
     }
     validate_output(payload, "")
@@ -525,6 +586,8 @@ def design_splits_with_llm(
             contract = validate_split_plan(plan, content, package, base_config,
                                            min_train_rows=min_train_rows, min_val_rows=min_val_rows)
         except _InvalidSplit as exc:
+            if isinstance(exc, UnresolvedEvaluationCriteria) and attempt == max_attempts:
+                raise
             reason = str(exc)
             if exc.fold_row_counts is not None:
                 payload["fold_row_counts"] = exc.fold_row_counts

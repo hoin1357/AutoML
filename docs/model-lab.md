@@ -4,23 +4,72 @@
 
 `harness run-pipeline`은 보류 분리부터 고객 보고서까지 실행합니다. 아래 명령은 단계별 결과나 계약을 직접 준비해 실행할 때 사용합니다. [전체 흐름 실행 예시](../README.md#전체-흐름-실행)
 
-통합 실행은 고객 보고서에 제한된 수의 비식별 오차 예시를 내보낼 수 있습니다. 제외하려면 `--config` JSON에 `"release_error_examples": false`를 지정합니다. 단계별 실행에서 쓰는 심판 레시피는 기본으로 예시를 내보내지 않습니다.
+통합 실행은 `08_report/customer_report.json`에 제한된 수의 비식별 오차 예시를 내보낼 수 있습니다. 제외하려면 `--config` JSON에 `"release_error_examples": false`를 지정합니다. 단계별 실행에서 쓰는 심판 레시피는 기본으로 예시를 내보내지 않습니다.
 
 ## 분할에서 모델 설계까지
 
 `model-lab prepare-data`는 검토한 원천 명세로 데이터를 가공합니다. `model-lab build-package`는 1차 온톨로지와 고객 합의를 검증합니다. `model-lab design-splits`는 고객이 중요하게 보는 오차와 구간을 반영해 Search, Hidden Confirmation, Final Holdout을 확정합니다.
 
+회귀에서 과소·과대 비용이 각각 1이면 평균 절대오차(MAE)와 가중 비용의 점수가 같습니다. 프로그램은 둘을 같은 조건으로 처리하고 등록된 평가 기준을 유지합니다. 비용이 각각 2이면 점수가 두 배가 되므로 MAE와 구분합니다. 고정된 비용과 지표가 충돌하면 분할 설계 LLM을 호출하기 전에 사유를 알립니다.
+
 `ontology explore-search`는 2차 온톨로지에 Search EDA 관찰과 근거를 남깁니다. `model-lab design-run --search-eda <결과 폴더>`는 계약과 일치하는 EDA 결과를 사용합니다. 모델 설계의 `explore_workspace`는 격리된 `search_workspace`에서 승인된 열과 Search 행을 담은 `search_data.csv`, 온톨로지, 공개 계약 필드, 후보의 Search 예측과 집계를 확인합니다. 확인·보류 성적은 모델 설계 문맥에 전달하지 않습니다.
 
 `screen_candidate`는 가설을 빠르게 비교하고 `submit_candidate`는 전체 Search 폴드를 평가합니다. 확인 평가에는 전체 Search를 통과한 후보를 한 개 선정합니다. 후보가 통과하면 `ready_for_holdout`, 규칙을 권고하면 `deploy_rule`, 자료가 더 필요하면 `needs_enrichment`로 기록합니다.
 
-모델 설계의 턴·후보·누적 실패·빠른 평가·탐색·조회 횟수와 전체 시간 한도는 기본 `None`입니다. `design-run`의 `--max-turns`, `--max-candidates`, `--max-runtime-seconds` 등으로 제한할 수 있습니다. 기본값은 연속 실패 8회 중단과 라이브러리 요청 10회입니다. `request_library`는 승인 목록에 있는 배포판의 설치를 요청할 수 있습니다. 설치는 기본 허용이며 `design-run --no-allow-library-install`로 끌 수 있습니다.
+`run-pipeline`과 `model-lab design-run`에서 모델 설계 예산을 `--max-runtime-seconds 86400 --max-tokens 1000000`으로 기본 설정합니다. 상담, 온톨로지, 분할 설계, Search EDA, 최종 봉인 평가에는 이 예산을 적용하지 않습니다. 설계 AI는 예산을 다 쓰기 전에 종료할 수 있습니다. 이때도 확인 검증과 봉인 평가 조건을 그대로 적용합니다.
+
+설계 요청을 보내기 전에 남은 예산과 요청 크기를 확인합니다. 응답 후에는 재시도와 잘못된 응답까지 포함해 실제 입력·출력 토큰을 합산합니다. 사용량이 없으면 요청과 수신한 응답의 UTF-8 바이트 수로 추정합니다. `design-run --resume`에서도 사용량을 이어서 계산합니다.
+
+**Codex CLI는 공급자 측에서 응답 길이를 남은 토큰 수로 강제 제한하지 않습니다.** 기본 100만 토큰은 다음 설계 요청을 보낼지 판단하는 기준입니다. 마지막 응답으로 한도를 넘을 수 있으며 이미 시작한 작업도 시간 한도를 넘길 수 있습니다.
+
+`budget_signal.likely_last_turn`은 남은 시간·토큰·턴 수와 지금까지의 턴당 평균 사용량으로 다음 요청이 어려울 수 있음을 알립니다. 이 신호만으로 연구를 끝내거나 후보를 채택하지 않습니다. 전송할 문맥이 토큰 한도에 가까우면 `decision_summary_only`로 고객 합의, 평가 조건, 현재 성과, 연구 노트와 예산을 우선 전달합니다.
+
+턴·후보·누적 실패·빠른 평가·탐색·조회 횟수는 기본 `None`입니다. `design-run`의 `--max-turns`, `--max-candidates` 등으로 제한할 수 있습니다. 기본값은 연속 실패 8회 중단과 라이브러리 요청 10회입니다. `request_library`는 승인 목록에 있는 배포판의 설치를 요청할 수 있습니다. 설치는 기본 허용이며 `design-run --no-allow-library-install`로 끌 수 있습니다.
+
+### 통합 실행의 LLM 사용량
+
+`run-pipeline`이 기록하는 전체 사용량과 모델 설계 예산은 범위가 다릅니다. `pipeline_summary.json`의 `llm_usage.total`은 모의 고객을 포함한 전체 호출, `llm_usage.by_schema`는 응답 형식별 집계, `stages.<단계>.llm_usage`는 단계별 집계입니다. `llm_attempts.jsonl`에는 재시도를 포함해 전송 시도마다 한 줄씩 남습니다.
+
+- `tokens`는 입력과 출력의 합입니다. 캐시 입력과 추론 출력은 이미 포함되어 있습니다. 사용량이 하나라도 빠지면 합계는 `null`입니다. 이때 `known_tokens`는 확인된 부분합이고 `unknown_usage_calls`는 사용량이 불완전한 호출 수입니다.
+- `failed_calls`는 전송 실패 횟수이고 `seconds`는 응답 대기 시간의 합입니다. `message_bytes`는 메시지 본문, `request_bytes`는 CLI 프롬프트 또는 API 입력 배열의 UTF-8 크기입니다. `original_schema_bytes`와 `schema_bytes`로 출력 스키마의 축약 전후 크기를 비교합니다. 바이트 수와 토큰 수는 단위가 다릅니다.
 
 ## 고정 심판과 자유 주방
 
 자유 주방은 모델 설계 AI가 작성한 `candidate_pipeline.py`를 격리 프로세스에서 실행합니다. 고정 심판은 학습·검증 분할, 입력 시점, 평가지표, 단순 규칙 비교와 보류 채점을 맡습니다. 이 경로는 회귀, 이진 분류, 다중클래스 분류, 순위를 지원합니다. 아래의 온톨로지 기반 명령도 계속 사용할 수 있습니다.
 
+### Search에서 오차 분석하기
+
+`explore_workspace`의 `run_python`에서 Search 예측을 분석합니다. 회귀 예측이나 0·1 이진 분류의 양성 확률이면 `lab.residuals`로 실제값에서 예측값을 뺀 잔차와 절대 오차를 얻습니다. 아래 `후보ID`는 같은 실행의 실제 `bundle_id`로 바꿉니다. 원본 행은 작업공간에 두고 `emit`으로 표본 수와 수치 집계를 한 번만 출력합니다.
+
+```python
+df = lab.residuals('후보ID')
+emit(len(df), mae=df.abs_error.mean(), under_rate=(df.residual > 0).mean())
+```
+
+`lab.error_summary('후보ID')`는 전체와 오차가 큰 폴드의 집계를, `lab.compare_features('기준ID', '변경ID')`는 같은 Search 행에서 두 후보의 오차 차이를 출력합니다. 각각 별도로 실행합니다. `mae_gain`이 양수이면 두 번째 후보의 평균 절대 오차가 더 작습니다. 이 차이만으로 조치의 인과 효과를 판단할 수 없습니다.
+
+Search EDA에서 `tool-03.group_mae`처럼 실행한 도구와 지표를 인용하면 프로그램이 실제 출력값과 표본 수를 전달합니다. 임의의 Python 코드로 계산한 숫자는 각 값의 출처, 계산식의 타당성, 해석까지 보장할 수 없습니다. 중요한 관찰은 해당 집계 코드와 입력 범위를 함께 확인합니다.
+
 ### 후보 작성
+
+`screen_candidate`와 `submit_candidate` 모두 `experiment`에 JSON 문자열을 받습니다. 같은 실행에서 빠른 평가를 거친 표준 후보를 전체 Search에 올리면서 `backlog`를 뺐을 때의 차이를 함께 비교하는 예입니다. 아래는 문자열로 변환하기 전의 값입니다.
+
+```json
+{
+  "shared": {"parent_bundle_id": "후보ID"},
+  "experiments": [{}, {"remove_features": ["backlog"]}]
+}
+```
+
+한 요청의 `experiments`는 같은 평가 단계에서 차례로 실행합니다. 항목별 설정이 `shared`보다 우선하며 `params`는 키별로 합칩니다. `last_batch.results`에는 1부터 시작하는 순번, 상태와 산출된 점수가 남습니다. 한 후보의 `param_grid`는 학습 폴드 안에서 조합을 고르는 용도입니다.
+
+`parent_bundle_id`만 보내면 원래 코드를 재사용합니다. 표준 후보의 직접 입력은 `remove_features`로 일부를 빼거나 `feature_cols`로 교체합니다. 파생 열은 `feature_transform(frame, context)` 함수로 만듭니다. 이 함수와 이력에서 같은 열을 사용하는지도 따로 확인합니다.
+
+자유 설계 후보는 `{"parent_bundle_id":"실제 ID","edits":[["depth=6","depth=7"]]}`처럼 변경할 부분만 보낼 수 있습니다. 각 문자열은 같은 원본에서 정확히 한 번 일치해야 하며 수정 범위가 겹치면 해당 후보만 거절합니다. 프로그램이 수정한 모듈 전체를 다시 검사합니다. 필요하면 전체 코드를 새로 제출할 수 있습니다. [실험 예시와 제약](../src/harness/model_lab/candidates/README.md)
+
+연구자는 다음 판단에 필요한 근거와 가설, 실패한 시도와 다음 계획을 `research_note`에 1,200자까지 남깁니다. 새 노트가 이전 내용을 대체하고 `null`은 기존 내용을 유지합니다.
+
+프로그램은 최근 피드백 8건에서 읽은 관찰과 검사한 후보 코드를 찾아 비교할 때 `research_memory`에 각각 최대 하나씩 담습니다. 빠른 평가 뒤에는 연구자가 확인했던 전체 Search 선두의 ID와 코드 해시가 여전히 일치할 때 그 코드를 유지합니다. 자유 설계 코드는 이때 프로그램이 덧붙인 부분을 제외하고 전달합니다. 관찰은 2 KiB, 조립한 코드는 8 KiB까지 유지하며 토큰이 부족하면 이 항목부터 뺍니다. 원문과 상세 결과는 `read_file`과 `inspect_candidate`로 다시 조회할 수 있습니다.
 
 후보 모듈에는 `fit(train_df, target_col, context)`와 `predict(eval_df, model_state, context)`를 작성합니다. 모델 설계 LLM은 전체 Python 코드를 `source_code`에 담습니다. `pip install -e '.[model-lab]'`로 설치한 `mlkit`의 도구는 `from mlkit import ...`로 재사용합니다. 채점 행에 정답 열을 넘기지 않습니다. 두 함수는 업무 유형과 열 정보인 `task`, `target_col`, `origin_col`, `group_col`, `classes`, `capacity`, `seed`를 `context`에서 읽을 수 있습니다. 시점이 있는 작업의 `predict`에 넘기는 `history_df`에는 해당 원점까지 입력이 공개됐고 해당 원점 전에 정답이 확정된 행만 들어갑니다. 보류 채점 중에는 개발 자료만 이력으로 사용합니다. `history_max_origins`를 지정하면 최근 원점 수만큼 이력을 제공하며 `0`이면 같은 열을 가진 빈 이력을 제공합니다. 생략하면 조건에 맞는 이력을 모두 제공합니다.
 
@@ -94,7 +143,7 @@ python -m harness model-lab referee-feedback --run-dir referee-run-1
 python -m harness model-lab referee-evaluate --run-dir referee-run-1 --holdout evaluator/holdout.csv
 ```
 
-`referee-run`에 아직 없는 출력 폴더를 지정합니다. 후보의 AST를 검사한 뒤 격리 프로세스에서 개발 폴드를 실행합니다. 시간순 검증에서는 대표 원점 이후의 개발 행에서 정답과 등록 특성 값을 변조한 뒤 후보를 다시 학습해 그 원점의 예측을 대조합니다. 후보가 배치 전체 값에 의존하는지도 검사합니다. 같은 원점의 입력에 제한된 수의 미래 행을 붙여 보고, 그 행의 값도 바꿔 예측을 비교합니다. 행 순서를 바꾼 예측과 새 프로세스에서 저장한 상태를 다시 읽은 예측도 대조합니다. 최대 허용 오차는 `1e-12`입니다. 누수가 적발되면 `DISQUALIFIED_LEAKAGE`로 기록합니다. 이미 만들어진 특성 값의 실제 출처와 공개 시각은 자료를 제공하는 시점에 확인해야 합니다.
+`referee-run`에 아직 없는 출력 폴더를 지정합니다. 후보의 AST를 검사한 뒤 격리 프로세스에서 개발 폴드를 실행합니다. 시간순 검증에서는 대표 원점 이후의 개발 행에서 정답과 등록 특성 값을 변조한 뒤 후보를 다시 학습해 그 원점의 예측을 대조합니다. 후보가 배치 전체 값에 의존하는지도 검사합니다. 같은 원점의 입력에 제한된 수의 미래 행을 붙여 보고, 그 행의 값도 바꿔 예측을 비교합니다. 행 순서를 바꾼 예측과 새 프로세스에서 저장한 상태를 다시 읽은 예측도 대조합니다. 최대 허용 오차는 `1e-5`입니다. 누수가 적발되면 `DISQUALIFIED_LEAKAGE`로 기록합니다. 이미 만들어진 특성 값의 실제 출처와 공개 시각은 자료를 제공하는 시점에 확인해야 합니다.
 
 `report.json`의 `deployment_recommendation`이 `deploy_ml`이면 누수·재현성 검사, 등록한 성능 기준, 최강 규칙 대비 개선폭을 모두 충족한 것입니다. 단순 규칙이 등록한 성능 기준을 충족하고 ML의 개선폭이 부족하면 `deploy_rule`을 냅니다. 성능 기준이 없는 자동 설계에서는 Search에서 통과한 ML 후보가 없을 때 가장 강한 단순 규칙을 권고할 수 있습니다. 나머지는 `hold_needs_data_or_enrichment`에 해당합니다.
 

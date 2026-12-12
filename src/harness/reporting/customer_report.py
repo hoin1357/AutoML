@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
 from html import escape
@@ -19,7 +20,7 @@ from tempfile import TemporaryDirectory
 from typing import Any, Literal
 
 import pandas as pd
-from pydantic import Field, PrivateAttr
+from pydantic import Field
 
 from harness.contracts.common import Contract, Text, canonical_sha256
 from harness.contracts.modeling import ObjectiveSpec
@@ -28,25 +29,28 @@ from harness.model_lab.components.objectives import METRIC_REGISTRY, PRIMARY_MET
 TEMPLATE_VERSION = "customer-feedback.v1"
 
 RECOMMENDATION_LABELS: dict[str, tuple[str, str]] = {
-    "deploy_ml": ("AI 모델 적용 권고", "emerald"),
-    "deploy_rule": ("단순 규칙 적용 권고", "amber"),
+    "rule_first": ("상담에서 정한 규칙 우선 검토 · 성능 평가 전", "blue"),
+    "blocked_needs_data": ("자료 부족으로 예측 보류", "amber"),
+    "evaluation_criteria_unresolved": ("합의한 평가 조건을 적용하지 못해 예측 보류", "amber"),
+    "transport_failed": ("모델 설계 요청 실패", "amber"),
+    "no_qualified_candidate": ("검증 기준을 통과한 후보가 없어 적용 보류", "amber"),
+    "confirmation_failed": ("독립 검증을 통과하지 못해 적용 보류", "amber"),
+    "confirmation_interrupted": ("독립 검증이 중단돼 적용 보류", "amber"),
+    "failed": ("모델 설계 실행 실패", "amber"),
+    "deploy_ml": ("AI 모델 시범 사용 권고", "emerald"),
+    "deploy_rule": ("단순 규칙 시범 사용 권고", "blue"),
     "ready_for_holdout": ("공식 평가 대기", "blue"),
     "promote_challenger": ("신규 AI 모델 승격", "emerald"),
     "retain_champion": ("기존 AI 모델 유지", "blue"),
     "fallback_to_rule": ("단순 규칙 유지 권고", "amber"),
     "use_simple_rule": ("단순 규칙 적용 권고", "amber"),
-    "hold_needs_data_or_enrichment": ("추가 데이터 확보 후 재검토", "amber"),
+    "hold_needs_data_or_enrichment": ("자료와 검증 조건을 보완할 때까지 적용 보류", "amber"),
+    "research_budget_exhausted": ("연구 예산 한도에 도달해 적용 보류", "amber"),
     "reject_pipeline": ("적용 보류 (검증 미충족)", "red"),
 }
 
-DRIFT_LABELS: dict[str, tuple[str, str]] = {
-    "healthy": ("정상", "emerald"),
-    "drift_warning": ("성능 저하 주의", "amber"),
-    "degraded": ("성능 저하 경보", "red"),
-    "not_applicable": ("해당 없음", "slate"),
-}
-
 TIER_LABELS: dict[str, str] = {
+    "tier_1_observed_available_at": "기록된 자료 제공 시각을 기준으로 판단 시점에 쓸 수 있던 정보를 구분했습니다.",
     "tier_1_verified_timestamps": "1등급 · 실제 발행·정정 시각 증명 완료",
     "tier_2_csv_conservative_lag": "2등급 · 사후 정정 이력 미보유 (보수적 시점 가정 기반 검증)",
     "tier_3_retrospective_only": "3등급 · 과거 일괄 자료 기반 참고 검증",
@@ -103,38 +107,6 @@ PRIORITY_LABELS: dict[str, tuple[str, str]] = {
     "high_value_enrichment": ("우선 보완", "blue"),
     "recommended": ("권장 확보", "amber"),
     "optional": ("선택 참고", "slate"),
-}
-
-SATISFACTION_LABELS: dict[str, tuple[str, str]] = {
-    "satisfied": ("만족", "emerald"),
-    "partially_satisfied": ("부분 만족", "amber"),
-    "not_satisfied": ("불만족", "red"),
-}
-
-_DESIGN_STATUS_LABELS = {
-    "ready_for_holdout": "공식 평가 대기",
-    "deploy_rule": "규칙의 공식 평가 대기",
-    "needs_enrichment": "추가 자료 확보 후 재검토",
-    "no_qualified_candidate": "통과 후보 없음",
-    "confirmation_failed": "숨은 검증 실패",
-    "confirmation_interrupted": "숨은 검증 중단",
-    "runtime_exhausted": "실행 시간 한도 도달",
-    "transport_failed": "모델 설계 요청 실패",
-    "running": "진행 중",
-    "failed": "실행 실패",
-    "unknown": "결과 미확인",
-}
-
-_SLICE_STATUS_LABELS = {
-    "empty": "표본 없음",
-    "undefined_metric": "평가 점수를 계산할 수 없음",
-    "partial_ranking_queries": "점검 대상 묶음 일부만 포함",
-}
-
-_IMPORTANCE_METHOD_LABELS = {
-    "search_permutation": "이 정보의 값을 섞었을 때 점수가 나빠진 정도",
-    "native_feature_importance": "모델이 계산한 입력별 상대적 비중",
-    "native_absolute_coefficient": "모델이 입력에 준 가중치의 크기",
 }
 
 # Stored labels and identifiers remain available in JSON. Apply these translations
@@ -205,19 +177,20 @@ def humanize_metric(metric_name: str | None) -> tuple[str, bool]:
     return "미기록", True
 
 
-def humanize_rule(rule_name: str | None) -> str:
+def humanize_rule(rule_name: str | None, meanings: dict[str, str] | None = None) -> str:
     if not rule_name:
-        return "등록된 최강 단순 규칙"
+        return "규칙 이름 미기록"
     if rule_name in _RULE_PREFIX_LABELS:
         return _RULE_PREFIX_LABELS[rule_name]
+    _, _, column = rule_name.partition(":")
+    col = (meanings or {}).get(column, column)
+    if rule_name.startswith("feature:"):
+        return f"‘{col}’ 값을 그대로 쓰는 방식"
     if rule_name.startswith("category_prior:"):
-        col = rule_name.split(":", 1)[1]
         return f"구분({col})별 과거 비율 규칙"
     if rule_name.startswith("category_mean:"):
-        col = rule_name.split(":", 1)[1]
         return f"구분({col})별 평균 규칙"
     if rule_name.startswith("category_median:"):
-        col = rule_name.split(":", 1)[1]
         return f"구분({col})별 중앙값 규칙"
     if rule_name.startswith("temporal:"):
         return f"과거 시계열 단순 규칙({rule_name.split(':', 1)[1]})"
@@ -232,6 +205,15 @@ def humanize_model_name(model_id: str | None) -> str:
     return model_id
 
 
+_COUNT_UNITS = {"초", "분", "시간", "일", "주", "개월", "년", "명", "건", "개", "대", "원", "만원", "회"}
+
+
+def _target_label_unit(target: str) -> str:
+    # Only an explicit unit suffix on the agreed target, never a time horizon or column name.
+    match = re.search(r"\(([^()]+)\)\s*$", target)
+    return match[1] if match and match[1] in _COUNT_UNITS else ""
+
+
 def format_number(value: float | int | None, unit: str = "") -> str:
     if value is None:
         return "—"
@@ -239,7 +221,9 @@ def format_number(value: float | int | None, unit: str = "") -> str:
         return "예" if value else "아니요"
     num = float(value)
     abs_val = abs(num)
-    if abs_val >= 1000:
+    if unit in _COUNT_UNITS and abs_val >= 1:
+        formatted = f"{num:,.2f}"
+    elif abs_val >= 1000:
         formatted = f"{num:,.1f}" if abs_val % 1 >= 0.05 else f"{num:,.0f}"
     elif abs_val >= 10:
         formatted = f"{num:,.2f}"
@@ -247,7 +231,9 @@ def format_number(value: float | int | None, unit: str = "") -> str:
         formatted = f"{num:,.3f}"
     else:
         formatted = f"{num:,.4f}"
-    return f"{formatted} {unit}".strip() if unit else formatted
+    if unit in _COUNT_UNITS:
+        return formatted + unit
+    return f"{formatted} {unit}".strip() if unit and unit != "실제값 단위" else formatted
 
 
 class MetricComparisonItem(Contract):
@@ -331,6 +317,9 @@ class DecisionOverview(Contract):
     prediction_horizon: str = ""
     error_importance: str = ""
     error_asymmetry: str = ""
+    input_examples: list[str] = Field(default_factory=list)
+    capacity: int | None = None
+    development_count: int | None = None
     critical_slices: list[str] = Field(default_factory=list)
     objective_spec: ObjectiveSpec | None = None
     objective_explanation: Text
@@ -382,8 +371,6 @@ class SliceComparisonItem(Contract):
 
 
 class CustomerFeedbackReport(Contract):
-    _feature_meanings: dict[str, str] = PrivateAttr(default_factory=dict)
-
     schema_version: Literal["customer-feedback.v1"] = "customer-feedback.v1"
     report_title: Text
     service_name: Text
@@ -399,9 +386,13 @@ class CustomerFeedbackReport(Contract):
     primary_metric_unit: str = ""
     lower_is_better: bool = True
     evaluation_window_summary: Text
+    evaluation_count: int | None = None
     timestamp_tier: Text = "tier_2_csv_conservative_lag"
     timestamp_notice: Text
     target_unit: str = ""
+    consultation_summary: dict[str, Text] = Field(default_factory=dict)
+    prediction_command: Text | None = None
+    prediction_template: Text | None = None
     decision_overview: DecisionOverview | None = None
     validation_summary: str | None = None
     design_summary: DesignJournalSummary | None = None
@@ -423,6 +414,43 @@ class CustomerFeedbackReport(Contract):
     customer_feedback_summary: str | None = None
     customer_satisfaction: str | None = None
     audit_receipts: list[AuditReceiptItem] = Field(default_factory=list)
+
+
+def _consultation_summary(handoff: dict, terms: dict) -> dict[str, str]:
+    reason = {
+        "added_value": "업무에 더 도움이 되도록 상담에서 예측 범위를 조정했습니다.",
+        "feasibility_limit": "현재 자료로 확인할 수 있는 범위에 맞췄습니다.",
+        "customer_revision": "상담 중 요청하신 변경 사항을 반영했습니다.",
+    }.get(handoff.get("adjustment_reason"))
+    fields = {
+        "처음 요청": terms.get("original_option"),
+        "상담에서 정한 방향": handoff.get("proposed_direction"),
+        "조정 이유": reason,
+        "현재 확인하기 어려운 요청": " · ".join(handoff.get("infeasible_requests") or []),
+    }
+    return {label: value for label, value in fields.items() if value and value.strip()}
+
+
+def build_consultation_report(service_name, status, handoff, unresolved=()) -> CustomerFeedbackReport:
+    """Summarize a closed consultation without implying any model or rule was scored."""
+    terms = handoff["decision_terms"]
+    next_step = {
+        "rule_first": "기존 업무와 나란히 규칙을 시험하고 실제 결과를 기록해 오판이 얼마나 생기는지 확인하세요.",
+        "blocked_needs_data": "필요한 자료를 먼저 확보하고, 판단 시점에 그 정보를 알 수 있었는지 확인하세요.",
+        "evaluation_criteria_unresolved": "합의한 평가 조건을 자료에 적용할 수 있을 때까지 기존 절차를 유지하세요.",
+    }[status]
+    missing = [*(handoff.get("required_additional_data") or ()), *(handoff.get("data_limitations") or ()),
+               *handoff["open_questions"], *unresolved]
+    return CustomerFeedbackReport(
+        report_title=f"{service_name} · 상담 결과", service_name=service_name,
+        recommendation_code=status, recommendation_headline=RECOMMENDATION_LABELS[status][0],
+        official_model_name="학습하지 않음", strongest_rule_name="비교하지 않음", primary_metric_name="평가 전",
+        evaluation_window_summary="모델 학습과 독립 평가를 진행하지 않았습니다.",
+        timestamp_tier="not_applicable", timestamp_notice="예측 시점 검증 전", holdout_scored=False,
+        consultation_summary=_consultation_summary(handoff, terms),
+        executive_points=[f"결정 시점 · {terms['decision_time']}", f"지원할 업무 · {terms['action']}", next_step],
+        limitations=list(dict.fromkeys(filter(None, missing))),
+    )
 
 
 def _read_json(path: Path) -> Any:
@@ -449,7 +477,7 @@ def _metric_unit(metric: str | None, target_unit: str) -> str:
     definition = METRIC_REGISTRY.get(metric)
     unit = definition.unit if definition else None
     if unit == "target" or metric in {"max_prediction_bin_abs_bias", "max_quantile_abs_bias", "worst_fold_mae"}:
-        return target_unit or "실제값 단위"
+        return target_unit
     return {"cost_per_row": "비용점/건", "squared_probability": "확률 제곱", "nats": "nat",
             "ratio": "비율(0~1)"}.get(unit, "")
 
@@ -549,6 +577,7 @@ def _objective_overview(
         prediction_horizon=str(terms.get("prediction_horizon") or ""),
         error_importance=str(terms.get("error_importance") or ""),
         error_asymmetry=str(terms.get("error_asymmetry") or ""),
+        capacity=recipe.get("capacity"),
         critical_slices=list(terms.get("critical_slices") or []),
         objective_spec=spec,
         objective_explanation=" ".join(explanation.split()),
@@ -589,6 +618,7 @@ def _search_evidence(
 
 def _slice_comparisons(
     evidence: dict[str, Any], stage: str, metric: str | None, target_unit: str,
+    meanings: dict[str, str],
 ) -> list[SliceComparisonItem]:
     items = []
     rows = evidence.get("slices") or []
@@ -602,7 +632,7 @@ def _slice_comparisons(
             slice_id=row["slice_id"], partition=f"{stage} · {fold}" if fold and fold != "holdout" else stage,
             row_count=row["row_count"], partition_row_count=row.get("fold_row_count"),
             query_count=row.get("query_count"), label=label,
-            rule_name=humanize_rule(row.get("strongest_rule")), model_score=_finite(row.get("model_score")),
+            rule_name=humanize_rule(row.get("strongest_rule"), meanings), model_score=_finite(row.get("model_score")),
             rule_score=_finite(row.get("rule_score")), unit=_metric_unit(key, target_unit),
             lower_is_better=lower, status=row["status"],
         ))
@@ -616,7 +646,7 @@ def _check_status(passed: Any) -> str:
 def _validation_summary(recipe: dict[str, Any], report: dict[str, Any]) -> str | None:
     split = report.get("split_mode") or recipe.get("split_mode")
     if split == "chronological":
-        return "각 검증 기간보다 앞선 자료로 모델을 학습하고, 뒤이어 오는 기간의 결과를 예측했습니다."
+        return "각 검증 기간보다 앞선 자료를 바탕으로 뒤이어 오는 기간의 예측 성능을 확인하는 방식입니다."
     if split == "group_kfold":
         return "같은 묶음이 학습과 평가에 동시에 들어가지 않도록 나누고, 평가 묶음을 바꿔 가며 확인했습니다."
     if split == "stratified_kfold":
@@ -633,7 +663,9 @@ def _feature_importance(
     results = []
     for partition, stats in raw.get("by_fold", {}).items():
         method = stats.get("method")
-        if stats.get("status") != "scored" or method not in _IMPORTANCE_METHOD_LABELS:
+        if stats.get("status") != "scored" or method not in {
+            "search_permutation", "native_feature_importance", "native_absolute_coefficient",
+        }:
             continue
         features = []
         for row in stats.get("features", []):
@@ -647,6 +679,18 @@ def _feature_importance(
                 unit=_metric_unit(stats.get("primary_metric") or metric, target_unit) if method == "search_permutation" else "",
             ))
     return results
+
+
+def _input_examples(partitions: list[FeatureImportancePartition], meanings: dict[str, str]) -> list[str]:
+    """Only name inputs that measurably helped on development data and have a readable label."""
+    changes = defaultdict(list)
+    for partition in partitions:
+        if partition.method == "search_permutation":
+            for item in partition.features:
+                changes[item.feature].append(item.importance)
+    ranked = sorted(changes, key=lambda key: -fmean(changes[key]))
+    labels = (_short(meanings.get(key, key), 24) for key in ranked if fmean(changes[key]) > 0)
+    return list(dict.fromkeys(filter(None, labels)))[:3]
 
 
 def _ontology_feature_meanings(ontology: dict[str, Any]) -> dict[str, str]:
@@ -989,7 +1033,7 @@ def build_report_from_lifecycle(
         validation_summary=_validation_summary(latest_recipe, active_report),
         design_summary=design_summary,
         feature_importance=_feature_importance(active_report, primary_key, target_unit),
-        evaluation_window_summary=window_summary,
+        evaluation_window_summary=window_summary, evaluation_count=win.get("rows"),
         timestamp_tier=ts_tier,
         timestamp_notice=" ".join(filter(None, (ts_notice, _settlement_notice(latest_recipe)))),
         executive_points=exec_points,
@@ -1006,8 +1050,19 @@ def build_report_from_lifecycle(
         customer_satisfaction=latest_assessment.get("satisfaction"),
         audit_receipts=receipts,
     )
-    customer_report._feature_meanings = _ontology_feature_meanings(latest_ont)
     return customer_report
+
+
+def _binary_counts(result: dict[str, Any]) -> tuple[int, int, int, int] | None:
+    """Return TN, FP, FN, TP only for a complete published binary table."""
+    matrix = (result.get("error_diagnostics") or {}).get("confusion_matrix")
+    if not isinstance(matrix, list) or len(matrix) != 2 or not all(
+        isinstance(row, list) and len(row) == 2 and all(type(n) is int and n >= 0 for n in row)
+        for row in matrix
+    ):
+        return None
+    (tn, fp), (fn, tp) = matrix
+    return tn, fp, fn, tp
 
 
 def build_report_from_run(
@@ -1062,7 +1117,8 @@ def build_report_from_run(
     roots = list(dict.fromkeys(path for path in (root, design_dir, root.parent, design_dir.parent if design_dir else None)
                               if path is not None))
     package_file = (Path(design_package_path) if design_package_path else _first_artifact(
-        *(directory / "design_package.json" for directory in roots)
+        *(directory / "design_package.json" for directory in roots),
+        root.parent / "04_package" / "design_package.json" if root.name == "07_design_run" else None,
     ))
     package = _optional_json(package_file)
     if package_file is not None and not package_file.is_file():
@@ -1095,7 +1151,8 @@ def build_report_from_run(
     evidence = evaluation if holdout_scored else (report or chosen)
     primary = _primary_metric(recipe, evidence, rule, report)
     primary_label, lower = humanize_metric(primary)
-    target_unit = metric_unit or str(recipe.get("target_unit") or "")
+    target_unit = (metric_unit or str(recipe.get("target_unit") or "")
+                   or _target_label_unit(str(terms.get("prediction_target") or "")))
     unit = _metric_unit(primary, target_unit)
     baseline_id = evidence.get("strongest_baseline") or rule.get("strongest_baseline")
     metrics = evidence.get("metrics") or {}
@@ -1121,16 +1178,21 @@ def build_report_from_run(
             rec_code = "hold_needs_data_or_enrichment"
     elif status in {"ready_for_holdout", "deploy_rule"} or (not status and pre_holdout in {"deploy_ml", "deploy_rule"}):
         rec_code = "ready_for_holdout"
+    elif status in {"token_budget_exhausted", "runtime_exhausted"}:
+        rec_code = "research_budget_exhausted"
+    elif status in {"transport_failed", "no_qualified_candidate", "confirmation_failed", "confirmation_interrupted", "failed"}:
+        rec_code = status
     else:
         rec_code = "hold_needs_data_or_enrichment"
 
     rule_id = (evaluation.get("deployed_rule") if holdout_scored else report.get("deployed_rule")) or rule.get("eligible_rule") or baseline_id
-    rule_label = humanize_rule(baseline_id or rule_id)
+    meanings = _ontology_feature_meanings(ontology)
+    rule_label = humanize_rule(baseline_id or rule_id, meanings)
     model_id = chosen_entry.get("family_id") or report.get("family_id") or report.get("candidate_id")
     model_label = humanize_model_name(model_id) if model_id else "평가 모델"
     rule_adopted = rec_code in {"deploy_rule", "use_simple_rule", "fallback_to_rule"}
     if rule_adopted:
-        official_label = humanize_rule(rule_id)
+        official_label = humanize_rule(rule_id, meanings)
     elif rec_code == "deploy_ml":
         official_label = model_label
     else:
@@ -1138,7 +1200,7 @@ def build_report_from_run(
 
     comparison_stage = "공식 봉인 평가" if holdout_scored else "개발 탐색"
     rule_scores = pre_holdout == "deploy_rule" or rule_adopted
-    comparison_subject = humanize_rule(rule_id) if rule_scores else model_label
+    comparison_subject = humanize_rule(rule_id, meanings) if rule_scores else model_label
     if not evidence and rule.get("eligible_rule"):
         evidence = rule
         metrics = evidence.get("metrics") or {}
@@ -1162,7 +1224,7 @@ def build_report_from_run(
     eligible = sum((entry.get("search", {}).get("gates") or {}).get("search") is True for entry in completed)
     selection_explanation = ""
     if recommended_rule := rule.get("eligible_rule"):
-        selection_explanation = f"개발 자료에서 적용 기준을 충족한 {humanize_rule(recommended_rule)}을 추천했습니다."
+        selection_explanation = f"개발 자료에서 적용 기준을 충족한 {humanize_rule(recommended_rule, meanings)}을 추천했습니다."
     elif selected:
         reason = (state.get("selection_audit") or {}).get("reason")
         selection_explanation = {
@@ -1230,7 +1292,7 @@ def build_report_from_run(
         for key, passed in gates.items() if type(passed) is bool
     ]
     disclosure = evidence.get("delivery_disclosure") or report.get("delivery_disclosure") or {}
-    tier = disclosure.get("availability_tier") or recipe.get("timestamp_trust") or "미기록"
+    tier = disclosure.get("availability_tier") or recipe.get("availability_tier") or recipe.get("timestamp_trust") or "미기록"
     notice = disclosure.get("notice") or recipe.get("conservative_lag_assumption") or TIER_LABELS.get(tier, "데이터 제공 시점의 검증 등급이 기록되지 않았습니다.")
     limitations = list(dict.fromkeys([
         *(handoff.get("data_limitations") or []),
@@ -1244,914 +1306,113 @@ def build_report_from_run(
             limitations.append(assumption)
     assess = _optional_json(Path(customer_assessment_path) if customer_assessment_path else None)
     limitations.extend(item for item in assess.get("unknown_items", []) if item not in limitations)
-    if not limitations:
-        limitations.append("과거 자료에서 예측과 규칙의 성능을 비교했습니다. 실제 현장 적용 효과는 별도 확인이 필요합니다.")
-
+    if rec_code == "research_budget_exhausted":
+        limit = "토큰" if status == "token_budget_exhausted" else "시간"
+        limitations.append(f"모델 설계 {limit} 한도에 도달해 공식 검증을 마치지 못했습니다.")
+    if not holdout_scored and not completed and not recommended_rule:
+        limitations.append("모델과 기준 규칙의 성능 비교를 완료하지 못했습니다.")
+    if recipe.get("task") == "binary" and recipe.get("capacity") is not None and (holdout_scored or comparisons):
+        period = "결정 시각별" if recipe.get("origin_col") else "평가 묶음별"
+        limitations.append(f"{period}로 확률 기준을 넘은 대상 중 최대 {recipe['capacity']}건까지 선정했습니다.")
     action = terms.get("action") or next((item.get("description") for item in ontology.get("actions", []) if item.get("description")), "")
     decision = _objective_overview({
         **terms, "action": action, "decision_time": terms.get("decision_time") or package.get("decision_time"),
     }, recipe, primary, evidence, report, comparisons=comparisons)
+    if decision.target in meanings:
+        decision.target = meanings[decision.target]
     slice_evidence = evaluation if holdout_scored else (report or chosen or rule)
     slice_stage = "공식 봉인 평가" if slice_evidence is evaluation else "개발 탐색"
-    window_summary = "공식 봉인 표본 채점 완료" if holdout_scored else "공식 봉인 표본 채점 결과 없음"
-    headline = (_DESIGN_STATUS_LABELS[status] if status == "transport_failed"
-                else RECOMMENDATION_LABELS.get(rec_code, (rec_code, "slate"))[0])
-    if holdout_scored and any(not gate.passed for gate in safety):
-        headline = f"{headline} · 공식 기준 미달"
+    slices = _slice_comparisons(slice_evidence, slice_stage, primary, target_unit, meanings)
+    task = evaluation.get("task") or recipe.get("task") or ""
+    count = None
+    window_summary = "최종 평가 전"
+    if holdout_scored:
+        # Use the population tied to this evaluation, never the development row count.
+        count = next((row.partition_row_count for row in slices if row.partition_row_count), None)
+        if root.name == "07_design_run" and seal.get("holdout_sha256"):
+            partition = _optional_json(root.parent / "05_splits" / "data_partition.json")
+            if partition.get("holdout_sha256") == seal["holdout_sha256"]:
+                count = partition.get("holdout_rows") or count
+                decision.development_count = partition.get("development_rows")
+                if overlap := partition.get("overlapping_holdout_rows"):
+                    limitations.insert(0, f"평가 자료 중 {overlap:,}건은 개발 자료와 입력값이 같아 성능이 높게 보일 수 있습니다.")
+        if task == "binary":
+            actual, reference = _binary_counts(evaluation), _binary_counts(baseline_result)
+            if actual and sum(actual):
+                count = sum(actual)
+                if reference and sum(reference) == count and sum(reference[2:]) == sum(actual[2:]):
+                    for label, index in (("놓친 건수", 2), ("헛경보 건수", 1)):
+                        comparisons.append(MetricComparisonItem(
+                            label=label, model_value=actual[index], baseline_value=reference[index], unit="건",
+                        ))
+        window_summary = f"최종 평가 {count:,}건" if count else "별도 자료로 최종 평가"
+    headline = RECOMMENDATION_LABELS.get(rec_code, (rec_code, "slate"))[0]
+    failed_gate = next((gate for gate in safety if not gate.passed), None)
+    if holdout_scored and failed_gate:
+        headline = "공식 기준 미달로 적용 보류"
 
-    points = []
-    if holdout_scored and (evaluation.get("task") or recipe.get("task")) == "binary":
-        cm = (evaluation.get("error_diagnostics") or {}).get("confusion_matrix")
-        rule_cm = (baseline_result.get("error_diagnostics") or {}).get("confusion_matrix")
-        if isinstance(cm, list) and len(cm) == 2 and isinstance(rule_cm, list) and len(rule_cm) == 2:
-            points.append(f"실제 확인 대상을 놓친 건수는 평가 대상 {cm[1][0]:,}건, 기준 규칙 {rule_cm[1][0]:,}건입니다.")
+    approved = holdout_scored and rec_code in {"deploy_ml", "deploy_rule"}
+    reusable = approved and root.name == "07_design_run"
+    if approved:
+        agreed_use = f"{decision.action.rstrip('.')}. " if terms.get("action") else ""
+        points = [f"시범 사용 · {agreed_use}결정 시점에 알 수 있는 정보만 넣어 기존 업무와 나란히 시험하고, "
+                  "실제 결과가 나오면 오차를 비교하세요."]
+    elif status == "needs_enrichment":
+        points = ["기존 절차를 유지하고 아래에 적힌 추가 자료부터 확보하세요."]
+    elif rec_code == "ready_for_holdout":
+        points = ["기존 절차를 유지하세요. 별도로 보관한 자료에서 마지막 평가가 필요합니다."]
+    elif holdout_scored and failed_gate:
+        points = [f"기존 절차를 유지하고, 평가 기준 중 ‘{_plain_customer_text(failed_gate.name)}’에 미달한 이유를 점검하세요."]
+    else:
+        points = ["새 예측을 업무에 적용하지 말고 기존 절차를 유지하세요."]
+    if holdout_scored:
+        scope = ("개발 때는 자료를 시간순으로 나누지 않았습니다. 최종 평가는 별도 자료로 했습니다. "
+                 "평가 기간 이후 시기의 성능은 확인되지 않았습니다."
+                 if (report.get("split_mode") or recipe.get("split_mode")) in {"stratified_kfold", "group_kfold", "kfold"}
+                 else "과거 자료에서 확인한 예측 성능입니다.")
+        points.append(f"검증 범위 · {scope} 실제 업무에서 조치의 효과는 따로 확인해야 합니다.")
+        scored = [row for row in slices if row.status == "scored" and row.row_count
+                  and row.model_score is not None and row.rule_score is not None]
+        weaker = next((row for row in scored if (row.model_score > row.rule_score if row.lower_is_better
+                                                 else row.model_score < row.rule_score)), None)
+        focus = weaker or next((row for row in scored if row.slice_id in decision.critical_slices), None)
+        if focus and not rule_scores:
+            section = f"‘{focus.slice_id}’ 구간 {focus.row_count:,}건"
+            if weaker:
+                points.insert(0, f"{section}에서는 {focus.label} 기준으로 {focus.rule_name}의 성적이 더 좋았습니다. "
+                                 f"기준 규칙 {format_number(focus.rule_score, focus.unit)}, "
+                                 f"모델 {format_number(focus.model_score, focus.unit)}입니다.")
+            else:
+                points.insert(0, _score_sentence(section, focus.label, focus.rule_score, focus.model_score, focus.unit,
+                                                "기준 규칙" if focus.rule_name == rule_label else focus.rule_name,
+                                                "AI 예측 모델"))
 
+    importance = _feature_importance(report if "feature_importance" in report else chosen, primary, target_unit)
+    if not rule_scores:
+        decision.input_examples = _input_examples(importance, meanings)
     customer_report = CustomerFeedbackReport(
         report_title=resolved_title, service_name=resolved_service,
-        recommendation_code=rec_code, recommendation_headline=f"{headline} · {official_label}",
+        recommendation_code=rec_code, recommendation_headline=f"{headline} · {official_label}" if approved else headline,
         pre_holdout_recommendation=pre_holdout, deployment_recommendation=rec_code if holdout_scored else None,
         official_model_name=official_label, strongest_rule_name=rule_label,
         primary_metric_name=primary_label, primary_metric_unit=unit, lower_is_better=lower,
-        evaluation_window_summary=window_summary, timestamp_tier=tier, target_unit=target_unit,
+        evaluation_window_summary=window_summary, evaluation_count=count, timestamp_tier=tier, target_unit=target_unit,
         timestamp_notice=" ".join(filter(None, (notice, _settlement_notice(recipe)))),
-        decision_overview=decision, validation_summary=_validation_summary(recipe, report), design_summary=design_summary,
+        consultation_summary=_consultation_summary(handoff, terms),
+        prediction_command="harness predict --run-dir <실행 폴더> --data <신규.csv> --output <예측.csv>" if reusable else None,
+        prediction_template="08_report/input_template.csv" if reusable else None,
+        decision_overview=decision, validation_summary=_validation_summary(recipe, report) if holdout_scored or comparisons else None,
+        design_summary=design_summary,
         comparison_stage=comparison_stage, comparison_subject=comparison_subject, holdout_scored=holdout_scored,
         executive_points=points, comparisons=comparisons, safety_gates=safety, search_diagnostics=diagnostics,
-        slice_comparisons=_slice_comparisons(slice_evidence, slice_stage, primary, target_unit),
-        feature_importance=_feature_importance(report if "feature_importance" in report else chosen, primary, target_unit),
+        slice_comparisons=slices,
+        feature_importance=importance,
         limitations=limitations, large_error_cases=_extract_large_errors(referee_dir, evaluation) if holdout_scored else [],
         operator_requests=_load_operator_requests(op_path), operator_interim_behavior=op_payload.get("interim_behavior"),
         customer_feedback_summary=assess.get("reason"), customer_satisfaction=assess.get("satisfaction"),
         audit_receipts=receipts,
     )
-    customer_report._feature_meanings = _ontology_feature_meanings(ontology)
     return customer_report
-
-
-_CSS = """
-@page {
-  size: A4;
-  margin: 13mm 13mm 15mm 13mm;
-}
-:root {
-  color-scheme: light;
-  --ink: #102433;
-  --muted: #4b6171;
-  --line: #d7e1e8;
-  --bg: #f4f7f9;
-  --surface: #ffffff;
-  --navy: #0f293a;
-  --navy-soft: #1b3f56;
-  --emerald: #0e7459;
-  --emerald-bg: #e7f6f1;
-  --amber: #a85507;
-  --amber-bg: #fef4e6;
-  --blue: #1d5d9b;
-  --blue-bg: #e9f3fc;
-  --red: #b42318;
-  --red-bg: #feeceb;
-  --slate-bg: #edf2f5;
-  font-family: "Malgun Gothic", "Apple SD Gothic Neo", "Noto Sans KR", "Segoe UI", sans-serif;
-  color: var(--ink);
-  background: var(--bg);
-  line-height: 1.58;
-}
-* { box-sizing: border-box; }
-body {
-  margin: 0;
-  padding: 0;
-  -webkit-print-color-adjust: exact;
-  print-color-adjust: exact;
-  word-break: keep-all;
-  overflow-wrap: break-word;
-}
-main {
-  max-width: 960px;
-  margin: 0 auto;
-  padding: 24px 20px 44px;
-}
-.hero {
-  background: linear-gradient(135deg, var(--navy) 0%, var(--navy-soft) 100%);
-  color: #f7fafc;
-  border-radius: 14px;
-  padding: 26px 28px;
-  margin-bottom: 18px;
-}
-.hero-kicker {
-  font-size: 12px;
-  letter-spacing: 0.04em;
-  color: #b7d2e4;
-  font-weight: 700;
-  margin-bottom: 6px;
-}
-.hero h1 {
-  margin: 0;
-  font-size: 24px;
-  line-height: 1.28;
-  font-weight: 800;
-}
-.hero-sub {
-  margin: 8px 0 0;
-  color: #dce9f2;
-  font-size: 13.5px;
-}
-.badge-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-top: 14px;
-}
-.badge {
-  display: inline-flex;
-  align-items: center;
-  padding: 4px 10px;
-  border-radius: 999px;
-  font-size: 12px;
-  font-weight: 700;
-  white-space: nowrap;
-}
-.badge-emerald { background: var(--emerald-bg); color: var(--emerald); }
-.badge-amber { background: var(--amber-bg); color: var(--amber); }
-.badge-blue { background: var(--blue-bg); color: var(--blue); }
-.badge-red { background: var(--red-bg); color: var(--red); }
-.badge-slate { background: var(--slate-bg); color: var(--ink); }
-.hero .badge-slate { background: rgba(255,255,255,0.14); color: #f1f6f9; }
-.card {
-  background: var(--surface);
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  padding: 20px 22px;
-  margin-bottom: 16px;
-  break-inside: avoid;
-}
-h2 {
-  margin: 0 0 12px;
-  font-size: 16.5px;
-  color: var(--navy);
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  border-bottom: 1px solid var(--line);
-  padding-bottom: 8px;
-}
-.section-num {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 24px;
-  height: 24px;
-  border-radius: 6px;
-  background: var(--navy);
-  color: #fff;
-  font-size: 12px;
-  font-weight: 800;
-  flex-shrink: 0;
-}
-h3 {
-  margin: 14px 0 8px;
-  font-size: 14px;
-  color: var(--navy);
-}
-.kpi-grid {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 10px;
-  margin-bottom: 14px;
-}
-.kpi {
-  background: #f8fbfd;
-  border: 1px solid var(--line);
-  border-radius: 9px;
-  padding: 12px 13px;
-}
-.kpi-label {
-  font-size: 11.5px;
-  color: var(--muted);
-  font-weight: 700;
-  margin-bottom: 4px;
-}
-.kpi-value {
-  font-size: 16px;
-  font-weight: 800;
-  color: var(--navy);
-  font-variant-numeric: tabular-nums;
-}
-.kpi-sub {
-  font-size: 11.5px;
-  color: var(--muted);
-  margin-top: 3px;
-}
-.callout {
-  border-radius: 9px;
-  padding: 12px 14px;
-  font-size: 13px;
-  margin: 10px 0;
-}
-.callout-emerald { background: var(--emerald-bg); border-left: 4px solid var(--emerald); color: #0b4d3b; }
-.callout-amber { background: var(--amber-bg); border-left: 4px solid var(--amber); color: #6e3706; }
-.callout-blue { background: var(--blue-bg); border-left: 4px solid var(--blue); color: #123e68; }
-ul.clean, ol.clean {
-  margin: 6px 0 0;
-  padding-left: 20px;
-  font-size: 13.5px;
-}
-ul.clean li + li, ol.clean li + li { margin-top: 6px; }
-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 12.8px;
-  margin-top: 8px;
-}
-th, td {
-  padding: 8px 9px;
-  border-bottom: 1px solid var(--line);
-  text-align: left;
-  vertical-align: top;
-}
-thead th {
-  background: #eef4f8;
-  color: var(--navy);
-  font-weight: 700;
-  font-size: 12px;
-}
-.num {
-  text-align: right;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-.gain-pos { color: var(--emerald); font-weight: 700; }
-.gain-neg { color: var(--red); font-weight: 700; }
-.chart-box {
-  background: #fafcfd;
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  padding: 12px 14px;
-  margin: 12px 0;
-  break-inside: avoid;
-}
-.chart-title {
-  font-size: 12.5px;
-  font-weight: 700;
-  color: var(--navy);
-  margin-bottom: 8px;
-}
-.gate-grid {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-top: 10px;
-}
-.gate-pill {
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  padding: 6px 10px;
-  font-size: 12px;
-  background: #fafcfd;
-}
-.gate-pill.ok { border-color: #a8dfc9; background: var(--emerald-bg); color: #0b4d3b; }
-.gate-pill.fail { border-color: #f3b5b0; background: var(--red-bg); color: var(--red); }
-.diag-box {
-  background: #f8fafc;
-  border: 1px dashed #b9c9d6;
-  border-radius: 9px;
-  padding: 12px 14px;
-  margin-top: 12px;
-}
-.diag-note {
-  font-size: 12px;
-  color: var(--muted);
-  margin: 0 0 6px;
-}
-.feedback-quote {
-  margin: 10px 0 0;
-  padding: 12px 14px;
-  border-left: 4px solid var(--navy-soft);
-  background: #f6f9fb;
-  border-radius: 0 8px 8px 0;
-  font-size: 13px;
-  white-space: pre-line;
-}
-.audit-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px 16px;
-  font-size: 12px;
-}
-.audit-row {
-  display: flex;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 5px 0;
-  border-bottom: 1px solid #e6edf2;
-}
-.audit-k { color: var(--muted); font-weight: 700; }
-.audit-v { color: var(--ink); font-family: Consolas, "Malgun Gothic", monospace; text-align: right; }
-footer {
-  margin-top: 14px;
-  font-size: 11.5px;
-  color: var(--muted);
-  display: flex;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 8px;
-  padding-top: 10px;
-  border-top: 1px solid var(--line);
-}
-@media (max-width: 720px) {
-  .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .audit-grid { grid-template-columns: 1fr; }
-}
-@media print {
-  :root { background: #ffffff; }
-  main { max-width: none; padding: 0; }
-  .card { box-shadow: none; }
-}
-"""
-
-
-def _badge(text: str, tone: str = "slate") -> str:
-    return f'<span class="badge badge-{escape(tone)}">{escape(text)}</span>'
-
-
-def _svg_primary_comparison(item: MetricComparisonItem, model_label: str, rule_label: str) -> str:
-    entries: list[tuple[str, float, str]] = [
-        (f"최강 단순 규칙 ({rule_label})", item.baseline_value, "#94a3b8"),
-    ]
-    if item.incumbent_value is not None:
-        entries.append(("기존 운영 모델 (재학습 전)", item.incumbent_value, "#d97706"))
-    entries.append((f"최종 채택안 ({model_label})", item.model_value, "#0e7459"))
-
-    max_val = max(abs(v) for _, v, _ in entries) or 1.0
-    row_h = 34
-    height = len(entries) * row_h + 16
-    bar_x = 268
-    bar_max_w = 320
-    svg_rows: list[str] = []
-    for idx, (lbl, val, color) in enumerate(entries):
-        y = 10 + idx * row_h
-        width = max(4.0, (abs(val) / max_val) * bar_max_w)
-        short_lbl = lbl if len(lbl) <= 22 else lbl[:21] + "…"
-        svg_rows.append(
-            f'<text x="4" y="{y + 16}" font-size="11.5" font-weight="700" fill="#102433">{escape(short_lbl)}</text>'
-            f'<rect x="{bar_x}" y="{y + 3}" width="{bar_max_w}" height="18" rx="4" fill="#edf2f5"/>'
-            f'<rect x="{bar_x}" y="{y + 3}" width="{width:.1f}" height="18" rx="4" fill="{color}"/>'
-            f'<text x="{bar_x + bar_max_w + 10}" y="{y + 16}" font-size="11.5" font-weight="700" fill="#102433">'
-            f'{escape(format_number(val, item.unit))}</text>'
-        )
-    direction = "낮을수록 우수" if item.lower_is_better else "높을수록 우수"
-    return (
-        f'<div class="chart-box">'
-        f'<div class="chart-title">핵심 지표 시각 비교 · {escape(item.label)} ({direction})</div>'
-        f'<svg viewBox="0 0 720 {height}" width="100%" role="img" aria-label="{escape(item.label)} 비교 차트">'
-        f'{"".join(svg_rows)}</svg></div>'
-    )
-
-
-def _svg_wave_trajectory(waves: list[WaveSummaryItem], metric_label: str, unit: str, lower_is_better: bool) -> str:
-    scored = [w for w in waves if w.baseline_score is not None or w.primary_score is not None or w.monitoring_score is not None]
-    if not scored:
-        return ""
-    all_vals = [
-        v for w in scored for v in (w.baseline_score, w.incumbent_score, w.primary_score, w.monitoring_score)
-        if v is not None and v > 0
-    ]
-    max_val = max(all_vals) if all_vals else 1.0
-    col_w = 210
-    total_w = max(660, len(waves) * col_w + 40)
-    chart_top = 26
-    chart_h = 130
-    base_y = chart_top + chart_h
-    parts: list[str] = [
-        f'<line x1="20" y1="{base_y}" x2="{total_w - 20}" y2="{base_y}" stroke="#cbd5e1" stroke-width="1"/>'
-    ]
-    for idx, w in enumerate(waves):
-        cx = 36 + idx * col_w
-        bars: list[tuple[str, float | None, str]] = [
-            ("규칙", w.baseline_score, "#94a3b8"),
-            ("기존", w.incumbent_score if w.incumbent_score is not None else w.monitoring_score, "#d97706"),
-            ("채택", w.primary_score, "#0e7459"),
-        ]
-        bx = cx
-        for short_name, val, color in bars:
-            if val is not None:
-                h = max(6.0, (val / max_val) * (chart_h - 18))
-                y = base_y - h
-                parts.append(
-                    f'<rect x="{bx}" y="{y:.1f}" width="38" height="{h:.1f}" rx="4" fill="{color}"/>'
-                    f'<text x="{bx + 19}" y="{y - 5:.1f}" text-anchor="middle" font-size="9.5" font-weight="700" fill="#102433">'
-                    f'{escape(format_number(val))}</text>'
-                    f'<text x="{bx + 19}" y="{base_y + 13}" text-anchor="middle" font-size="9.5" fill="#4b6171">{short_name}</text>'
-                )
-            else:
-                parts.append(
-                    f'<rect x="{bx}" y="{base_y - 12}" width="38" height="12" rx="3" fill="#eef2f6" stroke="#cbd5e1" stroke-dasharray="2,2"/>'
-                    f'<text x="{bx + 19}" y="{base_y + 13}" text-anchor="middle" font-size="9.5" fill="#94a3b8">{short_name}</text>'
-                )
-            bx += 46
-        dec_label = RECOMMENDATION_LABELS.get(w.decision, (w.decision, "slate"))[0]
-        parts.append(
-            f'<text x="{cx + 65}" y="{base_y + 32}" text-anchor="middle" font-size="11" font-weight="800" fill="#0f293a">'
-            f'{escape(w.wave_label)} (v{w.ontology_version})</text>'
-            f'<text x="{cx + 65}" y="{base_y + 47}" text-anchor="middle" font-size="10" fill="#4b6171">{escape(dec_label)}</text>'
-        )
-    direction = "낮을수록 우수" if lower_is_better else "높을수록 우수"
-    legend = (
-        '<div style="display:flex;gap:14px;font-size:11px;color:#4b6171;margin-bottom:4px;">'
-        '<span><strong style="color:#94a3b8;">■</strong> 최강 단순 규칙</span>'
-        '<span><strong style="color:#d97706;">■</strong> 기존 운영 모델(감시/비교)</span>'
-        '<span><strong style="color:#0e7459;">■</strong> 신규 채택 모델(봉인 평가)</span>'
-        '</div>'
-    )
-    return (
-        f'<div class="chart-box">'
-        f'<div class="chart-title">단계별 성능 추이 · {escape(metric_label)} ({escape(unit) + ", " if unit else ""}{direction})</div>'
-        f'{legend}'
-        f'<svg viewBox="0 0 {total_w} {base_y + 56}" width="100%" role="img" aria-label="단계별 성능 추이 차트">'
-        f'{"".join(parts)}</svg></div>'
-    )
-
-
-def _render_operator_request(request: OperatorRequestItem) -> str:
-    details = "".join(
-        f"<dt>{label}</dt><dd>{escape(value)}</dd>" for label, value in _operator_request_details(request) if value
-    )
-    return (
-        f"<article><h3>{escape(request.title)} {_badge(*PRIORITY_LABELS[request.priority])}</h3>"
-        f"<p>{escape(_plain_customer_text(request.why_needed))}</p><dl>{details}</dl></article>"
-    )
-
-
-def _operator_request_details(request: OperatorRequestItem) -> tuple[tuple[str, str | None], ...]:
-    cadence = request.expected_cadence or ""
-    cadence_label = {"daily": "매일", "weekly": "매주", "monthly": "매월"}.get(cadence.casefold(), cadence)
-    return (
-        ("자동 확보가 어려운 이유", _plain_customer_text(request.failure_cause) if request.failure_cause else None),
-        ("연결 키", ", ".join(request.join_keys)),
-        ("필요 열", ", ".join(request.required_columns)),
-        ("기준 시각 열", request.required_timestamp),
-        ("제공 주기", cadence_label),
-        ("요청 작업", request.operator_action),
-        ("연결 전 처리", request.interim_behavior),
-    )
-
-
-def _operator_interim(report: CustomerFeedbackReport) -> str:
-    interim = report.operator_interim_behavior or ""
-    if any(request.interim_behavior.strip() == interim.strip() for request in report.operator_requests):
-        return ""
-    return interim
-
-
-def _render_enrichment_html(report: CustomerFeedbackReport) -> str:
-    request = report.design_summary.enrichment if report.design_summary else None
-    if request is None:
-        return ""
-    reason = f"<p>{escape(_plain_customer_text(request.reason))}</p>" if request.reason else ""
-    signals = "".join(f"<li>{escape(signal)}</li>" for signal in request.missing_signals)
-    return f"<h3>모델 검토에 필요한 추가 자료</h3>{reason}" + (f"<ul>{signals}</ul>" if signals else "")
-
-
-def _render_importance_html(report: CustomerFeedbackReport) -> str:
-    if not report.feature_importance:
-        return ""
-    sections = []
-    for partition in report.feature_importance:
-        features = ", ".join(
-            f"{escape(item.feature)} ({escape(format_number(item.importance, partition.unit))})"
-            for item in partition.features[:5]
-        )
-        sections.append(
-            f"<li>{escape(_plain_customer_text(partition.partition))} · "
-            f"{_IMPORTANCE_METHOD_LABELS[partition.method]} · {features}</li>"
-        )
-    return (
-        "<h3>어떤 정보가 예측에 가장 크게 작용했나</h3>"
-        "<p>개발 자료로 모델이 어떤 입력에 의존했는지 확인했습니다. 실제 원인과 결과는 따로 확인해야 합니다.</p>"
-        f"<ul>{''.join(sections)}</ul>"
-    )
-
-
-def _render_single_run(report: CustomerFeedbackReport) -> str:
-    decision = report.decision_overview
-    evidence_sha = canonical_sha256(report.model_dump(mode="json"))
-    rec_label, tone = RECOMMENDATION_LABELS.get(report.recommendation_code, (report.recommendation_code, "slate"))
-    direction = "낮을수록 좋음" if report.lower_is_better else "높을수록 좋음"
-    forward_failed = report.holdout_scored and any(not gate.passed for gate in report.safety_gates)
-    top_outcome = " · 공식 기준 미달" if forward_failed else ""
-    terms = (
-        ("예측 목표", decision.target), ("운영 조치", decision.action),
-        ("결정 시점", decision.decision_time), ("예측 범위", decision.prediction_horizon),
-        ("오차와 업무 영향", decision.error_importance), ("더 부담되는 오차", decision.error_asymmetry),
-        ("중요 구간", ", ".join(decision.critical_slices)), ("평가 기준", decision.objective_explanation),
-    )
-    term_rows = "".join(f"<dt>{label}</dt><dd>{escape(_plain_customer_text(value))}</dd>" for label, value in terms if value)
-
-    metric_rows = []
-    for metric in sorted(report.comparisons, key=lambda item: not item.is_primary)[:3]:
-        difference = metric.baseline_value - metric.model_value if metric.lower_is_better else metric.model_value - metric.baseline_value
-        outcome = "개선" if difference > 0 else "악화" if difference < 0 else "동일"
-        change = f"{outcome} {format_number(abs(difference), metric.unit)}" if difference else outcome
-        prefer = "낮을수록 좋음" if metric.lower_is_better else "높을수록 좋음"
-        metric_rows.append(
-            f"<tr><th scope='row'>{escape(_plain_customer_text(metric.label))}<small>{prefer}</small></th>"
-            f"<td>{escape(format_number(metric.model_value, metric.unit))}</td>"
-            f"<td>{escape(format_number(metric.baseline_value, metric.unit))}</td><td>{escape(change)}</td></tr>"
-        )
-    if metric_rows:
-        performance = (
-            f"<p>{escape(_plain_customer_text(report.comparison_stage or ''))} · 비교 기준 {escape(report.strongest_rule_name)}</p>"
-            f"<table><thead><tr><th>지표</th><th>{escape(report.comparison_subject or '모델')}</th>"
-            f"<th>기준 규칙</th><th>규칙 대비</th></tr></thead><tbody>{''.join(metric_rows)}</tbody></table>"
-        )
-    else:
-        metric_summary = escape(_plain_customer_text(report.primary_metric_name))
-        if report.primary_metric_name != "미기록":
-            metric_summary += f" ({direction})"
-        performance = (
-            f"<p>비교 기준 {escape(report.strongest_rule_name)} · "
-            f"{metric_summary}</p><p>비교할 두 점수가 함께 기록되지 않았습니다.</p>"
-        )
-
-    journal = report.design_summary
-    journal_html = ""
-    if journal:
-        outcome = ("최종 모델 준비 실패" if journal.failure_stage == "finalization"
-                   else _DESIGN_STATUS_LABELS.get(journal.status, journal.status))
-        parts = [] if report.holdout_scored else [f"{escape(_plain_customer_text(outcome))}."]
-        if journal.completed_search:
-            parts.append(f"설계 {journal.turns}회에서 모델 {journal.completed_search}개를 비교했습니다.")
-        if journal.selection_explanation:
-            parts.insert(0, escape(journal.selection_explanation))
-        journal_html = f"<h3>이 방법을 선택한 이유</h3><p>{' '.join(parts)}</p>"
-    checks = "".join(
-        f"<dt>{escape(_plain_customer_text(receipt.label))}</dt><dd>{escape(receipt.value)}</dd>"
-        for receipt in report.audit_receipts if not receipt.label.endswith("지문")
-    )
-    gates = "".join(f"<li>{escape(_plain_customer_text(gate.name))} · {_check_status(gate.passed)} "
-                    f"({escape(_plain_customer_text(gate.detail))})</li>"
-                    for gate in report.safety_gates)
-    gates_html = f"<ul>{gates}</ul>" if gates else ""
-    points = "".join(f"<p>{escape(point)}</p>" for point in report.executive_points)
-
-    slice_rows = []
-    critical_slices = set(decision.critical_slices)
-    visible_slices = sorted(report.slice_comparisons, key=lambda row: row.slice_id not in critical_slices)[:4]
-    for row in visible_slices:
-        count = f"{row.row_count:,}건"
-        if row.partition_row_count is not None:
-            count += f" / {row.partition_row_count:,}건"
-        if row.query_count is not None:
-            count += f" · 점검 묶음 {row.query_count:,}개"
-        prefer = "낮을수록 좋음" if row.lower_is_better else "높을수록 좋음"
-        detail = (f"{_plain_customer_text(row.label)} ({prefer})" if row.status == "scored"
-                  else _SLICE_STATUS_LABELS.get(row.status, row.status))
-        slice_rows.append(
-            f"<tr><th scope='row'>{escape(row.slice_id)}<small>{escape(_plain_customer_text(row.partition))}</small></th>"
-            f"<td>{escape(count)}<small>{escape(detail)}</small></td>"
-            f"<td>{escape(format_number(row.model_score, row.unit))}</td>"
-            f"<td>{escape(format_number(row.rule_score, row.unit))}<small>{escape(row.rule_name)}</small></td></tr>"
-        )
-    slices = (
-        "<table><thead><tr><th>구간</th><th>표본 및 지표</th><th>평가 대상</th><th>기준 규칙</th></tr></thead>"
-        f"<tbody>{''.join(slice_rows)}</tbody></table>" if slice_rows else "<p>기록된 구간 비교 점수가 없습니다.</p>"
-    )
-    visible_errors = sorted(report.large_error_cases, key=lambda case: -case.absolute_error)[:3]
-    kind = visible_errors[0].error_kind if visible_errors else "regression_error"
-    actual_label, prediction_label, error_label = {
-        "probability_error": ("발생 여부 (1은 발생)", "발생 확률", "확률 차이"),
-        "true_class_probability_error": ("실제 범주 번호", "예측 범주 번호", "실제 범주 확률 오차"),
-        "relative_rank_error": ("실제 상대 순위", "예측 상대 순위", "상대 순위 차이"),
-    }.get(kind, ("실제", "예측", "오차"))
-    error_unit = report.target_unit if kind == "regression_error" else ""
-    error_rows = "".join(
-        f"<tr><th scope='row'>{escape(case.item_id)}<small>{escape(case.note)}</small></th>"
-        f"<td>{escape(format_number(case.actual, error_unit))}</td>"
-        f"<td>{escape(format_number(case.predicted, error_unit))}</td>"
-        f"<td>{escape(format_number(case.absolute_error, error_unit))}</td>"
-        f"<td>{escape(format_number(case.baseline_error, error_unit))}</td></tr>"
-        for case in visible_errors
-    )
-    errors = (
-        f"<table><thead><tr><th>표본</th><th>{actual_label}</th><th>{prediction_label}</th>"
-        f"<th>{error_label}</th><th>규칙 오차</th></tr></thead>"
-        f"<tbody>{error_rows}</tbody></table>" if error_rows else "<p>공개된 큰 오차 사례가 없습니다.</p>"
-    )
-    notice = escape(report.timestamp_notice)
-    limitations = "".join(f"<li>{escape(_plain_customer_text(item))}</li>" for item in report.limitations)
-    operators = "".join(_render_operator_request(request) for request in report.operator_requests)
-    interim_text = _operator_interim(report)
-    interim = f"<p>{escape(interim_text)}</p>" if interim_text else ""
-    validation = f"<p>{escape(report.validation_summary)}</p>" if report.validation_summary else ""
-
-    return f"""<!doctype html>
-<html lang="ko"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="report-template" content="{TEMPLATE_VERSION}">
-<meta name="evidence-sha256" content="{evidence_sha}">
-<title>{escape(report.report_title)}</title>
-<style>
-{_CSS}
-main.single-report {{ max-width: 1060px; padding: 28px 18px; }}
-.single-report header {{ border-top: 4px solid #20574d; padding: 14px 0 12px; }}
-.single-report h1 {{ font-size: 29px; margin: 0 0 4px; }}
-.single-report h2 {{ font-size: 15px; margin: 0 0 5px; }}
-.single-report h3 {{ font-size: 13px; margin: 7px 0 3px; }}
-.single-report p {{ margin: 3px 0; }}
-.single-report .summary-grid {{ display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; align-items: start; }}
-.single-report .panel {{ border: 1px solid #d8e0e4; border-radius: 9px; padding: 10px 12px; background: #fff; }}
-.single-report .panel:last-child {{ grid-column: 1 / -1; }}
-.single-report .requests {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 7px 16px; }}
-.single-report .requests article {{ min-width: 0; }}
-.single-report dl {{ display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 2px 10px; margin: 0; }}
-.single-report dt {{ color: var(--muted); font-weight: 650; }}
-.single-report dd {{ margin: 0; overflow-wrap: anywhere; }}
-.single-report table {{ font-size: inherit; margin: 4px 0; }}
-.single-report th, .single-report td {{ padding: 4px; text-align: left; }}
-.single-report small {{ display: block; color: var(--muted); font-size: .82em; }}
-.single-report ul {{ margin: 4px 0 0; padding-left: 16px; }}
-.single-report footer {{ font-size: .85em; }}
-@media (max-width: 720px) {{ .single-report .summary-grid {{ grid-template-columns: 1fr; }} }}
-@page {{ size: A4; margin: 9mm; }}
-@media print {{
-  main.single-report {{ padding: 0; font-size: 9.4pt; line-height: 1.36; }}
-  .single-report .summary-grid {{ grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }}
-  .single-report header {{ padding: 5px 0 7px; }}
-  .single-report h1 {{ font-size: 18pt; }}
-  .single-report .panel {{ padding: 5px 7px; break-inside: avoid; }}
-  .single-report th, .single-report td {{ padding: 2px 3px; }}
-  .single-report footer {{ margin-top: 5px; padding-top: 3px; }}
-}}
-</style></head>
-<body><main class="single-report">
-<header><h1>{escape(report.report_title)}</h1>
-<p>{_badge(rec_label + top_outcome, "red" if forward_failed else tone)} <strong>{escape(report.official_model_name)}</strong> · {escape(report.evaluation_window_summary)}</p></header>
-<div class="summary-grid">
-<section class="panel"><h2>무엇을 예측하고 어떻게 쓰나요?</h2><dl>{term_rows}</dl></section>
-<section class="panel"><h2>평가 대상과 규칙의 성과 비교</h2>{performance}{points}{journal_html}{_render_importance_html(report)}</section>
-<section class="panel"><h2>중요 구간별 비교</h2>{slices}<h3>큰 오차 사례</h3>{errors}</section>
-<section class="panel"><h2>검증 상태</h2>{validation}<dl>{checks}</dl>{gates_html}
-<h3>데이터 한계</h3><p>{notice}</p><ul>{limitations}</ul></section>
-<section class="panel"><h2>추가 데이터</h2>{_render_enrichment_html(report)}
-<h3>운영자에게 요청할 데이터</h3><div class="requests">{operators or "<p>등록된 데이터 요청이 없습니다.</p>"}</div>{interim}</section>
-</div>
-</main></body></html>"""
-
-
-def render_customer_report_html(report: CustomerFeedbackReport) -> str:
-    """Render a self-contained, print-ready Korean HTML customer feedback report."""
-    report = CustomerFeedbackReport.model_validate(report.model_dump(mode="json"))
-    if report.decision_overview is not None and report.delivery_mode == "single_run":
-        return _render_single_run(report)
-    evidence_sha = canonical_sha256(report.model_dump(mode="json"))
-    rec_label, rec_tone = RECOMMENDATION_LABELS.get(report.recommendation_code, (report.recommendation_code, "slate"))
-    mode_label = "다단계 지속 갱신(살아있는 온톨로지)" if report.delivery_mode == "living_ontology" else "단일 구간 봉인 검증"
-    tier_label = TIER_LABELS.get(report.timestamp_tier, report.timestamp_tier)
-
-    primary_cmp = next((c for c in report.comparisons if c.is_primary), report.comparisons[0] if report.comparisons else None)
-    kpi_cards: list[str] = [
-        f'<div class="kpi"><div class="kpi-label">최종 채택 권고안</div><div class="kpi-value">{escape(report.official_model_name)}</div>'
-        f'<div class="kpi-sub">{escape(rec_label)}</div></div>',
-    ]
-    if primary_cmp:
-        diff = (primary_cmp.baseline_value - primary_cmp.model_value) if primary_cmp.lower_is_better else (primary_cmp.model_value - primary_cmp.baseline_value)
-        pct = (diff / primary_cmp.baseline_value * 100.0) if primary_cmp.baseline_value else 0.0
-        kpi_cards.append(
-            f'<div class="kpi"><div class="kpi-label">최종 독립 평가 · {escape(_plain_customer_text(primary_cmp.label))}</div>'
-            f'<div class="kpi-value">{escape(format_number(primary_cmp.model_value, primary_cmp.unit))}</div>'
-            f'<div class="kpi-sub">단순 규칙 {escape(format_number(primary_cmp.baseline_value, primary_cmp.unit))}</div></div>'
-        )
-        kpi_cards.append(
-            f'<div class="kpi"><div class="kpi-label">최강 단순 규칙 대비 개선</div>'
-            f'<div class="kpi-value" style="color:var(--emerald);">{escape(format_number(diff, primary_cmp.unit))}</div>'
-            f'<div class="kpi-sub">{pct:+.1f}% 개선</div></div>'
-        )
-    else:
-        score_notice = "평가 지표 미기록" if report.primary_metric_name == "미기록" else "봉인 평가 미개봉"
-        kpi_cards.append(
-            f'<div class="kpi"><div class="kpi-label">기준선 규칙</div><div class="kpi-value">{escape(report.strongest_rule_name)}</div>'
-            f'<div class="kpi-sub">{score_notice}</div></div>'
-        )
-        kpi_cards.append(
-            '<div class="kpi"><div class="kpi-label">안전 기준 판단</div><div class="kpi-value">규칙 유지</div>'
-            '<div class="kpi-sub">사전 기준 미충족 시 자동 차단</div></div>'
-        )
-    passed_gates = sum(1 for g in report.safety_gates if g.passed)
-    kpi_cards.append(
-        f'<div class="kpi"><div class="kpi-label">안전·무결성 검사</div>'
-        f'<div class="kpi-value">{passed_gates} / {len(report.safety_gates)} 통과</div>'
-        f'<div class="kpi-sub">{escape(report.evaluation_window_summary)}</div></div>'
-    )
-
-    sections: list[str] = []
-    sec_num = 1
-
-    # Section 1: Executive Summary
-    points_html = "".join(f"<li>{escape(pt)}</li>" for pt in report.executive_points)
-    overview_html = (
-        f"<p>{escape(report.decision_overview.objective_explanation)}</p>" if report.decision_overview else ""
-    )
-    sec1_body = (
-        f'<div class="kpi-grid">{"".join(kpi_cards)}</div>'
-        f'<div class="callout callout-{rec_tone if rec_tone in ("emerald", "amber", "blue") else "blue"}">'
-        f'<strong>최종 권고:</strong> {escape(report.recommendation_headline)}</div>'
-        f'{overview_html}<ul class="clean">{points_html}</ul>'
-    )
-    sections.append(
-        f'<section class="card"><h2><span class="section-num">{sec_num}</span>한눈에 보는 핵심 결론</h2>{sec1_body}</section>'
-    )
-    sec_num += 1
-
-    # Section 2: Performance Comparison + Safety Gates + Separate Dev Search Reference
-    if report.comparisons or report.safety_gates:
-        has_incumbent = any(c.incumbent_value is not None for c in report.comparisons)
-        inc_th = '<th class="num">기존 운영 모델</th>' if has_incumbent else ""
-        comp_rows: list[str] = []
-        for c in report.comparisons:
-            diff = (c.baseline_value - c.model_value) if c.lower_is_better else (c.model_value - c.baseline_value)
-            pct = (diff / c.baseline_value * 100.0) if c.baseline_value else 0.0
-            gain_cls = "gain-pos" if diff >= 0 else "gain-neg"
-            inc_td = f'<td class="num">{escape(format_number(c.incumbent_value, c.unit))}</td>' if has_incumbent else ""
-            mark = " (핵심)" if c.is_primary else ""
-            comp_rows.append(
-                f'<tr><td><strong>{escape(_plain_customer_text(c.label))}{mark}</strong></td>'
-                f'<td class="num">{escape(format_number(c.baseline_value, c.unit))}</td>'
-                f'{inc_td}'
-                f'<td class="num"><strong>{escape(format_number(c.model_value, c.unit))}</strong></td>'
-                f'<td class="num {gain_cls}">{escape(format_number(diff, c.unit))} ({pct:+.1f}%)</td></tr>'
-            )
-        chart_html = _svg_primary_comparison(
-            primary_cmp.model_copy(update={"label": _plain_customer_text(primary_cmp.label)}),
-            report.official_model_name, report.strongest_rule_name,
-        ) if primary_cmp else ""
-        table_html = (
-            f'<table><thead><tr><th>평가 지표</th><th class="num">최강 단순 규칙</th>{inc_th}'
-            f'<th class="num">최종 채택안</th><th class="num">단순 규칙 대비 개선</th></tr></thead>'
-            f'<tbody>{"".join(comp_rows)}</tbody></table>'
-        ) if comp_rows else ""
-        gates_html = ""
-        if report.safety_gates:
-            pills = "".join(
-                f'<div class="gate-pill {"ok" if g.passed else "fail"}">'
-                f'<strong>{"통과" if g.passed else "미달"}</strong> · {escape(_plain_customer_text(g.name))}'
-                f'{f" ({escape(g.detail)})" if g.detail else ""}</div>'
-                for g in report.safety_gates
-            )
-            gates_html = f'<h3>안전 및 재현성 기준 점검</h3><div class="gate-grid">{pills}</div>'
-        diag_html = ""
-        if report.search_diagnostics:
-            drows = "".join(
-                f'<tr><td>{escape(d.candidate_label)}</td>'
-                f'<td class="num">{escape(format_number(d.primary_score, report.primary_metric_unit))}</td>'
-                f'<td class="num">{escape(format_number(d.gain_vs_rule, report.primary_metric_unit))}</td>'
-                f'<td>{"통과" if d.search_qualified else "보류"}</td><td>{escape(d.note)}</td></tr>'
-                for d in report.search_diagnostics
-            )
-            diag_html = (
-                '<div class="diag-box">'
-                '<h3 style="margin-top:0;">[참고] 내부 개발 탐색 후보 기록 (최종 채택안과 분리)</h3>'
-                '<p class="diag-note">아래 수치는 내부 탐색 구간의 참고 결과입니다. 실제 운영 권고 대상은 위 표의 <strong>최종 채택안</strong>입니다.</p>'
-                f'<table><thead><tr><th>탐색 후보</th><th class="num">{escape(_plain_customer_text(report.primary_metric_name))}</th>'
-                f'<th class="num">규칙 대비 개선</th><th>탐색 자격</th><th>비고</th></tr></thead>'
-                f'<tbody>{drows}</tbody></table></div>'
-            )
-        sections.append(
-            f'<section class="card"><h2><span class="section-num">{sec_num}</span>최종 채택 모델 vs 단순 규칙 성과 비교</h2>'
-            f'{chart_html}{table_html}{gates_html}{diag_html}{_render_importance_html(report)}</section>'
-        )
-        sec_num += 1
-
-    # Section 3: Living Ontology Multi-Wave Trajectory (auto-shown when multi-wave)
-    if report.waves:
-        traj_svg = _svg_wave_trajectory(
-            report.waves, _plain_customer_text(report.primary_metric_name), report.primary_metric_unit, report.lower_is_better
-        )
-        wrows: list[str] = []
-        for w in report.waves:
-            d_label, d_tone = RECOMMENDATION_LABELS.get(w.decision, (w.decision, "slate"))
-            m_label, m_tone = DRIFT_LABELS.get(w.monitoring_status, (w.monitoring_status, "slate"))
-            mon_detail = f" ({w.monitoring_drift_ratio:.2f}배)" if w.monitoring_drift_ratio is not None else ""
-            gap_text = (
-                f"해소: {', '.join(w.resolved_gaps)}" if w.resolved_gaps
-                else (f"미확보 유지: {', '.join(w.open_gaps)}" if w.open_gaps else "변동 없음")
-            )
-            score_text = format_number(w.primary_score, report.primary_metric_unit)
-            if w.primary_score is None:
-                score_text = "미기록" if w.holdout_evaluated else "봉인 미개봉"
-            gain_text = (
-                f"규칙 대비 {format_number(w.gain_vs_rule, report.primary_metric_unit)}"
-                + (f" / 기존 대비 {format_number(w.gain_vs_incumbent, report.primary_metric_unit)}" if w.gain_vs_incumbent is not None else "")
-                if w.gain_vs_rule is not None else "—"
-            )
-            wrows.append(
-                f'<tr><td><strong>{escape(w.wave_label)}</strong><br><span style="color:var(--muted);font-size:11.5px;">{escape(w.coverage_summary)}</span></td>'
-                f'<td><strong>v{w.ontology_version}</strong><br><span style="color:var(--muted);font-size:11.5px;">{escape(gap_text)}</span></td>'
-                f'<td>{_badge(m_label + mon_detail, m_tone)}</td>'
-                f'<td>{_badge(d_label, d_tone)}</td>'
-                f'<td class="num">{escape(score_text)}</td>'
-                f'<td class="num">{escape(gain_text)}</td></tr>'
-            )
-        sections.append(
-            f'<section class="card"><h2><span class="section-num">{sec_num}</span>온톨로지 진화 및 지속 갱신 이력</h2>'
-            f'{traj_svg}'
-            f'<table><thead><tr><th>단계 · 누적 범위</th><th>온톨로지 버전 · 변화</th><th>기존 모델 실전 감시</th>'
-            f'<th>승격 원장 결정</th><th class="num">봉인 {escape(_plain_customer_text(report.primary_metric_name))}</th><th class="num">개선 폭</th></tr></thead>'
-            f'<tbody>{"".join(wrows)}</tbody></table></section>'
-        )
-        sec_num += 1
-
-    # Section 4: Honest Limitations, Timestamp Trust, Large Error Cases & Customer Feedback
-    lim_items = "".join(f"<li>{escape(_plain_customer_text(item))}</li>" for item in report.limitations)
-    err_html = ""
-    if report.large_error_cases:
-        unit = report.target_unit or report.primary_metric_unit
-        erows = "".join(
-            f'<tr><td><strong>{escape(c.item_id)}</strong></td>'
-            f'<td class="num">{escape(format_number(c.actual, unit))}</td>'
-            f'<td class="num">{escape(format_number(c.predicted, unit))}</td>'
-            f'<td class="num gain-neg">{escape(format_number(c.absolute_error, unit))}</td>'
-            f'<td class="num">{escape(format_number(c.baseline_error, unit))}</td>'
-            f'<td>{escape(c.note)}</td></tr>'
-            for c in report.large_error_cases
-        )
-        err_html = (
-            '<h3>가장 큰 오차가 발생한 주요 사례 (운영자 우선 점검 대상)</h3>'
-            f'<table><thead><tr><th>대상 / 날짜</th><th class="num">실제값</th><th class="num">모델 예측</th>'
-            f'<th class="num">모델 오차</th><th class="num">단순 규칙 오차</th><th>유형</th></tr></thead>'
-            f'<tbody>{erows}</tbody></table>'
-        )
-    fb_html = ""
-    if report.customer_feedback_summary:
-        sat_badge = ""
-        if report.customer_satisfaction:
-            sl, st = SATISFACTION_LABELS.get(report.customer_satisfaction, (report.customer_satisfaction, "slate"))
-            sat_badge = " " + _badge(f"고객 평가 · {sl}", st)
-        fb_html = f'<h3>최근 고객 세션 피드백 요약{sat_badge}</h3><div class="feedback-quote">{escape(report.customer_feedback_summary)}</div>'
-    sections.append(
-        f'<section class="card"><h2><span class="section-num">{sec_num}</span>시점 신뢰성, 솔직한 한계 및 오차 점검</h2>'
-        f'<div class="callout callout-amber"><strong>시점 검증 등급 ({escape(tier_label)}):</strong> {escape(report.timestamp_notice)}</div>'
-        f'<h3>알려진 한계 및 미확인 사항</h3><ul class="clean">{lim_items}</ul>'
-        f'{err_html}{fb_html}</section>'
-    )
-    sec_num += 1
-
-    # Section 5: Operator Data Requests & Action Checklist
-    op_html = ""
-    if report.operator_requests:
-        op_html = (
-            '<h3>운영자 추가 데이터 요청 목록</h3>'
-            + "".join(_render_operator_request(request) for request in report.operator_requests)
-        )
-    if interim := _operator_interim(report):
-        op_html += f"<p>{escape(interim)}</p>"
-    act_items = "".join(f"<li>{escape(step)}</li>" for step in report.action_checklist)
-    sections.append(
-        f'<section class="card"><h2><span class="section-num">{sec_num}</span>추가 데이터 요청 및 현장 실행 체크리스트</h2>'
-        f'{_render_enrichment_html(report)}{op_html}<h3>다음 운영 실행 체크리스트</h3><ol class="clean">{act_items}</ol></section>'
-    )
-    sec_num += 1
-
-    # Section 6: Verification & Audit Receipts
-    receipt_rows = "".join(
-        f'<div class="audit-row"><span class="audit-k">{escape(r.label)}</span>'
-        f'<span class="audit-v">{escape(r.value)}</span></div>'
-        for r in report.audit_receipts
-    )
-    sections.append(
-        f'<section class="card"><h2><span class="section-num">{sec_num}</span>검증 무결성 및 감사 영수증</h2>'
-        f'<div class="audit-grid">{receipt_rows}</div></section>'
-    )
-
-    return f"""<!doctype html>
-<html lang="ko">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="report-template" content="{TEMPLATE_VERSION}">
-<meta name="evidence-sha256" content="{evidence_sha}">
-<title>{escape(report.report_title)}</title>
-<style>{_CSS}</style>
-</head>
-<body>
-<main>
-<header class="hero">
-  <div class="hero-kicker">CUSTOMER FEEDBACK &amp; VERIFICATION REPORT · {escape(report.service_name)}</div>
-  <h1>{escape(report.report_title)}</h1>
-  <p class="hero-sub">생성 시각: {escape(report.generated_at)} · {escape(report.evaluation_window_summary)}</p>
-  <div class="badge-row">
-    {_badge(rec_label, rec_tone)}
-    {_badge(mode_label, "slate")}
-    {_badge(tier_label, "slate")}
-  </div>
-</header>
-{"".join(sections)}
-<footer>
-  <span>보고서 양식: {TEMPLATE_VERSION}</span>
-  <span>무결성 지문(SHA-256): {evidence_sha[:24]}…</span>
-</footer>
-</main>
-</body>
-</html>
-"""
 
 
 def _markdown_text(value: str) -> str:
@@ -2163,7 +1424,7 @@ def _markdown_text(value: str) -> str:
 
 _MARKDOWN_MODEL_LABEL = "AI 예측 모델"
 _MARKDOWN_BRIER_LABEL = "예측 확률 정확도 오차"
-_MARKDOWN_TERMS = {
+_CUSTOMER_TERMS = {
     r"시간대를 포함한 ISO[- ]?8601 형식으로": "시간대를 함께 적어",
     r"\bISO[- ]?8601\b(?:\s*형식)?": "날짜와 시각 표기 방식",
     r"\bstatic[ _-]ranking\b|정적 순위 평가": "현재 자료로 매긴 순위 평가",
@@ -2186,245 +1447,631 @@ _MARKDOWN_TERMS = {
 _ACTION_HASH = r"(?<![a-z0-9_])action[-_][0-9a-f]{8,64}(?![a-z0-9_])"
 
 
-def _clean_markdown_prose(value: str) -> str:
+def _clean_prose(value: str) -> str:
     value = re.sub(rf"\s*\(\s*{_ACTION_HASH}(?:\s*,\s*{_ACTION_HASH})*\s*\)", "", value, flags=re.I)
     value = re.sub(_ACTION_HASH, "", value, flags=re.I)
     value = _plain_customer_text(value)
-    for pattern, replacement in _MARKDOWN_TERMS.items():
+    for pattern, replacement in _CUSTOMER_TERMS.items():
         value = re.sub(pattern, replacement, value, flags=re.I)
     for model_id in _MODEL_LABELS:
         value = value.replace(humanize_model_name(model_id), _MARKDOWN_MODEL_LABEL)
     return " ".join(value.split())
 
 
-def _markdown_prose(value: str) -> str:
-    return _markdown_text(_clean_markdown_prose(value))
-
-
-def _markdown_model_name(value: str) -> str:
-    model_id = value.casefold()
-    rule = humanize_rule(value)
-    if rule != value:
-        return _clean_markdown_prose(rule)
-    if value in _MODEL_LABELS.values() or value == "평가 모델" or re.fullmatch(r"[a-z0-9_.:-]+", model_id):
-        return _MARKDOWN_MODEL_LABEL
-    return _clean_markdown_prose(value)
-
-
 def _markdown_metric_label(value: str) -> str:
     metric_id = value.casefold()
     if metric_id in METRIC_LABELS or metric_id in METRIC_REGISTRY:
         value = humanize_metric(metric_id)[0]
-    return _clean_markdown_prose(value)
+    return _clean_prose(value)
 
 
 def _markdown_number(value: float | int | None, unit: str) -> str:
     return format_number(value, "" if unit in {"확률 제곱", "squared_probability"} else unit)
 
 
-def _unique_markdown_points(values: list[str]) -> list[str]:
-    unique: dict[str, str] = {}
-    for value in values:
-        point = _clean_markdown_prose(value)
-        if key := point.rstrip(".!?。").casefold():
-            unique.setdefault(key, point)
-    return list(unique.values())
+def _score_sentence(stage: str, label: str, baseline: float, model: float, unit: str, rule: str, subject: str) -> str:
+    metric = _markdown_metric_label(label)
+    topic = "평균 오차는" if metric == "평균 절대 오차" else f"{metric} 항목을 비교했습니다."
+    text = (f"{stage} · {topic} {rule}에서 {_markdown_number(baseline, unit)}, "
+            f"{subject}에서 {_markdown_number(model, unit)}입니다.")
+    if model == baseline:
+        return f"{text} 차이가 없습니다."
+    difference = abs(model - baseline)
+    relative = f"({difference / baseline:.1%})" if baseline > 0 else ""
+    change = "줄었습니다" if model < baseline else "늘었습니다"
+    amount = _markdown_number(difference, unit)
+    if unit == "분" and metric == "평균 절대 오차" and 1 / 60 <= difference < 60:
+        minutes, seconds = divmod(round(difference * 60), 60)
+        if seconds:
+            amount = "약 " + (f"{minutes}분 " if minutes else "") + f"{seconds}초"
+    return f"{text} {amount}{relative} {change}."
 
 
-def _markdown_cautions(report: CustomerFeedbackReport, request_details: list[str]) -> list[str]:
-    appendix_points = set(_unique_markdown_points(request_details))
-    limitations = _unique_markdown_points([*request_details, *report.limitations])
-    limitations = [item for item in limitations if item not in appendix_points]
-    failed_gates = _unique_markdown_points([
-        GATE_LABELS.get(gate.name, gate.name) for gate in report.safety_gates if not gate.passed
-    ])
-    cautions = []
-    if failed_gates:
-        gate_summary = ", ".join(failed_gates[:2])
-        if len(failed_gates) > 2:
-            gate_summary += f" 등 {len(failed_gates)}개"
-        cautions.append(f"미달한 평가 기준 · {gate_summary}")
-    cautions = _unique_markdown_points([*cautions, report.timestamp_notice, *limitations])
-    first_four = cautions[:4]
-    with_actions = _unique_markdown_points([*first_four, *report.action_checklist])
-    return with_actions[:5] if len(with_actions) > len(first_four) else cautions[:5]
+
+# The customer exports share the same short, verified statements. Detailed evidence stays in JSON.
+_CONSULTATION = {"rule_first", "blocked_needs_data", "evaluation_criteria_unresolved"}
+_RULES = {"deploy_rule", "use_simple_rule", "fallback_to_rule"}
+_COUNT_LABELS = ("놓친 건수", "헛경보 건수")
+_MEASURES = {
+    "mae": "평균 오차", "rmse": "큰 실수에 더 무게를 둔 오차", "rmsle": "비율로 본 오차",
+    "avg_decision_cost": "실수에 매긴 점수", "asymmetric_cost": "오차 점수",
+    "brier": "확률 오차", "adaptive_ece": "예측 확률과 실제 비율의 차이",
+    "roc_auc": "구별 점수", "log_loss": "잘못된 확신에 매긴 벌점",
+    "ndcg": "우선순위 점수", "hit_rate_at_k": "대상을 한 건 이상 찾은 비율",
+    "pinball": "예측 방향에 따라 다르게 매긴 오차",
+}
 
 
-def _markdown_importance_table(report: CustomerFeedbackReport, meanings: dict[str, str]) -> list[str]:
-    scores: dict[str, list[float]] = defaultdict(list)
-    unit = next((fold.unit for fold in report.feature_importance if fold.method == "search_permutation"), "")
-    for fold in report.feature_importance:
-        if fold.method == "search_permutation" and fold.unit == unit:
-            for feature in fold.features:
-                scores[feature.feature].append(feature.importance)
-    if not scores:
-        message = ("입력값을 섞어 점수 변화를 비교한 결과가 기록되지 않았습니다." if report.feature_importance
-                   else "입력별 영향을 판단할 수 있는 결과가 기록되지 않았습니다.")
-        return [message, ""]
-
-    ranked = sorted(((fmean(values), name) for name, values in scores.items()), key=lambda row: (-row[0], row[1]))
-    lines = [
-        "개발 자료에서 입력값을 하나씩 섞어 평가 점수가 얼마나 나빠지는지 확인했습니다. "
-        "같은 항목을 측정한 검증 구간의 결과를 평균 냈습니다. 실제 원인과 결과는 따로 확인해야 합니다.",
-        "",
-        "| 순위 | 입력 정보 | 입력값을 섞었을 때 점수가 나빠진 정도 (평균) | 측정 구간 수 |",
-        "| ---: | --- | ---: | ---: |",
-    ]
-    top_features = ranked[:8]
-    for rank, (score, feature) in enumerate(top_features, start=1):
-        label = _markdown_text(meanings.get(feature, feature))
-        lines.append(f"| {rank} | {label} | {_markdown_text(_markdown_number(score, unit))} | {len(scores[feature])} |")
-    if any(score < 0 for score, _ in top_features):
-        lines.extend(["", "음수는 값을 섞었을 때 평균 점수가 오히려 좋아졌다는 뜻입니다."])
-    return [*lines, ""]
+def _short(value: str, limit: int = 64) -> str:
+    """Keep a complete customer phrase. Never truncate a qualification or expose an internal ID."""
+    text = _clean_prose(value)
+    if re.fullmatch(r"\d{1,2}:\d{2}", text):
+        return text
+    if len(text) > limit or not re.search("[가-힣]", text) or re.search(
+        r"(?:[a-zA-Z0-9]+_[a-zA-Z0-9_]+|[a-zA-Z]{4,}|[a-zA-Z]:[\\/])", text
+    ):
+        return ""
+    return text
 
 
-def _comparison_change(item: MetricComparisonItem) -> str:
-    gain = item.baseline_value - item.model_value if item.lower_is_better else item.model_value - item.baseline_value
-    if gain == 0:
-        return "차이 없음"
-    outcome = "개선" if gain > 0 else "악화"
-    relative = f" ({abs(gain) / item.baseline_value:.1%})" if item.baseline_value > 0 else ""
-    return f"{outcome} {_markdown_number(abs(gain), item.unit)}{relative}"
+def _reference(value: str) -> str:
+    rule = humanize_rule(value)
+    if rule.startswith("‘") and rule.endswith("’ 값을 그대로 쓰는 방식"):
+        rule = rule.split("’", 1)[0][1:]
+    rule = re.sub(r"^구분\((.+)\)별 ", r"\1별 ", rule)
+    if value == "규칙 이름 미기록" or not (rule := _short(rule)):
+        return "비교 규칙"
+    return re.sub(r"\((?:분|초|시간|건|명|원)\)$", "", rule.removesuffix(" 기준 규칙").removesuffix(" 규칙"))
+
+
+def _metric_id(label: str) -> str:
+    return next((key for key, (name, _) in METRIC_LABELS.items() if name == label), label)
+
+
+def _amount(value: float, unit: str, metric: str = "") -> str:
+    if unit == "분" and metric == "mae" and abs(value) < 60 and value >= 1 / 60:
+        minutes, seconds = divmod(round(value * 60), 60)
+        return " ".join(filter(None, [f"{minutes}분" if minutes else "", f"{seconds}초" if seconds else ""]))
+    if unit == "비율(0~1)":
+        unit = "점"
+    elif unit in {"실제값 단위", "확률 제곱", "nat", "squared_probability"}:
+        unit = ""
+    if unit == "비용점/건":
+        unit = "점"
+    digits = 4 if 0 < abs(value) < 1 else 2
+    number = f"{value:,.{digits}f}".rstrip("0").rstrip(".")
+    if value and float(number.replace(",", "")) == 0:
+        return ("-" if value < 0 else "") + "0.0001" + unit + " 미만"
+    return number + unit
+
+
+def _result_line(item: MetricComparisonItem, name: str, metric: str, unit: str) -> str:
+    before, after = item.baseline_value, item.model_value
+    if before == after:
+        return f"{name}에 차이가 없습니다"
+    if _amount(before, unit, metric) == _amount(after, unit, metric):
+        return f"{name}의 차이가 작습니다"
+    change = "줄었습니다" if after < before else "늘었습니다"
+    if metric == "mae":
+        delta = _amount(abs(before - after), unit, metric)
+        return f"평균 오차가 {delta} {change}"
+    if before > 0 and metric in {"avg_decision_cost", "asymmetric_cost", "rmse", "rmsle", "brier"}:
+        rate = abs(before - after) / before
+        if rate >= .0005:
+            return f"{name}가 {rate:.1%} {change}"
+    return f"{name} {_amount(before, unit, metric)} → {_amount(after, unit, metric)}"
+
+
+def _cost_note(decision: DecisionOverview | None, metric: str) -> str:
+    spec = decision.objective_spec if decision else None
+    if metric not in _COST_METRICS:
+        return ""
+    params = spec.params if spec and spec.metric_id == metric else {}
+    if "miss_cost" in params and "false_alarm_cost" in params:
+        return f"놓치면 {params['miss_cost']:g}점, 잘못 고르면 {params['false_alarm_cost']:g}점으로 계산했습니다."
+    if "under_cost" in params and "over_cost" in params:
+        return f"한 단위 적게 예측하면 {params['under_cost']:g}점, 많게 예측하면 {params['over_cost']:g}점입니다."
+    return "실수의 부담을 점수로 비교했습니다. 실제 손실액은 따로 확인해야 합니다."
+
+
+@dataclass
+class _Brief:
+    title: str
+    status: str
+    approved: bool
+    facts: list[tuple[str, str]]
+    headline: str
+    scope: str
+    values: list[tuple[str, float]]
+    unit: str
+    metric: str
+    errors: list[MetricComparisonItem]
+    context: str
+    warning: str
+    action: str
+    reuse: bool
+
+
+def _important_slice(report: CustomerFeedbackReport) -> str:
+    decision = report.decision_overview
+    important = decision.critical_slices if decision else []
+    results = [s for s in report.slice_comparisons if s.status == "scored" and s.row_count
+               and s.model_score is not None and s.rule_score is not None]
+    worse = next((s for s in results if (s.model_score > s.rule_score if s.lower_is_better
+                                         else s.model_score < s.rule_score)), None)
+    focus = worse or next((s for s in results if s.slice_id in important), None)
+    if not focus:
+        missing = [label for name in important if not any(s.slice_id == name for s in results)
+                   and (label := _short(name, 28))]
+        return f"{'·'.join(missing[:2])}의 개별 결과는 확인되지 않았습니다." if missing else ""
+    label = _short(focus.slice_id, 36) or "일부 대상"
+    metric = _metric_id(focus.label)
+    reference = "비교 기준" if focus.rule_name == report.strongest_rule_name else _reference(focus.rule_name)
+    unit = focus.unit
+    if metric == "mae" and unit in {"", "실제값 단위"} and decision:
+        unit = _target_label_unit(decision.target)
+    before = _amount(focus.rule_score, unit, metric)
+    after = _amount(focus.model_score, unit, metric)
+    message = f"{label} {focus.row_count:,}건 · {reference} {before} → 새 예측 {after}"
+    return message + (" (성능 하락)" if worse else "")
+
+
+def _brief(report: CustomerFeedbackReport) -> _Brief:
+    decision = report.decision_overview
+    code = report.recommendation_code
+    consultation = code in _CONSULTATION
+    ruled = code in _RULES or report.pre_holdout_recommendation == "deploy_rule"
+    last = report.waves[-1] if report.waves else None
+    scored = report.holdout_scored is True or (report.holdout_scored is None and last and last.holdout_evaluated)
+    failed = next((g for g in report.safety_gates if not g.passed), None)
+    approved = bool(scored and not failed and code in {"deploy_ml", "promote_challenger", "retain_champion", *_RULES})
+    blocking = any(request.priority == "blocking" for request in report.operator_requests)
+    title = _short(report.report_title, 68)
+    if not title or report.report_title in {
+        f"{report.service_name} · 예측 검증 결과", f"{report.service_name} · 상담 결과",
+        f"{report.service_name} · 지속 갱신 예측 검증 보고서",
+    }:
+        title = (_short(decision.target, 86) if decision else "") or _short(report.service_name, 48)
+    if consultation:
+        # Preserve the actual proposal and outstanding questions when no model was requested.
+        return _Brief(
+            title=title or "상담 결과", status="상담 제안" if code == "rule_first" else "적용 보류",
+            approved=False, facts=list(report.consultation_summary.items()), headline=report.recommendation_headline,
+            scope="", values=[], unit="", metric="", errors=[], context=report.evaluation_window_summary,
+            warning=" · ".join(report.limitations), action=report.executive_points[-1] if report.executive_points else "",
+            reuse=False,
+        )
+    title = title or _short(report.consultation_summary.get("상담에서 정한 방향", "")) or "예측 결과"
+    condition = report.design_summary
+    missing = condition.enrichment if condition else None
+    reason = _short(missing.reason) if missing else ""
+    needs = " · ".join(filter(None, (_short(s, 22) for s in missing.missing_signals[:3]))) if missing else ""
+    limit = next((s for text in report.limitations if (s := _short(text, 74))), "")
+    status = "적용 보류"
+    action = "기존 절차를 유지하고 다시 검증한 뒤 사용하세요."
+    headline = "아직 업무에 적용하기 어렵습니다"
+    warning = reason or limit
+    if approved:
+        status = "확인 후 시범 사용" if blocking else "시범 사용 권고"
+        headline = "기존 방식과 함께 시험해 보세요"
+        if ruled:
+            status = "규칙 사용 전 확인 필요" if blocking else "규칙 사용 권고"
+            headline = "확인한 규칙으로 먼저 시작하세요"
+        if code == "retain_champion":
+            status, headline = "기존 방식 유지", "현재 예측 방식을 유지하세요"
+        action = "기존 방식과 나란히 시험하고 실제 결과를 비교하세요."
+        if blocking:
+            action = "필요한 자료를 확인한 뒤 기존 방식과 나란히 시험하세요."
+        if decision:
+            check = next((s for s in re.split(r"(?<=\.)\s+", decision.action)
+                          if s.startswith(("운영 전", "적용 전", "사용 전")) and _short(s)), "")
+            if check:
+                action = check.replace("확인합니다.", "확인하세요.")
+            elif not blocking and (use := _short(decision.action, 50)):
+                action = use if use.endswith(("다.", "요.")) else f"‘{use.rstrip('.')}’ 업무에서 기존 방식과 나란히 시험하세요."
+        warning = limit or "과거 자료로 확인한 결과입니다. 실제 업무에서의 효과는 따로 확인하세요."
+        if last and last.monitoring_status in {"drift_warning", "degraded"}:
+            warning = "최근 예측의 정확도가 떨어졌습니다. 새 자료로 다시 확인하세요."
+    elif condition and condition.failure_stage == "finalization":
+        headline = "최종 예측을 준비하지 못했습니다"
+        action = "기존 절차를 유지하고 담당자에게 재실행을 요청하세요."
+    elif code in {"ready_for_holdout", "deploy_ml", "deploy_rule"} and not scored:
+        status, headline = "평가 대기", "최종 평가가 남았습니다"
+        action = "별도로 남겨 둔 자료에서 결과를 확인할 때까지 기존 절차를 유지하세요."
+    elif failed or code in {"no_qualified_candidate", "confirmation_failed", "reject_pipeline"}:
+        status = "기준 미달 · 적용 보류"
+        headline = "합의한 기준을 통과하지 못했습니다"
+        if failed:
+            warning = {
+                "주 평가 지표 평균 상한": "평균 오차나 점수가 허용 범위를 벗어났습니다.",
+                "최소 개선 기준": "기대했던 만큼 나아지지 않았습니다.",
+                "기준 규칙 대비 개선": "비교한 규칙보다 좋은 결과가 나오지 않았습니다.",
+                "큰 오차 상한(RMSE)": "큰 오차에 더 무게를 둔 평가에서 허용 범위를 넘었습니다.",
+            }.get(failed.name, "일부 평가 항목이 정해 둔 기준에 미치지 못했습니다.")
+    elif code in {"transport_failed", "failed", "confirmation_interrupted", "research_budget_exhausted"}:
+        headline = {
+            "transport_failed": "연결 문제로 분석을 마치지 못했습니다",
+            "research_budget_exhausted": "정해진 한도 안에 평가를 마치지 못했습니다",
+        }.get(code, "분석이 중단되어 결과를 확인할 수 없습니다")
+        action = "기존 절차를 유지하고 담당자에게 재실행을 요청하세요."
+    elif missing or not scored:
+        headline = "추가 자료가 필요합니다" if missing else "최종 결과를 확인하지 못했습니다"
+        if needs:
+            action = f"다음 자료를 준비해 주세요. {needs}"
+
+    primary = next((row for row in report.comparisons if row.is_primary), None) if scored else None
+    reference = _reference(report.strongest_rule_name)
+    subject = _reference(report.comparison_subject or report.official_model_name) if ruled else "새 예측"
+    if code == "retain_champion":
+        subject = "현재 예측"
+    same_rule = ruled and (report.comparison_subject or report.official_model_name) == report.strongest_rule_name
+    metric = _metric_id(primary.label) if primary else ""
+    unit = primary.unit if primary else ""
+    if metric == "mae" and unit in {"", "실제값 단위"} and decision:
+        unit = _target_label_unit(decision.target)
+    metric_label = _MEASURES.get(metric) or (_short(primary.label) if primary else "") or "평가 점수"
+    values, errors = [], []
+    scope, context = "", ""
+    if primary:
+        if not same_rule:
+            values.append((reference, primary.baseline_value))
+            if primary.incumbent_value is not None and code == "promote_challenger":
+                values.append(("이전 예측", primary.incumbent_value))
+        values.append((subject, primary.model_value))
+        if approved and not same_rule and code != "retain_champion":
+            headline = _result_line(primary, metric_label, metric, unit)
+        scope = f"검증 {report.evaluation_count:,}건" if report.evaluation_count else "최종 평가"
+        if not ruled:
+            counts = {row.label: row for row in report.comparisons if row.label in _COUNT_LABELS}
+            if len(counts) == len(_COUNT_LABELS):
+                errors = [counts[label] for label in _COUNT_LABELS]
+            context = _important_slice(report)
+        if metric == "mae" and primary.baseline_value > 0 and not same_rule:
+            gain = 1 - primary.model_value / primary.baseline_value
+            if abs(gain) >= 0.0005:
+                scope += f" · 오차 {abs(gain):.1%} {'감소' if gain > 0 else '증가'}"
+        elif not same_rule and not errors:
+            scope += " · " + ("낮을수록 좋음" if primary.lower_is_better else "높을수록 좋음")
+    elif approved:
+        approved = False
+        status, headline = "성능 확인 필요", "비교할 결과가 충분하지 않습니다"
+        action = "비교 결과를 확인할 때까지 기존 절차를 유지하세요."
+    facts = []
+    if decision:
+        when = _short(decision.decision_time) or _short(re.split(r"(?<=\.)\s+", decision.decision_time)[0])
+        if when:
+            facts.append(("예측 시점", when))
+        if decision.input_examples and not ruled:
+            names = [label for name in decision.input_examples if (label := _short(name, 24))]
+            if names:
+                facts.append(("참고한 정보", " · ".join(names[:3])))
+        if decision.capacity and not ruled:
+            facts.append(("선정 한도", f"한 번에 최대 {decision.capacity:,}건"))
+        explanation = _cost_note(decision, metric) or {
+            "roc_auc": "실제로 발생한 사례에 더 높은 점수를 주는지 확인했습니다.",
+            "brier": "예측한 확률이 실제 결과와 얼마나 다른지 확인했습니다.",
+            "ndcg": "중요한 대상을 목록 앞에 놓을수록 점수가 높습니다.",
+        }.get(metric)
+        if explanation:
+            facts.append(("평가 기준", explanation))
+        elif decision.development_count and report.evaluation_count:
+            facts.append(("사용한 자료", f"개발에 쓴 {decision.development_count:,}건 · 따로 남겨 평가한 {report.evaluation_count:,}건"))
+            scope = scope.partition(" · ")[2] or "최종 평가"
+        elif error := _short(decision.error_asymmetry, 52):
+            facts.append(("평가 기준", error))
+        elif (period := _short(decision.prediction_horizon, 45)) and period != title:
+            facts.append(("예측 범위", period))
+    reusable = bool(approved and code in {"deploy_ml", "deploy_rule"}
+                    and report.prediction_template and report.prediction_command)
+    return _Brief(title, status, approved, facts, headline, scope, values, unit, metric, errors, context,
+                  warning, action, reusable)
+
+
+def _illustration(title: str) -> str:
+    """Small vector illustrations also work offline and in print. They contain no result data."""
+    if re.search("항공|비행기|공항|게이트", title):
+        picture = """
+        <circle cx="204" cy="49" r="29" fill="#ffcb66"/>
+        <path d="M7 79a15 15 0 0117-12 22 22 0 0143-2q19-1 23 14zm156 32q3-10 14-10a18 18 0 0135-4q15-1 19 14z" fill="white"/>
+        <path d="M24 127C79 117 137 174 210 125" fill="none" stroke="#43978b" stroke-width="2" stroke-dasharray="4 6"/>
+        <circle cx="24" cy="127" r="5" fill="white" stroke="#087466" stroke-width="3"/>
+        <path d="M217 126c-3-4-14-15-14-24a14 14 0 1128 0c0 9-11 20-14 24" fill="#087466"/>
+        <circle cx="217" cy="102" r="5" fill="#fff"/>
+        <g transform="rotate(-22 127 78)" stroke-linejoin="round">
+          <path d="M96 72L73 32h14l49 39" fill="#17877a"/>
+          <path d="M37 76l-6-28h13l20 20 109-3q15 0 27 11 20 13-6 16H70Q44 91 37 76" fill="#fff" stroke="#07534e" stroke-width="2"/>
+          <path d="M38 77l-6-28h12l22 22-13 13z" fill="#087569"/>
+          <path d="M48 84h157q-1 8-16 8H72q-15 0-24-8" fill="#48bba5"/>
+          <path d="M199 76h-17l-6-7h13z" fill="#123b43"/>
+          <path d="M73 76h90" fill="none" stroke="#13534f" stroke-width="5" stroke-linecap="round" stroke-dasharray="1 11"/>
+          <rect x="118" y="95" width="31" height="12" rx="5" fill="#064d48"/>
+          <path d="M113 84h31l-56 43H67z" fill="#18a08d" stroke="#07534e" stroke-width="1.8"/>
+          <path d="M97 116l-11 10H70l9-10z" fill="#ffcb66"/>
+        </g>"""
+    elif re.search("호텔|객실|투숙|숙박|체크인|리조트", title):
+        windows = "".join(f'<rect x="{x}" y="{y}" width="10" height="13" rx="1.5"/>'
+                          for x in range(83, 166, 20) for y in (56, 80))
+        picture = f"""
+        <circle cx="206" cy="49" r="28" fill="#ffcb66"/>
+        <path d="M4 71q3-9 14-9a17 17 0 0134-5q14 0 18 14zm171 8q5-10 20-10a19 19 0 0137-4q13 1 15 14z" fill="#fff"/>
+        <path d="M42 141V69h160v72M71 45h113v96H71z" fill="#7acad0" stroke="#165951" stroke-width="2"/>
+        <rect x="68" y="38" width="118" height="103" fill="#fff" stroke="#104f4d" stroke-width="2"/>
+        <path d="M63 34h128v9H63zM48 78h14v13H48zm145 0h14v13h-14z" fill="#08786c"/>
+        <g fill="#196e67">{windows}</g>
+        <path d="M107 109h40v32h-40z" fill="#104844"/>
+        <path d="M127 117v24" stroke="#e6faf6" stroke-width="2"/>
+        <path d="M95 102h64l9 13H86z" fill="#ffcb66" stroke="#795729" stroke-width="1.5"/>
+        <path d="M127 33V11l24 8-24 7" fill="#118678" stroke="#114b49" stroke-width="2"/>
+        <g fill="#139580"><ellipse cx="40" cy="112" rx="14" ry="23"/><ellipse cx="208" cy="109" rx="16" ry="25"/></g>
+        <path d="M40 110v32m168-34v34M15 142h219" stroke="#114b49" stroke-width="2.5" stroke-linecap="round"/>
+        <path d="M57 84c-4-5-19-20-19-32a19 19 0 1138 0c0 12-15 27-19 32" fill="#085950"/>
+        <circle cx="57" cy="52" r="8" fill="white"/>"""
+    else:
+        picture = """
+        <circle cx="192" cy="54" r="35" fill="#ffcb66"/>
+        <g transform="rotate(9 130 78)">
+          <rect x="90" y="22" width="96" height="123" rx="10" fill="#78cabc" stroke="#125952" stroke-width="2"/>
+        </g>
+        <g transform="rotate(-8 104 76)">
+          <rect x="53" y="18" width="109" height="126" rx="9" fill="#fff" stroke="#10544d" stroke-width="2.5"/>
+          <path d="M72 39h42" stroke="#0f625a" stroke-width="6" stroke-linecap="round"/>
+          <path d="M73 53h64m-64 58h61m-61 13h43" stroke="#bbe2d9" stroke-width="4" stroke-linecap="round"/>
+          <path d="M72 89l20-17 17 11 31-22" fill="none" stroke="#169482" stroke-width="5" stroke-linejoin="round"/>
+        </g>
+        <path d="M180 115l26 25" stroke="#0b4d4a" stroke-width="13" stroke-linecap="round"/>
+        <circle cx="158" cy="95" r="32" fill="#c3eee4" fill-opacity=".94" stroke="#115d57" stroke-width="7"/>
+        <path d="M145 95l10 10 18-21" fill="none" stroke="#0a7a6d" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+        <path d="M29 66l4 11 11 4-11 4-4 11-4-11-11-4 11-4zm177 8 3 9 9 3-9 3-3 9-3-9-9-3 9-3z" fill="#149581"/>"""
+    return f'<svg class="art" viewBox="0 0 250 160" aria-hidden="true">{picture}</svg>'
+
+
+_ICON_PATHS = {
+    "예측 시점": "M21 12a9 9 0 11-18 0 9 9 0 0118 0M12 7v5l3 2",
+    "참고한 정보": "M3 7l9-4 9 4-9 4zM3 12l9 4 9-4M3 17l9 4 9-4",
+    "평가 기준": "M4 20h16M12 4v16M4 6h16M6 6l-4 8h8zM18 6l-4 8h8z",
+    "확인할 점": "M21 12a9 9 0 11-18 0 9 9 0 0118 0M12 11v5m0-9v.1",
+    "다음 단계": "M3 12h17m-6-6 6 6-6 6",
+    "입력 양식": "M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5",
+}
+
+
+def _icon(label: str) -> str:
+    path = _ICON_PATHS.get(label, "M3 12l6 6L21 6")
+    return (f'<svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true" '
+            f'stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">'
+            f'<path d="{path}"/></svg>')
+
+
+_CSS = """
+:root{--ink:#142e35;--sub:#496068;--teal:#007568;--wash:#e4f6f1;--line:#dce6e5;--warn:#9c4b10}
+*{box-sizing:border-box}
+body{margin:0;background:#f1f5f5;color:var(--ink);font-size:16px;line-height:1.6;
+    font-family:"Pretendard Variable",Pretendard,"Noto Sans KR","Apple SD Gothic Neo","Malgun Gothic",sans-serif;
+    font-variant-numeric:tabular-nums;letter-spacing:-.026em;word-break:keep-all;overflow-wrap:anywhere}
+main{width:min(880px,100%);margin:32px auto;padding:32px 52px 44px;background:white;border:1px solid #dde7e6;
+    box-shadow:0 10px 40px #15383c09;border-radius:22px}
+h1,h2,p,figure,dl,dd{margin:0}
+.mast,.row,dt,.section-title,.download,.status{display:flex;align-items:center}
+.mast{justify-content:space-between;margin-bottom:22px;font-size:16px}
+.mast .brand{display:flex;align-items:center;gap:10px;font-weight:800}
+.date,.scope{font-size:14px;font-weight:500;color:var(--sub)}
+header{display:flex;align-items:center;justify-content:space-between;gap:12px;border-radius:18px;background:var(--wash);padding:20px 22px 20px 32px}
+.art{width:31%;min-width:150px;flex-shrink:0}
+.status{gap:7px;color:#006457;font-size:14px;font-weight:700;margin-bottom:9px}
+.status:before{content:'';height:8px;width:8px;background:#008578;border-radius:50%}
+.hold .status{color:#914615}
+.hold .status:before{background:#d4761e}
+h1{font-size:clamp(25px,3.5vw,32px);font-weight:800;line-height:1.36;letter-spacing:-.055em;text-wrap:balance}
+.conditions{margin:22px 4px 0;display:grid;gap:13px}
+.row{gap:12px;align-items:flex-start}
+dt{gap:10px;font-weight:700;flex:0 0 134px}
+dt svg{color:var(--teal);flex:none;margin-top:1px}
+dd{color:#334e56}
+section{margin-top:26px;border-top:1px solid var(--line);padding:25px 4px 4px}
+.section-title{justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:9px}
+.section-title b{font-size:15px;color:var(--teal)}
+h2{font-size:clamp(22px,3vw,28px);font-weight:800;line-height:1.4;letter-spacing:-.05em}
+em{font-style:normal;color:var(--teal)}
+.hold em,.hold .section-title b,.hold .bar:last-child strong{color:var(--ink)}
+figure{margin-top:21px;display:grid;gap:17px}
+.bar{display:grid;grid-template-columns:minmax(102px,26%) minmax(0,1fr) minmax(115px,auto);align-items:center;gap:18px}
+.bar span{color:var(--sub);line-height:1.4;font-size:15px;font-weight:600;text-wrap:balance}
+.bar strong{font-size:19px;line-height:1.3;text-align:right}
+.bar:last-child strong{color:var(--teal)}
+.track,.track i{height:14px;border-radius:4px;background:#edf2f2}
+.track i{display:block;background:#8da6af}
+.bar:nth-child(2) i{background:#637f91}
+.bar:last-child i{background:#008576}
+.hold .bar:last-child i{background:#526f7b}
+.context{margin-top:18px;color:var(--sub);font-size:14px;line-height:1.6}
+table{border-collapse:collapse;width:100%;margin:16px 0 0;table-layout:fixed}
+th,td{padding:10px 6px;text-align:right}
+th:first-child{text-align:left}
+thead{font-size:14px;color:var(--sub)}
+thead th{font-weight:600}
+tbody tr{border-top:1px solid var(--line)}
+td{font-weight:600}
+.less{color:#007064}
+.more{color:#a3470d}
+footer{margin-top:23px;border-radius:14px;background:#f4f8f8;padding:20px 22px}
+footer dl{display:grid;gap:12px}
+footer dt{flex-basis:116px}
+footer .caution svg{color:#b36a21}
+footer .next dd{font-weight:700;color:var(--ink)}
+.reuse{display:flex;align-items:center;flex-wrap:wrap;gap:12px;margin-top:20px;font-size:14px;color:var(--sub)}
+.download{justify-content:center;gap:8px;padding:10px 17px;margin-left:auto;width:max-content;border-radius:8px;font-weight:700;
+    text-decoration:none;color:white;background:var(--teal);font-size:15px}
+.download:hover,.download:focus-visible{background:#00594e}
+@media screen and (max-width:720px){
+    body{background:white;font-size:15px}
+    main{margin:0;padding:20px;border:0;box-shadow:none;border-radius:0}
+    header{padding:22px 18px}
+    .art{min-width:90px;width:28%}
+    dt{flex-basis:112px;gap:6px}
+    .scope,.context{font-size:13px}
+    .bar{grid-template-columns:1fr auto;gap:7px}
+    .track{grid-column:1/-1;grid-row:2}
+    .bar strong{font-size:17px}
+    .track,.track i{height:11px}
+    th,td{padding:9px 2px;font-size:13px}
+    th:first-child{width:22%}
+    footer{padding:16px}
+}
+@media screen and (max-width:500px){
+    .mast{font-size:14px;margin-bottom:16px}
+    .date{font-size:12px}
+    header{padding:18px 16px;gap:4px}
+    h1{font-size:22px}
+    .art{min-width:76px}
+    .status{font-size:13px}
+    .conditions{gap:12px;margin:18px 0 0}
+    .row{display:block}
+    dd{margin:3px 0 0 26px}
+    .section-title{display:block}
+    .scope{display:block}
+    section{padding:19px 0 0;margin-top:20px}
+    .download{width:100%}
+}
+@page{size:A4;margin:16mm}
+@media print{
+    *{-webkit-print-color-adjust:exact;print-color-adjust:exact}
+    body{background:white;font-size:12pt}
+    main{border:0;width:100%;margin:0;padding:0;box-shadow:none}
+    h1{font-size:22pt}h2{font-size:19pt}
+    header,section,footer,.row{break-inside:avoid}
+    .reuse{display:none}
+    header{padding:30px 25px}
+    .mast{margin-bottom:28px}
+    .conditions{gap:17px;margin-top:30px}
+    section{margin-top:34px;padding-top:30px}
+    figure{gap:23px;margin-top:25px}
+    footer{margin-top:32px;padding:24px}
+    footer dl{gap:18px}
+    .context,.bar span,thead,.scope{font-size:11pt}
+    .context{margin-top:26px}
+    th,td{padding-block:14px}
+    .bar{grid-template-columns:26% 1fr 18%}
+}
+"""
+
+
+def _caption(brief: _Brief) -> str:
+    if brief.errors:
+        return "실수 유형별 비교"
+    if not brief.values:
+        return "검토 결과"
+    return _MEASURES.get(brief.metric) or _short(brief.metric) or "예측 성능"
+
+
+def _error_rows(brief: _Brief) -> list[list[str]]:
+    rows = [["구분", brief.values[0][0], brief.values[-1][0], "변화"]]
+    for item in brief.errors:
+        delta = int(item.model_value - item.baseline_value)
+        change = f"{abs(delta):,}건 {'증가' if delta > 0 else '감소'}" if delta else "같음"
+        rows.append(["놓친 건수" if item.label == "놓친 건수" else "잘못 고른 건수", f"{item.baseline_value:,.0f}건",
+                     f"{item.model_value:,.0f}건", change])
+    return rows
+
+
+def _chart(brief: _Brief) -> str:
+    if not brief.values:
+        return ""
+    if brief.errors:
+        headings, *rows = _error_rows(brief)
+        cells = "".join(f'<th scope="col">{escape(label)}</th>' for label in headings)
+        body = ""
+        for label, before, after, change in rows:
+            tone = "more" if change.endswith("증가") else "less" if change.endswith("감소") else ""
+            body += (f'<tr><th scope="row">{label}</th><td>{before}</td><td>{after}</td>'
+                     f'<td class="{tone}">{change}</td></tr>')
+        return f"<table><thead><tr>{cells}</tr></thead><tbody>{body}</tbody></table>"
+    maximum = max(value for _, value in brief.values)
+    bars = []
+    for method, value in brief.values:
+        width = 100 * value / maximum if maximum > 0 and value > 0 else 0
+        amount = _amount(value, brief.unit, brief.metric)
+        bars.append(f'<div class="bar"><span>{escape(method)}</span>'
+                    f'<div class="track" aria-hidden="true"><i style="width:{width:.4f}%"></i></div>'
+                    f'<strong>{escape(amount)}</strong></div>')
+    return '<figure aria-label="평가 결과">' + "".join(bars) + "</figure>"
+
+
+def render_customer_report_html(report: CustomerFeedbackReport, *, template_available: bool = False) -> str:
+    """One self-contained Korean report for screen and A4 print."""
+    report = CustomerFeedbackReport.model_validate(report.model_dump(mode="json"))
+    brief = _brief(report)
+    try:
+        day = datetime.strptime(report.generated_at, "%Y-%m-%d %H:%M UTC").replace(tzinfo=UTC).astimezone()
+        issued = f"{day.year}년 {day.month}월 {day.day}일"
+    except ValueError:
+        issued = ""
+    category = "상담 결과" if report.recommendation_code in _CONSULTATION else "예측 결과 보고서"
+    title = escape(brief.title)
+
+    def row(label: str, text: str, css: str = "") -> str:
+        return (f'<div class="row {css}"><dt>{_icon(label)}{escape(label)}</dt>'
+                f'<dd>{escape(text)}</dd></div>') if text else ""
+
+    facts = "".join(row(label, text) for label, text in brief.facts)
+    conditions = f'<dl class="conditions">{facts}</dl>' if facts else ""
+    context = f'<p class="context">{escape(brief.context)}</p>' if brief.context else ""
+    download = ""
+    if brief.reuse and template_available and report.prediction_template == "08_report/input_template.csv":
+        download = ('<div class="reuse">양식을 채운 뒤 시작 화면에서 2번을 선택하세요.'
+                    '<a class="download" href="input_template.csv" download>'
+                    f'{_icon("입력 양식")}새 자료 입력 양식 받기</a></div>')
+    headline = escape(brief.headline)
+    if brief.approved and brief.headline.endswith(("줄었습니다", "늘었습니다")):
+        headline = re.sub(r"[\d,.]+(?:분 \d+초|[가-힣/%]+)?(?= (?:줄|늘)었습니다)", r"<em>\g<0></em>", headline)
+    return f"""<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="template-version" content="{TEMPLATE_VERSION}">
+<meta name="evidence-sha256" content="{canonical_sha256(report.model_dump(mode="json"))}">
+<title>{title} · {category}</title>
+<style>{_CSS}</style>
+</head>
+<body><main class="{'ready' if brief.approved else 'hold'}">
+<div class="mast"><div class="brand">
+<svg width="25" height="25" viewBox="0 0 26 26" aria-hidden="true"><rect width="26" height="26" rx="7" fill="#007568"/>
+<path d="M7 18v-3m6 3V8m6 10v-6" fill="none" stroke="white" stroke-width="3" stroke-linecap="round"/></svg>
+{category}</div><span class="date">{issued}</span></div>
+<header><div><p class="status">{brief.status}</p><h1>{title}</h1></div>{_illustration(brief.title)}</header>
+{conditions}
+<section><div class="section-title"><b>{escape(_caption(brief))}</b><span class="scope">{escape(brief.scope)}</span></div>
+<h2>{headline}</h2>{_chart(brief)}{context}</section>
+<footer><dl>{row("확인할 점", brief.warning, "caution")}{row("다음 단계", brief.action, "next")}</dl>{download}</footer>
+</main></body></html>
+"""
 
 
 def render_customer_report_markdown(report: CustomerFeedbackReport) -> str:
-    """Render a standalone Korean decision report from published evidence."""
-    feature_meanings = report._feature_meanings
-    report = CustomerFeedbackReport.model_validate(report.model_dump(mode="json"))
-    decision = report.decision_overview
-    primary = next((item for item in report.comparisons if item.is_primary), None)
-    stage = report.comparison_stage
-    if not stage:
-        if report.holdout_scored or (report.waves and report.waves[-1].holdout_evaluated):
-            stage = "최종 독립 평가"
-        elif report.holdout_scored is False:
-            stage = "개발 자료 검증"
+    """Use the same customer text and measurements as the illustrated report."""
+    brief = _brief(CustomerFeedbackReport.model_validate(report.model_dump(mode="json")))
+    lines = [f"# {_markdown_text(brief.title)}", "", f"**{brief.status}**", ""]
+    lines.extend(f"- **{_markdown_text(label)}** · {_markdown_text(value)}" for label, value in brief.facts)
+    lines.extend(["", f"## {_markdown_text(brief.headline)}", ""])
+    if brief.values:
+        lines.extend([_markdown_text(brief.scope), ""])
+        if brief.errors:
+            rows = _error_rows(brief)
         else:
-            stage = "기록된 평가"
-    headline = report.recommendation_headline
-    prefix, separator, model_name = headline.rpartition(" · ")
-    if separator and model_name == report.official_model_name:
-        headline = prefix + separator + _markdown_model_name(model_name)
-    lines = [
-        f"# {_markdown_text(report.report_title)}", "",
-        "## 한눈에 보는 결론", "",
-        f"**{_markdown_prose(headline)}**", "",
-    ]
-    takeaways = []
-    if primary:
-        takeaways.append(
-            f"{stage}에서 기준 규칙과 비교한 {_markdown_metric_label(primary.label)} 결과는 {_comparison_change(primary)}입니다."
-        )
-    else:
-        takeaways.append("핵심 점수는 모델과 기준 규칙을 비교할 만큼 기록되지 않았습니다.")
-    if report.design_summary and report.design_summary.status == "transport_failed":
-        takeaways.append("최종 평가 결과가 없어 운영 적용 판단을 보류합니다.")
-    elif report.recommendation_code in {"hold_needs_data_or_enrichment", "reject_pipeline"}:
-        takeaways.append("현재 결과는 보완할 자료와 점검할 항목을 정하는 데 사용합니다.")
-    elif report.holdout_scored is False or report.recommendation_code == "ready_for_holdout":
-        takeaways.append("운영 적용 판단은 최종 평가 결과가 나올 때까지 보류합니다.")
-    if report.delivery_mode == "single_run":
-        takeaways.extend(report.executive_points)
-    takeaways = _unique_markdown_points([headline, *takeaways])[1:6]
-    lines.extend([*(f"- {_markdown_text(point)}" for point in takeaways), ""])
-
-    lines.extend(["## 예측 목표와 검증 방법", ""])
-    if decision:
-        for label, value in (
-            ("예측할 값", decision.target), ("지원할 업무", decision.action), ("결정 시점", decision.decision_time),
-            ("예측 범위", decision.prediction_horizon), ("오차가 중요한 이유", decision.error_importance),
-            ("더 부담되는 오차", decision.error_asymmetry), ("중요 구간", ", ".join(decision.critical_slices)),
-            ("평가 기준", decision.objective_explanation if decision.objective_explanation != "미기록" else ""),
-        ):
-            if value:
-                lines.append(f"- **{label}** · {_markdown_prose(value)}")
+            rows = [["방법", _caption(brief)], *[
+                [method, _amount(value, brief.unit, brief.metric)] for method, value in brief.values
+            ]]
+        for index, cells in enumerate(rows):
+            lines.append("| " + " | ".join(_markdown_text(text) for text in cells) + " |")
+            if index == 0:
+                lines.append("| --- |" + " ---: |" * (len(cells) - 1))
         lines.append("")
-    if report.validation_summary:
-        lines.extend([_markdown_prose(report.validation_summary), ""])
-    if report.holdout_scored is True:
-        lines.extend(["후보 선택을 마친 뒤 별도로 보관한 자료에서 모델과 기준 규칙을 같은 표본으로 평가했습니다.", ""])
-    elif report.holdout_scored is False:
-        lines.extend(["최종 독립 평가 점수가 아직 기록되지 않았습니다. 성적표에는 확인할 수 있는 개발 결과를 담았습니다.", ""])
-    checks = [item for item in report.audit_receipts if "지문" not in item.label and "해시" not in item.label]
-    if checks:
-        lines.extend([*(f"- {_markdown_prose(item.label)} · {_markdown_prose(item.value)}" for item in checks), ""])
-
-    lines.extend([
-        "## 성적표", "",
-        f"비교 기준 · {_markdown_prose(report.strongest_rule_name)}", "",
-    ])
-    if report.comparisons:
-        subject = report.comparison_subject or report.official_model_name
-        lines.extend([
-            f"| 평가 항목 | {_markdown_text(_markdown_model_name(subject))} | 기준 규칙 | 규칙 대비 |",
-            "| --- | ---: | ---: | ---: |",
-        ])
-        for item in sorted(report.comparisons, key=lambda metric: not metric.is_primary):
-            label = _markdown_metric_label(item.label)
-            direction = "낮을수록 정확" if label == _MARKDOWN_BRIER_LABEL else (
-                "낮을수록 좋음" if item.lower_is_better else "높을수록 좋음"
-            )
-            model = _markdown_text(_markdown_number(item.model_value, item.unit))
-            rule = _markdown_text(_markdown_number(item.baseline_value, item.unit))
-            lines.append(
-                f"| {_markdown_text(label)} ({direction}) | {model} "
-                f"| {rule} | {_markdown_text(_comparison_change(item))} |"
-            )
-        lines.append("")
-    else:
-        lines.extend(["모델과 기준 규칙의 점수가 함께 기록되지 않았습니다.", ""])
-    if report.slice_comparisons:
-        lines.extend([
-            "### 중요 구간별 결과", "",
-            "| 구간 | 평가 범위 | 표본 건수 | 평가 항목 | 평가 대상 | 기준 규칙 |",
-            "| --- | --- | ---: | --- | ---: | ---: |",
-        ])
-        for row in report.slice_comparisons:
-            count = f"{row.row_count:,}" if row.partition_row_count is None else f"{row.row_count:,} / {row.partition_row_count:,}"
-            label = row.label if row.status == "scored" else _SLICE_STATUS_LABELS.get(row.status, row.status)
-            model = _markdown_text(_markdown_number(row.model_score, row.unit))
-            rule = _markdown_text(_markdown_number(row.rule_score, row.unit))
-            lines.append(
-                f"| {_markdown_prose(row.slice_id)} | {_markdown_prose(row.partition)} | {count} "
-                f"| {_markdown_text(_markdown_metric_label(label))} | {model} | {rule} |"
-            )
-        lines.append("")
-    else:
-        lines.extend(["기록된 구간별 비교 점수가 없습니다.", ""])
-
-    lines.extend(["## 어떤 정보가 예측에 가장 크게 작용했나", ""])
-    lines.extend(_markdown_importance_table(report, feature_meanings))
-
-    enrichment = report.design_summary.enrichment if report.design_summary else None
-    request_details = [request.why_needed for request in report.operator_requests]
-    if enrichment and enrichment.reason:
-        request_details.append(enrichment.reason)
-    lines.extend(["## 주의할 점과 다음에 보완할 자료", ""])
-    lines.extend([*(f"- {_markdown_text(point)}" for point in _markdown_cautions(report, request_details)), ""])
-    interim = _operator_interim(report)
-    if enrichment or report.operator_requests or interim:
-        lines.extend(["## [IT·운영팀 전달용] 추가 확보 요청 자료", ""])
-    if enrichment:
-        lines.extend(["### 모델 검토에 필요한 추가 자료", ""])
-        if enrichment.reason:
-            lines.extend([_markdown_prose(enrichment.reason), ""])
-        if enrichment.missing_signals:
-            lines.extend([*(f"- {_markdown_prose(signal)}" for signal in enrichment.missing_signals), ""])
-    if report.operator_requests:
-        lines.extend(["### 운영자에게 요청할 자료", ""])
-        for request in report.operator_requests:
-            priority = PRIORITY_LABELS[request.priority][0]
-            lines.append(f"- **{_markdown_prose(request.title)}** ({priority}) · {_markdown_prose(request.why_needed)}")
-            for label, value in _operator_request_details(request):
-                if value:
-                    rendered = _markdown_text(value) if label in {"연결 키", "필요 열", "기준 시각 열"} else _markdown_prose(value)
-                    if rendered:
-                        lines.append(f"  - {label} · {rendered}")
-        lines.append("")
-    if interim:
-        lines.extend([_markdown_prose(interim), ""])
-    return "\n".join(lines).rstrip() + "\n"
+    if brief.context:
+        lines.extend([_markdown_text(brief.context), ""])
+    if brief.warning:
+        lines.extend([f"**확인할 점** · {_markdown_text(brief.warning)}", ""])
+    lines.append(f"**다음 단계** · {_markdown_text(brief.action)}")
+    return "\n".join(lines) + "\n"
 
 
 def find_pdf_browser(explicit: str | Path | None = None) -> Path | None:
@@ -2533,7 +2180,11 @@ def render_and_export_customer_report(
         mp.parent.mkdir(parents=True, exist_ok=True)
         mp.write_text(render_customer_report_markdown(report), encoding="utf-8")
         result["md"] = str(mp)
-    html = render_customer_report_html(report) if html_path is not None or pdf_path is not None else ""
+    html = ""
+    if html_path is not None or pdf_path is not None:
+        html = render_customer_report_html(
+            report, template_available=bool(html_path and Path(html_path).with_name("input_template.csv").is_file()),
+        )
     written_html: Path | None = None
     if html_path is not None:
         hp = Path(html_path).resolve()

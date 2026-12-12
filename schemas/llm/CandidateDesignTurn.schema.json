@@ -1,5 +1,6 @@
 {
   "$defs": {
+    "JsonValue": {},
     "WorkspaceAction": {
       "additionalProperties": false,
       "properties": {
@@ -89,6 +90,9 @@
         "expected_gain": {
           "type": "null"
         },
+        "experiment": {
+          "type": "null"
+        },
         "family_id": {
           "type": "null"
         },
@@ -138,6 +142,9 @@
         "expected_gain": {
           "type": "null"
         },
+        "experiment": {
+          "type": "null"
+        },
         "import_name": {
           "type": "null"
         },
@@ -181,6 +188,9 @@
         "expected_gain": {
           "type": "null"
         },
+        "experiment": {
+          "type": "null"
+        },
         "import_name": {
           "type": "null"
         },
@@ -219,6 +229,9 @@
           "type": "null"
         },
         "expected_gain": {
+          "type": "null"
+        },
+        "experiment": {
           "type": "null"
         },
         "family_id": {
@@ -270,6 +283,9 @@
         "expected_gain": {
           "type": "null"
         },
+        "experiment": {
+          "type": "null"
+        },
         "family_id": {
           "type": "null"
         },
@@ -317,6 +333,9 @@
           "type": "null"
         },
         "component_ids": {
+          "type": "null"
+        },
+        "experiment": {
           "type": "null"
         },
         "family_id": {
@@ -380,6 +399,9 @@
         "expected_gain": {
           "type": "null"
         },
+        "experiment": {
+          "type": "null"
+        },
         "family_id": {
           "type": "null"
         },
@@ -430,6 +452,9 @@
           "type": "null"
         },
         "expected_gain": {
+          "type": "null"
+        },
+        "experiment": {
           "type": "null"
         },
         "family_id": {
@@ -484,6 +509,9 @@
         "expected_gain": {
           "type": "null"
         },
+        "experiment": {
+          "type": "null"
+        },
         "family_id": {
           "type": "null"
         },
@@ -511,6 +539,110 @@
       },
       "required": [
         "action"
+      ]
+    },
+    {
+      "properties": {
+        "action": {
+          "const": "screen_candidate"
+        },
+        "bundle_ids": {
+          "type": "null"
+        },
+        "component_ids": {
+          "type": "null"
+        },
+        "expected_gain": {
+          "type": "null"
+        },
+        "family_id": {
+          "type": "null"
+        },
+        "import_name": {
+          "type": "null"
+        },
+        "missing_signals": {
+          "type": "null"
+        },
+        "package_name": {
+          "type": "null"
+        },
+        "reason": {
+          "type": "null"
+        },
+        "recommended_bundle_id": {
+          "type": "null"
+        },
+        "required_libraries": {
+          "type": "null"
+        },
+        "source_code": {
+          "type": "null"
+        },
+        "workspace": {
+          "type": "null"
+        },
+        "experiment": {
+          "not": {
+            "type": "null"
+          }
+        }
+      },
+      "required": [
+        "action",
+        "experiment"
+      ]
+    },
+    {
+      "properties": {
+        "action": {
+          "const": "submit_candidate"
+        },
+        "bundle_ids": {
+          "type": "null"
+        },
+        "component_ids": {
+          "type": "null"
+        },
+        "expected_gain": {
+          "type": "null"
+        },
+        "family_id": {
+          "type": "null"
+        },
+        "import_name": {
+          "type": "null"
+        },
+        "missing_signals": {
+          "type": "null"
+        },
+        "package_name": {
+          "type": "null"
+        },
+        "reason": {
+          "type": "null"
+        },
+        "recommended_bundle_id": {
+          "type": "null"
+        },
+        "required_libraries": {
+          "type": "null"
+        },
+        "source_code": {
+          "type": "null"
+        },
+        "workspace": {
+          "type": "null"
+        },
+        "experiment": {
+          "not": {
+            "type": "null"
+          }
+        }
+      },
+      "required": [
+        "action",
+        "experiment"
       ]
     }
   ],
@@ -554,6 +686,22 @@
       ],
       "default": null,
       "title": "Source Code"
+    },
+    "experiment": {
+      "anyOf": [
+        {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "minProperties": 1,
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Experiment"
     },
     "family_id": {
       "anyOf": [
@@ -754,6 +902,20 @@
       ],
       "default": null,
       "title": "Expected Gain Note"
+    },
+    "research_note": {
+      "anyOf": [
+        {
+          "maxLength": 1200,
+          "minLength": 1,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Research Note"
     }
   },
   "required": [

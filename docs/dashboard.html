@@ -1,0 +1,960 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'self' 'unsafe-inline' file:; img-src data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<title>AutoML · 프로젝트 현황</title>
+<style>
+:root{--ink:#18213b;--muted:#667189;--line:#e4e8f1;--bg:#f5f7fc;--brand:#584be1;--lav:#efedff;--good:#087a5e;--mint:#e5f8f0;--amber:#a05a08;--cream:#fff3dc;--side:222px;--gap:20px;--r:18px;--base:"Noto Sans KR","Noto Sans KR Variable","Apple SD Gothic Neo","Malgun Gothic",sans-serif;--num:"Segoe UI",Arial,var(--base)}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth;scroll-padding-top:92px}
+body{margin:0;color:var(--ink);background:var(--bg);font:14px/1.55 var(--base);letter-spacing:-.027em;word-break:keep-all;overflow-wrap:anywhere;-webkit-font-smoothing:antialiased}
+h1,h2,h3,p,ol,ul,figure{margin:0;padding:0}
+a{color:inherit;text-decoration:none}
+button,input{font:inherit;letter-spacing:inherit;color:inherit}
+button{border:0;background:none;padding:0;text-align:inherit;cursor:pointer}
+button,a{touch-action:manipulation}
+button:hover,a:hover{color:var(--brand)}
+:focus-visible{outline:3px solid #818cf8;outline-offset:3px}
+button:disabled{cursor:default;color:var(--muted)}
+svg{display:block;flex:none}
+.icon{width:19px;height:19px;fill:none;stroke:currentColor;stroke-width:1.75;stroke-linejoin:round;stroke-linecap:round}
+.symbols{position:absolute;width:0;height:0;overflow:hidden}
+.flex,.between,.row{display:flex;align-items:center}
+.between{justify-content:space-between;gap:10px}
+.row{gap:8px}
+.number,.num,td:not(:first-child),.tag,.version,.version-btn,button.segment{font-family:var(--num);font-variant-numeric:tabular-nums}
+.muted,small{color:var(--muted)}
+.mini,small{font-size:12px;font-weight:500}
+aside{position:fixed;z-index:7;inset:0 auto 0 0;width:var(--side);border-right:1px solid var(--line);background:#fff;padding:0 16px 20px;display:flex;flex-direction:column;overflow-y:auto}
+.brand{height:82px;flex:none;gap:11px;padding:0 10px;font:bold 24px/1 var(--num);letter-spacing:-1.1px}
+.brand svg{width:35px;height:35px}
+.navgroup{font-size:11.5px;letter-spacing:.025em;color:#78839a;font-weight:600;margin:24px 15px 10px}
+nav a,.navbutton{display:flex;align-items:center;width:100%;gap:13px;padding:0 15px;height:45px;border-radius:10px;margin-bottom:5px;font-size:14px;color:#526079;font-weight:520}
+:is(nav a,.navbutton):hover{background:var(--bg)}
+nav a.active{font-weight:700;color:var(--brand);background:var(--lav)}
+nav a.active .icon{stroke-width:2}
+.sidefoot{margin-top:auto;padding:30px 8px 0}
+.environment{border-top:1px solid var(--line);padding:19px 4px 0;gap:10px}
+.environment b{font-size:13px;font-family:var(--num);font-weight:650}
+.environment small{display:block;font:12px/1.5 var(--num)}
+.chipicon,.iconbtn{width:36px;height:36px;display:inline-grid;place-items:center;border-radius:11px;background:var(--lav);color:var(--brand);flex:none}
+.chipicon .icon{width:20px;height:20px}
+.iconbtn{background:#fff;border:1px solid var(--line);color:#56637a}
+.iconbtn:hover,.utility:hover{color:var(--brand);border-color:#c9c3ff}
+header,main{margin-left:var(--side)}
+header{background:rgba(255,255,255,.97);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:4}
+.headerin,.wrap{max-width:1470px;margin:auto;padding:0 clamp(22px,2.65vw,44px)}
+.headerin{height:72px}
+h1{font-size:21px;letter-spacing:-.05em;font-weight:730}
+.version{font-size:12px;font-weight:700;color:var(--brand);background:var(--lav);border-radius:7px;line-height:23px;padding:0 8px;letter-spacing:0}
+.tools{gap:14px}
+.date,.utility{font-size:13px;font-weight:500;color:var(--muted)}
+.date .icon,.utility .icon{width:16px;height:16px}
+.utility{background:#fff;padding:0 10px;border:1px solid var(--line);height:36px;border-radius:10px}
+kbd{font:11px var(--num);color:#758096;border-radius:4px;background:var(--bg);padding:2px 5px;border:1px solid #e7eaf2}
+#hamburger,#shade,#closeMenu{display:none}
+.wrap{padding-top:25px;padding-bottom:26px;display:grid;gap:var(--gap)}
+.panel{min-width:0;border:1px solid var(--line);border-radius:var(--r);background:#fff;box-shadow:0 3px 9px #25366103,0 1px 2px #14204403;padding:23px 24px}
+.hero{position:relative;isolation:isolate;overflow:hidden;color:white;border-radius:20px;background:radial-gradient(ellipse at 93% 130%,#8176ff 0,transparent 53%),linear-gradient(108deg,#211e55 0%,#37328d 50%,#5849d2 93%);padding:25px 31px 26px}
+.hero .sky{position:absolute;width:59%;height:100%;right:0;top:0;z-index:-1}
+.eyebrow{font-size:13px;color:#e3e2ff;font-weight:500;flex-wrap:wrap;gap:12px}
+.tag{display:inline-flex;align-items:center;gap:5px;line-height:23px;padding:0 9px;font-size:12px;font-weight:650;border-radius:7px;white-space:nowrap}
+.tag .icon{width:14px;height:14px;stroke-width:2.1}
+.hero .tag{background:#c0fff21c;color:#92ffdb;border-radius:100px;padding:1px 10px;border:1px solid #a1ffe42e}
+.hero h2{font-size:clamp(23px,2.05vw,32px);line-height:1.4;margin:9px 0 5px;letter-spacing:-.05em;font-weight:720}
+.hero p{color:#e1e1fa;font-size:14px;line-height:1.7;font-weight:420}
+.kpis,.charts,.plans{display:grid;gap:var(--gap);grid-template-columns:repeat(4,minmax(0,1fr))}
+.kpi{position:relative;display:flex;flex-direction:column;align-items:flex-start;gap:6px;padding:18px 21px 17px;transition:border-color .15s,box-shadow .15s}
+.kpi:hover{color:var(--ink);border-color:#c9c3ff;box-shadow:0 4px 10px #443ea40d}
+.kpi .chipicon{position:absolute;right:17px;top:16px;width:34px;height:34px}
+.kpi .chipicon .icon{width:19px;height:19px}
+.kpi:nth-child(2) .chipicon{color:#2768cb;background:#e9f2ff}
+.kpi:nth-child(3) .chipicon{color:#b3690d;background:#fff3de}
+.kpi:nth-child(4) .chipicon{color:var(--good);background:var(--mint)}
+.label{font-size:14px;color:#59647b;font-weight:550}
+.number{font-size:32px;letter-spacing:-1.25px;font-weight:710;line-height:1.25;white-space:nowrap}
+.number em{font:550 16px var(--base);letter-spacing:-.05em;margin-left:4px}
+.footline{display:flex;align-items:center;gap:7px;font-size:12.5px;color:var(--muted);font-weight:470}
+.footline b{font-weight:650}
+.up,.ok{color:var(--good);background:var(--mint)}
+.up{display:inline-flex;align-items:center;gap:2px;font-size:12px;line-height:21px;font-weight:650;border-radius:6px;padding:0 6px}
+.up .icon{width:13px;height:13px;stroke-width:2.4}
+.warn{color:var(--amber);background:var(--cream)}
+.neutral{color:#5b6883;background:#f0f3f8}
+.info{color:#5143cf;background:var(--lav)}
+.charts{grid-template-columns:1.18fr 1fr}
+h2{font-size:18px;line-height:1.4;letter-spacing:-.045em;font-weight:700}
+h3{font-size:15px;letter-spacing:-.035em}
+.desc{font-size:13px;color:var(--muted);margin-top:6px;line-height:1.6}
+.toggle{border-radius:9px;padding:3px;display:inline-flex;background:#f1f3f8;flex-shrink:0}
+.toggle button{color:#636f88;font-size:12px;line-height:26px;padding:0 11px;border-radius:7px;text-align:center;white-space:nowrap;font-weight:550}
+.toggle [aria-pressed=true]{color:var(--brand);background:white;box-shadow:0 1px 4px #1623401a;font-weight:700}
+.toggle button:hover{color:var(--brand)}
+.plot{display:flex;flex-direction:column}
+.bars,.share{min-height:191px;flex:1;margin:10px 0 11px}
+.bars{display:grid;grid-template-rows:repeat(5,1fr);align-items:center}
+.barline{display:grid;grid-template-columns:101px 1fr 49px;gap:12px;align-items:center;font-size:13px;color:#46526b;font-weight:520}
+.barline .num{text-align:right;font-size:14px;font-weight:620;color:var(--ink)}
+.barline svg{width:100%;height:13px;overflow:visible;border-radius:4px}
+.barline.our,.barline.our .num{color:var(--brand);font-weight:700}
+.our .mini{padding:1px 5px;border-radius:5px;font-size:10px}
+.share{display:grid;grid-template-columns:43% 1fr;gap:6%;align-items:center}
+.ring{width:100%;max-width:176px;aspect-ratio:1;display:grid;place-items:center;position:relative;margin:auto}
+.ring svg{width:100%;height:100%;position:absolute;inset:0}
+.core{text-align:center;font-size:12px;color:var(--muted);font-weight:530}
+.core strong{display:block;font-size:25px;font-weight:720;line-height:1.2;color:var(--ink);letter-spacing:-.05em;margin-bottom:4px}
+.legend{display:grid;gap:10px}
+.legend div{display:flex;align-items:center;gap:8px;color:#51607a;font-size:13px}
+.dot{width:9px;height:9px;display:inline-block;flex:none;border-radius:50%}
+.legend .num{margin-left:auto;font-weight:620;color:var(--ink)}
+.takeaway{font-size:13px;font-weight:500;line-height:1.55;color:#4a5770;width:100%;padding-top:14px;border-top:1px solid #edf0f5;gap:8px}
+.takeaway b{font-weight:650;color:var(--brand)}
+.takeaway>.icon{width:17px;height:17px;color:var(--brand)}
+.takeaway>.icon:last-child{margin-left:auto;color:#748099}
+.link{font-size:13px;font-weight:600;color:var(--brand)}
+.link:hover{text-decoration:underline;text-underline-offset:4px}
+.link .icon{width:15px;height:15px}
+.flow{display:grid;grid-template-columns:repeat(6,1fr);margin:24px -10px 0}
+.step{display:flex;flex-direction:column;align-items:center;position:relative;padding:0 2px 1px;gap:3px;text-align:center}
+.step::before{content:"";position:absolute;height:2px;background:#c6e8dd;right:calc(50% + 21px);width:calc(100% - 42px);top:15px}
+.step:first-child::before{display:none}
+.step:last-child::before{border-top:2px dashed #dce1ec;background:none}
+.step .chipicon{width:32px;height:32px;border-radius:50%;margin-bottom:5px}
+.step .ok{background:#118b70;color:white}
+.step .icon{width:18px;height:18px;stroke-width:2.5}
+.step b{font-size:14px;font-weight:620}
+.step small{line-height:1.5}
+.plans{grid-template-columns:1.18fr 1fr}
+table{width:100%;border-collapse:collapse;font-size:13px;text-align:left}
+th,td{padding:12px 6px;border-bottom:1px solid #eef0f6;font-weight:500}
+th{font-weight:570;color:var(--muted);font-size:12px}
+td:not(:first-child),th:not(:first-child){text-align:right}
+td:first-child,th:first-child{padding-left:0}
+td:last-child,th:last-child{padding-right:0}
+tr:last-child td{border:0}
+table .tag{padding:0 7px;line-height:21px;font-size:11.5px}
+table .focus td{color:var(--brand);font-weight:700}
+.goals table{margin:10px 0}
+.priorities{list-style:none;margin-top:9px}
+.priorities li{display:flex;gap:13px;padding:17px 0;border-bottom:1px solid #edf0f5}
+.priorities li:last-child{border:none;padding-bottom:6px}
+.priorities .chipicon{width:30px;height:30px;border-radius:9px;font:bold 14px var(--num)}
+.priorities h3{font-size:14px;line-height:1.55;margin-bottom:4px}
+.priorities p,.note{color:#62708a;font-size:13px;line-height:1.7}
+.note{background:#f6f7fc;padding:13px 15px;border-radius:10px}
+footer{font-size:12px;line-height:1.8;color:var(--muted);padding:0 2px 8px}
+footer a{text-decoration:underline;text-underline-offset:3px}
+dialog{width:min(565px,calc(100vw - 28px));border:0;padding:0;box-shadow:0 18px 100px #0c133338;border-radius:20px;color:var(--ink);max-height:86dvh;overflow:auto}
+dialog::backdrop{background:rgba(16,25,55,.43);backdrop-filter:blur(3px)}
+.dialogtop{position:sticky;top:0;background:white;z-index:1;padding:20px 24px 16px;border-bottom:1px solid var(--line)}
+.dialogtop h2{font-size:20px}
+.dialogbody{padding:21px 24px 25px}
+.dialogbody h3{margin-top:19px;margin-bottom:8px}
+.dialogbody p{line-height:1.8;color:#516079}
+.dialogbody .note{margin-top:17px}
+.dialogbody .link{margin-top:16px}
+.dialogbody .summary{font-size:16px;font-weight:600;color:var(--ink)}
+.dialogbody ul{list-style:none;display:grid;gap:11px}
+.dialogbody li b{display:block;margin-bottom:3px}
+.dialogbody .blocks li{border-bottom:1px solid var(--line);padding-bottom:12px}
+.dialogbody .blocks li:last-child{border-bottom:none;padding:0}
+#query{width:100%;background:#f7f8fc;border:1px solid var(--line);border-radius:10px;padding:11px 14px;font-size:15px;margin-bottom:12px}
+.match{width:100%;padding:11px 12px;border-radius:9px;display:flex;gap:11px;align-items:center}
+.match:hover,.match:focus{background:var(--lav)}
+.match small{margin-left:auto;text-align:right}
+body:has(dialog[open]){overflow:hidden}
+code{font:13px Consolas,monospace;letter-spacing:0}
+.filebutton{display:inline-flex;align-items:center;gap:8px;font-weight:600;border-radius:10px;background:var(--brand);color:#fff;padding:11px 16px;margin-top:16px}
+.filebutton:hover{color:white;background:#4235c7}
+@media(min-width:1550px){:root{--side:242px;--gap:24px}.panel{padding:25px 28px}.kpi{padding:22px 24px}.hero{padding:32px 38px}.bars,.share{min-height:215px}.ring{max-width:184px}.barline,.legend div,.takeaway,.desc{font-size:14px}}
+@media(max-width:1250px){:root{--side:193px;--gap:16px}.panel{padding:18px}.kpi{padding:16px}.kpi .chipicon{right:12px;top:13px;width:30px;height:30px}.number{font-size:29px}.barline{grid-template-columns:96px 1fr 46px;gap:8px}.share{gap:4%}.legend div,.desc,.takeaway{font-size:12px}.brand{font-size:22px}.headerin,.wrap{padding-left:23px;padding-right:23px}.tools{gap:10px}.step b{font-size:13px}.step small{font-size:11.5px}.footline{font-size:12px}.hero .sky{width:54%}}
+@media(max-width:1090px){:root{--side:0px}aside{width:231px;transform:translateX(-101%);visibility:hidden}.menu aside{transform:none;visibility:visible}.menu #shade{display:block;position:fixed;inset:0;background:#10193666;z-index:6}#hamburger,#closeMenu{display:grid}#closeMenu{margin-left:auto;width:29px;height:29px}.brand{padding:0 6px}.headerin{height:64px}.hero{padding:22px 25px}.headerin,.wrap{padding-left:20px;padding-right:20px}.wrap{padding-top:20px}.navgroup{margin-top:15px}.toggle button{padding:0 9px}}
+@media(max-width:875px){.plans,.charts{grid-template-columns:1fr}.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.barline{grid-template-columns:100px 1fr 52px;gap:14px}.share{grid-template-columns:40% 1fr;gap:7%;padding:0 4%}.legend div,.takeaway,.desc,.barline{font-size:13px}.legend{gap:12px}.step small{font-size:11px}.step b{font-size:12.5px}.sky{opacity:.7}.hero p{max-width:65%}.hero h2{max-width:75%}.kpi .chipicon{right:18px;top:18px;width:35px;height:35px}.flow{grid-template-columns:repeat(3,1fr);row-gap:20px}.step:nth-child(4)::before{display:none}kbd{display:none}.step b{font-size:14px}.step small{font-size:12.5px}}
+@media(max-width:620px){:root{--gap:13px;--r:15px}html{scroll-padding-top:74px}.wrap,.headerin{padding-inline:14px}.wrap{padding-top:14px}.headerin{height:59px}.headerin .row{gap:7px}h1{font-size:18px}.tools{gap:6px}.tools .date,.utility span{display:none}.utility,.iconbtn{height:33px;width:33px;padding:0;justify-content:center;border-radius:9px}.version{font-size:11px;line-height:21px}.hero{border-radius:16px;padding:21px 18px}.hero .sky{width:72%;right:-17%;opacity:.65;top:-12px}.eyebrow{font-size:12px;gap:8px}.eyebrow .tag{font-size:11px}.hero h2{font-size:22px;max-width:78%;line-height:1.42;margin:11px 0 7px}.hero p{font-size:13px;max-width:80%;line-height:1.65}.kpi{padding:14px;gap:6px}.kpi .chipicon{width:25px;height:25px;top:11px;right:11px;border-radius:8px}.kpi .icon{width:16px;height:16px}.label{font-size:12px}.number{font-size:25px}.number em{font-size:14px;margin-left:2px}.footline{font-size:11px;gap:5px}.up{font-size:11px;line-height:19px;padding:0 4px}.up .icon{width:11px;height:11px}.panel:not(.kpi){padding:17px}h2{font-size:16px}.desc{font-size:12px}.barline{grid-template-columns:90px 1fr 42px;gap:7px;font-size:12px}.barline .num{font-size:13px}.toggle button{font-size:11px;padding:0 8px}.share{padding:0;gap:5%;grid-template-columns:44% 1fr}.legend div{font-size:12px;gap:5px}.core strong{font-size:22px}.legend{gap:9px}.bars,.share{min-height:178px}.takeaway,.link{font-size:12px}.flow{gap:18px 0}.step b{font-size:13px}.step small{font-size:11px}.step{gap:4px}.step .chipicon{width:28px;height:28px}.step::before{top:14px}.dialogtop,.dialogbody{padding:16px}.dialogtop h2{font-size:17px}.dialogbody{font-size:13px}footer.between{flex-wrap:wrap}td,th{font-size:12px;padding:11px 3px}.goals table .tag{font-size:11px;line-height:19px;padding:0 5px}.dialogbody .summary{font-size:15px}.dialogbody td{font-size:11.5px}.number,.core strong{letter-spacing:-.04em}}
+@media(max-width:380px){.hero h2{font-size:20px}.number{font-size:23px}.label{font-size:11.5px}.kpi{padding:12px 10px}.kpi .chipicon{width:21px;height:21px;right:8px;top:10px}.kpi .chipicon .icon{width:14px;height:14px}.footline{font-size:10.5px;gap:4px}.plot .between{gap:4px}.core strong{font-size:19px}h2{font-size:15px}.share{gap:3%}.toggle button{padding:0 6px}.wrap,.headerin{padding-inline:10px}.step small{font-size:10px}.panel:not(.kpi){padding:14px}.hero .sky{opacity:.35}.plans td,.plans th{font-size:11px}.dialogbody th,.dialogbody td{font-size:10.5px}}
+@media(min-width:876px){#flow{padding-block:17px}.flow{margin-top:16px}.step b{font-size:13.5px}.step small{font-size:12px}.bars,.share{min-height:178px;margin-top:4px}.panel.plot{padding-block:19px}.hero{padding-block:22px}.wrap{gap:17px}.kpi{padding-block:16px}}
+@media(max-width:620px){.hero .sky{width:70%;height:154px;right:-51px;opacity:.76;top:0;mask-image:linear-gradient(to right,transparent,#000 65%)}.hero p{max-width:93%}.hero h2{max-width:77%}.hero .tag{padding:0 7px}}
+@media(max-width:380px){.hero .sky{right:-58px;height:133px}.hero p{max-width:100%}.hero h2{max-width:80%}}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}*{transition:none!important}}
+@media print{@page{size:A4 landscape;margin:10mm}body{print-color-adjust:exact;-webkit-print-color-adjust:exact;background:white;font-size:12px}aside,.utility,.tools button,#hamburger,#shade,dialog,footer,.takeaway .icon:last-child,.link{display:none!important}header,main{margin:0}header{position:static}.headerin{height:46px}.wrap{display:block;padding:10px 0}body{zoom:.89}h1::before{content:"AutoML · "}.kpis,.charts,.plans{display:grid;margin:12px 0;gap:12px}.kpis{grid-template-columns:repeat(4,1fr)}.charts,.plans{grid-template-columns:1.18fr 1fr}.panel,.hero{break-inside:avoid}.hero{padding:17px 22px}.panel{padding:15px}.bars,.share{min-height:165px;margin-block:7px}.ring{max-width:145px}#flow{padding:12px 16px}.flow{margin-top:10px;grid-template-columns:repeat(6,1fr)}.step:nth-child(4)::before{display:block}.plans{break-before:page;padding-top:20px}#printNotes{padding:16px;border:1px solid var(--line);border-radius:16px}.hero,.panel.plot,.kpi{padding-block:12px}.hero h2{font-size:23px}.bars,.share{min-height:150px}.takeaway{padding-top:8px}.toggle button[aria-pressed=false]{display:none}.tools .date{display:flex}#printNotes{display:block!important}}
+/* Project and latest run */
+.livechip{font-size:12px;font-weight:610;color:var(--good);background:var(--mint);border-radius:30px;padding:6px 12px;gap:7px}
+.livechip .dot{width:7px;height:7px;background:currentColor}
+.livechip[aria-busy=true]{background:#eff1f7;color:#58647e}
+#intro .sky{width:49%;opacity:.92;mask-image:linear-gradient(to right,transparent,#000 45%)}
+#intro p{width:68%;line-height:1.75;max-width:710px}
+#intro h2{font-size:clamp(22px,2vw,30px)}
+#latest{padding-bottom:20px}
+.livehead .row,.sectiontitle{flex-wrap:wrap;gap:10px}
+.livehead .link{white-space:nowrap}
+.stamp{font-size:12px;color:var(--muted);font-weight:470;font-variant-numeric:tabular-nums}
+.livegrid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:0;margin:19px 0 18px}
+.livegrid>div{padding:1px 20px;border-left:1px solid #e7eaf3}
+.livegrid>div:first-child{border:0;padding-left:0}
+.livegrid span.row{font-size:13px;color:var(--muted);font-weight:500}
+.livegrid .icon{height:16px;width:16px;color:var(--brand)}
+.livegrid strong{display:block;font:680 26px/1.34 var(--num);font-variant-numeric:tabular-nums;letter-spacing:-.035em;margin:3px 0}
+.livegrid small{display:block;line-height:1.5}
+.livegrid strong em{font:550 14px var(--base);margin-left:4px}
+.progress{display:grid;grid-template-columns:repeat(8,minmax(0,1fr));gap:5px}
+.track{position:relative;text-align:center;line-height:1.4;font-size:12px;color:#59647b;padding:13px 0 0;font-weight:540}
+.track:before{position:absolute;inset:0 0 auto;content:"";height:6px;border-radius:4px;background:#e9edf5}
+.track.done:before{background:#25ab8d}
+.track.current:before{background:#6556e9}
+.track.current{color:var(--brand);font-weight:700}
+.track.stale:before,.track.skip:before{background:#dfa54d}
+.track.fail:before{background:#db5864}
+.track.fail,.bad{color:#a83b45}
+.bad{background:#fdebee}
+.live-msg{font-size:13px;margin-top:12px;color:var(--amber)}
+#latest .desc{margin-top:10px}
+#architecture{padding-bottom:18px}
+.tabs{display:flex;gap:20px;border-bottom:1px solid var(--line);margin-top:10px;overflow:auto;scrollbar-width:thin}
+.tabs button{position:relative;white-space:nowrap;padding:9px 2px 12px;font-weight:550;color:var(--muted);font-size:13.5px}
+.tabs button:hover,.tabs button[aria-pressed=true]{color:var(--brand)}
+.tabs button[aria-pressed=true]{font-weight:700}
+.tabs button[aria-pressed=true]:after{content:"";position:absolute;bottom:0;left:0;right:0;border-radius:4px 4px 0 0;background:var(--brand);height:3px}
+.tabs button:focus-visible{outline-offset:-3px}
+#moduleTitle{margin:17px 0 5px;font-size:16px}
+#moduleText{color:#59647b;line-height:1.75;font-size:14px}
+.sides{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:17px}
+.side{border:1px solid #dfe6f2;border-radius:14px;overflow:hidden;min-width:0;display:flex;flex-direction:column}
+.explain{background:linear-gradient(113deg,#f3f2ff,#fbfbff);padding:15px 17px;flex:1}
+.side:nth-child(2) .explain{background:linear-gradient(110deg,#ebf8f6,#f7fcfb)}
+.explain .row{font-weight:700;font-size:14px;color:#5040bd;gap:7px}
+.side:nth-child(2) .explain .row{color:#117864}
+.explain p{line-height:1.68;margin-top:7px;color:#37425c;font-size:13px}
+.explain .icon,.filebar .icon{height:17px;width:17px}
+.filebar{padding:11px 16px;font:12px/1.55 var(--num);gap:10px;letter-spacing:0}
+.filebar .link{font:600 12px var(--base);white-space:nowrap}
+.filebar .row{overflow:hidden;display:flex;font-weight:550;min-width:0}
+.filebar .name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.excerpt{line-height:1.7;font-size:13px;max-height:205px;overflow:auto;padding:13px 15px;border-top:1px solid #e6e9f2;background:#fff;color:#44516b;white-space:pre-wrap;tab-size:4;word-break:normal;overflow-wrap:anywhere;margin:0}
+.excerpt.python{font-family:Consolas,"Courier New",var(--base);font-size:12.5px;background:#202943;color:#e3e9fe;border-color:#202943;letter-spacing:0}
+#sourcesGrid .excerpt{height:155px}
+#architecture .sectionend{flex-wrap:wrap;margin-top:15px;gap:7px 15px}
+#architecture .sectionend .link{flex:none}
+#reference{padding-top:11px}
+#reference .eyebrow{color:#59647b}
+#reference h2{font-size:20px;margin:0}
+.refnote{font-size:13px;color:var(--muted)}
+#detail.wide{width:min(840px,calc(100vw - 28px))}
+.wide .excerpt{max-height:none;border-radius:10px;padding:18px;margin:12px 0;font-size:14px}
+.wide .sourcepath{overflow-wrap:anywhere;margin-bottom:10px}
+.wide summary{cursor:pointer;color:var(--brand);font-weight:650}
+.wide .excerpt:not(.python){background:#f6f7fe}
+.sourcepath{font:13px/1.6 Consolas,monospace;color:var(--muted);letter-spacing:0}
+#body .rowgap{margin:12px 0}
+#body li:last-child b{margin-bottom:4px}
+@media(max-width:1250px){.tabs{gap:15px}.tabs button{font-size:13px}.livegrid>div{padding-inline:14px}.livegrid strong{font-size:24px}.track{font-size:11px}.hero p{font-size:13.5px}}
+@media(max-width:875px){.livegrid{grid-template-columns:1fr 1fr;row-gap:16px}.livegrid>div:nth-child(odd){padding-left:0;border:0}.livegrid>div:nth-child(even){padding-right:0}.sides{grid-template-columns:1fr;gap:12px}.progress{grid-template-columns:repeat(4,minmax(0,1fr));gap:13px 6px}.track{font-size:12px}.tabs{flex-wrap:wrap;gap:1px 15px}.tabs button{padding:8px 1px}.livehead .stamp{width:100%}.sectiontitle{gap:7px}.headerin .tools .date{display:none}#intro p{width:85%}#intro .sky{opacity:.55}#sourcesGrid .excerpt{height:auto;max-height:165px}}
+@media(max-width:620px){#intro .sky{height:150px;right:-35px;width:62%;opacity:.38}#intro h2{font-size:22px;max-width:94%}#intro p{width:100%;max-width:100%;font-size:13px}#intro .hero-link{font-size:12px;margin-left:7px}.headerin .livechip{font-size:11px;padding:5px 7px;gap:5px}.livechip .icon{display:none}.livechip .dot{width:6px;height:6px}.livehead{align-items:flex-start}.livehead .row{gap:7px}.stamp{font-size:11px}.livegrid{margin:15px 0 19px}.livegrid>div{padding-inline:12px}.livegrid strong{font-size:22px}.livegrid small{font-size:11px}.livegrid span.row{font-size:12px;gap:5px}.livegrid .icon{width:14px;height:14px}.progress .track{font-size:11px}.refnote{font-size:12px}.tabs{gap:2px 13px}.tabs button{font-size:12px}.explain{padding:13px}.explain p,#moduleText{font-size:13px}.filebar{padding:10px 12px}.excerpt{font-size:12px}.livehead .tag{font-size:11px;padding:0 6px}#moduleTitle{font-size:15px}#architecture .sectionend .stamp{font-size:11px}#reference h2{font-size:17px}.wide .excerpt{padding:13px;font-size:12px}.tools .utility{display:none}}
+@media(max-width:395px){.headerin h1{font-size:16px}.livegrid small{font-size:10.5px}.headerin .version{display:none}.livehead{flex-wrap:wrap}.tabs{gap:0 10px}.progress .track{font-size:10.5px}.filebar{gap:6px}.headerin .tools{gap:5px}}
+@media print{#architecture{break-before:page;break-inside:auto}#reference{break-before:page}.livechip,.tabs button[aria-pressed=false]{display:none}.sides{grid-template-columns:1fr 1fr}#sourcesGrid .excerpt{max-height:none;height:auto}.progress{grid-template-columns:repeat(8,minmax(0,1fr))}.livegrid{grid-template-columns:repeat(4,minmax(0,1fr))}#latest{margin-top:22px}.wrap{display:block}#reference{padding:15px 0}.livegrid>div{min-width:0}}
+</style>
+</head>
+<body id="top">
+<svg xmlns="http://www.w3.org/2000/svg" class="symbols" aria-hidden="true"><symbol id="i-home" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></symbol>
+<symbol id="i-chart" viewBox="0 0 24 24"><path d="M3 3v17h18M8 15v-4m5 4V5m5 10V8"/></symbol>
+<symbol id="i-pie" viewBox="0 0 24 24"><path d="M10 3a9 9 0 1 0 11 11H10z"/><path d="M14 2v8h8a9 9 0 0 0-8-8Z"/></symbol>
+<symbol id="i-flow" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/><path d="M7 10v5q0 3 3 3h4m3-15v6m-3-3h6"/></symbol>
+<symbol id="i-flag" viewBox="0 0 24 24"><path d="M5 21V4c6-4 9 4 15 0v10c-6 4-9-4-15 0"/></symbol>
+<symbol id="i-list" viewBox="0 0 24 24"><path d="m3 6 1.5 1.5L7 4m-4 9 1.5 1.5L7 11m-4 9 1.5 1.5L7 18M11 6h10m-10 7h10m-10 7h10"/></symbol>
+<symbol id="i-report" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Zm0 0v6h6M8 12h8m-8 5h6"/></symbol>
+<symbol id="i-open" viewBox="0 0 24 24"><path d="M3 10V6q0-2 2-2h5l3 3h6q2 0 2 2v1M2 11h20l-2 8q-.2 1-2 1H5q-1 0-1.3-1z"/></symbol>
+<symbol id="i-cli" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="m6 9 3 3-3 3m6 0h5"/></symbol>
+<symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M6 18 18 6"/></symbol>
+<symbol id="i-burger" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></symbol>
+<symbol id="i-calendar" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4m8-4v4"/></symbol>
+<symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7.2"/><path d="m16 16 5 5"/></symbol>
+<symbol id="i-print" viewBox="0 0 24 24"><path d="M6 8V3h12v5m0 9h2a2 2 0 0 0 2-2v-5a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v5a2 2 0 0 0 2 2h2m0-3h12v7H6zM18 11h.1"/></symbol>
+<symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4.5 4.5L19 7"/></symbol>
+<symbol id="i-pause" viewBox="0 0 24 24"><path d="M9 6v12M15 6v12"/></symbol>
+<symbol id="i-target" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.4"/><circle cx="12" cy="12" r="5.3"/><circle cx="12" cy="12" r="1.35" fill="currentColor"/></symbol>
+<symbol id="i-token" viewBox="0 0 24 24"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></symbol>
+<symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><path d="M12 6.5V12l3.7 2.2"/></symbol>
+<symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 2q-5 3-8.5 3v6q0 7 8.5 11Q20.5 18 20.5 11V5Q17 5 12 2Z"/><path d="m8.5 11.5 2.5 2.6 4.7-5"/></symbol>
+<symbol id="i-down" viewBox="0 0 24 24"><path d="M12 4v16m-6-6 6 6 6-6"/></symbol>
+<symbol id="i-right" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+<symbol id="i-hint" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.9V8"/></symbol>
+<symbol id="i-link" viewBox="0 0 24 24"><path d="M5 19 19 5M7 5h12v12"/></symbol></svg>
+<div id="shade"></div>
+<aside id="sidebar" aria-label="프로젝트 메뉴" data-od-id="navigation">
+  <div class="brand row"><svg viewBox="0 0 36 36" aria-hidden="true">
+    <defs><linearGradient id="a" x2="1" y2="1"><stop stop-color="#8875ff"/><stop offset="1" stop-color="#4735d2"/></linearGradient></defs>
+    <rect width="36" height="36" rx="11" fill="url(#a)"/><path d="m6 26 9-17q.5-1.1 2-1.1h2q1.2 0 1.8 1.1L30 26h-5.4L18 13.1 11.5 26Z" fill="white"/><path d="m15.1 26 3.1-6.2 3.2 6.2z" fill="#b6ffeb"/>
+  </svg>AutoML<button class="iconbtn" aria-label="메뉴 닫기" id="closeMenu"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></div>
+  <nav aria-label="현황판 목차">
+    <div class="navgroup">프로젝트</div>
+    <a href="#top" class="active" aria-current="location"><svg class="icon" aria-hidden="true"><use href="#i-home"/></svg>전체 현황</a>
+    <a href="#latest"><svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg>최근 실행</a>
+    <a href="#architecture"><svg class="icon" aria-hidden="true"><use href="#i-cli"/></svg>하네스와 프로그램</a>
+    <button class="navbutton" data-show="sync"><svg class="icon" aria-hidden="true"><use href="#i-hint"/></svg>자동 연동 안내</button>
+    <div class="navgroup">항공편 기준 실험</div>
+    <a href="#reference"><svg class="icon" aria-hidden="true"><use href="#i-chart"/></svg>비교 결과</a>
+    <a href="#flow"><svg class="icon" aria-hidden="true"><use href="#i-flow"/></svg>검증 단계</a>
+    <a href="#goals"><svg class="icon" aria-hidden="true"><use href="#i-flag"/></svg>개선 목표</a>
+    <a href="#next"><svg class="icon" aria-hidden="true"><use href="#i-list"/></svg>다음 과제</a>
+    <div class="navgroup">기록</div>
+    <button class="navbutton" data-show="log"><svg class="icon" aria-hidden="true"><use href="#i-report"/></svg>테스트·오류 기록</button>
+    <button class="navbutton" data-show="load"><svg class="icon" aria-hidden="true"><use href="#i-open"/></svg>다른 실행 열기</button>
+  </nav>
+  <div class="sidefoot"><div class="environment row"><span class="chipicon"><svg class="icon" aria-hidden="true"><use href="#i-cli"/></svg></span><div><b>AutoML · 로컬</b><small>3초마다 기록 확인</small></div></div></div>
+</aside>
+<header data-od-id="topbar"><div class="headerin between">
+  <div class="row"><button id="hamburger" class="iconbtn" aria-label="메뉴 열기" aria-controls="sidebar" aria-expanded="false"><svg class="icon" aria-hidden="true"><use href="#i-burger"/></svg></button><h1>프로젝트 현황</h1><span class="version">v3.4</span></div>
+  <div class="tools row">
+    <button id="syncBadge" aria-busy="true" class="livechip row" data-show="sync" title="3초마다 자동 확인"><span class="dot"></span><span id="syncLabel">연동 대기</span></button>
+    <button class="utility row" aria-label="현황판 검색" data-show="search"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg><span>빠른 이동</span><kbd>Ctrl K</kbd></button>
+    <button class="iconbtn" id="print" title="인쇄 또는 PDF로 저장" aria-label="인쇄 또는 PDF로 저장"><svg class="icon" aria-hidden="true"><use href="#i-print"/></svg></button>
+  </div>
+</div></header>
+<main><div class="wrap">
+  <section class="hero" id="intro" data-od-id="status" aria-label="현재 개발 상태">
+    <svg viewBox="0 0 680 172" preserveAspectRatio="xMaxYMid slice" class="sky" aria-hidden="true">
+      <defs>
+        <linearGradient id="wave" x1="0" x2="1"><stop stop-color="#bbb3ff" stop-opacity="0"/><stop offset=".35" stop-color="#ab9fff" stop-opacity=".45"/><stop offset=".8" stop-color="#bbbaff" stop-opacity=".9"/><stop offset="1" stop-color="#91dcff" stop-opacity=".8"/></linearGradient>
+        <radialGradient id="glow"><stop stop-color="#dfe6ff" stop-opacity=".37"/><stop offset="1" stop-color="#bcc5ff" stop-opacity="0"/></radialGradient>
+        <pattern id="specks" width="21" height="21" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r=".8" fill="#fff" opacity=".22"/></pattern>
+        <linearGradient id="fade"><stop stop-color="#fff" stop-opacity="0"/><stop offset=".7" stop-color="#fff"/></linearGradient>
+        <mask id="mesh"><rect width="680" height="172" fill="url(#fade)"/></mask>
+      </defs>
+      <rect width="680" height="172" fill="url(#specks)" mask="url(#mesh)"/>
+      <g id="waves" fill="none" stroke="url(#wave)" stroke-width=".8"></g>
+      <g transform="translate(443 18)">
+        <g fill="none" stroke="#c4ceff" stroke-width="1.3"><path d="M-57 73 19 24 100 67 186 18M-57 73l80 40 77-46 76 48M19 24l4 89M186 18l-10 97" opacity=".57"/><path d="M-130 81-57 73 100 67 250 34" stroke-dasharray="4 5"/></g>
+        <g fill="#a2f2e5"><circle cx="-57" cy="73" r="6"/><circle cx="186" cy="18" r="6"/></g>
+        <g fill="#d3cdfd"><circle cx="19" cy="24" r="8"/><circle cx="23" cy="113" r="5"/><circle cx="176" cy="115" r="7"/></g>
+        <circle cx="100" cy="67" r="67" fill="url(#glow)"/><circle cx="100" cy="67" r="33" fill="#a696ff" fill-opacity=".26" stroke="#c8c3ff"/>
+        <circle cx="100" cy="67" r="22" fill="#efeaff"/><path fill="#6556e9" d="m100 50 4.5 12.5L117 67l-12.5 4.5L100 84l-4.5-12.5L83 67l12.5-4.5z"/>
+      </g>
+    </svg>
+    <div class="eyebrow row"><span class="tag"><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg>항공편 실험 완료</span><span>실제 업무 적용 전</span></div>
+    <h2>비전문가를 위한 AI 데이터 사이언티스트</h2>
+    <p>고객과 첫 상담에서 목표를 정하고, 다음 날 업무에 쓸 보고서와 검증된 예측 도구를 전달하는 게 목표입니다.</p>
+  </section>
+  <section id="latest" class="panel" aria-labelledby="liveTitle" data-od-id="latest-run">
+    <div class="between livehead">
+      <div class="row"><h2 id="liveTitle">최근 실행</h2><span class="tag neutral" id="outcome" role="status">기록 확인 중</span><span id="lastUpdate" class="stamp"></span></div>
+      <button class="link row" data-show="live" id="runDetail">단계별 기록 <svg class="icon" aria-hidden="true"><use href="#i-right"/></svg></button>
+    </div>
+    <div class="livegrid" id="livegrid"></div>
+    <div class="progress" id="progress" aria-label="실행 단계"></div>
+    <div class="live-msg" id="warning" hidden></div>
+  </section>
+  <section class="panel" id="architecture" data-od-id="implementation">
+    <div class="between sectiontitle"><h2>하네스와 프로그램</h2><button class="link row" data-section="vision">서비스 방향 보기 <svg class="icon" aria-hidden="true"><use href="#i-right"/></svg></button></div>
+    <p class="desc">하네스는 AI가 어떤 자료를 보고 무엇을 결정할지 정합니다. 프로그램은 고객과 합의한 조건에 따라 계산하고 결과를 검증합니다.</p>
+    <div class="tabs" id="sectionTabs" role="group" aria-label="설계 단계 선택"></div>
+    <h3 id="moduleTitle"></h3><p id="moduleText"></p>
+    <div class="sides" id="sourcesGrid"></div>
+    <div class="between sectionend">
+      <span class="stamp" id="sourceTime"></span><button class="link row" data-show="sync">연동 방법 <svg class="icon" aria-hidden="true"><use href="#i-hint"/></svg></button>
+    </div>
+  </section>
+  <section id="reference" class="between sectiontitle" data-od-id="benchmark">
+    <div class="row"><h2>항공편 예측 비교</h2><span class="tag info">v3.4 기준 실험</span></div>
+    <span class="refnote">2026. 12. 12. 기록 · 미국 국내선 57,544편</span>
+  </section>
+  <section class="kpis" aria-label="핵심 지표" data-od-id="metrics">
+    <button class="panel kpi" data-show="models">
+      <span class="chipicon"><svg class="icon" aria-hidden="true"><use href="#i-target"/></svg></span><span class="label">평균 예측 오차</span><span class="number">8.80<em>분</em></span>
+      <span class="footline"><span class="up"><svg class="icon" aria-hidden="true"><use href="#i-down"/></svg>26.5%</span>시간표 대비</span>
+    </button>
+    <button class="panel kpi" data-show="tokens">
+      <span class="chipicon"><svg class="icon" aria-hidden="true"><use href="#i-token"/></svg></span><span class="label">전체 토큰</span><span class="number">127.6<em>만</em></span>
+      <span class="footline"><span class="up"><svg class="icon" aria-hidden="true"><use href="#i-down"/></svg>13.9%</span>v3.3 대비</span>
+    </button>
+    <button class="panel kpi" data-show="run">
+      <span class="chipicon"><svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg></span><span class="label">실행 시간</span><span class="number">28<em>분</em> 14<em>초</em></span>
+      <span class="footline"><span class="up"><svg class="icon" aria-hidden="true"><use href="#i-down"/></svg>4분 08초</span>v3.3 대비</span>
+    </button>
+    <button class="panel kpi" data-show="log">
+      <span class="chipicon"><svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg></span><span class="label">로컬 테스트 통과</span><span class="number">2,520<em>건</em></span>
+      <span class="footline"><span class="up"><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg>실패 0건</span>건너뜀 1건</span>
+    </button>
+  </section>
+
+  <section class="panel" id="flow" data-od-id="service">
+    <div class="between"><h2>항공편 실험 단계</h2><button class="link row" data-show="run">실행 과정 보기 <svg class="icon" aria-hidden="true"><use href="#i-right"/></svg></button></div>
+    <div class="flow" id="steps"></div>
+  </section>
+
+  <div class="charts">
+    <section class="panel plot" aria-labelledby="model-title" data-od-id="errors">
+      <div class="between"><h2 id="model-title">모델별 예측 오차</h2>
+        <div class="toggle" role="group" aria-label="평가 대상"><button data-cohort="all" aria-pressed="true">전체</button><button data-cohort="late" aria-pressed="false">15분 이상 지연</button></div>
+      </div>
+      <p id="cohort" class="desc"></p>
+      <figure class="bars" id="bars" aria-live="polite" aria-label="모델별 평균 절대 오차 순위"></figure>
+      <button class="row takeaway" data-show="models"><svg class="icon" aria-hidden="true"><use href="#i-hint"/></svg><span id="gap"></span><svg class="icon" aria-hidden="true"><use href="#i-right"/></svg></button>
+    </section>
+    <section class="panel plot" aria-labelledby="tokens-title" data-od-id="tokens">
+      <div class="between"><h2 id="tokens-title">단계별 토큰 사용량</h2>
+        <div class="toggle" role="group" aria-label="실행 버전"><button data-version="v3.3" aria-pressed="false">v3.3</button><button data-version="v3.4" aria-pressed="true">v3.4</button></div>
+      </div>
+      <p id="calls" class="desc"></p>
+      <figure class="share" aria-live="polite" aria-label="실행 단계별 토큰">
+        <div class="ring"><svg id="ring" viewBox="0 0 180 180" aria-hidden="true"></svg><div class="core"><strong class="num" id="shareValue"></strong>모델 설계</div></div>
+        <div id="legend" class="legend"></div>
+      </figure>
+      <button class="row takeaway" data-show="tokens"><svg class="icon" aria-hidden="true"><use href="#i-hint"/></svg><span id="tokenHint"></span><svg class="icon" aria-hidden="true"><use href="#i-right"/></svg></button>
+    </section>
+  </div>
+
+  <div class="plans">
+    <section id="goals" class="panel goals" data-od-id="targets">
+      <div class="between"><h2>v3.4 개선 목표</h2><button class="link row" data-show="goals">기준 보기 <svg class="icon" aria-hidden="true"><use href="#i-right"/></svg></button></div>
+      <p class="desc">목표와 이번 실행 결과를 비교했습니다.</p>
+      <table aria-label="개선 목표 달성 상태"><thead><tr><th>항목</th><th>목표</th><th>결과</th><th>상태</th></tr></thead><tbody>
+        <tr><td>전체 토큰</td><td>50만 이하</td><td>127.6만</td><td><span class="tag warn">초과</span></td></tr>
+        <tr><td>설계 토큰</td><td>30만 이하</td><td>95.0만</td><td><span class="tag warn">초과</span></td></tr>
+        <tr><td>전체 검증 후보</td><td>15개 이상</td><td>3개</td><td><span class="tag warn">미달</span></td></tr>
+        <tr><td>예측 오차</td><td>v3.3 이하</td><td>+2.83초</td><td><span class="tag warn">미달</span></td></tr>
+        <tr><td>상담 성공률</td><td>95% 이상</td><td>1회 성공</td><td><span class="tag neutral">표본 부족</span></td></tr>
+        <tr><td>불필요한 실패</td><td>80% 감소</td><td>측정 전</td><td><span class="tag neutral">재검증</span></td></tr>
+      </tbody></table>
+      <p class="note">설계 요청 한 번에 쓰는 토큰은 23% 줄었지만 호출이 21회에서 29회로 늘어 설계 총량은 6.4% 증가했습니다.</p>
+    </section>
+    <section id="next" class="panel" data-od-id="priorities">
+      <div class="between"><h2>다음 과제</h2><span class="tag info">우선순위 제안</span></div>
+      <ol class="priorities">
+        <li><span class="chipicon">01</span><div><h3>한 번의 설계로 더 많은 후보 비교</h3><p>일괄 실험 기능으로 여러 가설을 함께 검증하고, 토큰당 전체 검증 후보 수가 늘어나는지 봅니다.</p></div></li>
+        <li><span class="chipicon">02</span><div><h3>잔차 분석 수정 효과 확인</h3><p>숫자 열 처리 오류를 고쳤습니다. 전체 실험을 다시 진행해 오류 횟수와 재시도 비용을 비교합니다.</p></div></li>
+        <li><span class="chipicon">03</span><div><h3>다른 시기와 업무에서 재검증</h3><p>다른 달의 운항 기록과 실제 알림 수신 시각을 확인합니다. 호텔 취소와 신용카드 미납 예측도 다음 검증 대상입니다.</p></div></li>
+      </ol>
+      <button class="link row" style="margin-top:14px" data-show="step5">운영 전 확인 사항 <svg class="icon" aria-hidden="true"><use href="#i-right"/></svg></button>
+    </section>
+  </div>
+  <section id="printNotes" hidden>
+    <h2>검증 범위와 한계</h2>
+    <p class="desc">미국 교통통계국의 2024년 2월 중 22일간 218,439편으로 개발하고, 3월 1~6일의 57,544편으로 평가했습니다. AutoGluon은 GBM·CAT·XGB와 가중 앙상블을 사용했습니다. 6일 모두 v3.3의 평균 오차가 더 작았습니다.</p>
+    <p class="desc">실험 당시 학습 시간 초과 1건과 분석 자료형 오류 7건이 발생했습니다. 실험 후 잔차 분석 도구의 수치 처리를 수정해 합성 자료와 개발 자료 복사본에서 확인했습니다. 위 성적과 사용량은 수정 전 기록입니다.</p>
+    <p class="desc">AutoML v3.4 · 2026. 12. 12. 기준 · Codex CLI · gpt-6.3-astra High 설정</p>
+  </section>
+  <footer class="between">
+    <span>AutoML v3.4 · 2026. 12. 12. 기준 &nbsp; · &nbsp; 항공편 성적과 비용은 잔차 도구 수정 전 기록입니다.</span>
+    <button data-show="sources" class="link row">근거 자료 <svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></button>
+  </footer>
+</div></main>
+<dialog id="detail" aria-labelledby="dialogTitle">
+  <div class="dialogtop between"><h2 id="dialogTitle"></h2><button class="iconbtn" id="close" aria-label="닫기"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></div>
+  <div id="body" class="dialogbody"></div>
+</dialog>
+<noscript>모델별 수치와 실행 기록을 보려면 이 파일을 JavaScript가 켜진 브라우저로 여세요.</noscript>
+<script>
+// Local aggregate snapshot. Input rows and conversations are excluded.
+const data = {
+  "scores": [
+    {
+      "schedule": 11.96512234116502,
+      "catboost": 9.052348058656948,
+      "autogluon": 8.928092266975318,
+      "v33": 8.751757942889588,
+      "v34": 8.798997640780916
+    },
+    {
+      "schedule": 13.19004317075411,
+      "catboost": 10.788739340957543,
+      "autogluon": 10.608759087746254,
+      "v33": 10.473932973422592,
+      "v34": 10.500455445311163
+    }
+  ],
+  "v33": {
+    "CandidateDesignTurn": [
+      893341,
+      21
+    ],
+    "CustomerTurn": [
+      69392,
+      4
+    ],
+    "SearchEDATurn": [
+      258148,
+      10
+    ],
+    "OntologyProposal": [
+      29183,
+      1
+    ],
+    "ConsultationStep": [
+      211083,
+      8
+    ],
+    "SplitPlanProposal": [
+      19826,
+      1
+    ]
+  },
+  "v34": {
+    "CandidateDesignTurn": [
+      950165,
+      29
+    ],
+    "CustomerTurn": [
+      89529,
+      5
+    ],
+    "SearchEDATurn": [
+      91364,
+      4
+    ],
+    "OntologyProposal": [
+      29754,
+      1
+    ],
+    "ConsultationStep": [
+      94613,
+      4
+    ],
+    "SplitPlanProposal": [
+      20255,
+      1
+    ]
+  }
+};
+  'use strict';
+  const $ = id => document.getElementById(id);
+  const all = selector => Array.from(document.querySelectorAll(selector));
+  const num = n => n.toLocaleString('ko-KR');
+  const icon = name => `<svg class="icon" aria-hidden="true"><use href="#i-${name}"/></svg>`;
+  const amount = n => (n/10000).toFixed(1)+'만';
+  const table = (labels,rows) => `<table><thead><tr>${labels.map(h=>`<th>${h}</th>`).join('')}</tr></thead><tbody>${rows.map(cols=>`<tr${cols[0]==='AutoML v3.4'?' class="focus"':''}>${cols.map(c=>`<td>${c}</td>`).join('')}</tr>`).join('')}</tbody></table>`;
+  const note = text => `<p class="note">${text}</p>`;
+  const lead = text => `<p class="summary">${text}</p>`;
+  const blocks = list => `<ul class="blocks">${list.map(([t,v])=>`<li><b>${t}</b><p>${v}</p></li>`).join('')}</ul>`;
+  const jump = (key,label) => `<button class="link row" data-show="${key}">${label} ${icon('right')}</button>`;
+  const fmt = n => n.toFixed(3);
+  const models = {v33:'AutoML v3.3',v34:'AutoML v3.4',autogluon:'AutoGluon',catboost:'CatBoost',schedule:'시간표'};
+  const [overall, delayed] = data.scores;
+  const phases = [
+    ['모델 설계','#6150df','CandidateDesignTurn'],['상담','#30b5a4','CustomerTurn','ConsultationStep'],
+    ['데이터 탐색','#6594ef','SearchEDATurn'],['온톨로지','#f6b85d','OntologyProposal'],['분할 설계','#b4bfd4','SplitPlanProposal']
+  ];
+  const usage = raw => phases.map(([label,color,...roles])=>({
+    label,color, tokens:roles.reduce((s,r)=>s+raw[r][0],0),calls:roles.reduce((s,r)=>s+raw[r][1],0)
+  }));
+  const before = usage(data.v33), current = usage(data.v34);
+  const total = (arr,k) => arr.reduce((n,row)=>n+row[k],0);
+
+  $('waves').innerHTML=Array.from({length:42},(_,i)=>{
+    const t=i/41;
+    return `<path d="M0 ${130+80*t} C166 ${194-100*t} 213 ${35+184*t} 349 ${111+54*t} S530 ${205-130*t} 698 ${3+146*t}" opacity="${.47+.38*t}"/>`;
+  }).join('')+Array.from({length:18},(_,i)=>`<path d="M40 172 Q210 ${118-i*5} 356 ${156-i*2} T710 ${56+i*6}" opacity=".28"/>`).join('');
+
+  function plotScores(key) {
+    const late = key==='late';
+    const scores = late?delayed:overall;
+    const entries = Object.entries(scores).sort((a,b)=>a[1]-b[1]);
+    $('cohort').textContent = `${late?'10,887':'57,544'}편 · 평균 절대 오차가 작을수록 좋습니다 (분)`;
+    $('bars').innerHTML=entries.map(([id,v])=>{
+      const ours=id==='v34';
+      return `<div class="barline${ours?' our':''}">
+        <span>${models[id]}</span><svg aria-hidden="true"><rect width="100%" height="13" rx="4" fill="#f3f5fa"/><rect width="${100*v/14}%" height="13" rx="4" fill="${ours?'#6150df':id==='v33'?'#aaa5dc':'#ccd5e7'}"/></svg>
+        <span class="num">${fmt(v)}</span></div>`;
+    }).join('');
+    $('gap').innerHTML=`v3.4의 오차가 v3.3보다 평균 <b>${((scores.v34-scores.v33)*60).toFixed(2)}초</b> 큽니다.`;
+  }
+
+  function plotTokens(key) {
+    const latest=key==='v3.4';
+    const rows=latest?current:before;
+    const tokens=total(rows,'tokens');
+    $('calls').textContent=`총 ${num(tokens)}개 · LLM ${total(rows,'calls')}회 호출`;
+    $('shareValue').textContent=(rows[0].tokens/tokens*100).toFixed(1)+'%';
+    let offset=0;
+    $('ring').innerHTML=rows.map(row=>{
+      const size=100*row.tokens/tokens;
+      const mark=`<circle cx="90" cy="90" r="76" pathLength="100" fill="none" stroke-width="24" stroke="${row.color}" stroke-dasharray="${size-.48} ${100-size+.48}" stroke-dashoffset="${-offset}" transform="rotate(-90 90 90)"/>`;
+      offset+=size;
+      return mark;
+    }).join('');
+    $('legend').innerHTML=rows.map(r=>`<div title="${num(r.tokens)}개 · ${r.calls}회"><span class="dot" style="background:${r.color}"></span>${r.label}<span class="num">${amount(r.tokens)}</span></div>`).join('');
+    $('tokenHint').innerHTML=latest?'모델 설계 호출이 <b>21회 → 29회</b>로 늘어 토큰을 6.4% 더 썼습니다.':'v3.3은 <b>전체 45회</b> 중 모델 설계에 21회를 썼습니다.';
+  }
+  function wireToggle(key,render) {
+    const buttons=all(`[data-${key}]`);
+    buttons.forEach(b=>b.onclick=()=>{
+      buttons.forEach(item=>item.setAttribute('aria-pressed',String(item===b)));
+      render(b.dataset[key]);
+    });
+    render(buttons.find(b=>b.getAttribute('aria-pressed')==='true').dataset[key]);
+  }
+  wireToggle('cohort',plotScores);
+  wireToggle('version',plotTokens);
+
+  const steps=[
+    ['고객 상담','수정안 수락','모의 고객과 예측 목표, 판단 시점, 기준 규칙과 예외 조건을 합의했습니다.','일반 질문에 대한 긍정과 최종 수락을 구분합니다. 고객이 운항일별 검증을 요청했을 때 변경한 조건만 원안에 반영한 뒤 명시적인 수락을 받았습니다. 검증 재시도는 없었고, 연구 중에 다시 질문하지 않았습니다.'],
+    ['데이터 해석','입력 9개 확정','출발 알림 시점에 알 수 있는 정보만 허용했습니다.','온톨로지 AI가 열의 의미와 가용 시점을 정리했습니다. 운항일과 항공편 ID는 분할과 대조용으로만 썼습니다. 독립 평가 자료를 분리한 뒤 탐색 자료 167,467건에서 집계 코드 3건을 실행해 관찰 10건을 남겼습니다.'],
+    ['모델 연구','전체 검증 3개','연구자 한 명이 가설을 세우고 후보를 비교했습니다.','한 번의 요청으로 모델과 입력 조합을 여러 개 제출할 수 있습니다. 이번에는 빠른 평가 8개 중 7개가 성공했고 1개는 학습 시간을 초과했습니다. 전체 교차 검증은 3개 모두 성공했습니다. 요일을 제외한 LightGBM 잔차 모델을 선택하고 연구자가 종료를 결정했습니다.'],
+    ['독립 평가','기준 통과','확정한 후보 하나를 봉인한 3월 자료에서 한 번 평가했습니다.','공식 기준인 시간표보다 오차가 26.46% 작아 시범 사용 추천 판정을 받았습니다. 동일한 항공편에서 이전 버전과도 비교한 결과 v3.3의 평균 오차가 2.83초 작았습니다.'],
+    ['보고서·예측','새 자료 12건','고객용 한국어 보고서와 새 자료용 입력 양식을 만들었습니다.','승인된 모델로 새 항공편 12건의 예측을 확인했습니다. 별도로 3월 자료 57,544건의 예측을 대조해 공식 평가와 평균 오차가 일치함을 확인했습니다. 모델 재학습과 LLM 호출 없이 재사용할 수 있습니다.'],
+    ['운영 전환','적용 보류','독립 평가를 통과했지만 실제 운영에 적용하기 위한 근거가 더 필요합니다.','평가 자료가 4개 항공사의 6일치로 한정됩니다. 다른 기간의 성능과 실제 출발 알림 수신 시각, 당시 시간표 판본을 확인해야 합니다. 결항·회항·게이트 복귀 사례는 이번 검증에서 제외했습니다.']
+  ];
+  $('steps').innerHTML=steps.map(([title,state],i)=>`<button class="step" data-show="step${i}"><span class="chipicon ${i===5?'warn':'ok'}">${icon(i===5?'pause':'check')}</span><b>${title}</b><small${i===5?' style="color:var(--amber)"':''}>${state}</small></button>`).join('');
+
+  const pages={
+    models:['모델 성능 비교',()=>lead('평균 오차가 가장 작은 모델은 v3.3입니다.')+
+      table(['모델','전체 (분)','15분 이상 지연 (분)'],Object.entries(models).map(([k,v])=>[v,fmt(overall[k]),fmt(delayed[k])]))+
+      `<h3>어떻게 비교했나요?</h3><p>2024년 2월 중 22일간 218,439편을 개발에 사용했습니다. 3월 1~6일 자료 중 개발 자료와 입력 9개가 같은 항공편을 제외한 57,544편에서 같은 항공편 ID로 비교했습니다. 15분 이상 늦게 출발한 편은 10,887건입니다.</p>
+      <h3>결과 해석</h3><p>v3.4는 전체 오차가 시간표보다 26.46%, 지연편 오차가 20.39% 작았습니다. 전체 항공편을 날짜별로 비교하면 6일 모두 v3.3의 오차가 더 작았습니다. 장기 운영 성능은 아직 확인하지 못했습니다.</p>`+
+      note('v3.3은 기존 승인 모델 그대로, CatBoost는 기본 회귀 설정으로 비교했습니다. AutoGluon은 실행 환경 제약으로 GBM·CAT·XGB와 가중 앙상블을 사용했습니다.')],
+    tokens:['버전별 토큰 사용량',()=>lead('전체 토큰은 13.9% 줄었고 모델 설계는 6.4% 늘었습니다.')+
+      table(['단계','v3.3','v3.4','호출 수 변화'],[...current.map((row,i)=>[row.label,num(before[i].tokens),num(row.tokens),before[i].calls+' → '+row.calls]),['전체','1,480,973','1,275,680','45 → 44']])+
+      '<h3>설계 비용이 늘어난 이유</h3><p>설계 요청당 평균 토큰은 42,540개에서 32,764개로 줄었습니다. 설계 요청이 8회 더 발생하면서 절감분을 넘어섰습니다. 전체 호출 중 29회가 설계였습니다.</p>'+
+      note('v3.4 입력 1,229,409개와 출력 46,271개의 합계입니다. 상담에는 모의 고객 호출을 포함합니다. 캐시 입력과 추론 토큰은 중복 합산하지 않습니다. 실행별 사용량이며 개발 작업과 기준 모델의 학습 비용은 제외했습니다.')],
+    run:['실행 과정',()=>lead('2026년 12월 12일 · 전체 8단계 완료')+
+      '<p>고객과 상담 AI가 목표를 확정하면 온톨로지 AI가 표의 의미를 분석하고, 모델 연구자 한 명이 실험을 맡습니다. 프로그램은 후보를 독립적으로 평가합니다.</p><p>상담부터 보고서 생성까지 28분 10초, 예측 확인까지 총 28분 14초가 걸렸습니다. 이전 실행은 32분 22초였습니다.</p>'+
+      table(['단계','LLM 호출','토큰'],[['자료 분리','0','0'],['상담·온톨로지','10','213,896'],['설계 자료 구성','0','0'],['평가 분할','1','20,255'],['데이터 탐색','4','91,364'],['모델 연구·확인','29','950,165'],['독립 평가','0','0'],['고객 보고서','0','0']])+
+      note('서비스 전체의 개발 완료율과는 별개입니다. Codex CLI의 고객과 연구 모델 인자는 모두 gpt-6.3-astra, 추론 설정은 high였습니다. 응답에 실제 모델명은 따로 표시되지 않았습니다.')+jump('log','검증 기록 보기')],
+    log:['검증 기록',()=>blocks([
+      ['상담과 독립 평가 통과','모의 고객의 수정 요청을 반영한 뒤 최종 수락까지 검증 재시도가 없었습니다. 공식 독립 평가와 신규 CSV 예측까지 완료했습니다.'],
+      ['실험 중 오류 8건','LLM 전송 44회는 모두 성공했습니다. 별도로 모델 학습 시간 초과 1건과 분석 코드 자료형 오류 7건이 발생했습니다.'],
+      ['수정 후 입력량 확인','기존 설계 요청 29개를 같은 진행 상태에서 다시 만들었을 때 전송할 본문이 약 32% 작아졌습니다. 실제로 다시 호출한 17·20번째 요청의 입력 토큰 합계는 61,653개에서 51,169개로 17.0% 줄었습니다. 두 응답의 형식을 확인했고 추가 학습은 진행하지 않았습니다.'],
+      ['실험 후 수정한 항목','잔차 분석에서 숫자로 지정한 입력 열을 문자열로 읽는 문제를 수정했습니다. 합성 자료와 실제 탐색 자료 복사본에서 수동 계산과 비교했습니다. 7건의 원인이 전부 같았는지는 확인할 수 없습니다.'],
+      ['최종 로컬 테스트','총 2,521건 중 2,520건이 통과하고 실패는 없었습니다. Windows의 심볼릭 링크 생성 권한이 없어 경로 이탈 검사 1건을 건너뛰었습니다.']
+    ])+note('항공편 성적과 비용은 수정 전 실행 기록입니다. 수정 후의 전체 토큰과 오류 감소 폭은 다음 실행에서 확인해야 합니다.')+jump('sources','근거 자료 보기')],
+    goals:['목표와 판정 기준',()=>blocks([
+      ['비용과 연구량','전체 50만 토큰, 설계 30만 토큰, 전체 검증 후보 15개는 개선 목표입니다. 설계 단계의 기본 실행 예산은 최대 24시간과 100만 토큰입니다.'],
+      ['예측 성능','기존 v3.3과 같은 항공편에서 평균 절대 오차가 유지되거나 줄어야 합니다. 과거 2월 검증 점수 대신 새 3월 자료에서 비교했습니다.'],
+      ['상담 성공률','이번 모의 상담 한 건은 성공했습니다. 성공률 95% 달성 여부는 더 많은 독립 사례가 필요합니다.'],
+      ['불필요한 실행 실패','기존에 차단된 정상 코드를 다시 실행해 성공했습니다. 실제 실험의 자료형 오류와 시간 초과는 다른 유형입니다. 동일 조건으로 다시 측정해야 감소율을 판단할 수 있습니다.']
+    ])],
+    sources:['근거 자료',()=>blocks([
+      ['실험 기준일','2026년 12월 12일 · AutoML v3.4 항공편 실험. 아래 비교표는 고정된 기준 실험입니다. 최근 실행은 별도로 자동 연동됩니다.'],
+      ['비교와 사용량','v3.3 run04의 usage.json, v3.4 run01의 pipeline_summary.json과 llm_attempts.jsonl, 같은 항공편을 대조한 comparison.json을 사용했습니다.'],
+      ['실험 자료','미국 교통통계국의 2024년 2월과 3월 국내선 기록입니다. 출발 게이트에서 도착 게이트까지의 소요 시간을 예측했습니다.'],
+      ['후속 검증','최종 로컬 테스트의 중복을 제외한 결과와 잔차 도구의 추가 검증을 반영했습니다. 원본 항공편 행과 고객 대화는 이 파일에 포함하지 않았습니다.']
+    ])+`<p><a class="link row" href="SERVICE_VISION_AND_HANDOFF.md" target="_blank" rel="noopener">저장소의 서비스 인계 문서 ${icon('link')}</a></p><p><a class="link row" href="https://transtats.bts.gov/TableInfo.asp?QO_fu146_anzr=b0-gvzr&amp;V0s1_b0yB=D&amp;gnoyr_VQ=FGJ" target="_blank" rel="noreferrer">미국 교통통계국 운항 자료 ${icon('link')}</a></p>`],
+    load:['다른 실행 열기',()=>'<p>실행 폴더에서 <code>pipeline_summary.json</code>을 선택하면 저장된 단계와 사용량을 여기에서 확인할 수 있습니다. 파일은 이 브라우저에서만 읽으며 기존 현황판은 그대로 유지됩니다.</p><input id="file" type="file" accept=".json,application/json" hidden><button class="filebutton" id="pick">'+icon('open')+'실행 요약 선택</button><div id="loaded" aria-live="polite"></div>'],
+    search:['빠른 이동',()=>'<input id="query" type="search" autocomplete="off" aria-label="항목 검색" placeholder="오차, 토큰, 검증 등으로 검색"><div id="matches"></div>']
+  };
+  steps.forEach(([label,state,summary,body],i)=>{
+    pages['step'+i]=[label+' · '+state,()=>lead(summary)+`<p style="margin-top:12px">${body}</p>`+
+      (i===2?table(['개발 데이터 전체 교차 검증','오차 (분)'],[['노선 보정과 절대 오차 학습','9.208'],['Huber 손실 적용','9.173'],['Huber 손실과 요일 제외','8.994']])+note('개발 과정에서 후보를 고른 수치입니다. 최종 성능은 3월 독립 평가로 확인했습니다.'):'')+
+      (i===5?note('현재 실험 환경은 Codex CLI입니다. API 호출 연결은 지원하며, 운영 서비스 전환과 자동 재학습은 이후 과제입니다.'):jump(i===3?'models':'run',i===3?'모델 비교 보기':'실행 기록 보기'))];
+  });
+  const stageLabels={reserve_data:'자료 분리',intake:'상담·온톨로지',build_package:'설계 자료 구성',design_splits:'평가 분할',search_eda:'데이터 탐색',design_run:'모델 연구·확인',holdout:'독립 평가',customer_report:'고객 보고서'};
+  const statuses={running:'진행 중',failed:'실패',skipped:'건너뜀',completed:'완료',deploy_ml:'모델 시범 사용 권고',deploy_rule:'규칙 사용 권고',needs_enrichment:'자료 보강 필요',ready_for_holdout:'독립 평가 대기',rule_first:'규칙 우선',blocked_needs_data:'자료 필요',stopped:'중단',blocked:'보류',inconclusive:'판단 보류',declined:'고객 거절',transport_failed:'전송 실패',budget_exhausted:'예산 소진',insufficient_evidence:'근거 부족',no_deploy:'적용 보류',do_not_deploy:'적용 보류',rejected:'거절',hold:'보류'};
+  const status=s=>typeof s==='string'&&Object.hasOwn(statuses,s)?statuses[s]:'미확인';
+  const count=n=>Number.isSafeInteger(n)&&n>=0?num(n):'—';
+  async function openSummary(file) {
+    const container=$('loaded');
+    container.textContent='';
+    try {
+      if(!file || file.size>5*1024*1024) throw Error();
+      const result=JSON.parse((await file.text()).replace(/^\uFEFF/,''));
+      const stages=result.stages;
+      if(result.schema_version!=='pipeline-summary.v1'||!stages||Array.isArray(stages)||typeof stages!=='object'||typeof result.status!=='string')throw Error();
+      container.innerHTML=`<h3>선택한 실행 · ${status(result.status)}</h3>`+usageTable(result)+note('이 파일은 선택한 시점의 기록입니다. 자동 연동 대상은 바뀌지 않습니다.');
+    } catch {
+      container.innerHTML=note('실행 기록을 읽지 못했습니다. AutoML의 pipeline_summary.json 파일을 선택해 주세요.');
+    }
+  }
+  const links=all('nav a');
+  const dialog=$('detail');
+  const guide={
+    vision:['개발 방향','고객과 목표를 정하고, 다음 날 쓸 수 있는 예측 도구를 만듭니다.',
+      '지금은 표 데이터를 맡기면 AI가 스스로 모델을 연구하고 결과를 설명합니다. 장기적으로는 실제 업무 결과를 추적하고 새로운 개선 기회도 제안하는 AI 컨설턴트로 발전시키려 합니다.',
+      ['지금 검증한 것','모의 고객과의 합의부터 데이터 해석, 모델 비교, 독립 평가, 보고서 작성, 새 CSV 예측까지 한 흐름으로 연결했습니다.'],
+      ['앞으로 확인할 것','실제 고객의 판단에 도움이 되는지와 다른 기간의 성능을 확인합니다. 현재 실험은 Codex CLI를 쓰고, API 배포와 고객 시스템 연동은 이후 과제입니다.']],
+    consult:['고객 상담','처음에 무엇을 언제 예측할지 고객과 정합니다.',
+      '고객이 수락한 뒤에는 연구 중에 다시 묻지 않습니다. 자료가 부족하면 범위를 좁히거나 필요한 자료를 안내합니다.',
+      ['상담 AI','현재 업무 방식과 가장 큰 실수 비용을 먼저 묻습니다. 조건을 바꾸고 싶다는 답변은 수정 요청으로 받고, 마지막 제안을 다시 확인합니다.'],
+      ['합의 확인','화면에 제시한 안과 수락한 안이 같은지 확인합니다. 수정 사항을 원안에 합치고, 고객이 동의한 정확한 조건을 프로그램이 다음 단계로 넘깁니다.']],
+    ontology:['온톨로지','표의 각 열이 무엇이고 언제 알 수 있는지 정리합니다.',
+      '온톨로지는 업무 용어와 데이터 열, 표 사이의 관계를 연결한 설명입니다. 항공편 사례에서는 출발할 때 알 수 있는 정보만 예측에 사용합니다.',
+      ['데이터 연구 AI','결정 단위, 실제 키, 정보가 공개된 시점을 설명합니다. 불확실한 관계나 빠진 자료는 가설과 한계로 남깁니다.'],
+      ['열과 관계 검증','표와 열이 실제로 있는지, 연결 키가 맞는지 확인합니다. 정답과 식별자, 결정 이후에야 알 수 있는 정보는 승인된 예측 입력에서 제외합니다.']],
+    split:['평가 설계','연구가 시작되기 전에 평가 조건을 고정합니다.',
+      '자료 구조에 맞춰 날짜나 그룹을 나누고, 연구 자료와 최종 채점 자료를 분리합니다. 분할 설계는 독립된 호출 한 번으로 시작합니다.',
+      ['분할 설계 지침','고객이 합의한 지표와 비용, 중요한 구간을 유지합니다. 기간과 관측 간격을 바탕으로 현실적인 검증 방법을 제안합니다.'],
+      ['분할 경계 검사','시계열은 탐색과 확인 검증 기간의 순서를 검사합니다. 그룹 분할은 같은 그룹을 개발 자료와 최종 평가 자료 양쪽에 넣지 않습니다.']],
+    eda:['데이터 탐색','가설과 직접 계산한 사실을 구분합니다.',
+      '온톨로지 AI가 연구용으로 분리한 자료에서 통계를 계산합니다. 계산한 조건과 표본 수를 남겨 모델 연구자가 가설을 다시 시험할 수 있게 합니다.',
+      ['관찰 기록 지침','관찰마다 실제 도구 실행과 지표 이름을 인용합니다. 데이터 설명을 읽은 것만으로 통계적 사실을 주장할 수 없습니다.'],
+      ['집계 근거 확인','도구가 실제로 출력한 숫자와 인용한 지표를 대조합니다. 임의의 분석 코드가 그 숫자를 올바르게 해석했는지까지 자동으로 증명하지는 않습니다.']],
+    design:['모델 연구','연구자 한 명이 모델과 파생 변수를 자유롭게 설계합니다.',
+      '연구자는 같은 조건에서 모델과 기존 규칙의 성적을 비교하고 다음 가설을 고릅니다. 긴 관찰 근거는 필요한 항목만 다시 읽고, 새 방법은 Python으로 직접 구현할 수 있습니다.',
+      ['모델 설계 AI','모델·입력·설정 조합을 한 번에 제출할 수 있습니다. 기존 후보에서 요일만 빼거나 손실 함수만 바꿔 효과를 비교할 수 있습니다.'],
+      ['후보별 실행','여러 후보를 분리해 같은 조건에서 평가합니다. 같은 소스의 결과는 재사용하고, 실패한 후보는 원인을 기록해 다른 후보 평가를 계속합니다.']],
+    budget:['연구 종료','추가 실험의 가치와 남은 예산을 비교합니다.',
+      '설계 단계의 기본 예산은 24시간과 100만 토큰입니다. 전체 서비스 소비량은 별도로 집계합니다. 연구자는 예산이 충분해도 스스로 마칠 수 있습니다.',
+      ['연구 노트와 판단','효과가 있었던 가설과 실패한 접근을 메모합니다. 마지막 요청일 수 있다는 신호를 받으면 더 실험할지, 최종 검증으로 넘어갈지 판단합니다.'],
+      ['남은 예산 계산','실제 토큰과 평균 소요 시간을 바탕으로 다음 호출이 가능한지 추정합니다. CLI 응답은 길이를 강제로 제한할 수 없어 여유분을 예약합니다.']],
+    evaluate:['평가·재사용','고정된 심판이 최종 성능을 확인합니다.',
+      '확인 검증을 통과한 후보 하나를 별도 자료로 한 번 채점합니다. 이 단계에서는 프로그램이 평가와 재사용 승인 여부를 결정합니다.',
+      ['최종 평가','고정한 평가 조건과 자료의 해시가 일치해야 채점합니다. 모델이 기존 규칙을 이겼는지 확인하고, 기준 미달이면 적용을 보류합니다.'],
+      ['새 자료 예측','승인된 실행과 입력 양식을 확인한 뒤 저장한 모델이나 규칙을 새 CSV에 적용합니다. 모델을 다시 학습하거나 LLM을 추가로 호출하지 않습니다.']]
+  };
+  const escapeText=value=>String(value).replace(/[&<>"']/g,s=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[s]));
+  const stamp=ms=>Number.isSafeInteger(ms)&&ms>0&&ms<8640000000000000?
+    new Intl.DateTimeFormat('ko-KR',{timeZone:'Asia/Seoul',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'}).format(ms):'시각 미확인';
+  let selected='consult',sources=null,sourceOffline=true,latest=null,runOffline=true,openKey='';
+  $('sectionTabs').innerHTML=Object.entries(guide).map(([key,[label]])=>`<button data-section="${key}" aria-pressed="false">${label}</button>`).join('');
+  function snippet(key,index) {
+    const item=sources?.sections?.[key]?.[index];
+    if(!item||typeof item.path!=='string'||! /^(?:src\/harness\/[\w/]+\.py|prompts\/[\w-]+\.md|docs\/SERVICE_VISION_AND_HANDOFF\.md)$/.test(item.path))return null;
+    const formatted=typeof item.text==='string'&&item.text&&Number.isInteger(item.start);
+    const lines=formatted?item.text.split('\n'):[];
+    const start=formatted?item.start:null;
+    const path=item.path;
+    const isCode=path.endsWith('.py');
+    const trim=lines.length&&isCode?Math.min(...lines.filter(l=>l.trim()).map(l=>l.search(/\S/))):0;
+    const text=lines.map(l=>l.slice(trim)).join('\n');
+    const prompt=path.startsWith('prompts/')&&typeof item.prompt==='string'?item.prompt:'';
+    return {path,prompt,filename:path.split('/').pop(),isCode,range:start?`${start}–${start+lines.length-1}행`:'발췌 위치 변경',
+      html:`<pre class="excerpt${isCode?' python':''}" tabindex="0">${escapeText(text||'현재 발췌할 부분을 찾지 못했습니다. 원본 파일에서 확인하세요.')}</pre>`};
+  }
+  function showSection(key) {
+    if(!Object.hasOwn(guide,key))return;
+    selected=key;
+    const [,title,body,...cards]=guide[key];
+    all('#sectionTabs button').forEach(el=>el.setAttribute('aria-pressed',String(el.dataset.section===key)));
+    $('moduleTitle').textContent=title;
+    $('moduleText').textContent=body;
+    $('sourcesGrid').innerHTML=cards.map(([name,description],i)=>{
+      const s=snippet(key,i);
+      const kind=key==='vision'?'':i===1||key==='evaluate'?'프로그램 · ':'하네스 · ';
+      return `<article class="side">
+        <div class="explain"><div class="row">${icon(i===0&&key!=='evaluate'?'report':'cli')}${kind}${name}</div><p>${description}</p></div>
+        ${s?`<div class="between filebar"><span class="row"><span class="name" title="${s.path}">${s.filename}</span><small>${s.range}</small></span><button class="link" data-show="excerpt${i}">${s.prompt?'전문 보기':'크게 보기'}</button></div>${s.html}`:''}
+      </article>`;
+    }).join('');
+    $('sourceTime').textContent=sources?`${sourceOffline?'저장된 발췌':'원문 반영'} · ${stamp(sources.updated_at)} · ${sources.revision||'버전 미확인'}`:'원문 확인 대기 · AutoML-Dashboard.cmd로 열면 자동으로 연결됩니다.';
+    if(dialog.open&&openKey.startsWith('excerpt'))$('body').innerHTML=pages[openKey][1]();
+  }
+  function selectTab(key) {
+    showSection(key);
+    go('architecture');
+  }
+  for(const index of [0,1]){
+    pages['excerpt'+index]=['하네스와 프로그램 원문',()=>{
+      const s=snippet(selected,index);
+      if(!s)return note('이 부분의 원문을 확인할 수 없습니다.');
+      const label=s.prompt?'역할 지침 전체 · '+s.prompt.trimEnd().split('\n').length+'행':s.range;
+      const common=s.prompt&&sources.common?`<details><summary>함께 적용되는 공통 지침 · common_rules.md</summary><pre class="excerpt">${escapeText(sources.common)}</pre></details>`:'';
+      const content=s.prompt?`<pre class="excerpt">${escapeText(s.prompt)}</pre>`:s.html;
+      return `<div class="sourcepath">${s.path} · ${label}</div>
+        <a href="../${s.path}" target="_blank" rel="noopener" class="link row">프로젝트 원본 열기 ${icon('link')}</a>
+        ${content}${common}${s.isCode?'<p>코드에서 공통 들여쓰기만 줄였습니다.</p>':''}`;
+    }];
+  }
+  pages.sync=['자동 연동 방법',()=>blocks([
+    ['최근 실행','이 저장소에서 시작한 실제 AutoML 의뢰를 자동으로 따라갑니다. 단계가 바뀌거나 AI 응답을 받을 때 기록하며, 현황판이 열려 있으면 3초마다 확인합니다. 여러 건이 겹치면 가장 최근 시작한 실행을 표시합니다.'],
+    ['지침과 프로그램','실험을 시작할 때 역할별 지침 전문과 서비스 문서·Python 코드 발췌를 갱신합니다. 요약 설명은 작성 시점 기준입니다. 개발 중이라면 저장소의 AutoML-Dashboard.cmd를 더블클릭하세요. 실행 창이 열려 있는 동안 편집한 파일의 변경도 반영합니다.'],
+    ['기록 구분','이전 항공편 비교와 테스트 결과는 기준일의 기록입니다. 다른 실행 열기에서 별도의 JSON을 확인해도 자동 연동 대상은 바뀌지 않습니다.'],
+    ['로컬 전용','웹 서버나 외부 API 연결이 필요 없습니다. 고객 대화와 원본 행은 현황판에 포함하지 않습니다. HTML은 저장소의 docs 폴더에 두고 사용하세요.']
+  ])+`<button class="filebutton" id="refresh">지금 갱신</button>`];
+  showSection(selected);
+  Object.assign(statuses,{hold_needs_data_or_enrichment:'추가 자료 필요',evaluation_criteria_unresolved:'평가 조건 미확정',confirmation_failed:'확인 검증 미통과',confirmation_interrupted:'확인 검증 중단',runtime_exhausted:'시간 소진',token_budget_exhausted:'토큰 예산 소진',no_qualified_candidate:'적격 후보 없음'});
+  const iconLabels=['자료 분리','상담·합의','입력 구성','평가 설계','자료 탐색','모델 연구','독립 평가','보고서'];
+  const progressOf=run=>Object.entries(stageLabels).map(([k,label],i)=>{
+    const step=run?.stages?.[k];
+    const skip=(k==='holdout'&&(step?.evaluation_status==='skipped'||run?.holdout?.status==='skipped'))||step?.status==='skipped';
+    const state=skip?'skipped':step?.status;
+    const text=state?status(state):run&&run.status!=='running'?'미실행':'대기';
+    return {label,short:iconLabels[i],text,state,usage:step?.llm_usage};
+  });
+  const displayTokens=m=>m?.tokens==null&&Number.isSafeInteger(m?.known_tokens)?`${count(m.known_tokens)}+`:count(m?.tokens);
+  function usageTable(run) {
+    const metrics=run.llm_usage?.total;
+    const rows=progressOf(run).map(s=>[s.label,s.text,count(s.usage?.calls),displayTokens(s.usage)]);
+    return table(['단계','기록 상태','호출','토큰'],[...rows,['합계','',count(metrics?.calls),displayTokens(metrics)]])+
+      (metrics?.unknown_usage_calls?note(`사용량이 확인되지 않은 호출 ${count(metrics.unknown_usage_calls)}건이 있습니다. + 표시는 집계할 수 있는 토큰만 합한 값입니다.`):'');
+  }
+  const scoreLabel=key=>({mae:'평균 절대 오차',rmse:'평균 제곱 오차의 제곱근',roc_auc:'ROC AUC',avg_decision_cost:'평균 판단 비용'})[key]||String(key||'평가 점수').toUpperCase();
+  const formatScore=n=>Number.isFinite(n)?num(Number(n.toFixed(4))):'—';
+  const isQuiet=()=>latest?.status==='running'&&Date.now()-latest.updated_at>900000;
+  pages.live=['최근 실행 상세',()=>{
+    if(!latest)return note('최근 실행 기록을 기다리고 있습니다. 새 의뢰가 시작되면 자동 연결됩니다.')+jump('sync','연동 방법');
+    const h=latest.holdout,d=latest.stages.design_run;
+    return lead(status(latest.status))+
+      `<p class="rowgap">시작 ${stamp(latest.started_at)} · 마지막 기록 ${stamp(latest.updated_at)}</p>`+
+      (runOffline||isQuiet()?note('마지막으로 읽은 기록입니다. 현재 실행 중인지 확인이 필요합니다.'):'')+
+      usageTable(latest)+
+      (d?`<h3>모델 연구</h3><p>전체 검증 ${count(d.candidate_attempts)}개 · 빠른 평가 ${count(d.screen_attempts)}개 · 실패한 시도 ${count(d.failed_attempts)}건</p>`:'')+
+      (Number.isFinite(h?.score)?`<h3>독립 평가 · ${escapeText(scoreLabel(h.primary_metric))}</h3><p>선택 결과 ${formatScore(h.score)} · 기준 규칙 ${formatScore(h.baseline_score)}</p>`:'')+
+      note('단계가 바뀌거나 AI 응답을 받은 뒤 갱신합니다. 전송 실패와 모델 실험 중 발생한 오류는 구분합니다. — 는 아직 기록이 없는 값입니다.');
+  }];
+  function renderRun() {
+    const linked=latest&&!runOffline;
+    $('syncLabel').textContent=linked?'자동 연동':latest?'연동 중단':'연동 대기';
+    $('syncBadge').setAttribute('aria-busy',String(!linked));
+    const stages=progressOf(latest),active=stages.find(s=>s.state==='running'),failed=stages.find(s=>s.state==='failed');
+    const delayed=isQuiet(),state=latest?.status;
+    const text=runOffline&&latest?'저장된 기록':!latest?'기록 대기':delayed?'기록 지연':failed?failed.short+' 실패':active?active.short+' 진행 중':status(state);
+    const tone=(!latest||runOffline)?'neutral':delayed?'warn':state==='failed'?'bad':state==='running'?'info':['deploy_ml','deploy_rule','completed'].includes(state)?'ok':'warn';
+    $('outcome').className='tag '+tone;
+    if($('outcome').textContent!==text)$('outcome').textContent=text;
+    $('lastUpdate').textContent=latest?'마지막 기록 '+stamp(latest.updated_at):'새 실험을 시작하면 표시됩니다.';
+    const m=latest?.llm_usage?.total,d=latest?.stages.design_run,h=latest?.holdout;
+    const done=stages.filter(s=>s.state==='completed').length;
+    const elapsed=latest?Math.max(0,Math.floor((latest.updated_at-latest.started_at)/1000)):0;
+    const recorded=latest?`${Math.floor(elapsed/60)}분 ${elapsed%60}초`:'—';
+    const metrics=[
+      ['cli','AI 호출',count(m?.calls),'회',m?`전송 실패 ${count(m.failed_calls)}회`:'응답 후 집계'],
+      ['token','사용 토큰',displayTokens(m),'개',m?.unknown_usage_calls?`사용량 미상 ${count(m.unknown_usage_calls)}건`:`모델 설계 ${displayTokens(d?.llm_usage)}`],
+      ['chart','전체 검증 후보',count(d?.candidate_attempts),'개',`빠른 평가 ${count(d?.screen_attempts)}개`],
+      Number.isFinite(h?.score)?['target',escapeText(scoreLabel(h.primary_metric)),h.score.toFixed(3),'',`기준 규칙 ${Number.isFinite(h.baseline_score)?h.baseline_score.toFixed(3):'—'}`]:
+        ['clock','완료 단계',latest?done:'—','/ 8',latest?`기록 기준 ${recorded}`:'실행 전']
+    ];
+    $('livegrid').innerHTML=metrics.map(([ico,label,n,unit,detail])=>`<div><span class="row">${icon(ico)}${label}</span><strong>${n}<em>${unit}</em></strong><small>${detail}</small></div>`).join('');
+    $('progress').innerHTML=stages.map(s=>{
+      const cls=s.state==='completed'?'done':s.state==='failed'?'fail':s.state==='skipped'?'skip':s.state==='running'?(delayed||runOffline?'stale':'current'):'';
+      const title=`${s.label} · ${s.text}`;
+      return `<button class="track ${cls}" data-show="live" title="${title}" aria-label="${title}">${s.short}</button>`;
+    }).join('');
+    const problem=latest&&runOffline?'실행 기록을 읽지 못했습니다. 마지막 정상 기록을 표시하며 다시 연결을 시도합니다.':delayed?'15분 이상 새 기록이 없습니다. 장시간 학습 또는 중단 여부를 실행 창에서 확인하세요.':'';
+    $('warning').textContent=problem;$('warning').hidden=!problem;
+    if(dialog.open&&openKey==='live')$('body').innerHTML=pages.live[1]();
+  }
+
+  // File URLs cannot fetch arbitrary JSON. Only read these two exports in the checkout.
+  const inFlight=new Set();
+  function readExport(file,globalName,accept) {
+    if(inFlight.has(file))return;
+    inFlight.add(file);
+    const script=document.createElement('script');
+    script.src='../var/dashboard/'+file+'.js?check='+Date.now();
+    script.onload=script.onerror=e=>{
+      const payload=e.type==='load'?window[globalName]:null;
+      delete window[globalName];
+      script.remove();
+      inFlight.delete(file);
+      accept(payload);
+    };
+    document.head.appendChild(script);
+  }
+  function refresh() {
+    readExport('run','AutoMLRun',run=>{
+      const ok=run?.schema_version==='pipeline-summary.v1'&&Number.isSafeInteger(run.started_at)&&Number.isSafeInteger(run.updated_at)&&run.stages&&typeof run.status==='string';
+      const changed=runOffline!==!ok||ok&&(run.started_at!==latest?.started_at||run.updated_at!==latest?.updated_at||run.status!==latest?.status);
+      if(ok)latest=run;
+      runOffline=!ok;
+      if(changed||isQuiet())renderRun();
+    });
+    readExport('sources','AutoMLSources',raw=>{
+      const ok=raw?.sections&&Number.isSafeInteger(raw.updated_at);
+      if((!ok&&sourceOffline)||(ok&&!sourceOffline&&sources?.updated_at===raw.updated_at))return;
+      sourceOffline=!ok;
+      if(ok)sources=raw;
+      showSection(selected);
+    });
+  }
+  renderRun();refresh();
+  setInterval(()=>{if(!document.hidden)refresh();},3000);
+  document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh();});
+  function menu(show) {
+    document.body.classList.toggle('menu',show);
+    $('hamburger').setAttribute('aria-expanded',String(show));
+    $('sidebar').inert=!show&&matchMedia('(max-width:1090px)').matches;
+    document.querySelector('main').inert=show;
+    document.querySelector('header').inert=show;
+    if(show)$('closeMenu').focus();
+  }
+  function hideMenu(){
+    if(document.body.classList.contains('menu')){menu(false);$('hamburger').focus({preventScroll:true});}
+  }
+  $('hamburger').onclick=()=>menu(true);
+  $('shade').onclick=$('closeMenu').onclick=hideMenu;
+  matchMedia('(max-width:1090px)').onchange=()=>menu(false);
+  menu(false);
+  function activate(id) {
+    links.forEach(a=>{
+      const active=a.hash==='#'+id;
+      a.classList.toggle('active',active);
+      if(active)a.setAttribute('aria-current','location');else a.removeAttribute('aria-current');
+    });
+  }
+  let chosen='';
+  function markSection(){
+    const bottom=scrollY+innerHeight>document.documentElement.scrollHeight-5;
+    if(bottom && ['flow','goals','next','reference'].includes(chosen)){activate(chosen);return;}
+    if(!bottom&&chosen && Math.abs($(chosen).getBoundingClientRect().top-92)<5)chosen='';
+    const current=links.filter(a=>$(a.hash.slice(1)).getBoundingClientRect().top<130).at(-1);
+    activate(bottom?'next':current?.hash.slice(1)||'top');
+  }
+  function go(id) {
+    if(dialog.open)dialog.close();
+    hideMenu();chosen=id;
+    const section=$(id);
+    section.scrollIntoView({block:'start'});
+    if(id!=='top'){section.setAttribute('tabindex','-1');section.focus({preventScroll:true});}
+    if(id!=='top'&&!matchMedia('(prefers-reduced-motion: reduce)').matches){
+      section.animate([{boxShadow:'0 0 0 3px #8d7fff99'},{boxShadow:'0 0 0 3px transparent'}],{duration:1300});
+    }
+    activate(id);
+  }
+  links.forEach(a=>a.onclick=e=>{e.preventDefault();go(a.hash.slice(1));});
+  window.addEventListener('scroll',markSection,{passive:true});
+  window.addEventListener('wheel',()=>{chosen='';},{passive:true});
+  window.addEventListener('touchstart',()=>{chosen='';},{passive:true});
+  const searchItems=[
+    ['전체 현황','홈 프로젝트','home','#top'],['최근 실행','실시간 단계 토큰','clock','live'],
+    ['하네스와 프로그램','지침 원문 구현 소스','cli','#architecture'],
+    ...Object.entries(guide).map(([key,r])=>[r[0],key==='vision'?'서비스 방향':'하네스와 프로그램','cli','guide-'+key]),
+    ['자동 연동 안내','설정 파일 갱신','hint','sync'],['항공편 비교','기준 실험','chart','#reference'],
+    ['개선 목표','달성 기준','flag','#goals'],['다음 과제','운영 계획 배포','list','#next'],
+    ['모델 성능 비교','오차 지연 MAE CatBoost AutoGluon','chart','models'],
+    ['토큰 사용량','비용 설계 호출','pie','tokens'],['실행 과정','시간 단계','clock','run'],
+    ['검증 기록','테스트 오류 수정','shield','log'],['다른 실행 열기','파일 json','open','load'],
+    ['근거 자료','출처 인계 문서','report','sources'],
+    ...steps.map(([title,state],i)=>[title,state,'right','step'+i])
+  ];
+  function showResults(){
+    const q=$('query').value.trim().toLowerCase();
+    const found=searchItems.filter(([a,b])=>(a+b).toLowerCase().includes(q));
+    $('matches').innerHTML=found.map(([a,b,ic,key])=>`<button class="match" data-show="${key}">${icon(ic)}${a}<small>${b}</small></button>`).join('')||note('일치하는 항목이 없습니다.');
+  }
+  function openPage(key) {
+    if(key.startsWith('#')){go(key.slice(1));return;}
+    if(key.startsWith('guide-')){selectTab(key.slice(6));return;}
+    if(!Object.hasOwn(pages,key))return;
+    openKey=key;
+    dialog.classList.toggle('wide',key.startsWith('excerpt'));
+    hideMenu();
+    $('dialogTitle').textContent=pages[key][0];
+    $('body').innerHTML=pages[key][1]();
+    if(!dialog.open)dialog.showModal();
+    dialog.scrollTop=0;
+    if(key==='search'){
+      showResults();$('query').focus();
+      $('query').oninput=showResults;
+      $('query').onkeydown=e=>{
+        if(e.key==='Enter'){e.preventDefault();document.querySelector('.match')?.click();}
+        if(e.key==='ArrowDown'){e.preventDefault();document.querySelector('.match')?.focus();}
+      };
+    } else $('close').focus({preventScroll:true});
+    if(key==='sync')$('refresh').onclick=()=>{refresh();dialog.close();};
+    if(key==='load'){
+      $('pick').onclick=()=>$('file').click();
+      $('file').onchange=e=>{
+        const file=e.target.files[0];e.target.value='';
+        if(file)openSummary(file);
+      };
+    }
+  }
+  document.addEventListener('click',e=>{
+    const tab=e.target.closest('[data-section]');
+    if(tab){
+      if(tab.parentElement.id==='sectionTabs')showSection(tab.dataset.section);
+      else selectTab(tab.dataset.section);
+    }
+    const btn=e.target.closest('[data-show]');
+    if(btn)openPage(btn.dataset.show);
+  });
+  document.addEventListener('keydown',e=>{
+    if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){e.preventDefault();openPage('search');}
+    if(e.key==='Escape'&&!dialog.open)hideMenu();
+  });
+  $('close').onclick=()=>dialog.close();
+  dialog.onclick=e=>{if(e.target===dialog)dialog.close();};
+  $('print').onclick=()=>window.print();
+</script>
+</body>
+</html>

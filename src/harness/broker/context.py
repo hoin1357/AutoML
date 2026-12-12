@@ -8,6 +8,7 @@ from dataclasses import dataclass, replace
 from harness.contracts.consultation import ScopeResponse
 
 from .capabilities import DATA_KINDS, build_data_capability_summary, check_metadata_scope, reserved_identifier
+from .dto import consultation_revision_schema
 from .injection_guard import inspect_inputs
 from .release import UNTRUSTED_DATA_CONTEXT_VERSION, PromptRelease, canonical_json, digest
 
@@ -43,7 +44,8 @@ _VALIDATION_REASONS = {
     },
     "LLM_SEMANTIC_INVALID": {
         "empty_customer_utterance": "utterance에 고객이 실제로 할 말을 한 문장 이상 적으세요.",
-        "invalid_customer_scope_response": "scope_response는 대화에 나온 상담 제안의 turn_id를 가리켜야 합니다. 발언과 choice를 일치시키세요.",
+        "invalid_customer_scope_response": "proposal_turn_id가 null이면 scope_response도 null입니다. "
+        "제안이 있으면 해당 ID와 발언에 맞는 choice를 적으세요. 조건 변경은 revise입니다.",
         "incomplete_scope_terms": "propose_scope_adjustment와 submit_consultation_handoff에는 ConsultationPayload를 쓰세요. "
         "decision_terms를 객체로 채우고 data_evidence_ids에 제공된 자료 ID를 한 개 이상 넣으세요(예: [\"data-profile\"]). "
         "이전 계약에서 adjustment_reason과 unobserved_signals가 필수이면 두 필드도 채우세요.",
@@ -67,7 +69,9 @@ _VALIDATION_REASONS = {
         "invalid_source_turn_ids": "source_turn_ids에는 대화에서 role이 customer인 turn_id만 넣으세요(예: [\"customer-1\"]). "
         "최신 고객 발언을 포함하고 중복, data-profile, consultation-* ID는 빼세요.",
         "invalid_consultation_transcript": "고객 발언으로 시작하고 끝나는 교대 대화인지 확인하세요. 각 turn_id는 고유해야 합니다.",
-        "invalid_questions": "이미 한 질문은 빼고, 서로 다른 새 질문 1~2개를 적으세요.",
+        "invalid_questions": "questions 배열에 새 질문 1~2개만 쓰세요. 항목마다 한 줄에 한 질문을 적고 "
+        "끝에만 물음표를 쓰세요. 여러 설명이나 질문을 나열하지 마세요.",
+        "repeated_questions": "이미 한 질문과 중복된 항목은 빼세요. 수정안이면 달라진 조건을 짚어 수락 여부를 물으세요.",
         "question_contains_scope": "ask_questions에서는 질문과 발언 근거만 작성하고 범위·인계 필드는 비워 두세요.",
         "invalid_data_evidence_ids": "data_evidence_ids에는 보이는 데이터 자료의 artifact_id만 한 번씩 넣으세요(예: [\"data-profile\"]).",
         "premature_handoff_fields": "질문과 범위 제안에서 customer_brief, ready_for_ontology, ready_for_training은 비워 두세요.",
@@ -145,11 +149,11 @@ _VALIDATION_REASONS = {
         "ontology_entity_invalid": "entities의 이름을 고유하게 정하고, source_artifact_id와 그 자료에 속한 source_table_id를 쓰세요. "
         "자료를 찾을 수 없으면 실제 상태를 기록하세요.",
         "ontology_entity_key_invalid": "key_columns에 해당 엔터티의 실제 열 이름을 중복 없이 쓰세요. "
-        "materialized 엔터티에는 키가 한 개 이상 필요합니다.",
+        "materialized 엔터티에서는 키 값의 조합이 행마다 고유하고 비어 있지 않아야 합니다.",
         "ontology_relationship_endpoint_invalid": "left_entity와 right_entity에 entities에서 선언한 이름을 쓰세요. "
         "관계를 검증했다고 표시할 때는 양쪽 실제 자료와 검증 근거를 확인하세요.",
         "ontology_relationship_key_invalid": "left_columns와 right_columns에 양쪽 엔터티의 실제 열을 쓰고, "
-        "대응하는 키를 같은 개수와 순서로 적으세요.",
+        "대응하는 키를 같은 개수와 순서로 적고, 실제 중복 여부에 맞춰 관계 유형을 지정하세요.",
         "ontology_external_reference_invalid": "external_references의 식별자와 자료 연결을 확인하세요. "
         "조인한 자료는 검증된 관계, 대응 키, 사용 허가, 공개 시점 근거를 갖춰야 합니다.",
         "ontology_property_clock_invalid": "properties의 availability와 availability_basis를 자료의 조회 가능 시점에 맞추세요. "
@@ -167,8 +171,8 @@ _SCOPE_REVISION_HINTS = {
     "invalid_scope_revision_rejected_drop": "앞 제안의 rejected_terms와 rejected_external_tables를 유지하세요. "
     "decision_terms에 기록한 거절 자료도 함께 확인하세요.",
     "invalid_scope_revision_excluded_restore": "고객이 제외한 항목, 결과 열, 계속 제외해야 할 열은 excluded_inputs에 유지하세요. "
-    "고객이 명시적으로 다시 쓰라고 요청한 상담자 제외 열만 signal_columns에 한 번씩 추가하세요. "
-    "고객이 입력 열 개수를 정했다면 signal_columns의 개수도 맞추세요.",
+    "직접 요청한 열만 signal_columns에 추가하고 총 개수를 맞추세요. proposed_direction에 추가 항목별로 "
+    "“고객이 쓴 명칭”(표.열)을 그대로 적으세요. 대상을 특정할 수 없다면 ask_questions로 확인하세요.",
     "invalid_scope_revision_unmatched": "고객의 변경 요청을 proposed_direction과 해당 decision_terms 필드에 함께 반영하세요. "
     "요청한 수치와 조건을 유지하고, 변경 내용이 불분명하면 ask_questions로 확인하세요.",
 }
@@ -299,6 +303,43 @@ class RoleContext:
     schema_name: str
     schema_json: str
     input_risks_json: str = "[]"
+    # Host-side call limits. These are never added to the model's messages.
+    timeout_seconds: float | None = None
+    max_output_tokens: int | None = None
+
+    def for_consultation(self, *, revision: bool = False, proposal_turn_id: str | None = None) -> "RoleContext":
+        """Compact only the provider view. The broker validates against the full transcript and profiles."""
+        inputs = json.loads(self.messages[1][1])
+        for item in inputs["artifacts"]:
+            content = item["content"]
+            if item["kind"] == "transcript":
+                keep = 1 if self.role == "customer_simulator" else 2
+                for turn in content["turns"][:-keep]:
+                    if turn["role"] == "consultation" and turn["text"].startswith("처음 요청 — "):
+                        turn["text"] = "\n".join(line for line in turn["text"].splitlines()
+                                                if line.startswith("제안 — ") or line.endswith(("?", "？")))
+            if item["kind"] not in DATA_KINDS:
+                continue
+            signals = content["signals"]
+            content["not_identified"] = [key for key, value in signals.items() if value["status"] == "not_identified"]
+            for key in content["not_identified"]:
+                del signals[key]
+            content["column_defaults"] = {"missing_rate": 0, "nullable": False, "availability": "unknown"}
+            for table in content["tables"]:
+                for column in table["columns"]:
+                    for key, default in content["column_defaults"].items():
+                        if column.get(key) == default:
+                            del column[key]
+        if self.role == "customer_simulator":
+            inputs["proposal_turn_id"] = proposal_turn_id
+            return replace(self, messages=(self.messages[0], ("user", canonical_json(inputs))))
+        schema = json.loads(self.schema_json)
+        if revision:
+            schema = consultation_revision_schema(schema)
+        else:
+            schema["properties"]["action"]["enum"] = ["ask_questions", "propose_scope_adjustment"]
+        return replace(self, messages=(self.messages[0], ("user", canonical_json(inputs))),
+                       schema_json=canonical_json(schema))
 
     def with_confirmed_scope(self, accepted_turn_id: str, fields: dict) -> "RoleContext":
         inputs = json.loads(self.messages[1][1])

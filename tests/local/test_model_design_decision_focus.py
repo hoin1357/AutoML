@@ -1,11 +1,13 @@
 """Check the decision-first view over permitted Search evidence."""
 
+import hashlib
 import json
 
 import pytest
 
 from harness.model_lab.design_package import build_design_package, build_execution_contract
 from harness.model_lab.orchestration import context
+from harness.model_lab.orchestration.workspace import SearchWorkspace
 from harness.service_ontology.catalog import ServiceOntology
 from test_design_package import agreement, config, ontology
 
@@ -230,6 +232,171 @@ def test_turn_44_context_keeps_latest_leaders_and_inspection_without_replaying_h
     assert result["workspace_results"] == [
         {"operation": "run_python", "result": {"exit_code": 0}}, workspace[-1],
     ]
+    view = context.compact_model_design_context(result)
+    assert [c["bundle_id"] for c in view["previous_candidates"]] == ["model-0", "model-3", "model-20", "model-21"]
+    assert [c["bundle_id"] for c in view["screened_candidates"]] == ["screen-0", "screen-20", "screen-21"]
+    assert "model-6" in view["earlier_bundle_ids"]
+    assert "Tree probe 6" not in str(view)
+    assert [c["bundle_id"] for c in view["previous_candidates"] if "folds" in c["search"]] == ["model-3"]
+    assert "error_diagnostics" in view["previous_candidates"][1]["search"]
+    assert view["inspected_candidates"] == result["inspected_candidates"]
+    assert "error_diagnostics" in result["previous_candidates"][0]["search"]
+
+
+def test_compact_request_preserves_evidence_and_limits_large_results_to_the_requested_turn(inputs):
+    candidate = _evaluation("leader", "tree", 1, "mae", .4, .6)
+    candidate.update(hypothesis="Test bias", target_weakness="Queues at peaks", source_code="saved source")
+    candidate["search"]["error_diagnostics"] = {"calibration": {"bins": [
+        {"count": 11, "lower": i / 200, "upper": (i + 1) / 200} for i in range(200)
+    ]}}
+    feedback = {"action": "submit_candidate", "bundle_id": "leader", "batch_index": 1, "raw_rows": "private"}
+    workspace = [{"operation": "run_python", "result": {"exit_code": 0, "stdout": "old result " * 1000}}]
+    full = context.build_model_design_context(*inputs, candidates=[candidate], workspace_results=workspace,
+                                              feedback=[feedback], remaining_budget={"tokens": 1000})
+    result = context.compact_model_design_context(full)
+    assert len(json.dumps(result)) < len(json.dumps(full)) / 2
+    assert result["decision_focus"]["customer_decision"] == full["decision_focus"]["customer_decision"]
+    assert result["decision_focus"]["current_leader"]["hypothesis"] == "Test bias"
+    assert result["previous_candidates"][0]["target_weakness"] == "Queues at peaks"
+    assert result["previous_candidates"][0]["search"]["metrics"]["mae"] == .4
+    assert result["ontology"] == full["ontology"]
+    assert json.dumps(result).count("Search aggregates") == 1
+    assert "call_patterns" not in result["mlkit_quick_reference"]
+    assert "fit_estimator" in result["components"]
+    assert result["remaining_budget"] == {"tokens": 1000}
+    for key in ("fit_visible_columns", "predict_visible_columns", "search_only_columns", "gate", "slice_specs"):
+        assert result["execution_contract"][key] == full["execution_contract"][key]
+    assert result["feedback"] == [{"action": "submit_candidate", "bundle_id": "leader", "batch_index": 1}]
+    assert result["workspace_results"] == []
+    assert "saved source" not in str(result)
+    assert "holdout" not in result["execution_contract"]
+    assert "holdout_sha256" not in result["execution_contract"]
+    assert "confirmation" not in result["execution_contract"]
+    full["feedback"] = [{"action": "explore_workspace"}]
+    assert context.compact_model_design_context(full)["workspace_results"] == workspace
+
+
+def test_ontology_details_available_on_request_in_aggregate_only_workspace(inputs, tmp_path):
+    workspace = SearchWorkspace(tmp_path, aggregate_only=True)
+    workspace.write_ontology(ServiceOntology.model_validate(inputs[0].ontology))
+    full = context.build_model_design_context(*inputs, workspace_files=workspace.list_files()["files"])
+    view = context.compact_model_design_context(full)
+    catalog = view["ontology"]
+    assert catalog["observations"] == [
+        {"kind": "observed", "summary": "Peak load varies", "evidence": "Search aggregates"}
+    ]
+    assert catalog["entities"][0]["entity_id"] == "rows"
+    assert "excluded" not in view["execution_contract"]["fit_visible_columns"]
+    assert "obs-1" not in str(view)
+    request = catalog["full_catalog"]
+    assert request["action"] == "explore_workspace" and request["workspace"]["operation"] == "read_file"
+    read = workspace.read_file(request["workspace"]["path"])
+    assert "obs-1" in read["content"]
+    full["workspace_results"] = [{"operation": "read_file", "result": read}]
+    full["feedback"] = [{"action": "explore_workspace", "code": "workspace_result_available"}]
+    assert context.compact_model_design_context(full)["workspace_results"][0]["result"] == read
+    full["feedback"] = [{"action": "stop_and_promote"}]
+    assert context.compact_model_design_context(full)["workspace_results"] == []
+
+
+def test_observation_index_keeps_warnings_and_recovers_one_full_observation(inputs, tmp_path):
+    catalog = ServiceOntology.model_validate(inputs[0].ontology)
+    first = catalog.observations[0]
+    evidence = "Search data\n" + "measured group means " * 300
+    catalog = catalog.model_copy(update={"observations": [
+        first.model_copy(update={"evidence": evidence}),
+        first.model_copy(update={"observation_id": "note-2", "kind": "caveat",
+                                 "summary": "Publication time unverified", "evidence": "other evidence"}),
+    ]})
+    workspace = SearchWorkspace(tmp_path, aggregate_only=True)
+    workspace.write_ontology(catalog)
+    workspace.write_observations(catalog)
+    options = dict(search_ontology=catalog, workspace_files=workspace.list_files()["files"])
+    original = context.build_model_design_context(*inputs, **options)
+    initial = context.compact_model_design_context(original)
+    assert initial["ontology"]["observations"][0]["evidence"] == evidence
+    full = context.build_model_design_context(*inputs, **options, screened_candidates=[_evaluation("a", "tree", 1)])
+    view = context.compact_model_design_context(full)
+    index = view["ontology"]["observations"]
+    assert index[0] == {"kind": "observed", "topic": "Demand", "line": 1}
+    assert index[1]["kind"] == "caveat" and index[1]["summary"] == "Publication time unverified"
+    assert "measured group means" not in str(view)
+    assert full["ontology"]["observations"][0]["evidence"] == evidence
+    line = index[0]["line"]
+    read = workspace.read_file(view["ontology"]["evidence_file"], line, line)
+    assert json.loads(read["content"])["evidence"] == evidence and read["total_lines"] == 2
+    assert "other evidence" not in read["content"]
+    assert len(json.dumps(view)) < len(json.dumps(initial))
+
+
+def test_request_compares_same_folds_and_marks_identical_promoted_code(inputs):
+    model = _evaluation("model", "tree", 2, "mae", .4, .6)
+    model.update(hypothesis="Distinct explanation", source_sha256="same")
+    model["search"]["folds"] = [
+        {"fold_id": "fold-1", "metrics": {"mae": .4}, "strongest_baseline_metrics": {"mae": .7}},
+        {"fold_id": "hidden", "metrics": {"mae": 99999}},
+    ]
+    screen = dict(_evaluation("screen", "tree", 1), source_sha256="same")
+    feedback = [{"action": "submit_candidate", "code": "search_feedback_available", "bundle_id": "model"}]
+    full = context.build_model_design_context(*inputs, candidates=[model], screened_candidates=[screen],
+                                              feedback=feedback)
+    view = context.compact_model_design_context(full)
+    assert view["previous_candidates"][0]["search"]["fold_scores"] == [
+        {"fold_id": "fold-1", "model": .4, "rule": .7}]
+    assert view["screened_candidates"][0]["full_search_id"] == "model"
+    assert '"fold_id": "hidden"' not in json.dumps(view)
+    assert view["previous_candidates"][0]["hypothesis"] == "Distinct explanation"
+    full["feedback"] = [{"action": "explore_workspace", "code": "workspace_result_available"}]
+    later = context.compact_model_design_context(full)
+    assert "fold_scores" not in str(later) and str(later).count("Distinct explanation") == 1
+
+
+def test_recall_requires_a_complete_matching_publication_and_recent_read(inputs, tmp_path):
+    workspace = SearchWorkspace(tmp_path, aggregate_only=True)
+    workspace.write_observations(ServiceOntology.model_validate(inputs[0].ontology))
+    read = workspace.read_file("observations.jsonl", 1, 1)
+    event = {"code": "workspace_result_available"}
+    inspect = {"code": "candidate_source_available"}
+    full = context.build_model_design_context(*inputs, feedback=[event, inspect])
+
+    def recall(result):
+        return context.recent_research_memory(full, [{"operation": "read_file", "result": result}], [])
+
+    assert recall(read)["observation"]["evidence"] == "Search aggregates"
+    assert not recall(dict(read, path="notes/example"))
+    assert not recall(dict(read, content=read["content"][:-8]))
+    assert not recall(dict(read, end_line=2))
+    assert not recall(dict(read, content=read["content"].replace("Search aggregates", "private text")))
+    assert not recall(dict(read, content=" " * 2048 + read["content"]))
+    full["feedback"] = context.build_model_design_context(*inputs, feedback=[event] + [inspect] * 8)["feedback"]
+    assert not recall(read)
+
+
+def test_recall_only_carries_a_verified_recent_incumbent_after_comparison():
+    source = "print(1)"
+    leader = {"bundle_id": "best", "evaluation_status": "completed",
+              "source_sha256": hashlib.sha256(source.encode()).hexdigest()}
+    feedback = [{"code": "candidate_source_available"}, {"code": "screen_feedback_available"},
+                {"code": "search_feedback_available", "bundle_id": "challenger"}]
+    full = {"decision_focus": {"current_leader": leader}, "feedback": feedback,
+            "previous_candidates": [leader], "screened_candidates": []}
+    inspected = {"bundle_id": "best", "source_code": source, "extra": "hidden"}
+
+    def recall():
+        return context.recent_research_memory(full, [], [inspected])
+
+    assert recall() == {"candidate": {"bundle_id": "best", "source_code": source}}
+    leader["evaluation_status"] = "engine_changed"
+    assert not recall()
+    leader["evaluation_status"] = "completed"
+    feedback[-1]["bundle_id"] = "best"
+    assert not recall()
+    feedback[-1]["bundle_id"] = "other"
+    inspected["source_code"] = "altered"
+    assert not recall()
+    inspected["source_code"] = "한" * 3000
+    leader["source_sha256"] = hashlib.sha256(inspected["source_code"].encode()).hexdigest()
+    assert not recall()
 
 
 def test_default_ranking_gap_uses_worst_ndcg_fold(inputs):

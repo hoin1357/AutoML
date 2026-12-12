@@ -375,6 +375,16 @@ def _compile_package_fields(catalog, agreement, *, include_verified_public=False
     for name, clock in publications.items():
         resolve([name], "feature_available_on")
         resolve([clock], "feature_available_on clock")
+    publications = dict(publications)
+    # Carry the first-party clock through aliases. External version clocks have
+    # already been applied at the ASOF join and need not exist in the base CSV.
+    source_clocks = {}
+    for key, prop in properties.items():
+        clock = entities[key[0]].available_at_column
+        if clock:
+            for ref in prop.sources:
+                if tables[ref.table_id].external_reference_id is None:
+                    source_clocks.setdefault((ref.table_id, ref.column), set()).add(clock)
     explicit_excluded = _scope_keys(excluded | unapproved_scope)
     # Resolve source-level bans before iterating, so changing entity/property order
     # cannot launder an excluded or late physical column through a static alias.
@@ -438,6 +448,10 @@ def _compile_package_fields(catalog, agreement, *, include_verified_public=False
                                                metadata_columns=entity.key if receipt_bound else ())
                 and name not in publications.values()):
             approved.add(name)
+            for ref in refs:
+                for clock in source_clocks.get(ref, ()):
+                    if publications.setdefault(name, clock) != clock:
+                        raise ValueError("An input has conflicting ontology or agreed publication clocks.")
             if refs & public_refs:
                 public_inputs.add(name)
         else:
@@ -652,6 +666,41 @@ def _column_types(catalog, columns):
     return {name: next(iter(types)) for name, types in sorted(types_by_name.items())}
 
 
+class RegressionCostConflict(ValueError):
+    """An evaluation objective disagrees with customer-approved unit costs."""
+
+
+def regression_cost_objective(terms, config) -> ObjectiveSpec | None:
+    """Resolve fixed unit costs without changing the score scale or an explicit gate."""
+    from ._referee_metrics import validate_objective
+
+    costs = {key: terms.get(key) for key in ("under_cost", "over_cost")}
+    if config.get("task") != "regression":
+        if any(value is not None for value in costs.values()):
+            raise RegressionCostConflict("Evaluation must use the agreed regression costs.")
+        return None
+    specs = [validate_objective("regression", source["objective_spec"])
+             for source in (terms, config) if source.get("objective_spec") not in (None, {})]
+    if any(value is not None for value in costs.values()):
+        expected = validate_objective("regression", {"metric_id": "asymmetric_cost", "params": costs})
+    else:
+        expected = next((spec for spec in specs if spec.metric_id == "asymmetric_cost"), None)
+        if expected is None:
+            return None
+    choices = {expected.metric_id: expected}
+    # Equal weights other than one rescale the score and any absolute thresholds.
+    if expected.params["under_cost"] == expected.params["over_cost"] == 1:
+        choices["mae"] = ObjectiveSpec(metric_id="mae")
+    gate = terms.get("gate_metric") or config.get("gate_metric")
+    if ((gate is not None and (not isinstance(gate, str) or gate not in choices))
+            or config.get("gate_metric") not in (None, gate)
+            or any(spec not in choices.values() for spec in specs)):
+        raise RegressionCostConflict("Evaluation must use the agreed regression costs.")
+    if gate is not None:
+        return choices[gate]
+    return specs[0] if specs else expected
+
+
 def build_execution_contract(package: ValidatedDesignPackage, config: dict) -> ExecutionContract:
     from ._referee_metrics import objective_for, validate_objective
 
@@ -709,7 +758,8 @@ def build_execution_contract(package: ValidatedDesignPackage, config: dict) -> E
             raise ValueError("target_col needs exact physical lineage when its name can refer to another source.")
         [source] = approved_bindings
     values["target_source"] = {"table_id": source[0], "column": source[1]}
-    clocks = {k: v for k, v in package.feature_available_on.items() if k in features}
+    clocks = {k: v for k, v in package.feature_available_on.items()
+              if k in features and v != values.get("origin_col")}
     if "feature_available_on" in values:
         for k, v in clocks.items():
             if requested_clocks.get(k) != v:
@@ -751,7 +801,10 @@ def build_execution_contract(package: ValidatedDesignPackage, config: dict) -> E
                 raise ValueError(f"config cannot override agreed {name}.")
             values[name] = terms[name]
     agreed_objective = terms.get("objective_spec")
-    if agreed_objective is not None and agreed_objective != {}:
+    cost_objective = regression_cost_objective(terms, values)
+    if cost_objective is not None:
+        values["objective_spec"] = cost_objective
+    elif agreed_objective is not None and agreed_objective != {}:
         agreed = validate_objective(task, agreed_objective)
         if "objective_spec" in values and (values["objective_spec"] is None
                                           or validate_objective(task, values["objective_spec"]) != agreed):
