@@ -1,0 +1,188 @@
+"""Normalize a local upload before consultation without exposing its records."""
+
+import csv
+import io
+import re
+from datetime import date, time
+from pathlib import Path
+from zipfile import ZipFile
+
+from ._artifact_io import read_artifact_bytes, write_atomic_bytes
+
+
+_MAX_BYTES = 70_000_000  # Also enforced by the artifact reader used for partitioning.
+_DATE_NAME = re.compile(
+    r"(?:^|[_ -])(?:origin|date|time|timestamp|datetime|target_on|available_on)(?:$|[_ -])"
+    r"|날짜|일자|일시|시각|시점|(?:거래|기준|주문|신청|접수|예측|입고|예약|확정|방문|판매|발생|등록|가입|결제|출고)일$", re.I
+)
+_DATE_VALUE = re.compile(r"(?:\d{4}[-./]\d{1,2}[-./]\d{1,2}|\d{1,2}/\d{1,2}/\d{4})(?:[ T].*)?")
+_ID_NAME = re.compile(r"(?:^|[_ 가-힣-])(?i:id|key|no|uuid)$|ID$|Id$|번호$|식별자$|아이디$")
+
+
+class _DataError(ValueError):
+    """A message safe for display, without source records or paths."""
+
+
+def _csv_rows(data, warnings):
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = data.decode("cp949")
+        warnings.append("한글 Windows 형식의 CSV를 UTF-8로 변환했습니다.")
+    return csv.reader(io.StringIO(text, newline=""), strict=True)
+
+
+def _cell_text(cell):
+    value = cell.value
+    if value is None:
+        return ""
+    if cell.data_type in {"f", "e"}:
+        raise _DataError("수식이나 오류가 있는 셀을 확인하고, 계산 결과를 값으로 붙여넣은 파일을 사용하세요.")
+    if isinstance(value, (date, time)):
+        return value.isoformat()
+    if isinstance(value, int) and re.fullmatch(r"0{2,}", cell.number_format or ""):
+        return str(value).zfill(len(cell.number_format))
+    return str(value)
+
+
+def _excel_rows(data, warnings):
+    from openpyxl import load_workbook
+
+    archive = io.BytesIO(data)
+    with ZipFile(archive) as packed:
+        entries = packed.infolist()
+        if len(entries) > 2000 or sum(entry.file_size for entry in entries) > 200_000_000:
+            raise _DataError("압축을 풀면 너무 큰 엑셀 파일입니다. 분석할 시트만 CSV로 저장하세요.")
+        for entry in entries:
+            if entry.filename.lower().endswith((".xml", ".rels")):
+                with packed.open(entry) as stream:
+                    tail = b""
+                    for chunk in iter(lambda: stream.read(65536), b""):
+                        chunk = tail + chunk.replace(b"\x00", b"")
+                        if b"<!DOCTYPE" in chunk or b"<!ENTITY" in chunk:
+                            raise _DataError("지원하지 않는 엑셀 문서입니다. CSV로 저장해 주세요.")
+                        tail = chunk[-8:]
+    book = load_workbook(archive, read_only=True, keep_links=False)
+    try:
+        for sheet in book.worksheets:
+            # Formatting in distant empty cells can greatly inflate worksheet dimensions.
+            sheet.reset_dimensions()
+            width = 0
+            for cells in sheet.iter_rows(max_row=1_048_576):
+                row = [_cell_text(cell) for cell in cells]
+                while row and not row[-1].strip():
+                    row.pop()
+                if not row:
+                    continue
+                if not width:
+                    width = len(row)
+                    if len(book.worksheets) > 1:
+                        warnings.append(f"여러 시트 중 데이터가 있는 첫 번째 시트 ‘{sheet.title}’만 사용합니다.")
+                yield row + [""] * (width - len(row))
+            if width:
+                return
+    finally:
+        book.close()
+
+
+def prepare_data(source: Path, dest: Path) -> dict:
+    """Write one UTF-8 CSV atomically and return only its structural summary."""
+    suffix = source.suffix.lower()
+    if suffix not in {".csv", ".xlsx"}:
+        raise ValueError("CSV 또는 엑셀(.xlsx) 파일을 선택하세요.")
+    if source.resolve() == dest.resolve():
+        raise ValueError("원본 파일과 다른 저장 위치가 필요합니다.")
+    warnings = []
+    try:
+        data = read_artifact_bytes(source, limit=_MAX_BYTES)
+    except (OSError, ValueError, RuntimeError):
+        raise ValueError("파일을 읽을 수 없습니다. 비어 있지 않은 70MB 이하의 파일을 선택하세요.") from None
+    try:
+        rows = _csv_rows(data, warnings) if suffix == ".csv" else _excel_rows(data, warnings)
+        output = io.BytesIO()
+        stream = io.TextIOWrapper(output, encoding="utf-8", newline="")
+        writer = csv.writer(stream)
+        columns, count = [], 0
+        for number, row in enumerate(rows, start=1):
+            if not any(value.strip() for value in row):
+                continue
+            if any("\x00" in value for value in row):
+                raise _DataError("읽을 수 없는 문자가 있습니다. UTF-8 CSV 또는 엑셀로 다시 저장하세요.")
+            if not columns:
+                columns = [value.strip() for value in row]
+                if not all(columns) or len(set(columns)) != len(columns):
+                    raise _DataError("첫 행의 열 이름이 비었거나 중복됐습니다. 열마다 다른 이름을 입력하세요.")
+                if len(columns) > 1024 or any(len(name) > 256 or "\n" in name or "\r" in name for name in columns):
+                    raise _DataError("열이 너무 많거나 이름이 깁니다. 열은 1,024개, 이름은 한 줄 256자까지 지원합니다.")
+                dates = {i for i, name in enumerate(columns) if _DATE_NAME.search(name)}
+                ids = {i: set() for i, name in enumerate(columns) if _ID_NAME.search(name)}
+                writer.writerow(columns)
+                continue
+            if len(row) != len(columns):
+                raise _DataError(f"{number}번째 행의 열 개수가 제목 행과 다릅니다. 구분 기호와 빈 열을 확인하세요.")
+            count += 1
+            if count <= 100:
+                dates.update(i for i, value in enumerate(row) if _DATE_VALUE.fullmatch(value.strip()))
+            for i in list(ids):
+                if not row[i].strip() or row[i] in ids[i]:
+                    del ids[i]
+                else:
+                    ids[i].add(row[i])
+            writer.writerow(row)
+            if output.tell() > _MAX_BYTES:
+                raise _DataError("변환한 CSV가 70MB를 넘습니다. 파일을 줄여 주세요.")
+        if not count:
+            raise _DataError("열 이름과 데이터가 한 행 이상 있는 파일을 선택하세요.")
+        stream.flush()
+        if output.tell() > _MAX_BYTES:
+            raise _DataError("변환한 CSV가 70MB를 넘습니다. 파일을 줄여 주세요.")
+    except _DataError:
+        raise
+    except Exception:
+        raise ValueError("파일 내용을 읽을 수 없습니다. UTF-8 CSV나 암호가 없는 엑셀로 다시 저장하세요.") from None
+    write_atomic_bytes(dest, output.getvalue())
+    return {"columns": columns, "rows": count, "warnings": warnings,
+            "dates": [name for i, name in enumerate(columns) if i in dates], "ids": [columns[i] for i in ids]}
+
+
+def build_config(profile: dict, options: dict) -> dict:
+    """Register partition keys only. The consultation determines the target and task."""
+    if not isinstance(options, dict):
+        raise ValueError("자료 분석 설정을 확인하세요.")
+    columns = profile["columns"]
+    mode = options.get("mode", "auto")
+    config = {}
+
+    def column(key, label):
+        name = options.get(key)
+        if not isinstance(name, str) or name not in columns:
+            raise ValueError(f"{label}에 해당하는 열을 선택하세요.")
+        if name in [value for k, value in config.items() if k.endswith("_col")]:
+            raise ValueError("시간, 결과 확정 시점, 그룹, 행 번호는 서로 다른 열을 선택하세요.")
+        return name
+
+    if profile["rows"] < 2:
+        raise ValueError("학습용 자료와 평가용 자료를 나눌 수 있도록 여러 행을 첨부하세요.")
+    if options.get("id"):
+        config["row_id_col"] = column("id", "행 번호")
+    if mode == "auto":
+        if profile["dates"]:
+            raise ValueError("날짜로 보이는 열이 있습니다. 시간순으로 예측할지 일반 자료로 분석할지 선택하세요.")
+    elif mode == "static":
+        config["split_mode"] = "kfold"
+    elif mode == "group":
+        config.update(split_mode="group_kfold", group_col=column("group", "그룹"))
+    elif mode == "time":
+        config.update(split_mode="chronological", origin_col=column("origin", "예측 시점"))
+        lag = options.get("lag")
+        if options.get("settled"):
+            if lag is not None:
+                raise ValueError("결과가 확정되는 날짜 열과 소요 일수 중 하나만 지정하세요.")
+            config["target_on_col"] = column("settled", "결과 확정 시점")
+        elif type(lag) is int and 0 <= lag <= 36500:
+            config["target_maturity_days"] = lag
+        else:
+            raise ValueError("결과 확정 날짜 열이나 걸리는 일수(0~36,500일)를 지정하세요. 당일 확정은 0입니다.")
+    else:
+        raise ValueError("자료를 어떻게 나눌지 선택하세요.")
+    return config

@@ -41,9 +41,9 @@ def doctor(root):
     }
 
 
-def verify_openai(root, model):
+def verify_openai(root, model, *, key=None):
     """Explicit read-only model access check, with credentials kept out of results."""
-    key = openai_key(root)
+    key = openai_key(root) if key is None else key
     if not key:
         return {"status": "NEEDS_USER_CONFIGURATION"}
     try:

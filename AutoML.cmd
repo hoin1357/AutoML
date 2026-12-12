@@ -2,16 +2,17 @@
 setlocal
 chcp 65001 >nul
 pushd "%~dp0" || exit /b 1
-if not exist ".venv\Scripts\python.exe" (
-    echo 실행 환경이 없습니다. 운영자에게 초기 설치를 요청하세요.
-    pause
-    popd
-    exit /b 1
-)
-".venv\Scripts\python.exe" -X utf8 "scripts\start_automl.py"
+set "PYTHONUTF8=1"
+set "PYTHONPATH="
+set "HARNESS_PROJECT_ROOT=%CD%"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\scripts\setup.ps1" -Studio
+if errorlevel 1 goto finished
+".venv\Scripts\python.exe" -X utf8 -m harness.studio
+:finished
 set "result=%errorlevel%"
 popd
-echo.
-echo 아무 키나 누르면 창이 닫힙니다.
-pause >nul
+if not "%result%"=="0" (
+    echo AutoML stopped. Check the message above and run AutoML.cmd again.
+    pause
+)
 exit /b %result%

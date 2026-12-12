@@ -18,11 +18,15 @@ from .release import canonical_json
 
 TransportStatus = Literal[
     "completed", "refusal", "incomplete", "missing_output", "unsupported",
-    "not_configured", "timeout", "rate_limited", "unavailable", "rejected",
+    "not_configured", "timeout", "rate_limited", "quota_exceeded", "unavailable", "rejected",
 ]
 TRANSPORT_STATUSES = frozenset(get_args(TransportStatus))
 TRANSIENT_TRANSPORT_STATUSES = frozenset({"timeout", "rate_limited", "unavailable"})
 TRANSPORT_RETRY_DELAYS = (15, 30, 60)
+_OPENAI_QUOTA_CODES = (
+    "insufficient_quota", "credit_balance_exhausted", "organization_spend_limit_exceeded",
+    "project_spend_limit_exceeded", "api_key_spend_limit_exceeded", "organization_usage_limit_exceeded",
+)
 _PROVIDER_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z")
 
 
@@ -257,6 +261,10 @@ class OpenAIResponsesTransport:
             request_id = getattr(error, "request_id", None)
             error_type = type(error).__name__
             if code == 429:
+                # Retrying a billing denial cannot restore access. Only retain a safe status.
+                if (getattr(error, "code", None) in _OPENAI_QUOTA_CODES
+                        or getattr(error, "type", None) == "insufficient_quota"):
+                    return TransportResult("quota_exceeded", provider_request_id=request_id)
                 return TransportResult("rate_limited", provider_request_id=request_id)
             if error_type == "APITimeoutError" or isinstance(error, TimeoutError) or code == 408:
                 return TransportResult("timeout", provider_request_id=request_id)

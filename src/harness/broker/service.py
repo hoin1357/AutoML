@@ -29,6 +29,7 @@ STATUS_ERRORS = {
     "not_configured": "LLM_NOT_CONFIGURED",
     "timeout": "LLM_TIMEOUT",
     "rate_limited": "LLM_RATE_LIMITED",
+    "quota_exceeded": "LLM_QUOTA_EXCEEDED",
     "unavailable": "LLM_UNAVAILABLE",
     "rejected": "LLM_PROVIDER_REJECTED",
 }

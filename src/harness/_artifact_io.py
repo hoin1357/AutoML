@@ -33,13 +33,15 @@ def write_atomic_bytes(path: Path, content: bytes) -> None:
             stream.flush()
             os.fsync(stream.fileno())
         delay = 0.025
-        for attempt in range(8):
+        # Windows readers (including file preview tools) can temporarily deny
+        # replacement of a journal. Keep the original intact while they close.
+        for attempt in range(28):
             try:
                 os.replace(temporary, path)
                 temporary = None
                 break
             except PermissionError:
-                if os.name != "nt" or attempt == 7:
+                if os.name != "nt" or attempt == 27:
                     raise
                 sleep(delay)
                 delay = min(delay * 2.0, 0.25)

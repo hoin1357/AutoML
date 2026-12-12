@@ -31,7 +31,7 @@ jobs:
           cache: pip
           cache-dependency-path: pyproject.toml
       - name: Install all dependencies
-        run: python -m pip install -e ".[dev,api,model-lab,research]"
+        run: python -m pip install -e ".[dev,api,model-lab,research,studio]"
       - name: Check environment
         run: python -m harness doctor
       - name: Validate prompts
@@ -44,6 +44,12 @@ jobs:
         run: >-
           python -m pytest -q
           tests/local/test_paths.py
+          tests/local/test_studio.py
+          tests/local/test_studio_worker.py
+          tests/local/test_studio_connection.py
+          tests/local/test_studio_data.py
+          tests/local/test_studio_launcher.py
+          tests/local/test_step5_run_pipeline.py
           tests/local/test_components_library.py
           tests/local/test_linkml_ontology_tools.py
           tests/local/test_design_package.py

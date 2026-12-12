@@ -1,0 +1,18 @@
+{
+  "private": true,
+  "name": "automl-studio",
+  "scripts": {
+    "build": "tsc --noEmit && esbuild app.tsx --bundle --minify --legal-comments=eof --target=es2020 --charset=utf8 --outfile=public/app.js"
+  },
+  "dependencies": {
+    "lucide-react": "^0.577.0",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.9.0"
+  }
+}

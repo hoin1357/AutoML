@@ -955,6 +955,7 @@ def test_cli_keeps_customer_separate_and_leaves_supplied_holdout_unclaimed(tmp_p
     (TransportResult("timeout"), "LLM_TIMEOUT", 2, {"intake_max_attempts": 2}),
     (TransportResult("unavailable"), "LLM_UNAVAILABLE", 2, {"intake_max_attempts": 2}),
     (TransportResult("rate_limited"), "LLM_RATE_LIMITED", 4, {}),
+    (TransportResult("quota_exceeded"), "LLM_QUOTA_EXCEEDED", 1, {}),
 ])
 def test_first_ontology_turn_stops_at_attempt_limit_or_nonretryable_error(
     tmp_path, monkeypatch, response, expected, attempts, options,
@@ -1083,3 +1084,87 @@ def test_offline_attachment_keeps_the_original_holdout_identity(tmp_path):
     assert enriched.development_path.read_text(encoding="utf-8").splitlines()[1].endswith(",1,2")
     assert enriched.holdout_path.read_text(encoding="utf-8").splitlines()[1].endswith(",2,8")
     assert "2024-07-03T12:00:00Z" not in enriched.development_path.read_text(encoding="utf-8")
+
+
+def test_openai_responses_interactive_research_to_report(tmp_path, monkeypatch):
+    """Use the real SDK encoder and parser with an in-memory replacement for HTTPS."""
+    openai = pytest.importorskip("openai")
+    import httpx
+    from jsonschema import Draft202012Validator
+    from harness.broker import OpenAIResponsesTransport
+    from harness.broker.dto import ConsultationStep, OntologyProposal
+    from harness.pipeline import run_pipeline
+
+    data, output = tmp_path / "events.csv", tmp_path / "run"
+    _write_dataset(data, model=True, outcome_delay=2)
+    config = _config(model=True)
+    config["secondary_gates"] = {}
+    offer = _customer_offer("customer-1")
+    terms = offer["payload"]["decision_terms"]
+    terms.update(critical_slices=[], miss_cost=None, false_alarm_cost=None, error_asymmetry=None)
+    replies = iter([terms["original_option"], "수락"])
+    ontology = _ontology_response()
+    offer["payload"]["proposed_grain"] = ontology["payload"]["decision_grain"]
+    ontology["payload"]["excluded_inputs"] = offer["payload"]["excluded_inputs"]
+    responses = iter([
+        ConsultationStep.model_validate(offer).model_dump(mode="json"),
+        OntologyProposal.model_validate(ontology).model_dump(mode="json"),
+        _split_response(), eda_turn("read_file", path="search_data.csv", end_line=3), eda_turn("finish"),
+        {"action": "submit_candidate", "source_code": CANDIDATE},
+        {"action": "stop_and_promote", "reason": "Checked the linear candidate.", "recommended_bundle_id": "host-selects"},
+    ])
+    calls = []
+
+    def respond(request):
+        assert str(request.url) == "https://api.openai.com/v1/responses"
+        assert request.headers["Authorization"] == "Bearer local-fixture"
+        body = json.loads(request.content)
+        assert body["store"] is False and body["reasoning"]["effort"] == "high"
+        assert not {"tools", "previous_response_id", "conversation"} & body.keys()
+        assert b"sealed-item" not in request.content and b"local-fixture" not in request.content
+        form = body["text"]["format"]
+        assert form["type"] == "json_schema" and form["strict"] is True
+        calls.append(form["name"])
+        payload = next(responses, None)
+        if payload is None:
+            pytest.fail("Unexpected extra API call")
+        schema = form["schema"]
+        if form["name"] == "CandidateDesignTurn":
+            payload = dict.fromkeys(schema["properties"]) | payload
+        errors = list(Draft202012Validator(schema).iter_errors(payload))
+        if errors:
+            pytest.fail(errors[0].message)
+        return httpx.Response(200, json={
+            "id": "resp_local", "object": "response", "status": "completed", "model": body["model"],
+            "usage": {"input_tokens": 75, "output_tokens": 25, "total_tokens": 100,
+                      "input_tokens_details": {"cached_tokens": 30}, "output_tokens_details": {"reasoning_tokens": 5}},
+            "output": [{"type": "reasoning", "id": "rs_local", "summary": []}, {
+                "type": "message", "id": "msg_local", "status": "completed", "role": "assistant",
+                "content": [{"type": "output_text", "text": json.dumps(payload, ensure_ascii=False), "annotations": []}],
+            }],
+        })
+
+    monkeypatch.setenv("HARNESS_REFEREE_LEDGER", str(tmp_path / "ledger"))
+    monkeypatch.setattr(design_context, "_runtime_context", lambda: ({}, [], "unavailable"))
+    monkeypatch.setattr(kitchen, "_request", _worker)
+    with httpx.Client(transport=httpx.MockTransport(respond)) as http:
+        transport = OpenAIResponsesTransport(
+            "fixture-model", api_key="local-fixture", max_output_tokens=16000, reasoning_effort="high",
+            client_factory=lambda **options: openai.OpenAI(http_client=http, **options),
+        )
+        summary = run_pipeline(
+            data=data, config=config, output_dir=output, service_client=transport,
+            customer_client=lambda _: next(replies), no_public_data=True, max_attempts=1, intake_max_attempts=1,
+            search_eda_max_turns=2,
+            design_budget=DesignBudget(max_turns=2, allow_library_install=False),
+        )
+    assert calls == ["ConsultationStep", "OntologyProposal", "SplitPlanProposal", "SearchEDATurn", "SearchEDATurn",
+                     "CandidateDesignTurn", "CandidateDesignTurn"]
+    assert summary["llm_usage"]["total"]["tokens"] == 100 * len(calls)
+    assert summary["holdout"]["status"] == "OFFICIAL_HOLDOUT_SCORED"
+    assert summary["status"] == "deploy_ml"
+    assert summary["llm_usage"]["total"]["cached_input_tokens"] == 30 * len(calls)
+    assert summary["llm_usage"]["total"]["reasoning_output_tokens"] == 5 * len(calls)
+    assert (output / "08_report/customer_report.html").is_file()
+    assert (output / "08_report/input_template.csv").is_file()
+    assert "local-fixture" not in json.dumps(summary)

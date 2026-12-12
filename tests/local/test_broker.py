@@ -236,6 +236,34 @@ def test_openai_partial_refusal_and_tool_only_are_rejected(response, expected):
     assert transport.send(context).status == expected
 
 
+@pytest.mark.parametrize("code,kind,status", [
+    ("rate_limit_exceeded", "tokens", "rate_limited"),
+    ("insufficient_quota", "insufficient_quota", "quota_exceeded"),
+    ("credit_balance_exhausted", "billing_error", "quota_exceeded"),
+    ("project_spend_limit_exceeded", "billing_error", "quota_exceeded"),
+    (None, "insufficient_quota", "quota_exceeded"),
+])
+def test_openai_429_retries_only_transient_limits(code, kind, status):
+    openai = pytest.importorskip("openai")
+    import httpx
+    from harness.broker.transport import transport_retry_delay
+
+    def respond(request):
+        return httpx.Response(429, json={"error": {"type": kind, "code": code, "message": "private detail"}})
+
+    scope, _, transcript = consultation_inputs()
+    context = ContextBuilder(PromptRelease.load(PROMPTS)).build(scope, (transcript,))
+    with httpx.Client(transport=httpx.MockTransport(respond)) as http:
+        transport = OpenAIResponsesTransport(
+            "fixture-model", api_key="local-fixture", max_output_tokens=800,
+            client_factory=lambda **options: openai.OpenAI(http_client=http, **options),
+        )
+        result = transport.send(context)
+    assert result.status == status
+    assert transport_retry_delay(result.status, 1) == (15 if status == "rate_limited" else None)
+    assert "private detail" not in repr(result)
+
+
 def test_all_committed_provider_schemas_match_role_dtos():
     release = PromptRelease.load(PROMPTS)
     for role in release.roles:

@@ -249,8 +249,6 @@ def run_pipeline(
     if offline:
         if any(getattr(client, "live", False) for client in (service_client, customer_client)):
             raise ValueError("Offline runs require local scripted transports. Use --no-public-data for remote LLMs.")
-    if offline or no_public_data:
-        design_budget = (design_budget or DesignBudget()).model_copy(update={"allow_library_install": False})
     if "holdout_identity_sha256" in config:
         raise ValueError("The pipeline derives the Holdout identity from the reserved input.")
     _validate_consultation_source(agreement, customer_card, customer_client)
@@ -385,6 +383,11 @@ def run_pipeline(
 
     run_dir = output / "07_design_run"
     with _stage(summary, "design_run", run_dir) as step:
+        # An interactive host can allocate just the budget left after intake and EDA.
+        if callable(design_budget):
+            design_budget = design_budget()
+        if offline or no_public_data:
+            design_budget = (design_budget or DesignBudget()).model_copy(update={"allow_library_install": False})
         design = IterativeDesignController(service_client, prompts_dir=root / "prompts", budget=design_budget).run(
             package_path, contract_path, development_path, run_dir, search_eda_dir=eda_path.parent,
         )
