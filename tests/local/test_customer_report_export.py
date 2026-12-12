@@ -378,6 +378,30 @@ def test_report_never_infers_target_unit_from_columns_or_incidental_time_mention
     assert build_report_from_run(tmp_path, metric_unit="명").comparisons[0].unit == "명"
 
 
+def test_numeric_report_uses_published_difference_in_customer_units_and_explains_priority(tmp_path):
+    _write_json(tmp_path, "recipe.json", {"task": "regression", "objective_spec": {
+        "metric_id": "asymmetric_cost", "params": {"under_cost": 3, "over_cost": 1},
+    }})
+    _write_json(tmp_path, "design_package.json", {"decision_terms": {
+        "prediction_target": "다음 날 버스 이용객 수(명)", "action": "배차 계획", "decision_time": "전날 오후 5시",
+    }})
+    _write_json(tmp_path, "report.json", {"task": "regression"})
+    _write_json(tmp_path, "holdout.json", {
+        "status": "OFFICIAL_HOLDOUT_SCORED", "deployment_recommendation": "deploy_ml",
+        "primary_metric": "asymmetric_cost", "strongest_baseline": "constant_mean",
+        "metrics": {"asymmetric_cost": 61, "mae": 28},
+        "strongest_baseline_result": {"metrics": {"asymmetric_cost": 83, "mae": 35}},
+    })
+    report = build_report_from_run(tmp_path, report_title="버스 배차")
+    assert next(row for row in report.comparisons if row.is_primary).model_value == 61
+    for output in (render_customer_report_markdown(report), render_customer_report_html(report)):
+        assert all(text in output for text in (
+            "다음 날 버스 이용객 수", "배차 계획에 참고", "전날 오후 5시", "평균 오차", "28명", "35명",
+            "실제보다 적게 예측하는 일에 3배",
+        ))
+        assert "61점" not in output and "항공편" not in output
+
+
 def test_customer_exports_keep_technical_details_in_json_and_prioritize_failed_checks():
     report = _sample_report(living=False)
     report.limitations = ["행사 기록이 없습니다.", "행사 기록이 없습니다", *[f"주의 {i}" for i in range(20)]]
@@ -413,16 +437,76 @@ def test_binary_tradeoff_is_displayed_only_for_matching_final_populations(tmp_pa
     _write_json(tmp_path, "holdout.json", holdout)
     result = CustomerFeedbackReport.model_validate_json(build_report_from_run(tmp_path).model_dump_json())
     for output in (render_customer_report_html(result), render_customer_report_markdown(result)):
-        assert all(term in output for term in (
-            "호텔 예약 취소 여부", "입실 전", "최대 40건", "보증금 유형별 과거 비율", "검증 120건",
-            "놓치면 1점", "잘못 고르면 2점", "20.0%", "놓친 건수", "12건 감소", "잘못 고른 건수", "3건 증가",
+        text = re.sub("<[^>]+>", "", output).replace("**", "")
+        assert all(term in text for term in (
+            "호텔 예약마다 취소 가능성을 예측", "입실 전", "최대 40건", "보증금 종류별 취소율", "과거 예약 120건",
+            "실제로 취소된 예약 40건 중", "취소될 것으로 본 예약 34건 중", "12건 더", "3건 더",
         ))
-        assert not any(term in output for term in ("deposit_type", "lightgbm", "정확도", "수익", "성적표", "비용점/건"))
+        assert text.count("28건") == 2
+        assert not any(term in output for term in ("deposit_type", "lightgbm", "정확도", "수익", "성적표",
+                                                    "비용점/건", "매긴 점수", "100건 중", "전화"))
     for matrix in (None, [[80, 0], [1]], [[70, 0], [40, 10]], [[80, 0], [5, 4]], [[80, 0], [-1, 41]]):
         reference["error_diagnostics"]["confusion_matrix"] = matrix
         _write_json(tmp_path, "holdout.json", holdout)
         markdown = render_customer_report_markdown(build_report_from_run(tmp_path))
-        assert "실수에 매긴 점수" in markdown and "놓친 건수" not in markdown
+        assert "실제로 취소된 예약 40건 중 **28건**" in markdown
+        assert "보증금" not in markdown and "건 더" not in markdown
+
+
+def test_customer_report_explains_phone_priority_using_two_distinct_groups(tmp_path):
+    _write_json(tmp_path, "design_package.json", {"decision_terms": {
+        "prediction_target": "호텔 예약 취소 여부", "action": "취소 위험이 큰 예약부터 확인 전화를 걸고 대기 손님을 받습니다.",
+        "decision_time": "체크인 전",
+    }})
+    _write_json(tmp_path, "report.json", {"task": "binary"})
+    holdout = {
+        "task": "binary", "status": "OFFICIAL_HOLDOUT_SCORED", "deployment_recommendation": "deploy_ml",
+        "primary_metric": "avg_decision_cost", "metrics": {"avg_decision_cost": 0.164587},
+        "strongest_baseline_result": {"metrics": {"avg_decision_cost": 0.251570}},
+        "error_diagnostics": {"confusion_matrix": [[14486, 495], [2940, 5957]]},
+    }
+    _write_json(tmp_path, "holdout.json", holdout)
+    report = build_report_from_run(tmp_path)
+    md = render_customer_report_markdown(report)
+    assert md.startswith("# 어떤 예약부터 확인 전화를 걸까요?")
+    assert "호텔 예약마다 취소 가능성을 예측" in md and "대기 손님" in md and "체크인 전" in md
+    assert "실제로 취소된 예약 100건 중 **약 67건**을 찾아냈습니다." in md
+    assert "취소될 것으로 본 예약 100건 중 **약 92건**이 실제로 취소됐습니다." in md
+    html = render_customer_report_html(report)
+    panels = re.findall(r'<div class="marks" aria-hidden="true">(.+?)</div>', html)
+    assert [panel.count('class="hit"') for panel in panels] == [67, 92]
+    assert all(panel.count("</i>") == 100 for panel in panels)
+    assert not any(term in html + md for term in ("정밀도", "재현율", "34.6%", "정확도"))
+    holdout["error_diagnostics"]["confusion_matrix"] = [[14981, 0], [8897, 0]]
+    _write_json(tmp_path, "holdout.json", holdout)
+    empty = render_customer_report_markdown(build_report_from_run(tmp_path))
+    assert "실제로 취소된 예약 8,897건 중 **0건**" in empty and "취소될 것으로 본 예약" not in empty
+
+
+def test_gate_report_explains_arrival_time_and_keeps_the_operational_check(tmp_path):
+    _write_json(tmp_path, "design_package.json", {"decision_terms": {
+        "prediction_target": "출발 게이트에서 도착 게이트까지 걸리는 시간(분)", "decision_time": "출발 알림을 받는 즉시",
+        "error_importance": "마중 준비", "action": "운영 전 알림 수신 시각과 시간표를 확인합니다.",
+        "critical_slices": ["출발 지연 시간이 20분 이상인 항공편"],
+    }, "ontology": {"entities": [{"properties": [
+        {"name": "schedule", "meaning": "시간표상 소요 시간(분)"},
+    ]}]}})
+    _write_json(tmp_path, "report.json", {"task": "regression"})
+    _write_json(tmp_path, "holdout.json", {
+        "status": "OFFICIAL_HOLDOUT_SCORED", "deployment_recommendation": "deploy_ml", "primary_metric": "mae",
+        "strongest_baseline": "feature:schedule", "metrics": {"mae": 4.25},
+        "strongest_baseline_result": {"metrics": {"mae": 6.5}},
+        "slices": [{"slice_id": "출발 지연 시간이 20분 이상인 항공편", "row_count": 204, "status": "scored",
+                    "model_score": 8, "rule_score": 7, "strongest_rule": "feature:schedule"}],
+    })
+    report = build_report_from_run(tmp_path)
+    for output in (render_customer_report_markdown(report), render_customer_report_html(report)):
+        assert all(text in output for text in (
+            "비행기가 몇 분 뒤에 도착할까요?", "마중 나갈 시간", "출발 알림을 받는 즉시", "실제 도착 시각과 평균",
+            "4분 15초", "6분 30초", "시간표보다 평균 2분 15초 덜", "20분 이상 늦게 출발한 항공편 204편",
+            "시간표가 평균 7분, 새 예측이 평균 8분", "출발 알림을 받은 시각과 그때의 시간표",
+        ))
+        assert not any(text in output for text in ("예약", "8분 48초", "schedule", "mae"))
 
 
 def test_matched_partition_supplies_sample_sizes_and_overlap_warning(tmp_path):
@@ -441,7 +525,7 @@ def test_matched_partition_supplies_sample_sizes_and_overlap_warning(tmp_path):
                                                     "development_rows": 350, "overlapping_holdout_rows": 10})
         report = build_report_from_run(run)
         for output in (render_customer_report_markdown(report), render_customer_report_html(report)):
-            for term in ("350건", "50건", "10건은 개발 자료와 입력값이 같아"):
+            for term in ("350건", "50건", "10건은 예측을 만들 때 본 자료와 조건이 같아"):
                 assert (term in output) is matched
             assert "0.4" in output and "100.0% 감소" in output
 
