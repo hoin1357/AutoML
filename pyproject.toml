@@ -23,6 +23,7 @@ studio = [
 ]
 model-lab = [
     "duckdb>=1.5.6,<2",
+    "pyarrow>=18,<27",
     "pandera[pandas]>=0.26,<0.37",
     "scikit-learn>=1.7,<2",
     "lightgbm>=4.6,<5",

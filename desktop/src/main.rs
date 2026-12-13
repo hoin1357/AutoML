@@ -12,7 +12,8 @@ use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     webview::{DownloadEvent, NewWindowResponse},
-    AppHandle, Manager, RunEvent, Url, WebviewUrl, WebviewWindowBuilder, WindowEvent,
+    AppHandle, DragDropEvent, Manager, RunEvent, Url, WebviewUrl, WebviewWindowBuilder,
+    WindowEvent,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
 
@@ -86,7 +87,7 @@ fn window(app: &AppHandle, url: Url, main: bool) -> tauri::Result<()> {
     let downloads = local.clone();
     let reports = local.clone();
     let handle = app.clone();
-    WebviewWindowBuilder::new(app, label, WebviewUrl::External(url))
+    let builder = WebviewWindowBuilder::new(app, label, WebviewUrl::External(url))
         .title(if main {
             "AutoML Studio"
         } else {
@@ -94,8 +95,13 @@ fn window(app: &AppHandle, url: Url, main: bool) -> tauri::Result<()> {
         })
         .inner_size(if main { 1240.0 } else { 960.0 }, 820.0)
         .min_inner_size(480.0, 500.0)
-        .center()
-        .disable_drag_drop_handler()
+        .center();
+    let builder = if main {
+        builder
+    } else {
+        builder.disable_drag_drop_handler()
+    };
+    builder
         .on_navigation(move |url| url.origin() == local)
         .on_download(move |_, event| match event {
             DownloadEvent::Requested { url, .. } => url.origin() == downloads,
@@ -141,11 +147,41 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                if window.label() == "main" {
+            if window.label() != "main" {
+                return;
+            }
+            match event {
+                WindowEvent::CloseRequested { api, .. } => {
                     api.prevent_close();
                     let _ = window.hide();
                 }
+                WindowEvent::DragDrop(event) => {
+                    let active = match event {
+                        DragDropEvent::Enter { .. } => true,
+                        DragDropEvent::Drop { .. } | DragDropEvent::Leave => false,
+                        _ => return,
+                    };
+                    let Some(view) = window.get_webview_window("main") else {
+                        return;
+                    };
+                    let _ = view.eval(format!(
+                        "window.dispatchEvent(new CustomEvent('studio-drag',{{detail:{active}}}))"
+                    ));
+                    if let DragDropEvent::Drop { paths, .. } = event {
+                        let paths = paths.clone();
+                        // A long selection can fill the OS pipe. Keep the UI thread responsive.
+                        thread::spawn(move || {
+                            let id = view
+                                .try_state::<Server>()
+                                .and_then(|server| server.submit_drop(&paths))
+                                .unwrap_or_default();
+                            let _ = view.eval(format!(
+                                "window.dispatchEvent(new CustomEvent('studio-drop',{{detail:'{id}'}}))"
+                            ));
+                        });
+                    }
+                }
+                _ => {}
             }
         })
         .build(tauri::generate_context!());

@@ -1,9 +1,11 @@
 import csv
+from datetime import date
 
 import duckdb
 import pytest
 
 from harness.studio_parquet import prepare_parquet
+from harness.studio_desktop import prepare_selected
 
 
 pytestmark = pytest.mark.local_contract
@@ -52,6 +54,14 @@ def test_lookup_preserves_text_order_and_quoted_names(tmp_path):
                            ("03", "1", "A", "x", "Seoul", "10")]
 
 
+def test_csv_filename_is_literal_when_a_pattern_also_matches(tmp_path):
+    source = _csv(tmp_path / "sales [1].csv", "id,value\n1,chosen\n")
+    _csv(tmp_path / "sales 1.csv", "id,value\n2,other\n")
+    dest = tmp_path / "result.parquet"
+    prepare_parquet([source], dest)
+    assert _read(dest) == [("1", "chosen")]
+
+
 @pytest.mark.parametrize("texts", [
     ["id,ID\n1,2"], ["a,\nx,y"], ["x,y\n"], ["x,y\nsecret"], ["x,y\nx,\x00"],
     ["key,id\na,01", "key,city\nb,x"], ["key,id\na,01", "key,city\na,x\na,y"],
@@ -84,3 +94,44 @@ def test_source_protection_and_bounded_disk_import(tmp_path, monkeypatch):
     profile = prepare_parquet([source], dest)
     assert profile == dict(columns=["id", "v"], rows=1, ids=["id"], dates=[], warnings=[])
     assert _read(dest) == [("0001", "10")]
+
+
+def test_desktop_combined_size_switches_excel_and_csv_to_disk(tmp_path, monkeypatch):
+    excel = pytest.importorskip("openpyxl")
+    source = tmp_path / "매장.XLSX"
+    book = excel.Workbook()
+    sheet = book.create_sheet("정보")
+    sheet.append(["store", "opened"])
+    sheet.append([7, date(2020, 1, 2)])
+    sheet["A2"].number_format = "000"
+    book.save(source)
+    sales = _csv(tmp_path / "sales.csv", "store,sales\n007,100\n007,200\n")
+    monkeypatch.setattr("harness.studio_data._MAX_BYTES", source.stat().st_size)
+    result = prepare_selected([sales, source], tmp_path)
+    assert result["large"] and result["rows"] == 2 and result["dates"] == ["opened"]
+    assert "정보" in str(result["warnings"])
+    dest = tmp_path / "input.parquet"
+    assert _read(dest) == [("007", "100", "2020-01-02T00:00:00"), ("007", "200", "2020-01-02T00:00:00")]
+    assert set(tmp_path.iterdir()) == {source, sales, dest}
+
+
+def test_excel_expansion_retries_only_on_desktop_and_checks_cells(tmp_path, monkeypatch):
+    excel = pytest.importorskip("openpyxl")
+    source = tmp_path / "orders.xlsx"
+    book = excel.Workbook()
+    book.active.append(["product"])
+    for _ in range(100):
+        book.active.append(["x" * 100])
+    book.save(source)
+    monkeypatch.setattr("harness.studio_data._MAX_BYTES", source.stat().st_size + 1)
+    with pytest.raises(ValueError, match="70MB"):
+        prepare_selected([source], tmp_path, desktop=False)
+    assert prepare_selected([source], tmp_path)["rows"] == 100
+    dest = tmp_path / "input.parquet"
+    assert len(_read(dest)) == 100
+    book.active["A2"] = "=1+1"
+    book.save(source)
+    with pytest.raises(ValueError, match="수식"):
+        prepare_selected([source], tmp_path, large=True)
+    assert len(_read(dest)) == 100
+    assert set(tmp_path.iterdir()) == {source, dest}

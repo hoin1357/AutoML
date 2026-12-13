@@ -1,8 +1,13 @@
 """Desktop-only endpoints, separation from the browser, and disk-backed project lifecycle."""
 import csv
+import gzip
+import io
 import json
 import os
+import subprocess
+import sys
 from types import SimpleNamespace
+from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 import duckdb
 from fastapi.testclient import TestClient
@@ -15,8 +20,11 @@ pytestmark = pytest.mark.local_contract
 ORIGIN = "http://127.0.0.1:41951"
 
 
-def _client(tmp_path):
-    client = TestClient(studio.create_app(tmp_path / "projects", ORIGIN, "launch", root=tmp_path),
+def _client(tmp_path, **events):
+    pipe = b"".join((json.dumps({"id": key, "paths": list(map(str, paths))}, ensure_ascii=False) + "\n").encode()
+                    for key, paths in events.items())
+    drops = studio_desktop.NativeDrops(io.BytesIO(pipe)) if pipe else None
+    client = TestClient(studio.create_app(tmp_path / "projects", ORIGIN, "launch", root=tmp_path, drops=drops),
                         base_url=ORIGIN, headers={"X-Studio": "1"})
     assert client.post("/api/session", headers={"X-Launch": "launch"}).is_success
     return client
@@ -40,7 +48,56 @@ def test_native_picker_disabled_in_browser(tmp_path, monkeypatch):
     with _client(tmp_path) as client:
         assert not client.get("/api/desktop").json()["enabled"]
         assert client.post("/api/desktop/pick", json={"mode": "files"}).status_code == 403
+        assert client.post("/api/desktop/pick", json={"mode": "drop", "drop_id": "a"}).status_code == 403
         assert client.post("/api/desktop/import", json={"ticket": "test", "indices": [0]}).status_code == 403
+        url = "/api/projects/" + "0" * 32 + "/desktop-predict"
+        assert client.post(url, json={"ticket": "test", "indices": [0]}).status_code == 403
+
+
+def test_native_drop_only_accepts_pipe_paths_once_and_appends_to_selection(tmp_path, monkeypatch):
+    monkeypatch.setenv("AUTOML_DESKTOP", "1")
+    monkeypatch.setattr(studio_desktop, "_choose", lambda mode: pytest.fail("Unexpected native dialog"))
+    data = _sample(tmp_path)
+    first, last = tmp_path / "첫 파일.csv", tmp_path / "추가.csv"
+    for path in (first, last):
+        path.write_bytes(data.read_bytes())
+    endpoint = "/api/desktop/pick"
+    with _client(tmp_path, start=[first, data.parent, data], add=[first, last]) as client:
+        drop = {"mode": "drop", "drop_id": "start"}
+        listing = client.post(endpoint, json=drop).json()
+        assert str(tmp_path) not in str(listing)
+        assert [(e["folder"], e["name"]) for e in listing["entries"]] == [("", first.name), ("주문", data.name)]
+        assert client.post(endpoint, json={**drop, "paths": [str(last)]}).status_code == 400
+        result = client.post(endpoint, json={"mode": "drop", "drop_id": "add", "ticket": listing["ticket"]}).json()
+        assert result["entries"][:2] == listing["entries"]
+        assert [e["name"] for e in result["entries"][2:]] == [last.name]
+        choice = {"ticket": result["ticket"], "indices": [2, 1], "large": True}
+        profile = client.post("/api/desktop/import", json=choice).json()
+        assert profile["large"] and profile["files"] == [last.name, data.name] and profile["rows"] == 4000
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows standard input pipe")
+def test_native_pipe_allows_delayed_numpy_import(tmp_path):
+    # Keep the writer open like the desktop host. A blocking stdin reader used to deadlock
+    # the first import of NumPy after a drop on Windows.
+    code = """
+import sys
+from harness.studio_desktop import NativeDrops, drop_messages
+drops = NativeDrops(drop_messages(sys.stdin.buffer))
+assert drops.take('first') == [sys.argv[1]]
+import numpy
+assert drops.take('second') == [sys.argv[1]]
+"""
+    path = str(tmp_path / "한글 자료.csv")
+    with subprocess.Popen([sys.executable, "-X", "utf8", "-c", code, path], stdin=subprocess.PIPE) as child:
+        try:
+            for key in ("first", "second"):
+                child.stdin.write((json.dumps({"id": key, "paths": [path]}, ensure_ascii=False) + "\n").encode())
+            child.stdin.flush()
+            assert child.wait(timeout=20) == 0
+        finally:
+            if child.poll() is None:
+                child.kill()
 
 
 def test_native_ticket_checks_paths_and_rejects_changes(tmp_path, monkeypatch):
@@ -59,6 +116,133 @@ def test_native_ticket_checks_paths_and_rejects_changes(tmp_path, monkeypatch):
         assert client.post("/api/discard/" + small["id"]).is_success
         data.write_bytes(b"changed")
         assert client.post("/api/desktop/import", json=opts).status_code == 400
+
+
+def test_native_multiple_folders_deduplicate_and_keep_parent_names_private(tmp_path, monkeypatch):
+    first = tmp_path / "private-a" / "주문"
+    second = tmp_path / "private-b" / "주문"
+    child = first / "상반기"
+    for folder in (child, second):
+        folder.mkdir(parents=True)
+        (folder / "sales.csv").write_text("id,value\n1,2\n", encoding="utf8")
+        (folder / "~$sales.xlsx").touch()
+    selected = [child, first, first, second]
+    monkeypatch.setattr(studio_desktop, "_choose", lambda mode: [str(p) for p in selected])
+    picker = studio_desktop.Picker()
+    result = picker.pick("folder")
+    assert [(e["folder"], e["name"]) for e in result["entries"]] == [
+        ("주문/상반기", "sales.csv"), ("주문 (2)", "sales.csv")]
+    assert "private-" not in str(result)
+    choice = studio_desktop.Selection(ticket=result["ticket"], indices=[1, 0])
+    assert picker.resolve(choice) == [second / "sales.csv", child / "sales.csv"]
+    selected.clear()
+    assert picker.pick("folder") == {"ticket": "", "entries": []}
+    with pytest.raises(studio_desktop.HTTPException, match="목록"):
+        picker.resolve(choice)
+
+
+def test_native_add_folder_keeps_indices_and_original_file_checks(tmp_path, monkeypatch):
+    monkeypatch.setenv("AUTOML_DESKTOP", "1")
+    first = _sample(tmp_path)
+    other = tmp_path / "other"
+    other.mkdir()
+    second = _sample(other)
+    choices = iter([[str(first.parent)], [], [str(first.parent), str(second.parent)]])
+    monkeypatch.setattr(studio_desktop, "_choose", lambda mode: next(choices))
+    with _client(tmp_path) as client:
+        endpoint = "/api/desktop/pick"
+        start = client.post(endpoint, json={"mode": "folder"}).json()
+        add = {"mode": "folder", "ticket": start["ticket"]}
+        assert client.post(endpoint, json=add).json() == start  # Cancel
+        first.write_bytes(b"changed")
+        result = client.post(endpoint, json=add).json()
+        assert result["entries"][0] == start["entries"][0]
+        assert [e["folder"] for e in result["entries"]] == ["주문", "주문 (2)"]
+        assert client.post(endpoint, json=add).status_code == 400  # Stale ticket
+        body = {"ticket": result["ticket"], "indices": [0]}
+        assert client.post("/api/desktop/import", json=body).status_code == 400
+        body["indices"] = [1]
+        assert client.post("/api/desktop/import", json=body).json()["rows"] == 2000
+
+
+def test_native_zip_lists_tables_and_extracts_only_selected_files(tmp_path, monkeypatch):
+    monkeypatch.setenv("AUTOML_DESKTOP", "1")
+    data = tmp_path / "주문.zip"
+    with ZipFile(data, "w", compression=ZIP_DEFLATED) as z:
+        z.writestr("1월/sales.csv.gz", gzip.compress(b"id,y\n001,2\n"))
+        z.writestr("2월/sales.csv", b"id,y\n002,4\n")
+        z.writestr("unused/test.csv", b"not a table")
+        for name in ("../other.csv", "/private.csv", "C:\\secret.csv", ".hidden/a.csv", "nested.zip", "note.txt"):
+            z.writestr(name, b"ignored")
+        link = ZipInfo("symlink.csv")
+        link.external_attr = 0o120777 << 16
+        z.writestr(link, b"secret")
+    monkeypatch.setattr(studio_desktop, "_choose", lambda mode: [str(data)])
+    opened = []
+    original = ZipFile.open
+
+    def track(self, info, *args, **kwargs):
+        opened.append(info.filename)
+        return original(self, info, *args, **kwargs)
+
+    monkeypatch.setattr(ZipFile, "open", track)
+    with _client(tmp_path) as client:
+        picked = client.post("/api/desktop/pick", json={"mode": "files"}).json()
+        assert not opened and str(tmp_path) not in str(picked)
+        assert [(f["folder"], f["name"]) for f in picked["entries"]] == [
+            ("주문.zip/1월", "sales.csv.gz"), ("주문.zip/2월", "sales.csv"), ("주문.zip/unused", "test.csv")]
+        assert picked["entries"][1]["size"] == len(b"id,y\n002,4\n")
+        body = {"ticket": picked["ticket"], "indices": [1, 0], "large": True}
+        info = client.post("/api/desktop/import", json=body).json()
+        assert opened == ["2월/sales.csv", "1월/sales.csv.gz"]
+        assert info["files"] == ["sales.csv", "sales.csv.gz"] and info["rows"] == 2
+        draft = tmp_path / "projects" / ".drafts" / info["id"]
+        assert {p.name for p in draft.iterdir()} == {"profile.json", "input.parquet"}
+        with duckdb.connect() as db:
+            assert db.execute("select id from read_parquet(?)", [str(draft / "input.parquet")]).fetchall() == [
+                ("002",), ("001",)]
+        data.write_bytes(b"changed")
+        assert client.post("/api/desktop/import", json=body).status_code == 400
+
+
+def test_native_bad_zip_fails_privately_and_preserves_ticket(tmp_path, monkeypatch):
+    monkeypatch.setenv("AUTOML_DESKTOP", "1")
+    data = _sample(tmp_path)
+    bad = tmp_path / "private"
+    bad.mkdir()
+    (bad / "secret.zip").write_bytes(b"invalid")
+    choices = iter([[str(data)], [str(bad)]])
+    monkeypatch.setattr(studio_desktop, "_choose", lambda mode: next(choices))
+    with _client(tmp_path) as client:
+        picked = client.post("/api/desktop/pick", json={"mode": "files"}).json()
+        ticket = picked["ticket"]
+        response = client.post("/api/desktop/pick", json={"mode": "folder", "ticket": ticket})
+        assert response.status_code == 400 and "ZIP" in response.text and "secret" not in response.text
+        assert client.post("/api/desktop/import", json={"ticket": ticket, "indices": [0]}).json()["rows"] == 2000
+
+
+def test_tsv_and_gzip_switch_to_disk_after_expansion(tmp_path, monkeypatch):
+    first, second = tmp_path / "매출.TSV", tmp_path / "매출.CSV.GZ"
+    first.write_text('id\titem\n001\t"과일, 빵\t우유"\n', encoding="utf-8-sig")
+    second.write_bytes(gzip.compress(b"id,item\n" + b"002,tea\n" * 100))
+    monkeypatch.setattr("harness.studio_data._MAX_BYTES", first.stat().st_size + second.stat().st_size)
+    profile = studio_desktop.prepare_selected([first, second], tmp_path)
+    assert profile["large"] and profile["rows"] == 101
+    dest = tmp_path / "input.parquet"
+    with duckdb.connect() as db:
+        assert db.execute("SELECT * FROM read_parquet(?) LIMIT 2", [str(dest)]).fetchall() == [
+            ("001", "과일, 빵\t우유"), ("002", "tea")]
+    assert set(tmp_path.iterdir()) == {first, second, dest}
+
+
+@pytest.mark.parametrize("suffix,content", [("csv.gz", b"broken"), ("tsv", b'a\tb\n1\t"broken')])
+def test_bad_compressed_or_tabular_input_leaves_no_partial_data(tmp_path, suffix, content):
+    source = tmp_path / ("private." + suffix)
+    source.write_bytes(content)
+    with pytest.raises(ValueError, match=suffix.upper()) as error:
+        studio_desktop.prepare_selected([source], tmp_path)
+    assert "private" not in str(error.value) and "broken" not in str(error.value)
+    assert list(tmp_path.iterdir()) == [source]
 
 
 @pytest.mark.parametrize("mode,key", [("time", "week"), ("group", "group"), ("static", None)])
@@ -97,7 +281,11 @@ def test_large_project_local_training_report_and_prediction(tmp_path, monkeypatc
         return SimpleNamespace(pid=os.getpid(), poll=lambda: 0)
 
     monkeypatch.setattr(studio, "_launch", launch)
-    with _client(tmp_path) as client:
+    low, high, invalid = tmp_path / "low.tsv", tmp_path / "high.csv.gz", tmp_path / "invalid.csv"
+    low.write_bytes(b"x\n1\n")
+    high.write_bytes(gzip.compress(b"x\n95\n"))
+    invalid.write_bytes(b"x\n1\nbad-number\n")
+    with _client(tmp_path, new=[high, low, invalid]) as client:
         ticket = client.post("/api/desktop/pick", json={"mode": "files"}).json()["ticket"]
         opts = {"ticket": ticket, "indices": [0], "large": True}
         profile = client.post("/api/desktop/import", json=opts).json()
@@ -116,9 +304,23 @@ def test_large_project_local_training_report_and_prediction(tmp_path, monkeypatc
         base = "/api/projects/" + project["id"]
         assert "revenue" in client.get(base + "/files/report").text
         assert client.get(base + "/files/template").content.decode("utf-8-sig").strip() == "x"
-        prediction = client.post(base + "/predict", files={"file": ("new.csv", b"x\n1\n2\n")}).json()
+        upload = {"file": ("new.csv", b"x\n1\n95\n")}
+        prediction = client.post(base + "/predict", files=upload).json()
         assert prediction["rows"] == 2
-        assert len(client.get(base + "/files/" + prediction["id"]).text.splitlines()) == 3
+        expected = client.get(base + "/files/" + prediction["id"]).content
+        assert len(set(expected.splitlines())) == 3
+        endpoint = base + "/desktop-predict"
+        assert client.post(endpoint, json=opts).status_code == 400  # Wrong columns
+        listing = client.post("/api/desktop/pick", json={"mode": "drop", "drop_id": "new"}).json()
+        choice = {"ticket": listing["ticket"], "indices": [1, 0]}
+        monkeypatch.setattr("harness.studio_data._MAX_BYTES", 4)
+        assert client.post(endpoint, json={**choice, "indices": [2]}).status_code == 400
+        saved = tmp_path / "projects" / project["id"] / "predictions"
+        assert list(saved.iterdir()) == [saved / (prediction["id"] + ".csv")]
+        for response in (client.post(endpoint, json=choice), client.post(base + "/predict", files=upload)):
+            result = response.json()
+            assert result["rows"] == 2
+            assert client.get(base + "/files/" + result["id"]).content == expected
 
 
 def test_advisor_only_receives_development_aggregates(tmp_path):

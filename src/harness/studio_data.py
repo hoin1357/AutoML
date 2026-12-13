@@ -11,6 +11,8 @@ from ._artifact_io import read_artifact_bytes, write_atomic_bytes
 
 
 _MAX_BYTES = 70_000_000  # Also enforced by the artifact reader used for partitioning.
+_INCOMPATIBLE_TABLES = ("파일을 한 표로 합칠 수 없어요. 열 구성이 같거나 공통 열이 하나이고 추가할 열이 있어야 해요. "
+                        "서로 다른 분석은 프로젝트를 나눠 주세요.")
 _DATE_NAME = re.compile(
     r"(?:^|[_ -])(?:origin|date|time|timestamp|datetime|target_on|available_on)(?:$|[_ -])"
     r"|날짜|일자|일시|시각|시점|(?:거래|기준|주문|신청|접수|예측|입고|예약|확정|방문|판매|발생|등록|가입|결제|출고)일$", re.I
@@ -21,6 +23,10 @@ _ID_NAME = re.compile(r"(?:^|[_ 가-힣-])(?i:id|key|no|uuid)$|ID$|Id$|번호$|�
 
 class _DataError(ValueError):
     """A message safe for display, without source records or paths."""
+
+
+class _SizeLimit(_DataError):
+    """A table that can be retried with the desktop disk-backed importer."""
 
 
 def _csv_rows(data, warnings):
@@ -45,14 +51,20 @@ def _cell_text(cell):
     return str(value)
 
 
-def _excel_rows(data, warnings):
+def _excel_rows(archive, warnings, *, streaming=False):
     from openpyxl import load_workbook
 
-    archive = io.BytesIO(data)
     with ZipFile(archive) as packed:
         entries = packed.infolist()
-        if len(entries) > 2000 or sum(entry.file_size for entry in entries) > 200_000_000:
+        # Read-only worksheets stream row by row. Shared strings and workbook
+        # metadata still have to fit in memory, even during a disk-backed import.
+        total = sum(entry.file_size for entry in entries)
+        sheets = sum(entry.file_size for entry in entries
+                     if re.fullmatch(r"xl/worksheets/sheet[0-9]+\.xml", entry.filename))
+        if len(entries) > 2000 or total - sheets > 200_000_000 or sheets > 4_000_000_000:
             raise _DataError("압축을 풀면 너무 큰 엑셀 파일입니다. 분석할 시트만 CSV로 저장하세요.")
+        if not streaming and total > 200_000_000:
+            raise _SizeLimit("압축을 풀면 너무 큰 엑셀 파일입니다. 분석할 시트만 CSV로 저장하세요.")
         for entry in entries:
             if entry.filename.lower().endswith((".xml", ".rels")):
                 with packed.open(entry) as stream:
@@ -93,8 +105,12 @@ def _checked_rows(source, warnings):
         data = read_artifact_bytes(source, limit=_MAX_BYTES)
     except (OSError, ValueError, RuntimeError):
         raise _DataError("파일을 읽을 수 없습니다. 비어 있지 않은 70MB 이하의 파일을 선택하세요.") from None
-    rows = _csv_rows(data, warnings) if suffix == ".csv" else _excel_rows(data, warnings)
+    rows = _csv_rows(data, warnings) if suffix == ".csv" else _excel_rows(io.BytesIO(data), warnings)
     del data
+    yield from _validated_rows(rows)
+
+
+def _validated_rows(rows):
     columns, count = [], 0
     for number, row in enumerate(rows, start=1):
         if not any(value.strip() for value in row):
@@ -144,7 +160,7 @@ def _combined_rows(sources, warnings):
 
         shared = set(columns).intersection(names)
         if len(shared) != 1 or len(names) == 1:
-            raise _DataError("기준 파일과 열 이름이 같거나, 공통 열이 하나이고 추가할 열이 있어야 합니다.")
+            raise _DataError(_INCOMPATIBLE_TABLES)
         key = shared.pop()
         position = names.index(key)
         extra = [name for name in names if name != key]
@@ -156,7 +172,7 @@ def _combined_rows(sources, warnings):
             # Repeated Excel strings can expand far beyond the uploaded workbook size.
             lookup_bytes += sum(len(value.encode("utf-8")) + 1 for value in row)
             if lookup_bytes > _MAX_BYTES:
-                raise _DataError("연결할 자료가 70MB를 넘습니다. 파일을 줄여 주세요.")
+                raise _SizeLimit("연결할 자료가 70MB를 넘습니다. 파일을 줄여 주세요.")
             value = row.pop(position)
             if not value.strip() or value in lookup:
                 raise _DataError(f"연결할 파일의 ‘{key}’ 열에 빈 값이나 중복 값이 있습니다.")
@@ -215,10 +231,10 @@ def _write_profile(rows, dest, warnings):
                     ids[i].add(row[i])
             writer.writerow(row)
             if output.tell() > _MAX_BYTES:
-                raise _DataError("변환한 CSV가 70MB를 넘습니다. 파일을 줄여 주세요.")
+                raise _SizeLimit("변환한 CSV가 70MB를 넘습니다. 파일을 줄여 주세요.")
         stream.flush()
         if output.tell() > _MAX_BYTES:
-            raise _DataError("변환한 CSV가 70MB를 넘습니다. 파일을 줄여 주세요.")
+            raise _SizeLimit("변환한 CSV가 70MB를 넘습니다. 파일을 줄여 주세요.")
     except _DataError:
         raise
     except Exception:

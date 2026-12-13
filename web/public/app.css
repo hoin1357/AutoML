@@ -77,6 +77,21 @@ textarea::placeholder,input::placeholder{color:#8b91a1}
 .attachment>div,.tablerow label{min-width:0;overflow-wrap:anywhere}
 .foldername,.filetotal,.tablerow{display:flex;align-items:center;gap:10px;font-size:13px}
 .foldername{color:#545c70;overflow-wrap:anywhere}
+.folderintro,.folderrow,.sourcechoice{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.folderintro{margin-bottom:14px}
+.folderintro p{margin:0}
+.folderintro .soft{font-size:12px;padding:0 10px}
+.folderrow,.sourcechoice{padding:0 12px;background:#f7f8fb}
+.folderrow label{margin:0;padding:12px 0;align-items:center;cursor:pointer;overflow-wrap:anywhere;font-weight:600;flex:1}
+.folderrow .check input{margin:0}
+.folderrow button{color:#646b7a;white-space:nowrap;font-size:12px;min-height:36px}
+.folderrow button[aria-expanded=true] svg{transform:rotate(180deg)}
+.folderrow:has(input:checked){background:var(--tint);color:#3744b0}
+.sourcechoice{font-size:12px;color:var(--muted);padding-block:8px}
+.sourcechoice button{color:var(--blue);white-space:nowrap}
+.tablegroup+.tablegroup,.folderrow+.tablerow{border-top:1px solid var(--line)}
+.tablefiles.grouped{max-height:40dvh}
+.grouped .tablerow{padding-left:32px}
 .filetotal{margin:18px 0 9px}
 .filetotal strong{margin-right:auto;font-weight:600}
 .filetotal button,.tablerow button{color:var(--blue);font-size:12px;white-space:nowrap}
@@ -180,6 +195,7 @@ progress::-webkit-progress-bar{background:#edeff6;border-radius:8px}progress::-w
 .scores div+div{border-left:1px solid var(--line);padding-left:26px}
 .scores b{display:block;color:var(--ink);font-size:25px;letter-spacing:-.04em;margin-top:6px}
 .predict{background:#f7f8fb;border:1px solid var(--line);border-radius:15px;padding:22px;margin-top:26px}
+.predict.drag{background:var(--tint);border:1px dashed var(--blue)}
 .predict p{margin:8px 0 13px}
 .history{display:flex;justify-content:flex-start;padding-top:13px;border-top:1px solid #e2e5ee;margin-top:16px;color:var(--blue);font-size:13px}
 .history span{margin-left:auto;color:var(--muted);font-size:12px}

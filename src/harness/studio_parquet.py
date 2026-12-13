@@ -1,8 +1,9 @@
-"""Import chosen desktop CSVs into one ordered, disk-backed Studio table."""
+"""Import chosen desktop tables into one ordered, disk-backed Studio table."""
 
 import csv
 import os
 from pathlib import Path
+import shutil
 import stat
 import tempfile
 
@@ -10,7 +11,19 @@ import duckdb
 import psutil
 
 from ._artifact_io import ArtifactIntegrityError, require_plain
-from .studio_data import _DATE_NAME, _DATE_VALUE, _ID_NAME, _DataError
+from .studio_data import (_DATE_NAME, _DATE_VALUE, _ID_NAME, _INCOMPATIBLE_TABLES,
+                          _DataError, _excel_rows, _validated_rows)
+
+
+def _stage_excel(source, dest, warnings):
+    try:
+        with source.open("rb") as book, dest.open("x", encoding="utf-8", newline="") as out:
+            rows = _excel_rows(book, warnings, streaming=True)
+            csv.writer(out).writerows(_validated_rows(rows))
+    except (_DataError, OSError):
+        raise
+    except Exception:
+        raise _DataError("엑셀을 읽지 못했습니다. 암호가 없는 XLSX 또는 UTF-8 CSV로 저장하세요.") from None
 
 
 def _quote(name):
@@ -80,7 +93,7 @@ def _combine(db, paths, warnings):
 
         shared = set(names).intersection(base)
         if len(shared) != 1 or len(names) == 1:
-            raise _DataError("기준 파일과 열 이름이 같거나, 공통 열이 하나이고 추가할 열이 있어야 합니다.")
+            raise _DataError(_INCOMPATIBLE_TABLES)
         key = shared.pop()
         extra = [name for name in names if name != key]
         if set(map(str.casefold, output)).intersection(map(str.casefold, extra)) or len(output) + len(extra) > 1024:
@@ -133,20 +146,28 @@ def _profile(db, table, columns, rows, warnings):
 def prepare_parquet(sources: list[Path], dest: Path) -> dict:
     """Use a private spill directory and publish only after full validation."""
     if not sources:
-        raise ValueError("CSV 파일을 선택하세요.")
+        raise ValueError("CSV 또는 엑셀(.xlsx) 파일을 선택하세요.")
     try:
         paths = []
         for path in sources:
-            if path.suffix.lower() != ".csv" or path.anchor.startswith(("\\\\", "//")):
-                raise _DataError("로컬 디스크의 UTF-8 CSV 파일을 선택하세요.")
+            if path.suffix.lower() not in {".csv", ".xlsx"} or path.anchor.startswith(("\\\\", "//")):
+                raise _DataError("로컬 디스크의 UTF-8 CSV 또는 엑셀(.xlsx) 파일을 선택하세요.")
             if not stat.S_ISREG(require_plain(path).st_mode):
-                raise _DataError("일반 CSV 파일을 선택하세요.")
+                raise _DataError("일반 파일을 선택하세요.")
             paths.append(path.resolve(strict=True))
         if dest.resolve() in paths:
             raise _DataError("원본 파일과 다른 저장 위치가 필요합니다.")
 
         warnings = []
         with tempfile.TemporaryDirectory(dir=dest.parent.resolve()) as folder:
+            for index, path in enumerate(paths):
+                if path.suffix.lower() == ".xlsx":
+                    paths[index] = Path(folder) / f"sheet-{index}.csv"
+                    _stage_excel(path, paths[index], warnings)
+                elif "[" in str(path):
+                    # DuckDB treats brackets as filename patterns, even in bound paths.
+                    paths[index] = Path(folder) / f"source-{index}.csv"
+                    shutil.copyfile(path, paths[index])
             staged = Path(folder) / "table.parquet"
             mb = min(2048, max(128, psutil.virtual_memory().available // 4_000_000))
             config = dict(threads=str(min(4, os.cpu_count() or 1, max(1, mb // 384))),

@@ -78,8 +78,10 @@ def _checked(base, name):
     return base / name
 
 
-def _ingest(files: list[UploadFile], temp: Path, *, native=False):
-    if any(not f.size for f in files) or sum(f.size for f in files) > 70_000_000:
+def _ingest(files: list[UploadFile], temp: Path, *, native=False, prediction=False):
+    if prediction and any(not f.size for f in files):
+        raise HTTPException(400, "예측할 파일에 데이터가 없습니다.")
+    if not prediction and (any(not f.size for f in files) or sum(f.size for f in files) > 70_000_000):
         raise HTTPException(400, "빈 파일은 제외하고 합계 70MB 이하로 선택하세요.")
     sources = []
     for index, file in enumerate(files):
@@ -92,7 +94,7 @@ def _ingest(files: list[UploadFile], temp: Path, *, native=False):
             shutil.copyfileobj(file.file, target)
         sources.append(source)
     try:
-        return desktop.prepare_selected(sources, temp, desktop=native)
+        return desktop.prepare_selected(sources, temp, desktop=native or prediction)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from None
 
@@ -214,7 +216,7 @@ def _details(folder):
             "experiments": _experiments(run, snapshot), "cost": cost, "predictions": results}
 
 
-def create_app(storage: Path, origin: str, token: str, *, root=None):
+def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None):
     root = root or project_root()
     web = root / "web" / "public"
     storage.mkdir(parents=True, exist_ok=True)
@@ -231,7 +233,7 @@ def create_app(storage: Path, origin: str, token: str, *, root=None):
             with suppress(OSError):
                 path.parent.rmdir()
     native = os.getenv("AUTOML_DESKTOP") == "1"
-    picker = desktop.Picker() if native else None
+    picker = desktop.Picker(drops) if native else None
     conn = Connection(root)
     if native and conn.provider == "codex-cli" and conn.public()["codex"]:
         conn.connect("codex-cli", conn.model, effort=conn.effort)
@@ -250,10 +252,16 @@ def create_app(storage: Path, origin: str, token: str, *, root=None):
         if path.startswith("/api/"):
             length = request.headers.get("content-length", "")
             if request.method == "POST" and (request.headers.get("x-studio") != "1" or
-                                             not length.isdecimal() or int(length) > 71_000_000):
+                                             not length.isdecimal() or len(length) > 19):
                 return JSONResponse({"detail": "허용된 파일 크기나 요청 형식을 확인하세요."}, 400)
             if path != "/api/session" and not secrets.compare_digest(request.cookies.get(cookie, ""), session):
                 return JSONResponse({"detail": "시작 창의 주소로 다시 열어 주세요."}, 401)
+            if request.method == "POST" and int(length) > 71_000_000:
+                if not re.fullmatch(r"/api/projects/[a-f0-9]{32}/predict", path):
+                    return JSONResponse({"detail": "허용된 파일 크기를 확인하세요."}, 400)
+                # Multipart uploads spool to disk before the prediction working copy is created.
+                if int(length) > min(shutil.disk_usage(tempfile.gettempdir()).free, shutil.disk_usage(storage).free) // 2:
+                    return JSONResponse({"detail": "예측 자료를 준비할 디스크 공간이 부족해요."}, 413)
         response = await call_next(request)
         response.headers["Cache-Control"] = "no-store"
         response.headers["Referrer-Policy"] = "no-referrer"
@@ -331,22 +339,27 @@ def create_app(storage: Path, origin: str, token: str, *, root=None):
     def pick_files(request: desktop.Pick):
         if not picker:
             raise HTTPException(403, "설치형 앱에서만 사용할 수 있습니다.")
-        return picker.pick(request.mode)
+        return picker.pick(request.mode, request.ticket, request.drop_id)
+
+    def import_selection(request, folder):
+        if not picker:
+            raise HTTPException(403, "설치형 앱에서만 사용할 수 있습니다.")
+        sources = picker.resolve(request)
+        try:
+            paths = desktop.unpack_selected(sources, folder)
+            info = desktop.prepare_selected(paths, folder, request.large)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        except OSError:
+            raise HTTPException(400, "선택 파일과 사용 가능한 디스크 공간을 확인하세요.") from None
+        return info, [s.name[:150] for s in sources]
 
     @app.post("/api/desktop/import")
     def native_upload(request: desktop.Selection):
-        if not picker:
-            raise HTTPException(403, "설치형 앱에서만 사용할 수 있습니다.")
-        paths = picker.resolve(request)
         with tempfile.TemporaryDirectory(dir=drafts) as tmp:
             folder = Path(tmp)
-            try:
-                info = desktop.prepare_selected(paths, folder, request.large)
-                return save_draft(folder, info, [p.name[:150] for p in paths])
-            except ValueError as exc:
-                raise HTTPException(400, str(exc)) from None
-            except OSError:
-                raise HTTPException(400, "선택 파일과 사용 가능한 디스크 공간을 확인하세요.") from None
+            info, names = import_selection(request, folder)
+            return save_draft(folder, info, names)
 
     @app.post("/api/upload")
     def upload(file: list[UploadFile] | None = None, demo: bool = False):
@@ -506,14 +519,25 @@ def create_app(storage: Path, origin: str, token: str, *, root=None):
 
     @app.post("/api/projects/{ident}/predict")
     def predict(ident: str, file: UploadFile):
-        from .model_lab.prediction import predict_new_data
+        return run_prediction(ident, file=file)
+
+    @app.post("/api/projects/{ident}/desktop-predict")
+    def desktop_predict(ident: str, request: desktop.Selection):
+        if not picker:
+            raise HTTPException(403, "설치형 앱에서만 사용할 수 있습니다.")
+        return run_prediction(ident, selection=request)
+
+    def run_prediction(ident, *, file=None, selection=None):
         folder = _checked(storage, ident)
         if not _details(folder)["can_predict"]:
             raise HTTPException(409, "독립 평가에서 사용이 승인된 프로젝트가 필요합니다.")
         with tempfile.TemporaryDirectory(dir=folder) as tmp:
             temp = Path(tmp)
-            data = temp / "input.csv"
-            profile = _ingest([file], temp)
+            if selection is not None:
+                profile, _ = import_selection(selection, temp)
+            else:
+                profile = _ingest([file], temp, prediction=True)
+            data = temp / ("input.parquet" if profile.get("large") else "input.csv")
             with (folder / "run/08_report/input_template.csv").open(encoding="utf-8-sig", newline="") as f:
                 expected = set(next(csv.reader(f)))
             columns = set(profile["columns"])
@@ -527,7 +551,10 @@ def create_app(storage: Path, origin: str, token: str, *, root=None):
                     from .studio_large_model import predict_large
                     summary = {"rows": predict_large(folder / "run/model", data, result)}
                 else:
+                    from .studio_prediction import predict_new_data
                     summary = predict_new_data(folder / "run", data, result)
+                if summary["rows"] != profile["rows"]:
+                    raise ValueError("Prediction row count mismatch.")
             except Exception:
                 raise HTTPException(400, "값의 형식과 날짜, 중복 ID를 확인하세요. 연구 당시 설치 환경과 승인 기록도 필요합니다.") from None
             name = uuid.uuid4().hex
@@ -550,7 +577,10 @@ def main():
         origin = f"http://127.0.0.1:{sock.getsockname()[1]}"
         token = secrets.token_urlsafe(32)
         url = f"{origin}/#launch={token}"
-        app = create_app(storage, origin, token, root=root)
+        drops = None
+        if os.getenv("AUTOML_DESKTOP") == "1" and os.getenv("AUTOML_DESKTOP_PARENT_PID") and sys.stdin:
+            drops = desktop.NativeDrops(desktop.drop_messages(sys.stdin.buffer))
+        app = create_app(storage, origin, token, root=root, drops=drops)
         server = uvicorn.Server(uvicorn.Config(app, log_level="warning", access_log=False))
         if os.getenv("AUTOML_DESKTOP") == "1":
             desktop.watch_parent(server)

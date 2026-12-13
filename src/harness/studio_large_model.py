@@ -268,12 +268,17 @@ def fit_large(train: Path, holdout: Path, output: Path, *, target: str, features
 
 
 def predict_large(model_dir: Path, data: Path, dest: Path) -> int:
-    """Predict one row per input in CSV order using the saved feature encoding."""
+    """Predict one row per input in source order using the saved feature encoding."""
     encoder = read_json(model_dir / "encoder.json")
     features = encoder["features"]
     data = data.resolve()
-    with data.open("r", newline="", encoding="utf-8-sig") as stream:
-        header = next(csv.reader(stream), [])
+    parquet = data.suffix.lower() == ".parquet"
+    if parquet:
+        from pyarrow.parquet import read_schema
+        header = read_schema(data).names
+    else:
+        with data.open("r", newline="", encoding="utf-8-sig") as stream:
+            header = next(csv.reader(stream), [])
     if sorted(header) != sorted(features) or data == dest.resolve():
         raise ValueError("예측 양식에 맞춰 입력 열을 확인하세요.")
     free, threads, vectors = _resources(len(features))
@@ -286,7 +291,7 @@ def predict_large(model_dir: Path, data: Path, dest: Path) -> int:
     def chunks():
         nonlocal count
         yield b"prediction\n"
-        for chunk in _batches(db, data, columns, vectors, csv_input=True):
+        for chunk in _batches(db, data, columns, vectors, csv_input=not parquet):
             values = model.inplace_predict(chunk)
             if not np.isfinite(values).all():
                 raise ValueError("예측값을 계산할 수 없는 행이 있습니다.")

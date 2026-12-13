@@ -6,10 +6,11 @@ import json
 
 import pytest
 
-from harness import cli
+from harness import cli, studio_prediction
 from harness.model_lab import referee
 from harness.model_lab.prediction import predict_new_data, prediction_columns
 from harness.pipeline import run_pipeline
+from harness.studio_parquet import prepare_parquet
 import test_step5_run_pipeline as pipeline
 
 
@@ -59,13 +60,24 @@ def test_frozen_pipeline_predicts_without_labels_or_refitting(tmp_path, monkeypa
     assert "already exists" in capsys.readouterr().err
     rows = list(csv.DictReader(output.read_text().splitlines()))
     assert [float(row["prediction"]) for row in rows] == pytest.approx([31, 15])
+    disk, result = tmp_path / "new.parquet", tmp_path / "disk.csv"
+    monkeypatch.setattr(studio_prediction, "_BATCH_ROWS", 1)
+    prepare_parquet([future], disk)
+    assert studio_prediction.predict_new_data(root, disk, result)["rows"] == 2
+    assert result.read_bytes() == output.read_bytes()
     future.write_text("day,known_on,count\n2024-04-12,2024-04-12,13\n")
     with pytest.raises(ValueError, match="deployment boundary"):
         predict_new_data(root, future, output)
+    prepare_parquet([future], disk)
+    with pytest.raises(ValueError, match="deployment boundary"):
+        studio_prediction.predict_new_data(root, disk, result)
     future.write_text("day,known_on,count\n2025-04-12,2025-04-12,13\n")
+    prepare_parquet([future], disk)
     (root / "07_design_run/confirmation/model.joblib").write_bytes(b"replaced")
     with pytest.raises(ValueError, match="SHA-256"):
         predict_new_data(root, future, output)
+    with pytest.raises(ValueError, match="SHA-256"):
+        studio_prediction.predict_new_data(root, disk, result)
 
 
 def test_approved_rule_uses_frozen_threshold_capacity_and_receipt(tmp_path, monkeypatch):
@@ -97,6 +109,18 @@ def test_approved_rule_uses_frozen_threshold_capacity_and_receipt(tmp_path, monk
     assert [list(row.values()) for row in csv.DictReader(output.read_text().splitlines())] == [
         ["1", "002", "0.8", "2", "0"], ["2", "001", "0.8", "1", "1"], ["3", "'=2", "0.6", "3", "0"],
     ]
+    disk, result = tmp_path / "new.parquet", tmp_path / "disk.csv"
+    monkeypatch.setattr(studio_prediction, "_BATCH_ROWS", 1)
+    prepare_parquet([future], disk)
+    assert studio_prediction.predict_new_data(tmp_path, disk, result)["actions"] == 1
+    assert result.read_bytes() == output.read_bytes()
+    with pytest.raises(ValueError, match="already exists"):
+        studio_prediction.predict_new_data(tmp_path, disk, result)
+    future.write_text("id,risk\n001,0.2\n002,0.7\n001,0.8\n")
+    prepare_parquet([future], disk)
+    with pytest.raises(ValueError, match="unique"):
+        studio_prediction.predict_new_data(tmp_path, disk, tmp_path / "invalid.csv")
+    assert not (tmp_path / "invalid.csv").exists()
     future.write_text("id,risk\n003,0.6\n")
     assert predict_new_data(tmp_path, future, tmp_path / "next.csv")["actions"] == 0
     future.write_text("id,risk,loss\n003,0.6,0\n")
@@ -107,6 +131,35 @@ def test_approved_rule_uses_frozen_threshold_capacity_and_receipt(tmp_path, monk
         (run / name).write_text(json.dumps(receipt))
     with pytest.raises(ValueError, match="official deployment receipt"):
         predict_new_data(tmp_path, future, output)
+
+
+def test_disk_ranking_keeps_queries_and_restores_source_order(tmp_path, monkeypatch):
+    monkeypatch.setenv("HARNESS_REFEREE_LEDGER", str(tmp_path / "ledger"))
+    monkeypatch.setattr(studio_prediction, "_BATCH_ROWS", 2)
+    train, holdout = tmp_path / "train.csv", tmp_path / "holdout.csv"
+    train.write_text("id,query,priority,y\n" + "".join(f"t{n},q{n//3},{n%3},{n%3}\n" for n in range(60)))
+    holdout.write_text("id,query,priority,y\nh1,Q,0,0\nh2,Q,2,2\nh3,Q,1,1\n")
+    recipe = dict(task="ranking", target_col="y", row_id_col="id", group_col="query", split_mode="group_kfold",
+                  feature_cols=["priority"], rule_baselines=["priority"], capacity=1,
+                  holdout_sha256=sha256(holdout.read_bytes()).hexdigest())
+    run = tmp_path / "07_design_run/rule_evaluation"
+    recommendation = referee.evaluate_search_rules(recipe, train)
+    referee.freeze_search_rule(recipe, train, run, expected_recommendation=recommendation)
+    receipt = referee.freeze_and_evaluate_holdout(run, holdout, approve_rule=True)
+    assert receipt["deployment_recommendation"] == "deploy_rule"
+    (tmp_path / "pipeline_summary.json").write_text(json.dumps({
+        "status": "deploy_rule", "deployment_recommendation": "deploy_rule"}))
+    future, disk = tmp_path / "new.csv", tmp_path / "new.parquet"
+    future.write_text("id,query,priority\n002,01,2\n9,1,1\n001,01,2\n10,1,2\n003,01,1\n")
+    prepare_parquet([future], disk)
+    output, reference = tmp_path / "disk.csv", tmp_path / "reference.csv"
+    predict_new_data(tmp_path, future, reference)
+    assert studio_prediction.predict_new_data(tmp_path, disk, output)["actions"] == 2
+    assert output.read_bytes() == reference.read_bytes()
+    # ML ranking needs all peers, even when one query exceeds the batch size.
+    with studio_prediction.duckdb.connect() as db:
+        groups = [t.column("id").to_pylist() for t in studio_prediction._batches(db, disk, "query", 2)]
+    assert groups == [["002", "001", "003"], ["9", "10"]]
 
 
 def test_prediction_rejects_mixed_and_out_of_scope_rows_before_actions(tmp_path, monkeypatch):
