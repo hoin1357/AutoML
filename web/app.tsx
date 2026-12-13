@@ -1,9 +1,11 @@
 import {useState,useEffect,useRef} from 'react'
 import {createRoot} from 'react-dom/client'
 import {Activity,ArrowDownToLine,ArrowUpRight,Check,ChevronRight,CircleHelp,FileCheck2,FileDown,
-  House,KeyRound,LoaderCircle,MessageSquare,PanelLeft,Plus,Settings2,Square,TriangleAlert,X,ChartNoAxesCombined} from 'lucide-react'
-import {api,live,modes,nice,outcomes,researchModes,sample,stageNames,upload,type Connection,type Options,type Profile,type Project,type ResearchMode,type Summary} from './api'
+  House,KeyRound,LoaderCircle,MessageSquare,PanelLeft,Plus,Settings2,Square,TriangleAlert,X,ChartNoAxesCombined,FolderOpen,Paperclip} from 'lucide-react'
+import {api,live,modes,nice,outcomes,researchModes,sample,stageNames,upload,type Connection,type Options,type Profile,type Project,type ResearchMode,type Summary,type Desktop,type Selection,type LargeOptions} from './api'
 import {Budget,Composer,FileInfo,FilePicker,Help,Intake,Modal,Settings} from './controls'
+import {dropped,FolderPicker,picked,tables,TableSelection,type TableFile} from './folder'
+import {Elapsed,Hardware,LargeIntake,LargeProgress} from './large'
 
 function Mark(){
   return <svg className="mark" viewBox="0 0 32 32" fill="currentColor" aria-hidden>
@@ -37,11 +39,8 @@ function Turn({text}:{text:string}){
 }
 
 function Tracker({job,stop}:{job:Project,stop:()=>void}){
-  const [now,tick]=useState(Date.now()/1000)
-  useEffect(()=>{if(!live(job))return;const t=setInterval(()=>tick(Date.now()/1000),1000);return ()=>clearInterval(t)},[job.status])
   const {stages={},researching}=job.progress
   const design=stages.design_run
-  const sec=Math.max(0,Math.floor((job.ended||now)-(job.started||job.created)))
   return <aside className="tracker">
     <h3><Activity/>연구 현황</h3>
     {Object.entries(stageNames).map(([id,name])=>{
@@ -59,7 +58,7 @@ function Tracker({job,stop}:{job:Project,stop:()=>void}){
       <div>연구 방식 <span>{researchModes[job.research_mode??'legacy'].name}</span></div>
       <div>전체 토큰 한도 <span>{nice(job.max_tokens)}</span></div>
       <div>작업 시간 한도 <span>{job.max_seconds/60}분</span></div>
-      <div>경과 시간 <span>{Math.floor(sec/60)}분 {sec%60}초</span></div>
+      <div>경과 시간 <Elapsed job={job}/></div>
       {design?.turns!=null&&<div>모델 연구 <span>{design.turns}회</span></div>}
       {design?.screen_attempts!=null&&<div>빠른 실험 <span>{design.screen_attempts}개</span></div>}
       {design?.candidate_attempts!=null&&<div>전체 실험 <span>{design.candidate_attempts}개</span></div>}
@@ -72,9 +71,10 @@ function Tracker({job,stop}:{job:Project,stop:()=>void}){
 function Results({job,reload}:{job:Project,reload:()=>void}){
   const base='projects/'+job.id
   const url='/api/'+base+'/files/'
-  const score=job.progress.holdout
+  const result=job.large_result
+  const score=result?{...result,primary_metric:result.metric}:job.progress.holdout
   const reduction=score?.score!=null&&score.baseline_score&&score.baseline_score>0&&
-    ['mae','rmse','avg_decision_cost','asymmetric_cost'].includes(score.primary_metric||'')?
+    (result||['mae','rmse','avg_decision_cost','asymmetric_cost'].includes(score.primary_metric||''))?
     (1-score.score/score.baseline_score)*100:null
   const [busy,wait]=useState(false)
   const [notice,notify]=useState('')
@@ -88,18 +88,22 @@ function Results({job,reload}:{job:Project,reload:()=>void}){
     }catch(e){fail((e as Error).message)}finally{wait(false)}
   }
   return <div className="results">
-    <small className="eyebrow"><FileCheck2/>연구 결과</small>
-    <h1>{outcomes[job.progress.status||'']||'분석 결과를 확인하세요.'}</h1>
+    <small className="eyebrow"><FileCheck2/>{result?'대용량 학습 결과':'연구 결과'}</small>
+    {result?<><h1>{result.target} 예측 결과</h1>
+      <p>{result.model} · {result.device==='cuda'?'GPU (CUDA)':result.device.toUpperCase()} · 학습 {nice(result.train_rows)}행 · 평가 {nice(result.holdout_rows)}행 · <Elapsed job={job}/></p>
+      {!job.can_predict&&<p className="well">비교 기준을 넘지 못해 새 데이터 예측은 보류했어요.</p>}
+      {job.advice&&<details className="terms"><summary>AI 조언 보기</summary><p className="prose">{job.advice}</p></details>}
+    </>:<h1>{outcomes[job.progress.status||'']||'분석 결과를 확인하세요.'}</h1>}
     {job.error&&<p role="alert">{job.error}</p>}
     {score?.score!=null&&<div className="scores"><div>최종 독립 평가 · {metric(score.primary_metric)}<b>{nice(score.score)}</b></div>
       {score.baseline_score!=null&&<div>같은 조건의 비교 규칙<b>{nice(score.baseline_score)}</b></div>}
       {reduction!=null&&Math.abs(reduction)>=0.05&&<div>규칙 대비 {reduction>0?'감소':'증가'}<b className={reduction>0?'gain':''}>{Math.abs(reduction).toFixed(1)}%</b></div>}</div>}
     <div className="row wrap"><a className="primary" href={url+'report'}><ArrowDownToLine/>보고서 다운로드</a>
       <a className="soft" href={url+'report?inline=true'} target="_blank" rel="noreferrer">새 창에서 보기<ArrowUpRight/></a>
-      <a className="plain" href={url+'markdown'}>텍스트 파일</a></div>
+      {!result&&<a className="plain" href={url+'markdown'}>텍스트 파일</a>}</div>
     {job.can_predict&&<section className="predict"><h3>새 데이터로 예측</h3>
-      <p>입력 양식에 맞춘 CSV 또는 엑셀을 선택하세요. 학습된 결과를 사용해 이 PC에서 예측합니다. API 키가 필요 없어요.</p>
-      <div className="row wrap">{busy?<LoaderCircle className="spin"/>:<FilePicker label="예측할 파일 선택" choose={predict} filled/>}
+      <p>입력 양식에 맞춘 {result?'CSV 파일':'CSV 또는 엑셀'}을 선택하세요. 학습된 결과를 사용해 이 PC에서 예측합니다. API 키가 필요 없어요.</p>
+      <div className="row wrap">{busy?<LoaderCircle className="spin"/>:<FilePicker label="예측할 파일 선택" accept={result?'.csv':undefined} choose={files=>predict(files[0])} filled/>}
       <a className="plain" href={url+'template'}><FileDown/>입력 양식 받기</a></div>
       {notice&&<p role="status">{notice}</p>}{error&&<p role="alert">{error}</p>}
       {job.predictions.map(p=><a className="history" href={url+p.id} key={p.id}><FileDown/>예측 결과 CSV<span>{new Date(p.created*1000).toLocaleString('ko-KR')}</span></a>)}
@@ -145,6 +149,12 @@ function Workspace({job,reload,apply,retry}:{job:Project,reload:()=>void,apply:(
       write('');reload()
     }catch(e){fail((e as Error).message)}finally{wait(false)}
   }
+  const confirm=cancel&&<Modal title="작업을 중단할까요?" close={()=>ask(false)}><p>{job.large?'현재 학습을 멈춥니다. 같은 자료로 다시 시작할 수 있어요.':'상담과 연구가 멈춥니다. 이미 처리한 AI 요청에는 비용이 발생할 수 있어요.'}</p>
+    <div className="buttons"><button className="plain" onClick={()=>ask(false)}>계속 진행</button>
+      <button className="primary" onClick={async()=>{ask(false);try{apply(await api<Project>(base+'/cancel',{}))}catch(e){fail((e as Error).message)}}}>중단하기</button></div></Modal>
+  if(job.large)return <div className="mainpane">
+    {job.report?<Results job={job} reload={reload}/>:<LargeProgress job={job} stop={()=>ask(true)} retry={retry}/>}
+    {error&&<p role="alert">{error}</p>}{confirm}</div>
   const current=Object.keys(job.progress.stages||{}).pop()||'reserve_data'
   const studying=current!=='intake'||job.progress.researching
   const active=job.status==='waiting'
@@ -181,9 +191,7 @@ function Workspace({job,reload,apply,retry}:{job:Project,reload:()=>void,apply:(
     </div>
     <div className={details?'side open':'side'}><Tracker job={job} stop={()=>ask(true)}/></div>
   </div>
-  {cancel&&<Modal title="작업을 중단할까요?" close={()=>ask(false)}><p>상담과 연구가 멈춥니다. 이미 처리한 AI 요청에는 비용이 발생할 수 있어요.</p>
-    <div className="buttons"><button className="plain" onClick={()=>ask(false)}>계속 진행</button>
-      <button className="primary" onClick={async()=>{ask(false);try{apply(await api<Project>(base+'/cancel',{}))}catch(e){fail((e as Error).message)}}}>중단하기</button></div></Modal>}</>
+  {confirm}</>
 }
 
 
@@ -200,6 +208,9 @@ function App(){
   const [sidebar,toggle]=useState(innerWidth>800)
   const [message,write]=useState('')
   const [profile,attach]=useState<Profile>()
+  const [items,review]=useState<TableFile[]>([])
+  const [device,detect]=useState<Desktop>()
+  const [ticket,authorize]=useState('')
   const [tokens,budget]=useState(modes[0].tokens)
   const [mins,duration]=useState(modes[0].mins)
   const [drag,hover]=useState(false)
@@ -222,7 +233,9 @@ function App(){
     async function init(){
       try{
         if(session)await api('session',{},session)
-        configure(await api<Connection>('settings'))
+        const [settings,desktop]=await Promise.all([api<Connection>('settings'),api<Desktop>('desktop')])
+        if(desktop.enabled)detect(desktop)
+        configure(settings)
         await refresh()
         const id=location.hash.slice(1)
         if(/^[a-f0-9]{32}$/.test(id))load(id)
@@ -265,23 +278,56 @@ function App(){
     if(profile)api('discard/'+profile.id,{}).catch(()=>{})
     attach(undefined)
   }
-  async function choose(file?:File){
+  async function pick(mode:'files'|'folder'){
     if(busy)return
     wait(true);fail('')
     try{
-      const result=await api<Profile>('upload'+(!file?'?demo=true':''),file?upload(file):{})
-      discard();attach(result)
-      if(!file)write(sample)
+      const result=await api<Selection>('desktop/pick',{mode})
+      if(result.ticket)inspect(result.entries.map(({folder,name,size},index)=>({file:{name,size,index},folder})),result.ticket)
+    }catch(e){setError(e)}finally{wait(false)}
+  }
+  function inspect(input:TableFile[],token=''){
+    const files=tables(input)
+    if(!files.length){fail('첨부할 CSV 또는 XLSX 파일이 없어요. 폴더 안의 파일을 확인해 주세요.');return}
+    fail('')
+    authorize(token)
+    if(!token&&files.length===1&&!files[0].folder)return choose(files)
+    review(files)
+  }
+  async function drop(data:DataTransfer){
+    if(busy)return
+    wait(true);fail('')
+    try{await inspect(await dropped(data))}
+    catch{fail('폴더를 읽지 못했어요. 폴더 첨부 버튼으로 다시 선택하세요.')}
+    finally{wait(false)}
+  }
+  async function choose(files?:TableFile[],large=false){
+    if(busy)return
+    wait(true);fail('')
+    try{
+      let result:Profile
+      if(!files)result=await api<Profile>('upload?demo=true',{})
+      else{
+        const picked=files.map(item=>item.file)
+        if(picked.every(file=>'index' in file)){
+          result=await api<Profile>('desktop/import',{ticket,indices:picked.map(file=>file.index),large})
+        }else if(picked.every(file=>file instanceof File)){
+          if(picked.reduce((sum,file)=>sum+file.size,0)>70_000_000)throw Error('70MB가 넘는 CSV는 데스크톱 앱의 파일 첨부 버튼으로 선택하세요.')
+          result=await api<Profile>('upload',upload(...picked))
+        }else throw Error('선택 목록이 바뀌었어요. 다시 선택하세요.')
+      }
+      discard();attach(result);review([]);authorize('')
+      if(!files)write(sample)
     }catch(e){setError(e)}finally{wait(false)}
   }
   function submit(){
     fail('')
-    if(!profile){fail('분석할 CSV나 엑셀 파일을 첨부하세요. 예시 데이터로 시작할 수도 있어요.');return}
+    if(!profile){fail('분석할 파일이나 폴더를 첨부하세요. 예시 데이터로 시작할 수도 있어요.');return}
     if(!message.trim()){fail('이 자료로 해결하고 싶은 일을 한 줄로 적어주세요.');return}
-    if(!conn?.ready){settings(true);return}
+    if(!profile.large&&!conn?.ready){settings(true);return}
     open('intake')
   }
-  async function start(name:string,options:Options,research_mode:ResearchMode,prices:number[]){
+  async function start(name:string,options:Options|LargeOptions,research_mode:ResearchMode='guided',prices:number[]=[]){
     if(!profile)return
     wait(true);fail('')
     try{
@@ -302,12 +348,13 @@ function App(){
       <button className="new" onClick={()=>{if(!job){discard();write('')}home()}}><Plus/>새 프로젝트</button>
       <div className="recent">최근 프로젝트</div>
       <div className="list">
-        {projects.length===0&&<p>상담을 시작하면 여기에<br/>프로젝트가 저장돼요.</p>}
+        {projects.length===0&&<p>작업을 시작하면 여기에<br/>프로젝트가 저장돼요.</p>}
         {projects.map(p=><button key={p.id} className={p.id===job?.id?'selected':''} onClick={()=>load(p.id)}>
           {p.status==='running'?<LoaderCircle className="spin"/>:p.status==='failed'?<TriangleAlert/>:<MessageSquare/>}
           <span>{p.name}</span>{p.status==='waiting'&&<i aria-label="답변 대기"/>}
         </button>)}
       </div>
+      {device&&<Hardware device={device}/>}
       <div className="bottom">
         <button onClick={()=>open('help')}><CircleHelp/>사용 가이드</button>
         <button onClick={()=>settings()}><Settings2/>연결 설정</button>
@@ -321,36 +368,42 @@ function App(){
           {conn?.ready?<><i/>{conn.provider==='openai'?'OpenAI API':'Codex CLI'}</>:<><KeyRound/>AI 연결</>}
         </button>
       </header>
-      {(error&&modal!=='intake'||note||lost)&&<div className={'toast '+(error||lost?'bad':'')} role="status">
-        {lost?'연결을 복구하고 있어요. 실행 창이 열려 있는지 확인하세요.':error||note}
+      {(error&&modal!=='intake'&&!items.length||note||lost)&&<div className={'toast '+(error||lost?'bad':'')} role="status">
+        {lost?'연결을 복구하고 있어요. AutoML이 실행 중인지 확인하세요.':error||note}
         <button className="icon" aria-label="알림 닫기" onClick={()=>{fail('');notify('');offline(false)}}><X/></button>
       </div>}
       {job?<Workspace key={job.id} job={job} reload={()=>load(job.id)} apply={show} retry={retry}/>:<section
         className={'home '+(drag?'drag':'')} onDragOver={e=>{e.preventDefault();hover(true)}} onDragLeave={e=>{if(!e.currentTarget.contains(e.relatedTarget as Node))hover(false)}}
-        onDrop={e=>{e.preventDefault();hover(false);if(e.dataTransfer.files[0])choose(e.dataTransfer.files[0])}}>
+        onDrop={e=>{e.preventDefault();hover(false);drop(e.dataTransfer)}}>
         <div className="welcome">
           <Trace/>
           <h1>무엇을 예측하고 싶으세요?</h1>
-          <p>데이터를 첨부하고 고민을 들려주세요. AI가 모델을 만들고 성능을 검증해요.</p>
+          <p>{profile?.large?'목표를 적고 보내기를 누르면 예측할 열과 평가 방법을 선택할 수 있어요.':'데이터를 첨부하고 고민을 들려주세요. AI가 모델을 만들고 성능을 검증해요.'}</p>
           {profile&&<FileInfo profile={profile} remove={discard}/>}
           <Composer text={message} change={write} disabled={busy||!conn} submit={submit}
             placeholder="예를 들어, 이번 달에 어떤 고객이 이탈할지 알고 싶어요.">
-            {busy?<LoaderCircle className="spin"/>:<FilePicker choose={choose} label={profile?'파일 변경':'파일 첨부'}/>}
-            <Budget tokens={tokens} mins={mins} set={(t,m)=>{budget(t);duration(m)}}/>
+            {busy||!conn?<LoaderCircle className="spin"/>:device?<><button className="soft" onClick={()=>pick('files')}><Paperclip/>{profile?'파일 변경':'파일 첨부'}</button>
+              <button className="soft" onClick={()=>pick('folder')}><FolderOpen/>폴더 첨부</button></>:<>
+              <FilePicker multiple choose={files=>inspect(picked(files))} label={profile?'파일 변경':'파일 첨부'}/>
+              <FolderPicker select={files=>inspect(picked(files))}/></>}
+            {!profile?.large&&<Budget tokens={tokens} mins={mins} set={(t,m)=>{budget(t);duration(m)}}/>}
           </Composer>
-          <div className="hints"><span>CSV, XLSX · 최대 70MB</span>
+          <div className="hints"><span>{device?'큰 CSV는 첨부 버튼으로 · 엑셀과 끌어놓기는 70MB까지':'CSV, XLSX · 합계 70MB까지'}</span>
             <button disabled={busy} onClick={()=>choose()}><House/>주택 가격 예시로 시작<ChevronRight/></button></div>
-          {drag&&<div className="drop">여기에 파일을 놓으세요</div>}
+          {drag&&<div className="drop">파일이나 폴더를 여기에 놓으세요</div>}
         </div>
-        <div className="hintbottom">이 PC에 프로젝트가 저장되고, 상담과 연구에 연결한 AI 계정이 사용돼요.</div>
+        <div className="hintbottom">{profile?.large?'대용량 모드에서는 이 PC에서 학습하고, 원할 때만 AI 조언을 받아요.':'이 PC에 프로젝트가 저장되고, 상담과 연구에 연결한 AI 계정이 사용돼요.'}</div>
       </section>}
     </main>
-    {modal==='help'&&<Help close={close}/>}
+    {!!items.length&&<TableSelection items={items} busy={busy} error={error} apply={choose} reset={()=>fail('')} close={()=>{review([]);authorize('');fail('')}}/>}
+    {modal==='help'&&<Help close={close} desktop={!!device}/>}
     {modal==='settings'&&conn&&<Settings conn={conn} close={close} update={c=>{
       configure(c);close();if(continueSetup&&c.ready)open('intake');else notify(c.note||'연결을 해제했어요.')
     }}/>}
-    {modal==='intake'&&conn&&profile&&<Intake profile={profile} settings={conn} start={start} close={close} message={message} tokens={tokens}
-      minutes={mins} busy={busy} error={error}/>}
+    {modal==='intake'&&conn&&profile&&(profile.large?
+      <LargeIntake profile={profile} conn={conn} start={start} close={close} busy={busy} error={error}/>:
+      <Intake profile={profile} settings={conn} start={start} close={close} message={message} tokens={tokens}
+        minutes={mins} busy={busy} error={error}/>)}
   </div>
 }
 createRoot(document.getElementById('root')!).render(<App/>)

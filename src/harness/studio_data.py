@@ -85,42 +85,127 @@ def _excel_rows(data, warnings):
         book.close()
 
 
-def prepare_data(source: Path, dest: Path) -> dict:
-    """Write one UTF-8 CSV atomically and return only its structural summary."""
+def _checked_rows(source, warnings):
     suffix = source.suffix.lower()
     if suffix not in {".csv", ".xlsx"}:
-        raise ValueError("CSV 또는 엑셀(.xlsx) 파일을 선택하세요.")
-    if source.resolve() == dest.resolve():
-        raise ValueError("원본 파일과 다른 저장 위치가 필요합니다.")
-    warnings = []
+        raise _DataError("CSV 또는 엑셀(.xlsx) 파일을 선택하세요.")
     try:
         data = read_artifact_bytes(source, limit=_MAX_BYTES)
     except (OSError, ValueError, RuntimeError):
-        raise ValueError("파일을 읽을 수 없습니다. 비어 있지 않은 70MB 이하의 파일을 선택하세요.") from None
+        raise _DataError("파일을 읽을 수 없습니다. 비어 있지 않은 70MB 이하의 파일을 선택하세요.") from None
+    rows = _csv_rows(data, warnings) if suffix == ".csv" else _excel_rows(data, warnings)
+    del data
+    columns, count = [], 0
+    for number, row in enumerate(rows, start=1):
+        if not any(value.strip() for value in row):
+            continue
+        if any("\x00" in value for value in row):
+            raise _DataError("읽을 수 없는 문자가 있습니다. UTF-8 CSV 또는 엑셀로 다시 저장하세요.")
+        if not columns:
+            columns = [value.strip() for value in row]
+            if not all(columns) or len(set(columns)) != len(columns):
+                raise _DataError("첫 행의 열 이름이 비었거나 중복됐습니다. 열마다 다른 이름을 입력하세요.")
+            if len(columns) > 1024 or any(len(name) > 256 or "\n" in name or "\r" in name for name in columns):
+                raise _DataError("열이 너무 많거나 이름이 깁니다. 열은 1,024개, 이름은 한 줄 256자까지 지원합니다.")
+            yield columns
+            continue
+        if len(row) != len(columns):
+            raise _DataError(f"{number}번째 행의 열 개수가 제목 행과 다릅니다. 구분 기호와 빈 열을 확인하세요.")
+        count += 1
+        yield row
+    if not count:
+        raise _DataError("열 이름과 데이터가 한 행 이상 있는 파일을 선택하세요.")
+
+
+def _combined_rows(sources, warnings):
+    """Stream the first table. Only unique reference keys and their values stay in memory."""
+    base = _checked_rows(sources[0], warnings)
+    columns = next(base)
+    output = columns.copy()
+    lookups = []
+    lookup_bytes = 0
+    for index, source in enumerate(sources[1:], start=1):
+        rows = _checked_rows(source, warnings)
+        names = next(rows)
+        same = set(names) == set(columns)
+        if index == 1:
+            append = same
+        elif same != append:
+            raise _DataError("행을 이어 붙일 파일과 열을 추가할 파일은 함께 선택할 수 없습니다.")
+        if same:
+            if index == 1:
+                warnings.append(f"열 이름이 같은 파일 {len(sources)}개의 행을 순서대로 이어 붙였습니다.")
+                yield columns
+                yield from base
+            order = [names.index(name) for name in columns]
+            for row in rows:
+                yield [row[i] for i in order]
+            continue
+
+        shared = set(columns).intersection(names)
+        if len(shared) != 1 or len(names) == 1:
+            raise _DataError("기준 파일과 열 이름이 같거나, 공통 열이 하나이고 추가할 열이 있어야 합니다.")
+        key = shared.pop()
+        position = names.index(key)
+        extra = [name for name in names if name != key]
+        if set(output).intersection(extra) or len(output) + len(extra) > 1024:
+            raise _DataError("합친 열 이름이 중복되거나 열 개수가 1,024개를 넘습니다.")
+        output.extend(extra)
+        lookup = {}
+        for row in rows:
+            # Repeated Excel strings can expand far beyond the uploaded workbook size.
+            lookup_bytes += sum(len(value.encode("utf-8")) + 1 for value in row)
+            if lookup_bytes > _MAX_BYTES:
+                raise _DataError("연결할 자료가 70MB를 넘습니다. 파일을 줄여 주세요.")
+            value = row.pop(position)
+            if not value.strip() or value in lookup:
+                raise _DataError(f"연결할 파일의 ‘{key}’ 열에 빈 값이나 중복 값이 있습니다.")
+            lookup[value] = row
+        lookups.append((columns.index(key), lookup))
+
+    if lookups:
+        keys = ", ".join(columns[i] for i, _ in lookups)
+        warnings.append(f"기준 파일의 행을 유지하고 {keys} 열로 파일 {len(sources)}개를 연결했습니다.")
+        yield output
+        for row in base:
+            for i, lookup in lookups:
+                extra = lookup.get(row[i])
+                if extra is None:
+                    raise _DataError(f"기준 파일의 ‘{columns[i]}’ 열에 연결할 수 없는 값이 있습니다.")
+                row.extend(extra)
+            yield row
+
+
+def prepare_tables(sources: list[Path], dest: Path) -> dict:
+    """Append equivalent tables or join unique lookups onto the first table."""
+    if not sources:
+        raise ValueError("CSV 또는 엑셀(.xlsx) 파일을 선택하세요.")
+    if len(sources) == 1:
+        return prepare_data(sources[0], dest)
+    if any(source.resolve() == dest.resolve() for source in sources):
+        raise ValueError("원본 파일과 다른 저장 위치가 필요합니다.")
+    warnings = []
+    return _write_profile(_combined_rows(sources, warnings), dest, warnings)
+
+
+def prepare_data(source: Path, dest: Path) -> dict:
+    """Write one UTF-8 CSV atomically and return only its structural summary."""
+    if source.resolve() == dest.resolve():
+        raise ValueError("원본 파일과 다른 저장 위치가 필요합니다.")
+    warnings = []
+    return _write_profile(_checked_rows(source, warnings), dest, warnings)
+
+
+def _write_profile(rows, dest, warnings):
     try:
-        rows = _csv_rows(data, warnings) if suffix == ".csv" else _excel_rows(data, warnings)
         output = io.BytesIO()
         stream = io.TextIOWrapper(output, encoding="utf-8", newline="")
         writer = csv.writer(stream)
-        columns, count = [], 0
-        for number, row in enumerate(rows, start=1):
-            if not any(value.strip() for value in row):
-                continue
-            if any("\x00" in value for value in row):
-                raise _DataError("읽을 수 없는 문자가 있습니다. UTF-8 CSV 또는 엑셀로 다시 저장하세요.")
-            if not columns:
-                columns = [value.strip() for value in row]
-                if not all(columns) or len(set(columns)) != len(columns):
-                    raise _DataError("첫 행의 열 이름이 비었거나 중복됐습니다. 열마다 다른 이름을 입력하세요.")
-                if len(columns) > 1024 or any(len(name) > 256 or "\n" in name or "\r" in name for name in columns):
-                    raise _DataError("열이 너무 많거나 이름이 깁니다. 열은 1,024개, 이름은 한 줄 256자까지 지원합니다.")
-                dates = {i for i, name in enumerate(columns) if _DATE_NAME.search(name)}
-                ids = {i: set() for i, name in enumerate(columns) if _ID_NAME.search(name)}
-                writer.writerow(columns)
-                continue
-            if len(row) != len(columns):
-                raise _DataError(f"{number}번째 행의 열 개수가 제목 행과 다릅니다. 구분 기호와 빈 열을 확인하세요.")
-            count += 1
+        columns = next(rows)
+        dates = {i for i, name in enumerate(columns) if _DATE_NAME.search(name)}
+        ids = {i: set() for i, name in enumerate(columns) if _ID_NAME.search(name)}
+        writer.writerow(columns)
+        for count, row in enumerate(rows, start=1):
             if count <= 100:
                 dates.update(i for i, value in enumerate(row) if _DATE_VALUE.fullmatch(value.strip()))
             for i in list(ids):
@@ -131,8 +216,6 @@ def prepare_data(source: Path, dest: Path) -> dict:
             writer.writerow(row)
             if output.tell() > _MAX_BYTES:
                 raise _DataError("변환한 CSV가 70MB를 넘습니다. 파일을 줄여 주세요.")
-        if not count:
-            raise _DataError("열 이름과 데이터가 한 행 이상 있는 파일을 선택하세요.")
         stream.flush()
         if output.tell() > _MAX_BYTES:
             raise _DataError("변환한 CSV가 70MB를 넘습니다. 파일을 줄여 주세요.")

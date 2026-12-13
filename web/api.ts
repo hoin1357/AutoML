@@ -1,5 +1,8 @@
 export type Connection = {provider:string, model:string, effort:string, ready:boolean, saved:boolean, has_key:boolean, codex:boolean, note:string}
-export type Profile = {id:string,filename:string,rows:number,columns:string[],dates:string[],ids:string[],warnings:string[]}
+export type Desktop = {enabled:boolean,cpu_threads:number,ram_gb:number,gpu:string|null}
+export type Selection = {ticket:string,entries:{name:string,folder:string,size:number}[]}
+export type Profile = {id:string,filename:string,files?:string[],rows:number,columns:string[],dates:string[],ids:string[],warnings:string[],large?:boolean}
+export type LargeOptions = {target:string,task:'regression'|'binary',features:string[],mode:string,origin:string,group:string,advice:boolean}
 export type Options = {mode:string,id:string,group:string,origin:string,settled:string,lag:number|null}
 export const researchModes={
   guided:{name:'단계별 연구',hint:'분야별 가설을 검토하고, 모델 결합이나 확률 보정이 도움이 되는지 살펴봐요.'},
@@ -11,6 +14,8 @@ export type Summary = {id:string, name:string, created:number, status:string}
 type Result = {primary_metric?:string, score?:number, baseline_score?:number}
 type Stage = {status:string, turns?:number, screen_attempts?:number, candidate_attempts?:number}
 export type Project = Summary & {
+  large?:boolean, stage_message?:string, advice?:string,
+  large_result?:{score:number,baseline_score:number,metric:string,device:string,train_rows:number,holdout_rows:number,model:string,target:string},
   research_mode?:ResearchMode,
   cost?:number, experiments?:{number:number, family:string, metric:string, score:number,qualified:boolean,selected:boolean}[],
   profile:Profile, message:string, filename:string, model:string, provider:string, max_tokens:number, max_seconds:number,
@@ -30,9 +35,9 @@ export async function api<T>(path:string, data?:unknown, launch?:string):Promise
   if(!response.ok) throw Error(value?.detail||'작업을 처리하지 못했습니다. 실행 창을 확인해 주세요.')
   return value
 }
-export function upload(file:File){
+export function upload(...files:File[]){
   const body=new FormData()
-  body.append('file',file)
+  for(const file of files)body.append('file',file,file.name)
   return body
 }
 export const nice=(value:number)=>value.toLocaleString('ko-KR',{maximumFractionDigits:Math.abs(value)<1?5:2})

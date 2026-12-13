@@ -56,10 +56,10 @@ export function Composer({text,change,submit,disabled,children,placeholder}:{tex
   </div>
 }
 
-export function FilePicker({choose,label='파일 첨부',filled=false}:{choose:(file:File)=>void,label?:string,filled?:boolean}){
+export function FilePicker({choose,label='파일 첨부',filled=false,multiple=false,accept='.csv,.xlsx'}:{choose:(files:File[])=>void,label?:string,filled?:boolean,multiple?:boolean,accept?:string}){
   const ref=useRef<HTMLInputElement>(null)
   return <><button className={filled?'primary':'soft'} onClick={()=>ref.current?.click()}><Paperclip/>{label}</button>
-  <input hidden aria-label={label+' 선택'} ref={ref} type="file" accept=".csv,.xlsx" onChange={e=>{if(e.target.files?.[0]) choose(e.target.files[0]);e.target.value=''}}/></>
+  <input hidden aria-label={label+' 선택'} ref={ref} type="file" multiple={multiple} accept={accept} onChange={e=>{if(e.target.files?.length)choose(Array.from(e.target.files));e.target.value=''}}/></>
 }
 
 export function Budget({tokens,mins,set}:{tokens:number,mins:number,set:(t:number,m:number)=>void}){
@@ -79,7 +79,9 @@ export function Budget({tokens,mins,set}:{tokens:number,mins:number,set:(t:numbe
 
 export function FileInfo({profile,remove}:{profile:Profile,remove?:()=>void}){
   return <div className="attachment"><FileSpreadsheet/><div><strong>{profile.filename}</strong>
-    <small>{nice(profile.rows)}행 · {profile.columns.length}열</small></div>
+    <small>{nice(profile.rows)}행 · {profile.columns.length}열{profile.large?' · 대용량 모드':''}</small>
+    {profile.files&&<details><summary>첨부한 파일 {profile.files.length}개</summary>
+      <small>{profile.files.join(' · ')}</small><small>{profile.warnings.join(' ')}</small></details>}</div>
     {remove&&<button className="icon" aria-label="첨부 삭제" onClick={remove}><X/></button>}</div>
 }
 
@@ -131,11 +133,13 @@ export function Intake({profile,settings,start,close,tokens,minutes,busy,error,m
   </Modal>
 }
 
-export function Help({close}:{close:()=>void}){
+export function Help({close,desktop}:{close:()=>void,desktop:boolean}){
   return <Modal title="처음 사용하시나요?" close={close}>
-    <h3>먼저 내 AI 계정을 연결하세요</h3><p>OpenAI API 키를 사용하거나 이미 로그인된 Codex CLI를 선택하세요. API 사용료는 연결한 계정에서 발생합니다.</p>
-    <h3>파일과 함께 목표를 적어주세요</h3><p>한 행에 한 건씩, 첫 줄은 열 이름으로 준비하세요. 70MB 이하 CSV 또는 XLSX의 첫 데이터 시트를 읽어요. 예시 자료도 실제 AI를 호출하면 비용이 듭니다.</p>
-    <h3>상담에서 계획을 확인하세요</h3><p>조건을 수정하거나 제안을 수락하세요. 이후에는 추가 질문 없이 연구합니다. 탭은 닫아도 되지만 PC와 실행 창은 켜 두세요. 진행 중인 프로젝트는 한 번에 하나예요.</p>
+    {desktop&&<><h3>큰 CSV는 첨부 버튼으로 선택하세요</h3><p>UTF-8 CSV를 PC에서 직접 읽어요. 70MB 또는 50만 행을 넘는 CSV에는 대용량 모드가 적용돼요. 예측할 열을 선택하면 AI 연결 없이도 XGBoost로 학습할 수 있어요. 끌어놓기와 엑셀은 70MB까지예요.</p></>}
+    <h3>AI 상담을 받으려면 계정을 연결하세요</h3><p>OpenAI API 키를 사용하거나 이미 로그인된 Codex CLI를 선택하세요. API 사용료는 연결한 계정에서 발생합니다.</p>
+    <h3>파일과 함께 목표를 적어주세요</h3><p>한 행에 한 건씩, 첫 줄은 열 이름으로 준비하세요. CSV 또는 XLSX의 첫 데이터 시트를 읽어요. 예시 자료도 실제 AI를 호출하면 비용이 듭니다.</p>
+    <h3>여러 표는 폴더째 첨부하세요</h3><p>하위 폴더까지 찾아서 선택한 파일만 읽어요. 같은 열을 가진 표는 행을 이어 붙여요. 매출에 매장 정보를 붙이려면 매출 파일을 기준으로 정하고, 매장 정보에는 매장별로 한 행씩 준비하세요.{!desktop&&' 선택한 파일 합계와 합친 표는 각각 70MB까지예요.'}</p>
+    <h3>상담에서 계획을 확인하세요</h3><p>조건을 수정하거나 제안을 수락하세요. 이후에는 추가 질문 없이 연구합니다. {desktop?'창을 닫아도 시스템 트레이에서 작업을 계속해요.':'탭은 닫아도 되지만 PC와 실행 창은 켜 두세요.'} 진행 중인 프로젝트는 한 번에 하나예요.</p>
     <h3>왼쪽 목록에서 결과를 다시 여세요</h3><p>이 PC에 원본과 상담 기록, 보고서가 남아요. 전체 폴더는 공유하지 마세요. 검증에 통과하면 새 자료를 추가 비용 없이 예측할 수 있어요.</p>
     <div className="buttons"><button className="primary" onClick={close}>확인</button></div>
   </Modal>

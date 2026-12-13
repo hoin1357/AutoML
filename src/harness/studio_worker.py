@@ -38,7 +38,7 @@ class _Session:
     def __init__(self, project, meta, transport, state):
         self.project, self.meta, self.state = project, meta, state
         self.transport = transport
-        self.live = transport.live
+        self.live = transport is not None and transport.live
         self.deadline = monotonic() + meta["max_seconds"]
 
     def run_spec(self):
@@ -140,12 +140,29 @@ def run(project, settings):
     atomic_json(project / "state.json", state)
     try:
         meta = read_json(project / "meta.json")
-        session = _Session(project, meta, _transport(settings), state)
-        summary = run_pipeline(
-            data=project / "input.csv", output_dir=project / "run", config=meta.get("config"),
-            customer_client=session.answer, service_client=session,
-            design_budget=session.design_budget, no_public_data=True,
-        )
+        if meta.get("large"):
+            from .studio_large import run_large
+            session = _Session(project, meta, _transport(settings) if meta["config"]["advice"] else None, state)
+            try:
+                run_large(session)
+            except ValueError as exc:
+                # Only show the application's Korean validation messages, never raw library errors.
+                msg = str(exc)
+                if type(exc) is ValueError and msg and "가" <= msg[0] <= "힣":
+                    raise _Stopped(msg) from None
+                raise
+            except _Stopped:
+                raise
+            except Exception:
+                raise _Stopped("대용량 학습을 마치지 못했습니다. 열의 값과 형식, 디스크 공간을 확인하세요.") from None
+            summary = {"status": "completed"}
+        else:
+            session = _Session(project, meta, _transport(settings), state)
+            summary = run_pipeline(
+                data=project / "input.csv", output_dir=project / "run", config=meta.get("config"),
+                customer_client=session.answer, service_client=session,
+                design_budget=session.design_budget, no_public_data=True,
+            )
         session.check_cancel()
         if summary["status"] == "transport_failed":
             raise TransportFailure("design_run", summary["stages"]["design_run"].get("transport_status", "unavailable"))

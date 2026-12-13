@@ -5,7 +5,7 @@ from zipfile import ZipFile
 import pytest
 
 from harness._pipeline_partition import partition_dataset
-from harness.studio_data import build_config, prepare_data
+from harness.studio_data import build_config, prepare_data, prepare_tables
 
 
 pytestmark = pytest.mark.local_contract
@@ -110,3 +110,63 @@ def test_single_prediction_record_is_allowed_but_cannot_be_split(tmp_path):
     assert profile["rows"] == 1
     with pytest.raises(ValueError, match="학습용"):
         build_config(profile, {})
+
+
+def test_append_csv_and_excel_reorders_columns_and_rechecks_ids(tmp_path):
+    excel = pytest.importorskip("openpyxl")
+    first, second, dest = tmp_path / "one.csv", tmp_path / "two.xlsx", tmp_path / "result.csv"
+    first.write_text("주문번호,when,금액\n01,,110\n", encoding="cp949")
+    book = excel.Workbook()
+    book.active.append(["when", "금액", "주문번호"])
+    book.active.append([date(2026, 4, 2), 120, "01"])
+    book.save(second)
+    profile = prepare_tables([first, second], dest)
+    assert profile["rows"] == 2 and not profile["ids"] and profile["dates"] == ["when"]
+    assert "이어 붙" in str(profile["warnings"]) and "UTF-8" in str(profile["warnings"])
+    assert dest.read_text(encoding="utf-8").splitlines() == [
+        "주문번호,when,금액", "01,,110", "01,2026-04-02T00:00:00,120"]
+
+
+def test_join_multiple_lookups_preserves_base_rows_and_exact_text(tmp_path):
+    base, centers, meals, dest = [tmp_path / name for name in ("train.csv", "centers.csv", "meals.csv", "out.csv")]
+    base.write_text("id,center_id,meal_id\n4,01,A\n2,1,B\n1,01,B\n", encoding="utf-8")
+    centers.write_text("city,center_id\n서울,1\n원주,01\n", encoding="utf-8")
+    meals.write_text('meal_id,menu,when\nB,순대,2026-01-03\nA,"빵,우유",2026-01-01\n', encoding="utf-8")
+    profile = prepare_tables([base, centers, meals], dest)
+    assert profile["rows"] == 3 and profile["ids"] == ["id"] and profile["dates"] == ["when"]
+    assert "center_id, meal_id" in str(profile["warnings"]) and "원주" not in str(profile)
+    assert dest.read_text(encoding="utf-8").splitlines() == [
+        "id,center_id,meal_id,city,menu,when", '4,01,A,원주,"빵,우유",2026-01-01',
+        "2,1,B,서울,순대,2026-01-03", "1,01,B,원주,순대,2026-01-03"]
+
+
+@pytest.mark.parametrize("others", [
+    ["other,menu\n1,A"], ["id,store,extra\n1,A,B"], ["store\nA"], ["store,city\nA,X\nA,Y"],
+    ["store,city\nA,X\n ,Y"], ["store,city\nC,X"], ["store,city\nA,X", "id,city\n1,X"],
+    ["store,city\nA,X", "id,store\n2,A"], ["id,store\n2,A", "store,city\nA,X"],
+    ["id,store\n2,A", "id,store\n3"], ["store,city\nA,X", "store,city2\n"], ["id,store\n\x00,A"],
+])
+def test_unsafe_table_combinations_leave_destination_untouched(tmp_path, others):
+    sources = []
+    for i, text in enumerate(["id,store\nsecret,A", *others]):
+        source = tmp_path / f"{i}.csv"
+        source.write_text(text, encoding="utf-8")
+        sources.append(source)
+    dest = tmp_path / "input.csv"
+    dest.write_bytes(b"keep")
+    with pytest.raises(ValueError) as error:
+        prepare_tables(sources, dest)
+    assert "secret" not in str(error.value) and dest.read_bytes() == b"keep"
+
+
+def test_merged_size_limit_and_original_protection(tmp_path, monkeypatch):
+    monkeypatch.setattr("harness.studio_data._MAX_BYTES", 50)
+    base, stores = tmp_path / "one.csv", tmp_path / "two.csv"
+    base.write_bytes(b"id,store\n1,A\n2,A\n3,A\n")
+    stores.write_bytes(b"store,city\nA,SomeLongTownName\n")
+    with pytest.raises(ValueError, match="70MB"):
+        prepare_tables([base, stores], tmp_path / "merged.csv")
+    with pytest.raises(ValueError, match="원본"):
+        prepare_tables([base, stores], stores)
+    assert not (tmp_path / "merged.csv").exists()
+    assert prepare_tables([base], tmp_path / "single.csv")["rows"] == 3

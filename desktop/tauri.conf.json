@@ -1,0 +1,15 @@
+{
+  "productName": "AutoML Studio",
+  "version": "4.0.0",
+  "identifier": "com.hoin1357.automl-studio",
+  "app": {
+    "windows": [],
+    "security": {
+      "capabilities": []
+    }
+  },
+  "bundle": {
+    "active": false,
+    "icon": ["icons/icon.ico"]
+  }
+}

@@ -48,6 +48,9 @@ jobs:
           tests/local/test_studio_worker.py
           tests/local/test_studio_connection.py
           tests/local/test_studio_data.py
+          tests/local/test_studio_desktop.py
+          tests/local/test_studio_parquet.py
+          tests/local/test_studio_large_model.py
           tests/local/test_studio_launcher.py
           tests/local/test_step5_run_pipeline.py
           tests/local/test_components_library.py

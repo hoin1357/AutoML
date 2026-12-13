@@ -1,0 +1,22 @@
+[package]
+name = "automl-studio"
+version = "4.0.0"
+edition = "2021"
+publish = false
+description = "AutoML Studio for Windows"
+
+[[bin]]
+name = "AutoML-Studio"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = "2"
+
+[dependencies]
+tauri = { version = "2.9", features = ["tray-icon"] }
+tauri-plugin-single-instance = "2"
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"] }
+
+[profile.release]
+opt-level = 1
+strip = true

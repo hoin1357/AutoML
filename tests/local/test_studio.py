@@ -47,6 +47,35 @@ def test_session_and_local_request_boundaries(browser):
     assert browser.post("/api/upload", files={"file": ("broken.txt", b"one,two")}).status_code == 400
 
 
+def test_folder_upload_creates_one_draft_with_all_parts(browser, tmp_path):
+    _unlock(browser)
+    files = [("file", ("../jan/sales.csv", b"id,sales\n01,15\n")),
+             ("file", ("feb/sales.csv", b"sales,id\n25,02\n"))]
+    profile = browser.post("/api/upload", files=files).json()
+    assert profile["files"] == ["sales.csv", "sales.csv"]
+    assert profile["rows"] == 2 and profile["ids"] == ["id"]
+    drafts = tmp_path / "projects" / ".drafts"
+    draft = drafts / profile["id"]
+    assert list(drafts.iterdir()) == [draft]
+    assert sorted(p.name for p in draft.iterdir()) == ["input.csv", "profile.json"]
+    assert (draft / "input.csv").read_text(encoding="utf8").splitlines() == ["id,sales", "01,15", "02,25"]
+    assert browser.post("/api/discard/" + profile["id"]).is_success
+    assert not list(drafts.iterdir())
+
+
+def test_folder_upload_checks_all_files_and_cleans_failed_attempts(browser, tmp_path):
+    _unlock(browser)
+    base = ("file", ("train.csv", b"store,sales\nA,10\nA,20\n"))
+    for extra in [("invalid.txt", b"abc"), ("empty.xlsx", b""),
+                  ("store.csv", b"store,city\nA,NY\nA,LA\n")]:
+        response = browser.post("/api/upload", files=[base, ("file", extra)])
+        assert response.status_code == 400
+        assert not list((tmp_path / "projects" / ".drafts").iterdir())
+    profile = browser.post("/api/upload", files=[base, ("file", ("store.csv", b"store,city\nA,NY\n"))]).json()
+    assert profile["rows"] == 2 and profile["columns"] == ["store", "sales", "city"]
+    assert profile["files"] == ["train.csv", "store.csv"]
+
+
 @pytest.fixture
 def prepared(browser, tmp_path, monkeypatch):
     _unlock(browser)

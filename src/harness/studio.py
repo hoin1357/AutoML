@@ -26,7 +26,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, SecretStr
 
-from . import _dashboard
+from . import _dashboard, studio_desktop as desktop
 from ._artifact_io import read_json, write_atomic_bytes
 from .paths import project_root
 from .studio_connection import Connection
@@ -78,17 +78,21 @@ def _checked(base, name):
     return base / name
 
 
-def _ingest(file, temp, dest):
-    suffix = Path(file.filename or "").suffix.lower()
-    if suffix not in {".xlsx", ".csv"}:
-        raise HTTPException(400, "CSV 또는 Excel(.xlsx) 파일을 선택하세요.")
-    if not file.size or file.size > 70_000_000:
-        raise HTTPException(400, "내용이 있는 70MB 이하 파일만 열 수 있습니다.")
-    source = temp / ("source" + suffix)
-    with source.open("xb") as target:
-        shutil.copyfileobj(file.file, target)
+def _ingest(files: list[UploadFile], temp: Path, *, native=False):
+    if any(not f.size for f in files) or sum(f.size for f in files) > 70_000_000:
+        raise HTTPException(400, "빈 파일은 제외하고 합계 70MB 이하로 선택하세요.")
+    sources = []
+    for index, file in enumerate(files):
+        suffix = Path(file.filename or "").suffix.lower()
+        if suffix not in {".xlsx", ".csv"}:
+            raise HTTPException(400, "CSV 또는 Excel(.xlsx) 파일을 선택하세요.")
+        # Client paths are display metadata only, including for duplicate basenames.
+        source = temp / f"source-{index}{suffix}"
+        with source.open("xb") as target:
+            shutil.copyfileobj(file.file, target)
+        sources.append(source)
     try:
-        return prepare_data(source, dest)
+        return desktop.prepare_selected(sources, temp, desktop=native)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from None
 
@@ -193,7 +197,7 @@ def _details(folder):
     rendered = snapshot.get("stages", {}).get("customer_report", {}).get("status") == "completed"
     report = (complete or rendered) and (report_dir / "customer_report.html").is_file()
     can_predict = complete and report and (report_dir / "input_template.csv").is_file() and (
-        snapshot.get("deployment_recommendation") in ("deploy_ml", "deploy_rule")
+        meta.get("large") or snapshot.get("deployment_recommendation") in ("deploy_ml", "deploy_rule")
     )
     results = []
     for path in sorted((folder / "predictions").glob("*.csv"), key=lambda p: p.stat().st_mtime, reverse=True):
@@ -218,13 +222,19 @@ def create_app(storage: Path, origin: str, token: str, *, root=None):
     drafts = storage / ".drafts"
     drafts.mkdir(exist_ok=True)
     # Expire abandoned uploads without touching saved projects.
-    for path in drafts.glob("*/input.csv"):
+    for path in drafts.glob("*/input.*"):
+        if path.suffix not in (".csv", ".parquet"):
+            continue
         if path.stat().st_mtime < time.time() - 86400 and re.fullmatch("[a-f0-9]{32}", path.parent.name):
             path.unlink(missing_ok=True)
             (path.parent / "profile.json").unlink(missing_ok=True)
             with suppress(OSError):
                 path.parent.rmdir()
+    native = os.getenv("AUTOML_DESKTOP") == "1"
+    picker = desktop.Picker() if native else None
     conn = Connection(root)
+    if native and conn.provider == "codex-cli" and conn.public()["codex"]:
+        conn.connect("codex-cli", conn.model, effort=conn.effort)
     lock = threading.Lock()
     children = {}
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
@@ -299,32 +309,66 @@ def create_app(storage: Path, origin: str, token: str, *, root=None):
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from None
 
+    def save_draft(folder, info, names):
+        filename = names[0]
+        if len(names) > 1:
+            filename = f"{Path(filename).stem[:130]} 외 {len(names) - 1}개.csv"
+            info["files"] = names
+        draft = drafts / uuid.uuid4().hex
+        profile = {"id": draft.name, "filename": filename, **info}
+        data = "input.parquet" if info.get("large") else "input.csv"
+        _save(folder / "profile.json", profile)
+        draft.mkdir()
+        (folder / data).rename(draft / data)
+        (folder / "profile.json").rename(draft / "profile.json")
+        return profile
+
+    @app.get("/api/desktop")
+    def hardware():
+        return desktop.hardware(native)
+
+    @app.post("/api/desktop/pick")
+    def pick_files(request: desktop.Pick):
+        if not picker:
+            raise HTTPException(403, "설치형 앱에서만 사용할 수 있습니다.")
+        return picker.pick(request.mode)
+
+    @app.post("/api/desktop/import")
+    def native_upload(request: desktop.Selection):
+        if not picker:
+            raise HTTPException(403, "설치형 앱에서만 사용할 수 있습니다.")
+        paths = picker.resolve(request)
+        with tempfile.TemporaryDirectory(dir=drafts) as tmp:
+            folder = Path(tmp)
+            try:
+                info = desktop.prepare_selected(paths, folder, request.large)
+                return save_draft(folder, info, [p.name[:150] for p in paths])
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from None
+            except OSError:
+                raise HTTPException(400, "선택 파일과 사용 가능한 디스크 공간을 확인하세요.") from None
+
     @app.post("/api/upload")
-    def upload(file: UploadFile | None = None, demo: bool = False):
-        ident = uuid.uuid4().hex
+    def upload(file: list[UploadFile] | None = None, demo: bool = False):
         with tempfile.TemporaryDirectory(dir=drafts) as tmp:
             folder = Path(tmp)
             if demo:
                 _houses(root, folder / "houses.csv")
                 info = prepare_data(folder / "houses.csv", folder / "input.csv")
-                filename = "주택 거래 예시.csv"
+                names = ["주택 거래 예시.csv"]
             elif file:
-                info = _ingest(file, folder, folder / "input.csv")
-                filename = Path(file.filename).name[:150]
+                info = _ingest(file, folder, native=native)
+                names = [Path(item.filename.replace("\\", "/")).name[:150] for item in file]
             else:
                 raise HTTPException(400, "자료를 첨부하세요.")
-            profile = {"id": ident, "filename": filename, **info}
-            draft = drafts / ident
-            draft.mkdir()
-            (folder / "input.csv").rename(draft / "input.csv")
-            _save(draft / "profile.json", profile)
-        return profile
+            return save_draft(folder, info, names)
 
     @app.post("/api/discard/{ident}")
     def discard(ident: str):
         with lock:
             draft = _checked(drafts, ident)
             (draft / "input.csv").unlink(missing_ok=True)
+            (draft / "input.parquet").unlink(missing_ok=True)
             (draft / "profile.json").unlink(missing_ok=True)
             draft.rmdir()
         return {"ok": True}
@@ -349,9 +393,15 @@ def create_app(storage: Path, origin: str, token: str, *, root=None):
         with lock:
             draft = _checked(drafts, body.draft)
             profile = read_json(draft / "profile.json")
+            large = bool(profile.get("large"))
             try:
-                cfg = build_config(profile, body.options)
-                settings = conn.settings()
+                if large:
+                    from .studio_large import large_config
+                    cfg = large_config(profile, body.options)
+                    settings = conn.settings() if cfg["advice"] else {"provider": "local", "model": "XGBoost"}
+                else:
+                    cfg = build_config(profile, body.options)
+                    settings = conn.settings()
             except ValueError as exc:
                 raise HTTPException(400, str(exc)) from None
             for k in list(children):
@@ -366,7 +416,9 @@ def create_app(storage: Path, origin: str, token: str, *, root=None):
                     "research_mode": body.research_mode, "max_tokens": body.max_tokens, "max_seconds": body.max_seconds,
                     "input_price": body.input_price, "output_price": body.output_price,
                     "model": settings["model"], "provider": settings["provider"]}
-            (draft / "input.csv").rename(folder / "input.csv")
+            meta["large"] = large
+            data = "input.parquet" if large else "input.csv"
+            (draft / data).rename(folder / data)
             _save(folder / "meta.json", meta)
             (draft / "profile.json").unlink()
             draft.rmdir()
@@ -428,7 +480,8 @@ def create_app(storage: Path, origin: str, token: str, *, root=None):
             raise HTTPException(409, "중단된 의뢰만 다시 준비할 수 있습니다.")
         draft = drafts / uuid.uuid4().hex
         draft.mkdir()
-        shutil.copyfile(folder / "input.csv", draft / "input.csv")
+        data = "input.parquet" if meta.get("large") else "input.csv"
+        shutil.copyfile(folder / data, draft / data)
         profile = {**meta["profile"], "id": draft.name, "filename": meta["filename"]}
         _save(draft / "profile.json", profile)
         return profile
@@ -460,7 +513,7 @@ def create_app(storage: Path, origin: str, token: str, *, root=None):
         with tempfile.TemporaryDirectory(dir=folder) as tmp:
             temp = Path(tmp)
             data = temp / "input.csv"
-            profile = _ingest(file, temp, data)
+            profile = _ingest([file], temp)
             with (folder / "run/08_report/input_template.csv").open(encoding="utf-8-sig", newline="") as f:
                 expected = set(next(csv.reader(f)))
             columns = set(profile["columns"])
@@ -470,7 +523,11 @@ def create_app(storage: Path, origin: str, token: str, *, root=None):
                 raise HTTPException(400, f"입력 양식과 열이 다릅니다. 빠진 열은 {missing or '없음'}, 추가된 열은 {extra or '없음'}입니다.")
             result = temp / "result.csv"
             try:
-                summary = predict_new_data(folder / "run", data, result)
+                if read_json(folder / "meta.json").get("large"):
+                    from .studio_large_model import predict_large
+                    summary = {"rows": predict_large(folder / "run/model", data, result)}
+                else:
+                    summary = predict_new_data(folder / "run", data, result)
             except Exception:
                 raise HTTPException(400, "값의 형식과 날짜, 중복 ID를 확인하세요. 연구 당시 설치 환경과 승인 기록도 필요합니다.") from None
             name = uuid.uuid4().hex
@@ -484,6 +541,8 @@ def create_app(storage: Path, origin: str, token: str, *, root=None):
 
 def main():
     import uvicorn
+    if os.getenv("AUTOML_DESKTOP") == "1":
+        desktop.configure_desktop()
     root = project_root()
     storage = Path(os.getenv("AUTOML_STUDIO_DIR") or Path.home() / ".harness" / "studio" / "projects").resolve()
     with socket.socket() as sock:
@@ -493,6 +552,8 @@ def main():
         url = f"{origin}/#launch={token}"
         app = create_app(storage, origin, token, root=root)
         server = uvicorn.Server(uvicorn.Config(app, log_level="warning", access_log=False))
+        if os.getenv("AUTOML_DESKTOP") == "1":
+            desktop.watch_parent(server)
 
         def open_window():
             while not server.started and not server.should_exit:

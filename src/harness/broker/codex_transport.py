@@ -80,7 +80,7 @@ class CodexEphemeralTransport:
             command = [
                 self._executable, "exec", "--ephemeral", "--skip-git-repo-check",
                 "--ignore-user-config", "--ignore-rules", "-s", "read-only",
-                "-C", str(workspace), "-m", self._model,
+                "-C", str(workspace), *([] if self._model == "codex-default" else ["-m", self._model]),
                 "-c", f'model_reasoning_effort="{self._reasoning_effort}"',
                 "-c", 'approval_policy="never"', "-c", 'web_search="disabled"',
                 "-c", "project_doc_max_bytes=0",
