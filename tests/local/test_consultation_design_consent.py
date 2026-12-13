@@ -72,9 +72,78 @@ def dispatch(broker, turns, *, scope=SCOPE, sources=None, verified_metadata=None
     return broker.dispatch(scope, state, inputs).envelope
 
 
+def archived_signal_broker(*steps):
+    # Reproduce recorded turns that cite signal IDs published only by the old consultation vocabulary.
+    release = PromptRelease.load(PROMPTS, version="2.4.0", revision="prompt-compression.1")
+    return AutoMessageBroker(release, ScriptedTransport(steps), require_decision_terms=True)
+
+
 def broker_for(*steps, strict=True, version=None):
     return AutoMessageBroker(PromptRelease.load(PROMPTS, version=version), ScriptedTransport(steps),
                              require_decision_terms=strict)
+
+
+def test_deployment_condition_does_not_authorize_or_revoke_a_separate_input_request():
+    from harness.broker.service import _conditional_input_request
+    assert not _conditional_input_request("사전 정보 10개를 모두 활용해 주세요. 교차검증 결과가 기준보다 높으면 도입하겠습니다.")
+    assert _conditional_input_request("검증 결과가 기준보다 높으면 사전 정보 10개를 모두 활용해 주세요.")
+    assert _conditional_input_request("아직 고민 중입니다. 검증 후 오차가 줄어들면 입력을 추가하고 도입하겠습니다.")
+
+
+def test_unconditional_input_request_and_later_operating_threshold():
+    from harness.broker.service import _conditional_input_request, _all_input_counts, _input_clauses
+    text = ("번호와 결과만 빼고 판단할 때 볼 수 있는 정보는 전부 활용하는 걸로 해 주세요. "
+            "기존보다 손실이 뚜렷하게 줄면 바로 현장에서 참고하겠습니다.")
+    assert not _conditional_input_request(text)
+    assert _all_input_counts(_input_clauses(text)) == [None]
+    assert _conditional_input_request("검증해 주세요. 손실이 줄면 입력을 추가하고 현장에서 참고하겠습니다.")
+    assert not _all_input_counts(_input_clauses("정보는 전부 활용하는 것이 맞나요?"))
+
+
+def test_revision_distinguishes_withdrawn_limits_from_requested_values():
+    from harness.broker.service import _requested_numbers
+    assert _requested_numbers("가격에 1을 더한 값을 예측하고 속성을 24개로 한정하지 말고 폭넓게 활용해 주세요.") == {"1"}
+    assert _requested_numbers("하루 20건 말고 10건만 보겠습니다. 손해는 두 배로 해 주세요.") == {"10", "2"}
+    assert _requested_numbers("설명을 24개로 제한해 주세요.") == {"24"}
+    assert _requested_numbers("현재는 12.5% 정도라 손해를 3배로 반영해 주세요.") == {"3"}
+    assert _requested_numbers("목표는 12% 이상으로 해 주세요.") == {"12"}
+
+
+@pytest.mark.parametrize("ratio", [5, 6])
+def test_revision_preserves_cost_without_requiring_incidental_statistics(ratio):
+    first = offer()
+    revised = deepcopy(first)
+    revised["payload"].update(
+        adjustment_reason="customer_revision", source_turn_ids=["u2"],
+        proposed_direction=f"놓치는 손해를 {ratio}배로 반영해 기존 항목으로 비교합니다.",
+    )
+    revised["payload"]["decision_terms"].update(miss_cost=ratio, error_asymmetry=f"놓치는 손해 {ratio}배")
+    broker = revision_broker("6", first, revised)
+    dispatch(broker, [OPENING])
+    turns = [OPENING, *exchange(first, "revise", "제안하신 1개 항목과 비교 기준은 좋습니다. "
+                                "현재 비율이 11% 정도라 놓치는 손해를 5배로 반영해 주세요.")]
+    if ratio == 5:
+        assert dispatch(broker, turns)["action"] == "propose_scope_adjustment"
+    else:
+        with pytest.raises(BrokerError):
+            dispatch(broker, turns)
+
+
+@pytest.mark.parametrize("offered", [10, 20, 30])
+def test_capacity_revision_does_not_require_the_old_limit_in_the_new_terms(offered):
+    first = offer()
+    first["payload"]["decision_terms"]["capacity"] = 20
+    revised = checklist_revision(first, "u2")
+    revised["payload"].update(proposed_direction="한 묶음에 10명까지만 확인합니다.")
+    revised["payload"]["decision_terms"].update(capacity=offered, action="한 묶음에 10명까지만 확인")
+    broker = revision_broker("6", first, revised)
+    dispatch(broker, [OPENING])
+    turns = [OPENING, *exchange(first, "revise", "20명이라고 했지만 한 묶음에 딱 10명까지만 확인할게요.")]
+    if offered == 10:
+        assert dispatch(broker, turns)["action"] == "propose_scope_adjustment"
+    else:
+        with pytest.raises(BrokerError):
+            dispatch(broker, turns)
 
 
 def test_original_is_preserved_and_unknowns_survive_offer_and_receipt():
@@ -185,11 +254,12 @@ def test_missing_signals_are_checked_against_visible_metadata_even_if_adviser_om
     no_sales = {"tables": [{"table_id": "store_lookup", "columns": ["store_id"]}]}
     step["payload"]["decision_terms"].update(grain_columns=[ref("store_id", "store_lookup")], signal_columns=[])
     sources = {"meta": no_sales, "additional_metadata": META}
+    broker = archived_signal_broker(step)
     if expected:
-        assert dispatch(broker_for(step), [OPENING], sources=sources)["action"] == "propose_scope_adjustment"
+        assert dispatch(broker, [OPENING], sources=sources)["action"] == "propose_scope_adjustment"
     else:
         with pytest.raises(BrokerError, match="LLM_SEMANTIC_INVALID"):
-            dispatch(broker_for(step), [OPENING], sources=sources)
+            dispatch(broker, [OPENING], sources=sources)
 
 
 @pytest.mark.parametrize("choice", ["revise", "keep_original"])
@@ -290,7 +360,8 @@ def mta_daily_offer():
         source_turn_ids=["customer-1"], questions=["이 조건으로 다음 날 이용객 수를 예측할까요?"],
         recommended_track="predictive_modeling", proposed_grain="날짜 × 교통수단",
         proposed_direction="다음 날 교통수단별 일일 이용객 수 예측을 유지합니다.",
-        adjustment_reason=None, data_evidence_ids=["data-profile"], unobserved_signals=["holiday"],
+        # A calendar can be requested without declaring an unverified signal ID.
+        adjustment_reason=None, data_evidence_ids=["data-profile"], unobserved_signals=[],
         required_additional_data=["공휴일 전후 구간을 따로 평가할 때 미국 연방 공휴일 달력"],
         decision_terms={
             "original_option": original, "keep_original": True, "action": "인력과 배차 준비 검토",
@@ -328,6 +399,14 @@ def test_mta_daily_proposal_distinguishes_optional_data_from_infeasible_requests
         assert actual["payload"].get("adjustment_reason") == reason
         for field in ("unobserved_signals", "required_additional_data", "infeasible_requests"):
             assert actual["payload"][field] == payload[field]
+
+
+def test_a_missing_calendar_cannot_be_claimed_as_a_measured_signal():
+    opening, proposal, scope, sources = mta_daily_offer()
+    proposal["payload"]["unobserved_signals"] = ["holiday"]
+    with pytest.raises(BrokerError) as error:
+        dispatch(broker_for(proposal), [opening], scope=scope, sources=sources)
+    assert error.value.reason == "invalid_unobserved_signals"
 
 
 def test_mta_daily_numeric_revision_reaches_handoff_after_acceptance():
@@ -404,6 +483,42 @@ def test_active_offer_cannot_count_rejected_or_untested_terms_as_accepted(field,
     step["payload"][field] = value
     with pytest.raises(BrokerError, match="LLM_SEMANTIC_INVALID"):
         dispatch(broker_for(step), [OPENING])
+
+
+@pytest.mark.parametrize("column", ["units_sold", "unrelated"])
+def test_requested_exclusion_can_precede_a_display_instruction(column):
+    first = offer()
+    revised = deepcopy(first)
+    revised["payload"].update(adjustment_reason="customer_revision", source_turn_ids=["u2"],
+                              excluded_inputs=[column], proposed_direction="측정 기록에서 수량을 제외하고 검토합니다.")
+    revised["payload"]["decision_terms"]["signal_columns"] = []
+    broker = broker_for(first, revised)
+    dispatch(broker, [OPENING])
+    turns = [OPENING, *exchange(first, "revise", "수량(units_sold)은 측정 뒤에만 압니다. "
+                                "기록에서 빼 주세요. 최종 합의에 변경된 내용을 명시해 주세요.")]
+    if column == "units_sold":
+        assert dispatch(broker, turns)["payload"]["excluded_inputs"] == [column]
+    else:
+        with pytest.raises(BrokerError):
+            dispatch(broker, turns)
+
+
+@pytest.mark.parametrize("capacity", [None, 5])
+def test_translation_of_displayed_terms_never_authorizes_a_capacity_change(capacity):
+    first = offer()
+    first["payload"]["accepted_terms"] = ["Review each store"]
+    revised = deepcopy(first)
+    revised["payload"].update(adjustment_reason="customer_revision", source_turn_ids=["u2"],
+                              accepted_terms=["점포별 검토"], proposed_direction="각 점포의 재고를 검토합니다.")
+    revised["payload"]["decision_terms"]["capacity"] = capacity
+    broker = broker_for(first, revised)
+    dispatch(broker, [OPENING])
+    turns = [OPENING, *exchange(first, "revise", "내용은 그대로 두고 전부 한국어로 다시 보여 주세요.")]
+    if capacity is None:
+        assert dispatch(broker, turns)["action"] == "propose_scope_adjustment"
+    else:
+        with pytest.raises(BrokerError):
+            dispatch(broker, turns)
 
 
 def test_active_offer_keeps_rejected_inputs_during_a_later_customer_revision():
@@ -530,6 +645,19 @@ def test_documented_or_observed_signals_cannot_be_declared_unobserved(status, al
             dispatch(broker_for(step), [OPENING], sources=sources)
 
 
+def test_another_profiles_observed_measurement_overrides_an_all_missing_column():
+    step = offer()
+    step["payload"].update(adjustment_reason="feasibility_limit", infeasible_requests=["No values."],
+                           required_additional_data=["a measurement"], unobserved_signals=["reading"])
+    empty = {"table_id": "a", "columns": [{"name": "reading", "missing_rate": 1}]}
+    sources = {"meta": {"tables": [*META["tables"], empty]}}
+    assert dispatch(broker_for(step), [OPENING], sources=sources)["action"] == "propose_scope_adjustment"
+    sources["other"] = {"tables": [{"table_id": "b", "columns": ["reading"]}]}
+    with pytest.raises(BrokerError) as error:
+        dispatch(broker_for(step), [OPENING], sources=sources)
+    assert error.value.reason == "invalid_unobserved_signals"
+
+
 def test_added_value_requires_a_grounded_unit_and_signal_while_a_data_hold_can_lack_them():
     step = offer()
     terms = step["payload"]["decision_terms"]
@@ -539,6 +667,8 @@ def test_added_value_requires_a_grounded_unit_and_signal_while_a_data_hold_can_l
     step["payload"].update(adjustment_reason="feasibility_limit", recommended_track="blocked_needs_data",
                            infeasible_requests=["No opening stock"], required_additional_data=["a stock count"],
                            unobserved_signals=["inventory_quantity"])
+    assert dispatch(archived_signal_broker(step), [OPENING])["payload"]["decision_terms"]["signal_columns"] == []
+    step["payload"]["unobserved_signals"] = []
     assert dispatch(broker_for(step), [OPENING])["payload"]["decision_terms"]["signal_columns"] == []
 
 

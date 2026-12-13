@@ -204,6 +204,68 @@ def test_offline_rejects_live_calls_before_reading_customer_data(tmp_path):
     assert not client.contexts and not (tmp_path / "run").exists()
 
 
+@pytest.mark.parametrize(("text", "choice"), [
+    ("네, 이 제안에 동의합니다. 이대로 진행해 주세요.", "accept"),
+    ("이 제안을 수락합니다!", "accept"),
+    ("수락", "accept"),
+    ("네", "revise"),
+    ("동의합니다?", "revise"),
+    ("수락합니다. 다만 금요일은 빼 주세요.", "revise"),
+    ("이 제안에 동의하지 않아요.", "revise"),
+    ("거절", "decline"),
+])
+def test_interactive_acceptance_requires_a_whole_unconditional_reply(text, choice):
+    from harness._pipeline_intake import _customer_reply
+
+    turns = [{"turn_id": "proposal-2", "text": "제안입니다."}]
+    reply = _customer_reply(lambda _: text, turns, offer=True)
+    assert reply["scope_response"] == {"proposal_turn_id": "proposal-2", "choice": choice}
+    assert _customer_reply(lambda _: text, turns, offer=False) == {"utterance": text}
+
+
+def test_supplement_is_not_labeled_as_an_external_source_and_past_receipts_still_bind():
+    from harness.contracts.consultation import matches_consultation_offer, render_consultation_offer
+
+    payload = _customer_offer("customer-1")["payload"]
+    payload["enrichment_suggestions"] = ["기존 자료 안에서 두 번째 결과도 검토"]
+    shown = render_consultation_offer(payload)
+    assert "추가 활용 제안 — 기존 자료" in shown
+    old = shown.replace("추가 활용 제안 — ", "확인할 외부 자료 — ")
+    for text in (shown, old):
+        assert matches_consultation_offer(text, payload)
+        assert not matches_consultation_offer(text.replace("두 번째", "세 번째"), payload)
+
+
+def test_secondary_outcomes_require_a_single_named_primary_and_are_never_inputs(tmp_path):
+    from harness.contracts.consultation import DecisionTerms
+    from harness.pipeline import _execution_config
+
+    refs = [{"table_id": "records", "column": name} for name in ("extra", "primary")]
+    fields = dict(original_option="처리량", keep_original=True, action="인력 준비", decision_time="시작 전",
+                  comparison="중앙값", grain_columns=[dict(table_id="records", column="key")],
+                  signal_columns=[], outcome_columns=refs, prediction_kind="quantity",
+                  accepted_external_tables=[], rejected_external_tables=[])
+    terms = DecisionTerms(**fields, alternative_outcomes=refs[:1])
+    for invalid in (refs, refs[:1] * 2, [dict(table_id="other", column="extra")]):
+        with pytest.raises(ValueError):
+            DecisionTerms(**fields, alternative_outcomes=invalid)
+    with pytest.raises(ValueError):
+        DecisionTerms(**{**fields, "signal_columns": refs[:1]}, alternative_outcomes=refs[:1])
+    data = tmp_path / "records.csv"
+    data.write_text("x,extra,primary\n1,5,9\n2,6,10\n3,7,11\n")
+    package = SimpleNamespace(decision_terms=terms.model_dump(), feature_available_on={}, approved_inputs=["x"],
+                              outcome_bindings={"primary": {("records", "primary"): {"integer"}}})
+    partition = SimpleNamespace(holdout_start=None, holdout_sha256="unread", metadata={
+        "strategy": "kfold", "outcome_sources": {r["column"]: r for r in refs}})
+    config = _execution_config({}, package, partition, data)
+    assert config["target_col"] == "primary" and config["feature_cols"] == ["x"]
+    with pytest.raises(ValueError):
+        _execution_config({"target_col": "extra"}, package, partition, data)
+    package.decision_terms = {}
+    with pytest.raises(ValueError, match="Specify one"):
+        _execution_config({}, package, partition, data)
+
+
 def test_auto_task_uses_development_labels_and_respects_explicit_regression(tmp_path):
     from harness.pipeline import _execution_config
 
@@ -215,6 +277,29 @@ def test_auto_task_uses_development_labels_and_respects_explicit_regression(tmp_
         "strategy": "kfold", "outcome_sources": {"resolved": {"table_id": "events", "column": "resolved"}}})
     assert _execution_config({}, package, partition, data)["task"] == "binary"
     assert _execution_config({"task": "regression"}, package, partition, data)["task"] == "regression"
+    assert _execution_config({"split_mode": "kfold"}, package, partition, data)["split_mode"] == "kfold"
+    partition.metadata["observation_key"] = "row_key"
+    assert "split_mode" not in _execution_config({"split_mode": "kfold"}, package, partition, data)
+    config = _execution_config({"split_mode": "kfold", "task": "regression"}, package, partition, data)
+    assert config["split_mode"] == "kfold"
+    package.decision_terms = {"prediction_kind": "quantity"}
+    assert _execution_config({}, package, partition, data)["task"] == "regression"
+    data.write_text("count,resolved\n13,1\n7,2\n2,3\n", encoding="utf-8")
+    assert _execution_config({}, package, partition, data)["task"] == "regression"
+    package.decision_terms = {"prediction_kind": "category"}
+    classified = _execution_config({"split_mode": "kfold"}, package, partition, data)
+    assert classified["task"] == "multiclass" and "split_mode" not in classified
+    # Studio may find a real identifier instead of generating an observation key.
+    del partition.metadata["observation_key"]
+    data.write_text("id,count,resolved\nx,13,1\ny,7,2\nz,2,3\n", encoding="utf-8")
+    supplied = {"row_id_col": "id", "split_mode": "kfold"}
+    classified = _execution_config(supplied, package, partition, data, automatic_static=True)
+    assert classified["task"] == "multiclass" and "split_mode" not in classified
+    assert classified["row_id_col"] == "id" and classified["feature_cols"] == ["count"]
+    assert _execution_config(supplied, package, partition, data)["split_mode"] == "kfold"
+    assert partition.metadata["strategy"] == "kfold"
+    with pytest.raises(ValueError, match="agreed prediction kind"):
+        _execution_config({"task": "regression"}, package, partition, data)
 
 
 def test_unmapped_critical_slice_reports_a_hold_without_another_consultation(tmp_path):
@@ -237,6 +322,25 @@ def test_unmapped_critical_slice_reports_a_hold_without_another_consultation(tmp
     assert summary == _read_json(output / "pipeline_summary.json")
     assert "busy" in (output / "08_report/customer_report.md").read_text(encoding="utf-8")
     assert not (output / "07_design_run").exists()
+
+
+def test_insufficient_validation_rows_retries_then_explains_the_unscored_plan(tmp_path):
+    from harness.pipeline import run_pipeline
+
+    data = tmp_path / "events.csv"
+    _write_dataset(data, model=False)
+    client = RecordingTransport([_ontology_response(), _split_response(), _split_response()])
+    output = tmp_path / "run"
+    summary = run_pipeline(data=data, agreement=evidence(), service_client=client, output_dir=output,
+                           config=_config(model=False), max_attempts=2, split_min_val_rows=100000, offline=True)
+    assert summary["status"] == "evaluation_criteria_unresolved" and summary["holdout"]["status"] == "skipped"
+    assert len(client.contexts) == 3
+    report = _read_json(output / "08_report/customer_report.json")
+    assert not report["holdout_scored"] and not (output / "07_design_run").exists()
+    evidence_text = report["limitations"][0]
+    assert "2회" in evidence_text and "100,000건" in evidence_text and "부족한 구간" in evidence_text
+    assert "다시 평가" in evidence_text
+    assert "100,000건" in (output / "08_report/customer_report.md").read_text(encoding="utf-8")
 
 
 def test_ontology_cannot_reopen_customer_conversation(tmp_path):
@@ -1354,7 +1458,8 @@ def test_offline_attachment_keeps_the_original_holdout_identity(tmp_path):
         encoding="utf-8",
     )
     output = tmp_path / "run"
-    partition = partition_dataset(source, output, target="y", holdout_start="2024-07-03T12:00:00Z")
+    partition = partition_dataset(source, output, target="y", time_column="origin", target_on_column="target_on",
+                                  holdout_start="2024-07-03T12:00:00Z")
     approval = _approval(tmp_path)
     agreement = evidence()
     terms = {"accepted_external_tables": [approval.table_id],

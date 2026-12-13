@@ -496,13 +496,18 @@ def consultation_revision_schema(schema: dict) -> dict:
         "decision_terms", "proposed_direction", "adjustment_reason",
     }]
     editable.extend(f"decision_terms.{key}" for key in terms if key != "original_option")
+    # Include typed values accepted by the full proposal in the patch wire format.
+    references = {choice["$ref"] for field in terms.values()
+                  for choice in field.get("anyOf", [field]) if "$ref" in choice}
+    nested = {ref.rsplit("/", 1)[-1] for ref in references}
     change = {
         "type": "object", "additionalProperties": False, "required": ["field", "value"],
         "properties": {
             "field": {"type": "string", "enum": editable},
             "value": {"anyOf": [
                 {"type": kind} for kind in ("string", "number", "boolean", "null")
-            ] + [{"type": "array", "items": {"anyOf": [{"type": "string"}, {"$ref": "#/$defs/DecisionColumn"}]}}]},
+            ] + [{"type": "array", "items": {"anyOf": [{"type": "string"}, {"$ref": "#/$defs/DecisionColumn"}]}}]
+              + [{"$ref": ref} for ref in sorted(references)]},
         },
     }
     revised = {
@@ -516,7 +521,7 @@ def consultation_revision_schema(schema: dict) -> dict:
     }
     return {
         "type": "object", "additionalProperties": False, "required": ["action", "payload"],
-        "$defs": {key: definitions[key] for key in ("DecisionColumn", "ConsultationQuestions")},
+        "$defs": {key: definitions[key] for key in ("DecisionColumn", "ConsultationQuestions", *sorted(nested))},
         "properties": {
             "action": {"type": "string", "enum": ["propose_scope_adjustment", "ask_questions"]},
             "payload": {"anyOf": [revised, {"$ref": "#/$defs/ConsultationQuestions"}]},

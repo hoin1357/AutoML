@@ -21,6 +21,14 @@ def _read(path):
         return db.execute("SELECT * FROM read_parquet(?)", [str(path)]).fetchall()
 
 
+def test_mixed_delimiters_on_disk_preserve_quoted_values_and_names(tmp_path):
+    first = _csv(tmp_path / "one.csv", '\nid;tag;value\n001;"left;right";"1,5"\n')
+    second = _csv(tmp_path / "two.csv", 'tag\tvalue\tid\n"q\tq"\t3\t002\n')
+    dest = tmp_path / "result.parquet"
+    assert prepare_parquet([first, second], dest)["columns"] == ["id", "tag", "value"]
+    assert _read(dest) == [("001", "left;right", "1,5"), ("002", "q\tq", "3")]
+
+
 def test_append_csv_by_name_rechecks_id_beyond_first_100_rows(tmp_path):
     first = _csv(tmp_path / "1.csv", "id,when,v\n" + "".join(f"{i:03},2026-01-01,0\n" for i in range(120)))
     second = _csv(tmp_path / "2.CSV", '\n v, id ,when\n"세종,서울",000,\n')

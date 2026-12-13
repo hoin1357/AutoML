@@ -466,7 +466,7 @@ def test_pipeline_attaches_verified_public_inputs_without_explicit_acceptance(tm
         encoding="utf-8",
     )
     output = tmp_path / "run"
-    partition = partition_dataset(source, output, target="amount", holdout_start="2024-07-08T12:00:00Z",
+    partition = partition_dataset(source, output, target="amount", time_column="origin", holdout_start="2024-07-08T12:00:00Z",
                                   target_maturity_days=0)
     intake = IntakeResult(agreement, ontology, {}, "ledger", tmp_path, tmp_path / "operator_data_requests.json",
                           (_approval(tmp_path),), "decision", ("public_holidays",), True)

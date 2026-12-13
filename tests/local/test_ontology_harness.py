@@ -326,7 +326,8 @@ def test_active_ontology_prompt_keeps_snapshot_inputs_with_time_limitations():
     assert "프로파일에 행별 결정·기록 시각 열이 없으면" in instruction
     assert "고객이 스냅샷이나 K-fold를 언급하지 않아도" in instruction
     assert "`role='input'`, `availability='static'`" in instruction
-    assert "합의한 `signal_columns`와 비교 구간 열(예: `hotel`, `group`)을 포함" in instruction
+    assert "합의한 `signal_columns`와 비교 구간 열을 포함" in instruction
+    assert "과거 행에서만 볼 수 있는 열은 현재 행의 입력으로 허용하지 않는다" in instruction
     assert "별도 데이터 사전이 없거나 행별 조회 시각이 없거나 열 이름이 짧다는 이유만으로 빼지 않는다" in instruction
     assert "`observations`의 `kind='caveat'`로 한 번만 적는다. 운영 전에 확인할 자료는 `gaps`에 남긴다." in instruction
     assert len((ROOT / "prompts" / "ontology.md").read_text(encoding="utf-8").splitlines()) <= 30

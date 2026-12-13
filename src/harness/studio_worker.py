@@ -12,13 +12,14 @@ from ._resources import plan_resources
 from .broker import BrokerError
 from .broker.codex_transport import CodexCLITransport
 from .broker.transport import OpenAIResponsesTransport, TransportFailure, observe_attempts
+from .model_lab.kitchen import worker_deadline
 from .model_lab.orchestration import DesignBudget
 from .model_lab.orchestration.journal import atomic_json
 from .model_lab.referee import screen_training_limit
 from .model_lab.runtime.common import worker_thread_budget
 from .pipeline import _finish_pipeline, run_pipeline
 from .studio_desktop import input_name
-from .studio_overview import prepare_choice, review_tables
+from .studio_overview import prepare_choice, review_tables, single_file_role
 
 
 class _Stopped(RuntimeError):
@@ -48,6 +49,8 @@ def _transport(settings):
 
 class _Session:
     """Adapt pipeline text prompts to the UI and meter every model attempt."""
+
+    derive_observation_fields = True
 
     def __init__(self, project, meta, transport, state, *, allow_brief_effort=True):
         self.project, self.meta, self.state = project, meta, state
@@ -91,7 +94,8 @@ class _Session:
         seconds, tokens = self.remaining()
         return DesignBudget(research_mode=self.meta.get("research_mode", "guided"),
                             max_tokens=tokens, max_runtime_seconds=seconds, allow_library_install=False,
-                            reserve_finalization=True)
+                            reserve_finalization=not self.meta.get("search_only", False),
+                            search_only=self.meta.get("search_only", False), challenge_early_promote=True)
 
     def eda_turns_left(self, remaining):
         """Keep roughly half the post-split budget for design, using observed costs."""
@@ -125,6 +129,8 @@ class _Session:
         timeout = context.timeout_seconds
         if seconds is not None:
             timeout = min(seconds, timeout or seconds)
+        if self.live:
+            self.publish(llm_in_flight=True)
         result = self.transport.send(replace(
             context, timeout_seconds=timeout,
             max_output_tokens=output_tokens,
@@ -140,7 +146,7 @@ class _Session:
         used = (result.input_tokens or 0) + (result.output_tokens or 0)
         if context.role == "ontology_search_eda":
             self.eda_costs.append((monotonic() - started, used))
-        self.publish(tokens=self.state["tokens"] + used)
+        self.publish(tokens=self.state["tokens"] + used, llm_in_flight=False)
         self.check_cancel()
         return result
 
@@ -161,10 +167,10 @@ class _Session:
                      waited_seconds=self.state.get("waited_seconds", 0) + paused)
         return read_json(reply)
 
-    def overview(self, tables, feedback=""):
+    def overview(self, tables, feedback="", *, confirmed_history=False):
         self.publish(reviewing=True)
         try:
-            return review_tables(self, tables, feedback)
+            return review_tables(self, tables, feedback, confirmed_history=confirmed_history)
         finally:
             self.publish(reviewing=False)
 
@@ -176,10 +182,24 @@ class _Session:
             messages.append({"role": "user", "text": self.first_message})
         else:
             self.first_message = "\n".join(m["text"] for m in messages if m["role"] == "user")
+        role = single_file_role(source) if len(tables) == 1 else ""
+        if role in {"predict", "submission"}:
+            raise _Stopped("예측·평가 전용 자료나 제출 양식은 학습에 쓸 수 없습니다. 과거 결과가 기록된 자료를 선택하세요.")
+        confirmed = False
+        if role == "ambiguous":
+            messages.append({"role": "assistant", "text": (
+                "파일 이름만으로는 실험 기록인지 평가용 자료인지 알 수 없어요. 이미 결과를 관측했고 학습에 사용해도 되는 "
+                "자료라면 ‘과거 기록’이라고 입력해 주세요. 예측·평가 전용이면 ‘중단’이라고 입력해 주세요."
+            )})
+            text = self.wait_for_reply()["text"]
+            messages.append({"role": "user", "text": text})
+            if text.strip() != "과거 기록":
+                raise _Stopped("학습 가능한 과거 기록으로 확인되지 않았습니다. 예측·평가용 자료는 학습하지 않습니다.")
+            confirmed = True
         feedback = ""
         repairing = False
         while True:
-            review = self.overview(tables, feedback)
+            review = self.overview(tables, feedback, confirmed_history=confirmed)
             if review and review["strategy"] == "clarify":
                 messages.append({"role": "assistant", "text": review["direction"] + "\n" + review["question"]})
                 text = self.wait_for_reply(review={"roles": review["roles"]})["text"]
@@ -379,11 +399,16 @@ def run(project, settings, *, prior_intake=None):
                               size_bytes=data.stat().st_size)
         public_research = meta.get("public_research") is True
         # Keep trial budgets constant across candidates in this run.
-        with worker_thread_budget(plan.threads), screen_training_limit(plan.screen_rows):
+        if any(event["reason"] == "memory" for event in state.get("worker_recoveries", [])):
+            # Reduce simultaneous allocations. The final training and evaluation rows stay fixed.
+            plan = replace(plan, threads=1, screen_rows=min(plan.screen_rows, plan.batch_rows))
+        with (worker_thread_budget(plan.threads), screen_training_limit(plan.screen_rows),
+              worker_deadline(lambda: session.deadline)):
             summary = run_pipeline(
                 data=data, output_dir=project / "run", config=meta.get("config"),
                 customer_client=session.answer, service_client=session,
                 design_budget=session.design_budget, no_public_data=not public_research,
+                evaluate_holdout=not meta.get("search_only", False),
                 ontology_options={"public_research": public_research},
                 intake_attempts=intake_attempts, max_consultation_turns=None,
             )
@@ -402,6 +427,9 @@ def run(project, settings, *, prior_intake=None):
         state["diagnostic"] = dict(kind=type(error).__name__, code=getattr(error, "winerror", None),
                                    frames=[f"{Path(f.filename).name}:{f.lineno}"
                                            for f in traceback.extract_tb(error.__traceback__)[-8:]])
+        if isinstance(error, MemoryError):
+            # NumPy and other allocators use subclasses with their own names.
+            state["diagnostic"]["memory_exhausted"] = True
         if isinstance(error, BrokerError):
             state["diagnostic"].update(code=error.code, reason=error.reason)
         cancelled = (project / "cancel").exists()

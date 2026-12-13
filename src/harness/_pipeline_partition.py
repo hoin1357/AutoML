@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import csv
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+import hashlib
 import io
 from pathlib import Path
 
@@ -11,12 +12,11 @@ import pandas as pd
 
 from ._artifact_io import read_artifact_bytes, require_plain, sha256
 from .model_lab._referee_data import (
-    _DERIVED_TARGET_ON, _names, _target_maturity_days, _target_maturity_times, _timestamp, _timestamp_series,
+    MaturityLag, _DERIVED_TARGET_ON, _names, _period_end, _target_maturity_days, _target_maturity_times, _timestamp, _timestamp_series,
     check_ranking_query_partition, validate_static_ranking_split,
 )
 
 
-_TIME_COLUMNS = frozenset({"date", "decision_date", "decision_time", "origin", "origin_date", "timestamp"})
 _STATIC_MODES = frozenset({"kfold", "group_kfold", "stratified_kfold"})
 
 
@@ -28,6 +28,102 @@ class ReservedDataset:
     time_column: str | None
     holdout_start: str | None
     metadata: dict
+
+
+def index_observations(partition: ReservedDataset) -> ReservedDataset:
+    """Derive row keys or calendar coordinates without changing the seal or membership."""
+    temporal = partition.metadata["strategy"] == "chronological"
+    if partition.metadata["strategy"] not in {"kfold", "chronological"} or partition.metadata["supplied_holdout"]:
+        raise ValueError("Indexing requires an internally split static or dated dataset.")
+    with partition.development_path.open(encoding="utf-8-sig", newline="") as stream:
+        header = next(csv.reader(stream))
+    names = {c.casefold() for c in header}
+    metadata = dict(partition.metadata, holdout_identity_sha256=partition.holdout_sha256)
+
+    def unique(name):
+        while name.casefold() in names:
+            name = "auto_" + name
+        return name
+
+    if temporal:
+        origin = metadata["origin_column"]
+        position = header.index(origin)
+        fields = [unique("calendar_month"), unique("calendar_iso_weekday")]
+        metadata["calendar_inputs"] = dict(zip(fields, ("month", "iso_weekday"), strict=True))
+
+        def indexed(rows):
+            for row in rows:
+                row[position] = _period_end(row[position])
+                day = _timestamp(row[position], origin)
+                yield [day.month, day.isoweekday(), *row]
+    else:
+        fields = [unique("observation_id")]
+        metadata["observation_key"] = fields[0]
+
+        def indexed(rows):
+            for i, row in enumerate(rows, 1):
+                yield [i, *row]
+    paths = {}
+    for kind, path in (("development", partition.development_path), ("holdout", partition.holdout_path)):
+        dest = path.with_name(f"{kind}_indexed.csv")
+        with path.open("rb") as raw, dest.open("x", encoding="utf-8", newline="") as target:
+            if hashlib.file_digest(raw, "sha256").hexdigest() != metadata[f"{kind}_sha256"]:
+                raise ValueError("Partition changed before indexing.")
+            raw.seek(0)
+            with io.TextIOWrapper(raw, encoding="utf-8-sig", newline="") as source:
+                rows = csv.reader(source, strict=True)
+                if next(rows) != header:
+                    raise ValueError("Mismatched partition columns.")
+                writer = csv.writer(target)
+                writer.writerow([*fields, *header])
+                writer.writerows(indexed(rows))
+        with dest.open("rb") as stream:
+            metadata[f"{kind}_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
+        paths[f"{kind}_path"] = dest
+    return replace(partition, **paths, holdout_sha256=metadata["holdout_sha256"], metadata=metadata)
+
+
+def group_development_copies(partition: ReservedDataset) -> ReservedDataset:
+    """Keep repeated source rows together within development without exposing a new predictor."""
+    from array import array
+
+    columns = partition.metadata.get("duplicate_group_columns")
+    if not columns or not partition.metadata.get("observation_key"):
+        return partition
+    source = partition.development_path
+    with source.open("rb") as raw:
+        if hashlib.file_digest(raw, "sha256").hexdigest() != partition.metadata["development_sha256"]:
+            raise ValueError("Development data changed before grouping duplicate rows.")
+        raw.seek(0)
+        with io.TextIOWrapper(raw, encoding="utf-8-sig", newline="") as stream:
+            records = csv.reader(stream, strict=True)
+            header = next(records)
+            positions = [header.index(name) for name in columns]
+            # Keep only fixed-size signatures in memory, never all source records.
+            groups, units = {}, array("Q")
+            for row in records:
+                key = hashlib.sha256(repr(tuple(row[i] for i in positions)).encode()).digest()
+                units.append(groups.setdefault(key, len(groups)))
+            repeats = len(units) - len(groups)
+            if not repeats:
+                return partition
+            del groups
+            name = "duplicate_unit"
+            while name.casefold() in {field.casefold() for field in header}:
+                name = "auto_" + name
+            stream.seek(0)
+            records = csv.reader(stream, strict=True)
+            next(records)
+            dest = source.with_name("development_grouped.csv")
+            with dest.open("x", encoding="utf-8", newline="") as target:
+                writer = csv.writer(target)
+                writer.writerow([*header, name])
+                writer.writerows([*row, unit] for row, unit in zip(records, units, strict=True))
+    with dest.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    return replace(partition, development_path=dest, metadata=dict(
+        partition.metadata, duplicate_unit_col=name, development_duplicate_rows=repeats, development_sha256=digest,
+    ))
 
 
 def _parse_csv(data: bytes) -> tuple[list[str], list[list[str]]]:
@@ -150,7 +246,7 @@ def partition_dataset(
     row_id_column: str | None = None,
     duplicate_group_columns: list[str] | None = None,
     target_on_column: str | None = None,
-    target_maturity_days: int | None = None,
+    target_maturity_days: MaturityLag | None = None,
     holdout_start: str | None = None,
     holdout_path: Path | None = None,
     holdout_sha256: str | None = None,
@@ -178,7 +274,20 @@ def partition_dataset(
     if time_column is None and split_mode not in _STATIC_MODES and (
         split_mode == "chronological" or holdout_start is not None or group_column is None
     ):
-        candidates = [name for name in header if name != target and name.casefold() in _TIME_COLUMNS]
+        from .studio_data import _DATE_VALUE
+
+        # Use only the shape of the values. An arbitrary field name is not a declaration
+        # of a clock. The selected clock is parsed and validated for every row below.
+        if parquet:
+            from ._parquet_partition import clock_sample
+            sample = clock_sample(dataset_path)
+        else:
+            sample = dict(zip(header, zip(*records[:256], strict=True), strict=True))
+        candidates = [name for name, values in sample.items()
+                      if name not in {target, target_on_column, row_id_column, group_column, _DERIVED_TARGET_ON}
+                      and any(_DATE_VALUE.fullmatch((value or "").strip()) for value in values)]
+        if origin_column is not None:
+            candidates = [origin_column]
         if len(candidates) == 1:
             time_column = candidates[0]
         elif len(candidates) > 1:
@@ -212,9 +321,6 @@ def partition_dataset(
     cutoff = None if holdout_start is None else _timestamp(holdout_start, "holdout_start")
     maturity_days = _target_maturity_days(target_maturity_days)
     if chronological:
-        if maturity_days is None and target_on_column is None:
-            target_on_column = next((name for name in ("target_on", "target_date")
-                                     if name in header and name not in {target, time_column, origin_column}), None)
         if target_on_column is None and maturity_days is None:
             raise ValueError("Chronological partitioning requires a settlement timestamp column or explicit target_maturity_days (0 for same-day outcomes).")
         if maturity_days is not None and target_on_column is not None:
@@ -223,6 +329,12 @@ def partition_dataset(
             raise ValueError("The settlement timestamp must be separate from the decision and split clocks.")
     elif target_on_column is not None or maturity_days is not None:
         raise ValueError("An outcome settlement timestamp or maturity lag requires chronological partitioning.")
+
+    if (target is None and strategy == "kfold" and not holdout_supplied
+            and row_id_column is None and group_column is None):
+        # Before intake there is no agreed target. Group exact source records
+        # without guessing which fields are predictors or discarding any rows.
+        duplicate_group_columns = list(header)
 
     if parquet:
         return partition_parquet(
@@ -322,7 +434,7 @@ def partition_dataset(
         "development_sha256": sha256(development),
         "holdout_sha256": digest,
     }
-    if not chronological and target is not None:
+    if not chronological and (target is not None or duplicate_group_columns):
         hidden = {row_id_column, group_column, target, *auxiliary}
         columns = duplicate_group_columns or [c for c in header if c not in hidden]
         if columns:

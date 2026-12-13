@@ -1,5 +1,30 @@
 {
   "$defs": {
+    "AgreedMetric": {
+      "additionalProperties": false,
+      "description": "Metrics with no free parameters. Costs and capacity have separate consent fields.",
+      "properties": {
+        "metric_id": {
+          "enum": [
+            "mae",
+            "rmse",
+            "accuracy",
+            "macro_f1",
+            "balanced_accuracy",
+            "log_loss",
+            "brier",
+            "pr_auc",
+            "roc_auc",
+            "f1"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "metric_id"
+      ],
+      "type": "object"
+    },
     "ConsultationPayload": {
       "additionalProperties": false,
       "description": "제안·인계에는 decision_terms와 data_evidence_ids가 필수입니다. 질문에서는 범위와 인계 필드를 null로 둡니다.",
@@ -375,6 +400,20 @@
           },
           "type": "array"
         },
+        "alternative_outcomes": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/DecisionColumn"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "고객이 별도 개발 연구를 허용한 수치 결과만 지정합니다. outcome_columns에도 포함하고 주결과 한 개를 남깁니다. 없으면 null입니다."
+        },
         "accepted_external_tables": {
           "items": {
             "type": "string"
@@ -454,6 +493,43 @@
           ],
           "description": "같은 단위의 과대 예측 비용 또는 상대 가중치입니다. 수치 합의가 없으면 둘 다 null입니다."
         },
+        "prediction_kind": {
+          "anyOf": [
+            {
+              "enum": [
+                "category",
+                "quantity"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "결과가 종류·여부·그 확률이면 category, 크기·개수 등 수치면 quantity. 숫자 코드도 종류면 category입니다."
+        },
+        "objective_spec": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgreedMetric"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "고객이 선택한 주 평가 지표만 적습니다. 단위별 비용, 처리 한도, 미합의 지표는 null입니다."
+        },
+        "preserve_class_ratio": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "독립된 분류 표본을 개발 단계에서 종류별 비율을 유지해 나누기로 합의한 경우에만 true입니다."
+        },
         "prediction_target": {
           "anyOf": [
             {
@@ -529,12 +605,16 @@
         "outcome_columns",
         "accepted_external_tables",
         "rejected_external_tables",
+        "alternative_outcomes",
         "approved_public_sources",
         "capacity",
         "miss_cost",
         "false_alarm_cost",
         "under_cost",
         "over_cost",
+        "prediction_kind",
+        "objective_spec",
+        "preserve_class_ratio",
         "prediction_target",
         "prediction_horizon",
         "error_importance",

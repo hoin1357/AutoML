@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 
 from harness.contracts.consultation import ScopeResponse
 
-from .capabilities import DATA_KINDS, build_data_capability_summary, check_metadata_scope, reserved_identifier
+from .capabilities import DATA_KINDS, build_data_capability_summary, check_metadata_scope, reserved_identifier, structural_evidence
 from .dto import consultation_revision_schema
 from .injection_guard import inspect_inputs
 from .release import UNTRUSTED_DATA_CONTEXT_VERSION, PromptRelease, canonical_json, digest
@@ -40,6 +40,12 @@ _SOURCE_FIELDS = _SOURCE_LOCATORS | _SOURCE_SCOPE_FIELDS
 _VALIDATION_REASONS = {
     "LLM_SCHEMA_INVALID": {
         "invalid_json": "중복 키 없이 유효한 JSON 객체 하나를 반환하세요.",
+        "invalid_objective_spec": "decision_terms.objective_spec은 metric_id만 든 객체 또는 null입니다. "
+        "지표 이름을 문자열로만 보내거나 비용을 객체에 넣지 마세요. 수치 비용은 별도 비용 필드에 적으세요.",
+        "invalid_signal_columns": "decision_terms.signal_columns는 table_id와 column이 있는 객체 목록입니다. "
+        "수정 시에는 입력 이름만 보내지 말고 변경 후 목록 전체를 적으세요.",
+        "invalid_preserve_class_ratio": "decision_terms.preserve_class_ratio는 true, false 또는 null입니다. "
+        "분류 표본의 비율 유지에 합의했을 때만 true를 사용하세요.",
         "invalid_response_shape": "응답 스키마의 action과 payload를 확인하고 필수 필드, 자료형, 허용 값을 맞추세요.",
         "invalid_pinned_contract": "이번 요청에 지정된 스키마의 필수 필드를 채우고 등록된 필드만 사용하세요.",
     },
@@ -174,13 +180,26 @@ _VALIDATION_REASONS = {
     },
 }
 
+_GAP_HINTS = {
+    "gap_deployment": "운영 전 확인만 남긴 항목에는 deployment_only=true와 blocks_decisions=[]를 함께 쓰세요.",
+    "gap_entities": "affected_entities에 표 번호나 열 이름 대신 entities에서 등록한 실제 엔터티 이름만 쓰세요.",
+    "gap_operator": "service_operator 요청은 data_category와 구체적인 required_source가 모두 필요합니다.",
+    "gap_unique": "join_keys와 required_columns에서 비어 있거나 중복된 이름을 제거하세요.",
+    "gap_empty": "required_timestamp_column, expected_cadence가 미확인이면 빈 문자열 대신 null을 쓰세요.",
+    "gap_reference": "등록된 external_references가 없다면 reference_id는 null입니다.",
+    "gap_provisioning": "service_operator 이외에는 data_category, join_keys, required_columns, "
+                        "required_timestamp_column, expected_cadence, reference_id를 모두 null로 두세요. 빈 목록도 안 됩니다.",
+}
+
+
 _SCOPE_REVISION_HINTS = {
     "invalid_scope_revision_displayed_reply": "표시한 제안과 그에 대한 고객의 선택을 확인하세요. "
     "수정 요청이면 제안 방향과 해당 조건을 바꾸고, 원안 유지 요청이면 decision_terms.keep_original을 true로 두세요.",
     "invalid_scope_revision_original_option": "decision_terms.original_option에는 앞 제안에서 인용한 고객의 최초 요청을 그대로 쓰세요. "
     "이번 변경은 proposed_direction과 해당 decision_terms 필드에 반영하세요.",
     "invalid_scope_revision_rejected_drop": "앞 제안의 rejected_terms와 rejected_external_tables를 유지하세요. "
-    "decision_terms에 기록한 거절 자료도 함께 확인하세요.",
+    "기존 금지 사항은 표현만 바꿔도 누락됩니다. 고객이 추가로 거절한 것이 없으면 changes에서 이 두 필드와 "
+    "decision_terms.rejected_external_tables를 생략하세요. 추가할 때는 앞 목록을 글자 그대로 보존하세요.",
     "invalid_scope_revision_excluded_restore": "고객이 제외한 항목, 결과 열, 계속 제외해야 할 열은 excluded_inputs에 유지하세요. "
     "직접 요청한 열만 signal_columns에 추가하고 총 개수를 맞추세요. proposed_direction에 추가 항목별로 "
     "“고객이 쓴 명칭”(표.열)을 그대로 적으세요. 대상을 특정할 수 없다면 ask_questions로 확인하세요.",
@@ -198,6 +217,8 @@ def _validation_feedback(code: str, reason: str | None, detail_code: str | None 
         feedback.update(reason=reason, hint=hint)
         if reason == "invalid_scope_revision" and type(detail_code) is str and detail_code in _SCOPE_REVISION_HINTS:
             feedback.update(detail_code=detail_code, hint=_SCOPE_REVISION_HINTS[detail_code])
+        if reason == "invalid_ontology_gap" and type(detail_code) is str and detail_code in _GAP_HINTS:
+            feedback.update(detail_code=detail_code, hint=_GAP_HINTS[detail_code])
     return feedback
 
 
@@ -251,7 +272,7 @@ class RoleArtifact:
                    canonical_json(verified_source_metadata) if verified_source_metadata is not None else None)
 
     def snapshot(self, scope: RoleScope, *, legacy=False, opportunity_metadata=True,
-                 column_profile_metadata=True) -> dict:
+                 column_profile_metadata=True, structural_only=True) -> dict:
         if (
             self.case_id != scope.case_id
             or self.episode_id != scope.episode_id
@@ -296,6 +317,7 @@ class RoleArtifact:
                 content, case_id=scope.case_id, episode_id=scope.episode_id, legacy=legacy,
                 opportunity_metadata=opportunity_metadata, source_metadata=metadata,
                 descriptions_only=self.kind == "file_descriptions", column_profile_metadata=column_profile_metadata,
+                structural_only=structural_only,
             )
         if scope.actor == "consultation" and self.kind == "confirmed_claims":
             # Claim text is resolved from this request's customer turns in build().
@@ -328,7 +350,7 @@ class RoleContext:
         return configured
 
     def for_consultation(self, *, revision: bool = False, proposal_turn_id: str | None = None,
-                         visuals: bool = False, public_research: bool | None = None) -> "RoleContext":
+                         revision_scope: dict | None = None, visuals: bool = False, public_research: bool | None = None) -> "RoleContext":
         """Compact only the provider view. The broker validates against the full transcript and profiles."""
         inputs = json.loads(self.messages[1][1])
         for item in inputs["artifacts"]:
@@ -336,11 +358,15 @@ class RoleContext:
             if item["kind"] == "transcript":
                 keep = 1 if self.role == "customer_simulator" else 2
                 for turn in content["turns"][:-keep]:
+                    # A clarification can push the active offer outside the compact transcript.
+                    if revision and turn["turn_id"] == proposal_turn_id:
+                        continue
                     if turn["role"] == "consultation" and turn["text"].startswith("처음 요청 — "):
                         turn["text"] = "\n".join(line for line in turn["text"].splitlines()
                                                 if line.startswith("제안 — ") or line.endswith(("?", "？")))
             if item["kind"] not in DATA_KINDS:
                 continue
+            structural_evidence(content)
             signals = content["signals"]
             content["not_identified"] = [key for key, value in signals.items() if value["status"] == "not_identified"]
             for key in content["not_identified"]:
@@ -357,9 +383,42 @@ class RoleContext:
         schema = json.loads(self.schema_json)
         if revision:
             schema = consultation_revision_schema(schema)
+            if revision_scope:
+                # Preserve the signed wording and the distinction between customer vetoes and deferred inputs.
+                inputs["previous_selection"] = {
+                    key: revision_scope.get(key) for key in ("rejected_terms", "rejected_external_tables", "excluded_inputs")
+                }
+                previous_terms = revision_scope.get("decision_terms") or {}
+                for field in ("signal_columns", "outcome_columns", "alternative_outcomes", "objective_spec", "preserve_class_ratio"):
+                    if field in previous_terms:
+                        inputs["previous_selection"][field] = previous_terms[field]
+            feedback = inputs.get("previous_validation_error", {})
+            if feedback.get("detail_code") == "invalid_scope_revision_rejected_drop":
+                change = schema["properties"]["payload"]["anyOf"][0]["properties"]["changes"]["items"]
+                names = change["properties"]["field"]["enum"]
+                names.remove("rejected_terms")
+                names.remove("rejected_external_tables")
+            if feedback.get("clarify_inputs"):
+                schema["properties"]["action"]["enum"] = ["ask_questions"]
+                schema["properties"]["payload"] = {"$ref": "#/$defs/ConsultationQuestions"}
         else:
             schema["properties"]["action"]["enum"] = ["ask_questions", "propose_scope_adjustment"]
         system = self.messages[0]
+        if revision and revision_scope:
+            system = ("system", system[1] + "\nprevious_selection은 현재 표시된 제안이다. 바뀌지 않은 필드는 changes에 적지 않는다. "
+                      "이전 거절 조건과 외부 자료 금지는 문구까지 유지한다. 단, 고객이 입력 제한을 명시적으로 취소하고 "
+                      "항목을 지목해 포함을 요청하면 그 입력만을 금지한 문구도 함께 해제하여 새 동의를 받는다. "
+                      "고객이 사용을 금지한 입력은 excluded_inputs에 표.열로 추가하고 signal_columns에서 뺀다. "
+                      "proposed_direction에서도 어떤 입력을 제외하는지 명확히 설명한다. "
+                      "입력을 다시 포함할 때는 excluded_inputs에서 고객이 명시해 새로 추가한 열만 빼고 "
+                      "나머지는 표 이름 유무까지 원문 그대로 둔다. 결과와 식별자도 제외 목록에 있었다면 유지한다. "
+                      "재허용한 입력마다 proposed_direction에 “고객이 쓴 명칭”(표.열)을 일대일로 표시한다. "
+                      "signal_columns에는 고객이 최종 지정한 모든 입력의 표와 열을 기록한다. "
+                      "주 지표 수정은 decision_terms.objective_spec의 value를 metric_id만 있는 객체로 적는다. "
+                      "단위별 손해로 바꾸면 앞선 주 지표를 null로 지우고 해당 비용 필드에 수치를 적는다. "
+                      "고객이 이미 답한 항목은 되묻지 않는다. 시험 이후의 도입 조건은 입력 허용 조건과 구분한다. "
+                      "조회할 수 있을 때만 쓰라는 요청에서 당시 가용성이 불확실하면 해당 입력은 제외한 채 "
+                      "확인할 조건과 이유를 남긴다. 확정된 입력을 추가한 것으로 쓰지 않는다.")
         if public_research is not None:
             # Keep the release's common safeguards and proposal contract. Human intake
             # replaces the detailed interview used by scripted benchmark customers.
@@ -389,11 +448,15 @@ class RoleContext:
             system = ("system", system[1] + f"""
 
 ## 짧은 고객 상담
+- 아직 업무 목표를 고르지 않고 자료의 쓰임을 맡긴 경우, 첫 ask_questions에서 실제로 기록된 결과와 관측 범위로 할 수 있는 서로 다른 업무 2~3개를 일상어로 제시한다. 하나에 추천 표시와 이유를 붙이고 어떤 일을 원하는지 먼저 묻는다. 열 설명이나 분석 기법은 선택지가 아니다. 가능성이 하나뿐이면 그 한계와 이유를 말하고 선택지를 지어내지 않는다. 고객이 고른 뒤에는 선택을 반복하지 않는다.
+- 이미 목표가 있으면 바로 그 목표를 다룬다. 조건을 바꿀 때는 바뀐 내용과 유지할 내용을 구분하고 비용의 방향, 제외 입력, 대상과 기간을 모두 새 제안에 반영한다. 실제로 확인할 수 없는 인과 효과나 미래 정보를 약속하지 않는다.
 - 고객에게는 목적(무엇을 알고 싶은가), 시점(얼마나 미리), 활용(어떤 결정에 쓰는가), 우선순위(어떤 실수가 더 부담되는가) 중 꼭 필요한 빈칸만 묻는다.
 - 이미 답한 내용은 다시 묻지 않는다. ask_questions는 한 번에 짧은 질문 1~2개, 한 줄에 한 문장씩 끝에만 물음표를 쓴다. 모른다거나 맡기거나 질문 일부에만 답하면, 남은 조건은 자료에 맞는 가정을 제안하고 정식 수락으로 넘어간다. 가정과 고객이 직접 답한 내용을 구분한다.
 - 파일·열 선택, 결합, 검증법, 변수별 가용성, 정확한 손해 배수·금액·한도, 비교 기준은 캐묻지 않는다. 미합의 수치는 null, 오차 방향은 말로 남긴다. 기술적 판단은 AI가 맡는다. 원안이 가능하면 유지하고 비교 기준은 간단히 제안한다.
-- 예측할 결과 열과 판단 단위만 지정한다. 입력 선정, 가용 시점과 누출 판단은 온톨로지에 맡긴다. 고객이 직접 지정한 입력과 승인된 외부 표 외에는 signal_columns를 []로 둔다. 제안과 질문에서도 사용할 변수나 제외할 변수를 확정하지 않는다.
-- excluded_inputs와 rejected_terms는 고객의 명시적 금지에만 쓴다. 미확인 열 이름을 open_hypotheses에 나열하지 않는다. 시점에 대한 주의는 data_limitations에 짧은 문장으로 남긴다. 고객이 명시한 금지는 지킨다.
+- 예측할 결과 열과 판단 단위를 지정한다. 고객이 직접 지정한 입력은 모두 signal_columns에 기록한다. 그 외의 입력 선정, 가용 시점과 누출 판단은 온톨로지에 맡긴다. 고객 지정 입력과 승인된 외부 표가 없으면 signal_columns는 []로 둔다.
+- calendar_inputs는 프로그램이 행의 날짜에서 계산한 달력 정보다. 날짜 단위의 요청이면 대상일의 달력과 과거 확정 결과만으로도 검증할 수 있다. 목표 날짜의 실제 측정값은 미리 안다고 가정하지 않는다.
+- 한 행이 한 건이면 grain_columns에 행 식별자를 쓴다. observation_key가 제공되면 프로그램이 만든 행 번호다. 단위에만 쓰고 입력·결과로 삼지 않는다. 측정값을 식별자로 바꾸지 않는다. 입력을 빼 달라는 수정은 기존 grain_columns와 outcome_columns를 유지하고 금지한 실제 열 이름을 excluded_inputs에 추가한다. 나머지 전부를 signal_columns에 나열하지 않는다.
+- 고객이 명시적으로 금지한 입력은 excluded_inputs에만 기록한다. rejected_terms는 거절한 업무나 조건에 쓰며 입력 목록과 중복하지 않는다. 미확인 열 이름을 open_hypotheses에 나열하지 않는다. 시점에 대한 주의는 data_limitations에 짧은 문장으로 남긴다.
 - 이 프로젝트의 추가 공개 자료 조사는 {permission}이다. 허락을 다시 묻거나 조사 대상을 미리 확정하지 않는다. approved_public_sources는 프로그램이 채우므로 비워 둔다. 선택적 후보를 accepted_external_tables나 필수 조건에 넣지 않는다. 아직 조회하지 않은 내용을 사실처럼 말하지 않는다.
 - 고객이 공개 조사를 거절하면 rejected_external_tables에 public_holidays, weather_forecast, macro_indicator, crossref를 모두 기록한다. 일부만 거절하면 해당 ID만 기록한다. 원본 값·식별 정보는 외부에 보내지 않는다.""")
         if visuals:
@@ -459,6 +522,15 @@ class RoleContext:
                 "합의한 결과·단위와 실제 표의 키를 먼저 연결한다. 선택적 외부 조인은 뒤로 미루고 "
                 "결정 전에 쓸 근거가 있는 원본 입력부터 검토한다. 필수 자료와 시점 근거를 생략하지 않는다."
             )
+            feedback = inputs["previous_validation_error"]
+            if self.role == "consultation" and feedback.get("detail_code") == "invalid_scope_revision_excluded_restore":
+                # Never infer permission from a failed attempt. Resolve the ambiguous set before a new offer.
+                feedback["clarify_inputs"] = True
+                strategy = (
+                    "이번에는 제안을 반복하지 않는다. 추가할 수 있는 입력 중 범위가 불분명한 부분만 짧게 묻는다. "
+                    "이미 금지한 항목과 결과를 뺀 나머지 사전 정보를 모두 사용할지, 일부만 사용할지 "
+                    "실제 항목과 개수를 일상어로 구분해 확인한다. 금지 해제나 수락을 유도하지 않는다."
+                )
             system = ("system", system[1] + "\n같은 오류가 반복됐다. previous_validation_error를 확인하고 "
                       "고객의 명시적 조건과 금지는 유지한다. " + strategy)
         return replace(self, messages=(system, ("user", canonical_json(inputs))), is_recovery=True)
@@ -468,13 +540,15 @@ class ContextBuilder:
     def __init__(self, release: PromptRelease):
         self.release = release
 
-    def build(self, scope: RoleScope, artifacts: tuple[RoleArtifact, ...]) -> RoleContext:
+    def build(self, scope: RoleScope, artifacts: tuple[RoleArtifact, ...], *, structural_only=None) -> RoleContext:
         if scope.stage not in ROLE_STAGES.get(scope.actor, set()):
             raise PermissionError("Role cannot act in this stage")
         if not scope.case_id or not scope.episode_id:
             raise PermissionError("Broker role scope requires a case and an episode")
         role = self.release.for_role(scope.actor)
         version = self.release.context_builder_version
+        if structural_only is None:
+            structural_only = self.release.version not in {"2.3.0", "2.4.0"}
         isolate_data = version == UNTRUSTED_DATA_CONTEXT_VERSION and scope.actor in {"consultation", "ontology"}
         inputs = []
         risks = []
@@ -485,7 +559,8 @@ class ContextBuilder:
             seen.add(artifact.artifact_id)
             content = artifact.snapshot(scope, legacy=self.release.version == "2.3.0",
                                         opportunity_metadata=version in {"4", "5", "6", UNTRUSTED_DATA_CONTEXT_VERSION},
-                                        column_profile_metadata=version == UNTRUSTED_DATA_CONTEXT_VERSION)
+                                        column_profile_metadata=version == UNTRUSTED_DATA_CONTEXT_VERSION,
+                                        structural_only=structural_only)
             if isolate_data and scope.actor == "ontology" and artifact.kind in {
                 "data_profile", "approved_source_metadata", "domain_literature", "development_checks",
             }:

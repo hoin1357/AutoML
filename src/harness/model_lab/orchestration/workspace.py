@@ -31,7 +31,7 @@ from .context import _CONTRACT_FIELDS, project_search_feedback, runtime_column_v
 _PIPE_CAPTURE_LIMIT = 1_000_000
 _OUTPUT_PREVIEW_LIMIT = 24576
 _RUNTIME_HINTS = {
-    "KeyError": "Check column names using read_file on the Search CSV.",
+    "KeyError": "Check the Search CSV header. lab.residuals uses actual, predicted or predicted_prob, residual and abs_error.",
     "FileNotFoundError": "Check the relative path using list_files.",
     "PermissionError": "Use approved imports and workspace files. Only notes are writable.",
     "NameError": "Define variables and imports in this call. Python state is not shared.",

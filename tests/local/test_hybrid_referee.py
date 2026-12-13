@@ -725,6 +725,12 @@ def test_csv_lag_disclosure_and_confirmed_holdout_receipts(tmp_path):
                        'mean_residual': 8.0, 'underprediction_rate': 1.0}),
     ]
     assert result['strongest_baseline'] == 'category_mean:category'
+    # Keep the registered winner and show all pre-fitted references in this same claim.
+    registered = result['registered_baseline_metrics']
+    assert registered[result['strongest_baseline']] == result['strongest_baseline_result']['metrics']
+    assert set(registered) == set(report['baselines'])
+    assert {'constant_mean', 'constant_median'} <= set(registered)
+    assert result['strongest_baseline'] == report['strongest_baseline']
     rule = result['strongest_baseline_result']
     residuals = np.array([80 / 9 + 3, -3.25, 5.75, 16.75, 80 / 9 - 23])
     assert rule['metrics']['mae'] == pytest.approx(np.abs(residuals).mean())

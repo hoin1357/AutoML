@@ -21,7 +21,7 @@ from .broker.context import _VALIDATION_REASONS, _validation_feedback
 from .broker.injection_guard import validate_output
 from .broker.transport import transport_retry_delay
 from .contracts.common import canonical_sha256
-from .contracts.consultation import _scope_keys, render_consultation_offer
+from .contracts.consultation import _scope_keys, explicit_acceptance, render_consultation_offer
 from .model_lab import rows
 from .model_lab.design_agreement import DesignAgreement, bind_customer_decision, prepare_design_agreement
 from .model_lab.design_package import OntologyProposalConflict, _compile_package_fields, _normalize_agreement
@@ -225,7 +225,9 @@ def _dispatch(broker, scope, artifacts, *, audit_dir, max_attempts, convert=None
             _write_json(result_path, {**_read_document(result_path), "validation_error": feedback})
             if attempt == max_attempts:
                 raise
-            if "public_research" in state:
+            # Consultation recovery also applies to simulated customers, who
+            # do not send a Studio public-research permission flag.
+            if state.get("awaiting_offer") or "public_research" in state:
                 state["repeated_validation_error"] = state.get("previous_validation_error") == feedback
             state["previous_validation_error"] = feedback
 
@@ -256,7 +258,7 @@ def _customer_reply(customer_input, turns, *, offer):
     response = {"utterance": text}
     if offer:
         command = text.strip()
-        if command in {"수락", "수락합니다", "동의", "동의합니다"}:
+        if explicit_acceptance(command):
             choice = "accept"
         elif command == "원안 유지":
             choice = "keep_original"
@@ -268,7 +270,7 @@ def _customer_reply(customer_input, turns, *, offer):
     return response
 
 
-def _identity_register(decision, profile, local_tables) -> dict:
+def _identity_register(decision, profile, local_tables, source_clocks=None) -> dict:
     """Bind accepted physical column roles without asserting unverified availability."""
     terms = decision.terms
     local_by_id = {table.table_id: table for table in local_tables}
@@ -281,6 +283,7 @@ def _identity_register(decision, profile, local_tables) -> dict:
             for role in ("grain_columns", "signal_columns", "outcome_columns")
         )
         local = local_by_id.get(table_id)
+        clocks = (source_clocks or {}).get(table_id, {})
         physical[table_id] = {
             "columns": columns,
             "source_url": None,
@@ -297,9 +300,7 @@ def _identity_register(decision, profile, local_tables) -> dict:
             "decision_time": terms["decision_time"],
             "roles": {
                 "identity": identity,
-                "origin": "origin" if "origin" in columns and "origin" not in outcomes else None,
-                "available_on": "available_on" if "available_on" in columns and "available_on" not in outcomes else None,
-                "target_on": "target_on" if "target_on" in columns and "target_on" not in outcomes else None,
+                **{role: clocks.get(role) for role in ("origin", "available_on", "target_on")},
                 "inputs": [name for name in inputs if name not in outcomes],
                 "outcomes": outcomes,
             },
@@ -312,7 +313,7 @@ def _identity_register(decision, profile, local_tables) -> dict:
 
 def _run_consultation(*, card, profile_artifact, source_register, profile, directory, root, service_client,
                       customer_client, case_id, episode_id, max_consultation_turns, intake_max_attempts, local_tables,
-                      public_research=None):
+                      public_research=None, source_clocks=None):
     interactive = callable(customer_client)
     if not interactive and (not isinstance(card, dict) or not card):
         raise ValueError("Supply a nonempty customer-card JSON object.")
@@ -422,7 +423,7 @@ def _run_consultation(*, card, profile_artifact, source_register, profile, direc
                 return decision.evidence
             decision.require_model()
             if source_register is None:
-                source_register = _identity_register(decision, profile, local_tables)
+                source_register = _identity_register(decision, profile, local_tables, source_clocks)
             agreement = prepare_design_agreement(payload, consultation_receipt=receipt, transcript=turns,
                                                  source_profile=profile, source_register=source_register)
             return _prepared_agreement(agreement)
@@ -610,7 +611,7 @@ def _verify_development_keys(ontology, source_paths, local_tables, *, stream_tab
 def run_intake(*, source_paths, primary_table, output_dir, root, service_client, customer_client=None,
                agreement=None, customer_card=None, offline=False, ontology_options=None, source_register=None,
                max_consultation_turns=8, intake_max_attempts=4, case_id=None, episode_id=None,
-               reserved_source_paths=(), has_decision_clock=True) -> IntakeResult | IntakeConclusion:
+               reserved_source_paths=(), has_decision_clock=True, source_clocks=None) -> IntakeResult | IntakeConclusion:
     """Use development-only source paths and issue an ontology from a receipt-backed agreement."""
     _validate_consultation_source(agreement, customer_card, customer_client)
     if service_client is None:
@@ -685,7 +686,7 @@ def run_intake(*, source_paths, primary_table, output_dir, root, service_client,
                                       directory=consult_dir, root=root, service_client=service_client,
                                       customer_client=customer_client, case_id=case_id, episode_id=episode_id,
                                       max_consultation_turns=max_consultation_turns, intake_max_attempts=intake_max_attempts,
-                                      local_tables=local_tables, public_research=public_research)
+                                      local_tables=local_tables, public_research=public_research, source_clocks=source_clocks)
         if isinstance(agreement, IntakeConclusion):
             return agreement
     else:

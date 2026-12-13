@@ -9,7 +9,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $BuildRoot = [IO.Path]::GetFullPath($BuildRoot)
-$version = '4.0.0-beta.4'
+$version = '4.0.0-beta.5'
 $setup = Join-Path $BuildRoot "AutoML-Studio-$version-windows-x64-setup.exe"
 $runtime = Join-Path $BuildRoot 'runtime'
 $binary = Join-Path $BuildRoot 'target\release\AutoML-Studio.exe'
@@ -56,7 +56,7 @@ $files = [Collections.Generic.SortedDictionary[string,string]]::new([StringCompa
 $folders = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 $files.Add('AutoML-Studio.exe', $binary)
 foreach ($path in @('pyproject.toml', 'README.md', 'web\public\index.html', 'web\public\app.js',
-                    'web\public\app.css', 'benchmarks\datasets\ames_housing_rmsle.csv')) {
+                    'web\public\app.css', 'benchmarks\studio_example.csv')) {
     $files.Add($path, (Join-Path $root $path))
 }
 foreach ($dir in 'src\harness', 'src\mlkit', 'prompts', 'schemas', 'runtime') {

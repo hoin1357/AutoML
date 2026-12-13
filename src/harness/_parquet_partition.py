@@ -28,6 +28,12 @@ def parquet_header(path):
         return schema.names
 
 
+def clock_sample(path):
+    """Use the same bounded sample as CSV when no clock is registered."""
+    with path.open("rb") as stream, pq.ParquetFile(stream) as table:
+        return next(table.iter_batches(batch_size=256, use_threads=False)).to_pydict()
+
+
 def _collect_units(db, table, batch_rows, *, strategy, row_id, group, clock, origin, outcome, days, vectors):
     # Read only split keys on the first pass. All SQL names below are internal.
     names = list(dict.fromkeys(name for name in (row_id, group, clock, origin, outcome, *vectors)
@@ -147,7 +153,7 @@ def partition_parquet(path, run_dir, header, *, strategy, time_column, origin_co
     paths = _partition_paths(run_dir)
     meta = require_plain(path)
     vectors = []
-    if not time_column and target is not None:
+    if not time_column and (target is not None or duplicate_group_columns):
         hidden = {row_id_column, group_column, target, *auxiliary}
         vectors = duplicate_group_columns or [name for name in header if name not in hidden]
     with path.open("rb") as stream, pq.ParquetFile(stream) as table, TemporaryDirectory(dir=run_dir) as work:

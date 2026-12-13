@@ -23,7 +23,7 @@ from ..kitchen import KitchenSecurityError, validate_extra_allowed_modules
 from ..runtime.common import (
     COMPONENT_EXPORTS, DEFAULT_WORKER_TIMEOUT_SECONDS, SANDBOX_ERROR_MESSAGES, worker_thread_environment,
 )
-from .policy import qualified_search_candidates, search_gate_results
+from .policy import best_screen, qualified_search_candidates, search_gate_results
 
 
 BASE_ML_LIBRARIES = (
@@ -310,6 +310,8 @@ def safe_error(error: Exception) -> str:
             return "invalid_action_payload_fields_set_unused_to_null"
         return "invalid_request_or_execution_failed"
     text = str(error)
+    if text == "PipelineSpec feature_cols contain duplicate or unapproved columns.":
+        return "invalid_direct_features"
     if text == "Execution contract mismatch.":
         return "execution_contract_id_mismatch"
     if text == "Unknown patch parent.":
@@ -357,6 +359,10 @@ def repair_request(feedback, history):
         hint = ("A safety probe exceeded its time or resource limit. That probe is inconclusive. "
                 "Reduce repeated work and memory use in fit or predict. Submit a revised candidate "
                 "for all checks. Do not retry unchanged code.")
+    elif stage == "assembly" and last.get("code") == "invalid_direct_features":
+        hint = ("Use only unique approved original columns in feature_cols. Return new columns from "
+                "feature_transform instead. Its outputs are added automatically. Correct the shared "
+                "specification and each experiment before submitting again.")
     elif duplicate or (len(feedback) > 1 and feedback[-2].get("status") == "rejected"
                      and feedback[-2].get("action") == action and feedback[-2].get("code") == last.get("code")):
         hint = "Do not retry unchanged code. Switch to a simpler implementation or a different estimator."
@@ -537,6 +543,8 @@ def _baseline_names(recipe):
     baseline_names.update(f'feature:{name}' for name in recipe.rule_baselines)
     baseline_names.update(f'category_{stat}:{name}' for name in recipe.categorical_rule_baselines
                           for stat in ('mean', 'median', 'prior'))
+    if recipe.task == "regression" and len(recipe.categorical_rule_baselines) > 1:
+        baseline_names.update({"joint_mean", "joint_median"})
     return baseline_names
 
 
@@ -686,12 +694,6 @@ def _candidate_context(candidate, *, include_source=False):
     return summary
 
 
-def _best_screen(entries, lower):
-    scored = (entry for entry in entries if entry.get("evaluation_status") == "completed"
-              and entry.get("quick_screen", {}).get("primary_score") is not None)
-    return min(scored, key=lambda entry: (1 if lower else -1) * entry["quick_screen"]["primary_score"], default=None)
-
-
 def _evaluated_candidate_contexts(candidates, recipe, report_key, project_report, inspected_ids):
     entries = []
     for candidate in candidates:
@@ -708,7 +710,7 @@ def _evaluated_candidate_contexts(candidates, recipe, report_key, project_report
     if report_key == "search":
         leader = search_leader(entries, referee._primary_metric(recipe), lower)
     else:
-        leader = _best_screen(entries, lower)
+        leader = best_screen(entries, lower)
 
     recent_start = len(entries) - _RECENT_CANDIDATE_DETAIL_LIMIT
     for index, (entry, candidate) in enumerate(zip(entries, candidates)):
@@ -990,7 +992,7 @@ def _mlkit_quick_reference(recipe):
         "predict_estimator": "pred = predict_estimator(model, X_eval, task=task, classes=context.get('classes'))",
         "tune_with_optuna": (
             "result = tune_with_optuna(X_train, y, task=task, estimator_id=estimator_id, "
-            "search_space=space, splits=inner_folds, split_frame=train_df, groups=query_groups, context=context)"
+            "search_space=space, n_trials=trial_budget, splits=inner_folds, split_frame=train_df, groups=query_groups, context=context)"
         ),
         "fold_safe_target_encode": (
             "X_train_te, te_state = fold_safe_target_encode(categories, y, n_splits=3, seed=context['seed']); "
@@ -1052,6 +1054,10 @@ def build_model_design_context(design_package, execution_contract, *, extra_allo
     package, contract = design_package, execution_contract
     ontology = package.ontology if search_ontology is None else search_ontology.model_dump(mode="json")
     summary = project_decision_summary(package)
+    alternatives = (package.decision_terms or {}).get("alternative_outcomes") or []
+    if contract.target_source and contract.target_source.model_dump() in alternatives:
+        summary["primary_request"] = summary.get("prediction_target")
+        summary.update(prediction_target=contract.target_col, research_scope="separate_development_only")
     entities = []
     for entity in ontology["entities"]:
         entry = _pick(entity, ("entity_id", "description", "grain", "status", "key", "available_at_column"))
@@ -1225,7 +1231,7 @@ def compact_model_design_context(context):
     inspected = {item["bundle_id"] for item in context["inspected_candidates"] if item.get("bundle_id")}
     leader = (focus["current_leader"] or {}).get("bundle_id")
     screens = context["screened_candidates"]
-    screen_leader = _best_screen(screens, focus["objective"]["lower_is_better"])
+    screen_leader = best_screen(screens, focus["objective"]["lower_is_better"])
     last = context["feedback"][-1] if context["feedback"] else {}
     # The candidate tables already show completed evaluations. Keep the latest
     # transition, diagnostics and other actions. The controller retains the full log.

@@ -112,12 +112,22 @@ def _contract_error_reason(
     return f"{_CONTRACT_FAILURE}: {fallback}" if fallback else _CONTRACT_FAILURE
 
 
-def split_plan_wire_schema() -> dict:
+def split_plan_wire_schema(split_mode: str | None = None) -> dict:
     schema = SplitPlanProposal.model_json_schema()
+    if split_mode is not None:
+        modes = schema["properties"]["split_mode"]
+        if split_mode not in modes["enum"]:
+            raise ValueError("Invalid fixed split mode.")
+        modes["enum"] = [split_mode]
+    schema["properties"]["categorical_rule_baselines"]["description"] = (
+        "Register the approved columns used to group the agreed comparison. Regression scores "
+        "training means and medians for each column and their full combination."
+    )
     schema["properties"]["temporal_rule_baselines"] = {
         "type": "string",
         "description": ('JSON object string mapping each rule name to operation and an integer periods (1 to 36500). '
-                        'lag uses calendar days, trailing_mean uses prior observations, and same_weekday_mean uses '
+                        'lag uses calendar days, month_lag uses prior calendar months (mean for repeated observations), '
+                        'trailing_mean uses prior observations, and same_weekday_mean uses '
                         'prior matching weekdays. Use "{}" when empty.'),
     }
     schema["properties"]["objective_spec"] = {
@@ -542,10 +552,39 @@ def validate_split_plan(
     return contract
 
 
+def _outcome_components(search, recipe, *, min_rows):
+    """Detect exact same-row copies and two-part totals on eligible Search rows only."""
+    import numpy as np
+
+    target = search[recipe.target_col].to_numpy(dtype=float)
+    if len(target) < min_rows or not np.isfinite(target).all() or np.unique(target).size < 3:
+        return []
+    # Index short vectors first so a wide table does not require checking
+    # every pair over every row. Always verify the complete series.
+    rows = np.linspace(0, len(target) - 1, num=min(8, len(target)), dtype=int)
+    seen, found = {}, set()
+    for name in recipe.feature_cols:
+        if name in recipe.feature_available_on or name in (recipe.history_feature_cols or ()):
+            continue
+        series = search[name]
+        if not pd.api.types.is_numeric_dtype(series):
+            continue
+        values = series.to_numpy(dtype=float, na_value=np.nan)
+        if not np.isfinite(values).all() or values.min() == values.max():
+            continue
+        if np.array_equal(target, values):
+            found.add(name)
+        for other in seen.get(tuple(target[rows] - values[rows]), ()):
+            if np.array_equal(target, values + search[other].to_numpy(dtype=float)):
+                found.update((name, other))
+        seen.setdefault(tuple(values[rows]), []).append(name)
+    return sorted(found)
+
+
 def design_splits_with_llm(
     transport: APITransport, *, package: ValidatedDesignPackage, data_path: Path, base_config: dict,
     prompts_dir: Path, max_attempts: int = 3, min_train_rows: int = 20, min_val_rows: int = 5,
-    registered_plan: dict | None = None,
+    registered_plan: dict | None = None, allow_diagnostic_gaps: bool = False,
 ) -> dict:
     if type(max_attempts) is not int or max_attempts < 1:
         raise ValueError("max_attempts must be a positive integer.")
@@ -573,6 +612,15 @@ def design_splits_with_llm(
                 *_BASELINE_FIELDS),
     ).items() if value is not None})
     task = base_config.get("task")
+    if terms.get("preserve_class_ratio"):
+        if (task not in {"binary", "multiclass"}
+                or base_config.get("split_mode") not in (None, "stratified_kfold")):
+            raise UnresolvedEvaluationCriteria(
+                "The agreed stratification conflicts with the registered split.",
+                "합의한 종류별 비율 유지와 기존 검증 자료 분할 조건을 동시에 지킬 수 없습니다.",
+            )
+        base_config = dict(base_config, split_mode="stratified_kfold")
+        summary["split_mode"] = base_config["split_mode"]
     # A split proposal cannot resolve a conflict between two immutable settings.
     try:
         cost_objective = regression_cost_objective(terms, base_config)
@@ -583,14 +631,46 @@ def design_splits_with_llm(
         ) from None
     agreed_objective = cost_objective or terms.get("objective_spec") or base_config.get("objective_spec")
     if agreed_objective not in (None, {}):
-        summary["objective_spec"] = validate_objective(task, agreed_objective).model_dump(mode="json")
+        try:
+            requested = validate_objective(task, agreed_objective)
+            fixed = base_config.get("objective_spec")
+            if fixed and not cost_objective and validate_objective(task, fixed) != requested:
+                raise ValueError("Incompatible objectives.")
+        except ValueError:
+            raise UnresolvedEvaluationCriteria(
+                "The agreed metric conflicts with the configured task or objective.",
+                "고객이 선택한 주 평가 기준과 설정된 예측 방식 또는 평가 기준이 일치하지 않습니다.",
+            ) from None
+        summary["objective_spec"] = requested.model_dump(mode="json")
     human = package.agreement.get("consultation_receipt", {}).get("customer_source") == "human"
 
     def compile_plan(plan, attempt):
         conditions = []
         contract = validate_split_plan(plan, content, package, base_config,
                                        min_train_rows=min_train_rows, min_val_rows=min_val_rows,
-                                       deployment_conditions=conditions if human else None)
+                                       deployment_conditions=conditions if human or (
+                                           allow_diagnostic_gaps and attempt == max_attempts
+                                       ) else None)
+        # An availability judgement can be wrong even when the column name
+        # looks harmless. Keep the signed scope, split and baseline untouched.
+        if human and contract.task == "regression" and contract.split_mode == "chronological":
+            recipe = referee.parse_recipe(execution_contract_to_referee_recipe(contract))
+            search = _referee_data.prepare_frame(content, recipe, search_only=True)
+            excluded = _outcome_components(search, recipe, min_rows=min_train_rows)
+            if excluded:
+                kept = [c for c in contract.feature_cols if c not in excluded]
+                protected = {*contract.rule_baselines, *contract.categorical_rule_baselines,
+                             *(spec["column"] for spec in contract.slice_specs or ())}
+                if not kept or protected.intersection(excluded):
+                    raise UnresolvedEvaluationCriteria(
+                        "Search inputs reconstruct the outcome. Preserve the agreed baseline and scope.",
+                        "일부 입력으로 같은 시점의 결과가 그대로 계산됩니다. 예측 전에 알 수 있는 입력과 비교 기준을 확인하세요.",
+                    )
+                contract = validate_split_plan(
+                    plan, content, package, dict(base_config, feature_cols=kept),
+                    min_train_rows=min_train_rows, min_val_rows=min_val_rows, deployment_conditions=conditions,
+                )
+                metadata["outcome_component_exclusions"] = excluded
         locked_fields = (*_BASELINE_FIELDS, "slice_specs", "objective_spec")
         plan = plan.model_copy(update={name: getattr(contract, name) for name in locked_fields})
         if conditions:
@@ -619,15 +699,22 @@ def design_splits_with_llm(
     }
     validate_output(payload, "")
     instruction = split_design_instruction(prompts_dir)
-    if human and terms.get("critical_slices"):
+    if (human or allow_diagnostic_gaps) and terms.get("critical_slices"):
         instruction += ("\n전체 표본이 주 평가 대상이면 승인된 입력으로 측정 가능한 추가 구간을 모두 등록한다. "
                         "확인할 수 없는 추가 구간은 추측하거나 대체 열을 쓰지 않고 rationale에 남긴다. "
                         "해당 구간의 검증이 남으면 연구 결과의 업무 적용은 보류된다.")
-    schema = canonical_json(split_plan_wire_schema())
+    schema = canonical_json(split_plan_wire_schema(base_config.get("split_mode")))
     reason = _CONTRACT_FAILURE
     transport_failures = 0
     for attempt in range(1, max_attempts + 1):
-        context = RoleContext((("system", instruction), ("user", canonical_json(payload))),
+        guidance = instruction
+        if reason == "insufficient_fold_rows":
+            guidance += (
+                "\n직전 분할로는 학습 또는 검증에 쓸 행이 부족했다. fold_row_counts와 실제 관측 범위를 확인한다. "
+                "결과 확정 지연과 입력 이력 기간을 뺀 뒤에도 필요한 행이 남도록 경계를 다시 잡는다. "
+                "검증 구간이 너무 많으면 합의한 비교를 유지하는 범위에서 줄인다. 평가 기준이나 최소 행 수는 낮추지 않는다."
+            )
+        context = RoleContext((("system", guidance), ("user", canonical_json(payload))),
                               "split_designer", "SplitPlanProposal", schema, is_recovery=attempt > 1)
         result = send_attempt(transport, context)
         if result.status != "completed":
@@ -668,4 +755,18 @@ def design_splits_with_llm(
             reason = payload["validation_error"] = _CONTRACT_FAILURE
             payload.pop("fold_row_counts", None)
             validate_output(payload, "")
+    if reason == "insufficient_fold_rows":
+        # A rejected window is evidence about this plan, not proof that the
+        # dataset itself is unusable. Only disclose host-computed row counts.
+        counts = payload.get("fold_row_counts")
+        observed = ""
+        if counts:
+            row = counts[0]
+            observed = f" 부족한 구간의 학습 자료는 {row['train_rows']:,}건, 검증 자료는 {row['val_rows']:,}건입니다."
+        raise UnresolvedEvaluationCriteria(
+            reason,
+            f"분할을 {max_attempts}회 시도했지만 마지막 계획에서 구간별 최소 학습 {min_train_rows:,}건과 "
+            f"검증 {min_val_rows:,}건을 확보하지 못했습니다.{observed} "
+            "결과가 확인된 기록을 더 확보하거나 검증 구간을 조정한 뒤 다시 평가하세요.",
+        )
     raise ValueError(f"Split design failed after {max_attempts} attempts: {reason}")

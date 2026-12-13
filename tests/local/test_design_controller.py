@@ -119,6 +119,9 @@ def test_mlkit_quick_reference_matches_task_and_factory(inputs, task):
         "make_standard_estimator", "fit_estimator", "predict_estimator", "tune_with_optuna",
         "fold_safe_target_encode", "FoldSafeTargetEncoder", "inner_splits", "ConvexBlendEnsemble", "validate_state",
     }
+    import inspect
+    assert "n_trials=" in calls["tune_with_optuna"]
+    assert inspect.signature(mlkit.tune_with_optuna).parameters["n_trials"].default is inspect.Parameter.empty
     for name, pattern in calls.items():
         assert name in mlkit.__all__ and name in pattern and "\n" not in pattern
         compile(pattern, "<mlkit example>", "exec")
@@ -251,6 +254,21 @@ def test_researcher_can_stop_early_without_a_second_request(inputs):
     assert len(transport.contexts) == 2
     assert result["stop_reason"] == "stop_and_promote" and result["stop_rationale"] == "Search complete"
     assert result["status"] == "ready_for_holdout"
+    assert [call["evaluate_confirmation"] for call in evaluator.calls] == [False, True]
+
+
+def test_repeated_derived_inputs_receive_one_specific_repair_and_can_recover(inputs):
+    contract = inputs[1]
+    batch = turn(contract, "screen_candidate", experiment={
+        "shared": {"estimator_id": "linear_regularized", "feature_transform":
+                   "def feature_transform(frame, context):\n    return {'derived': frame['x'] ** 2}\n"},
+        "experiments": [{"feature_cols": ["derived"]}, {"feature_cols": ["x", "derived"]}],
+    })
+    corrected = turn(contract, experiment={**batch["experiment"]["shared"], "feature_cols": ["x"]})
+    result, transport, evaluator = run(inputs, [batch, corrected, turn(contract, "stop_and_promote")])
+    repair = transport.contexts[1]["repair"]
+    assert repair["stage"] == "assembly" and "feature_cols" in repair["hint"] and "feature_transform" in repair["hint"]
+    assert result["failed_attempts"] == 2 and result["status"] == "ready_for_holdout"
     assert [call["evaluate_confirmation"] for call in evaluator.calls] == [False, True]
 
 
@@ -399,6 +417,13 @@ def test_batch_stops_at_each_evaluation_budget(inputs, limit, expected):
     assert sum(not call["evaluate_confirmation"] for call in evaluator.calls) == expected
 
 
+def test_search_only_never_requests_confirmation_on_promotion(inputs):
+    result, _, evaluator = run(inputs, [turn(inputs[1]), turn(inputs[1], "stop_and_promote")],
+                               budget=DesignBudget(search_only=True))
+    assert result["status"] == "search_only" and result["confirmation_attempts"] == 0
+    assert [call["evaluate_confirmation"] for call in evaluator.calls] == [False]
+
+
 def test_budget_signal_allows_last_decision_without_convergence_challenge(inputs):
     first = TransportResult("completed", json.dumps(turn(inputs[1])), input_tokens=9, output_tokens=1)
     result, transport, _ = run(inputs, [first, turn(inputs[1], "stop_and_promote")],
@@ -449,7 +474,8 @@ def test_studio_spends_last_local_fit_on_screen_without_granting_eligibility(inp
     assert (inputs[3] / "ready_for_holdout.json").exists() == passed
 
 
-def test_studio_closes_pending_batch_before_it_consumes_confirmation_time(inputs, monkeypatch):
+@pytest.mark.parametrize(("seconds", "completed"), [(35, 1), (55, 3)])
+def test_studio_reserves_confirmation_time_per_experiment_in_batch(inputs, monkeypatch, seconds, completed):
     from harness.model_lab.orchestration import controller
     clock = [0.]
     monkeypatch.setattr(controller.time, "monotonic", lambda: clock[0])
@@ -460,14 +486,14 @@ def test_studio_closes_pending_batch_before_it_consumes_confirmation_time(inputs
             return super().__call__(*args, **kwargs)
 
     batch = turn(inputs[1], experiment={"experiments": [
-        {"estimator_id": "hist_gbdt"}, {"estimator_id": "linear_regularized"}]})
+        {"estimator_id": "hist_gbdt"}, {"estimator_id": "linear_regularized"}, {"estimator_id": "lightgbm"}]})
     result, transport, evaluator = run(inputs, [batch], evaluator=Timed(),
-                                       budget=DesignBudget(max_runtime_seconds=35, reserve_finalization=True))
+                                       budget=DesignBudget(max_runtime_seconds=seconds, reserve_finalization=True))
     state = DesignJournal(inputs[3]).restore()
-    assert state["last_batch"]["not_run"] == 1 and "pending_experiments" not in state
+    assert state["last_batch"].get("not_run", 0) == 3 - completed and "pending_experiments" not in state
     assert result["status"] == "ready_for_holdout" and result["stop_reason"] == "finalization_reserve"
-    assert result["elapsed_seconds"] == 20. and len(transport.contexts) == 1
-    assert [call["evaluate_confirmation"] for call in evaluator.calls] == [False, True]
+    assert result["elapsed_seconds"] == (completed + 1) * 10 and len(transport.contexts) == 1
+    assert [call["evaluate_confirmation"] for call in evaluator.calls] == [False] * completed + [True]
 
 
 @pytest.mark.parametrize("reason", ["token_budget_exhausted", "runtime_exhausted"])
@@ -482,6 +508,112 @@ def test_studio_host_admission_denial_is_not_charged_or_retried(inputs, reason):
         assert result["status"] == "ready_for_holdout" and len(evaluator.calls) == 2
     else:
         assert result["status"] == "runtime_exhausted" and len(evaluator.calls) == 1
+
+
+def test_development_keeps_time_for_full_validation_of_the_best_screen(inputs, monkeypatch):
+    from harness.model_lab.orchestration import controller
+
+    clock = [0.]
+    monkeypatch.setattr(controller.time, "monotonic", lambda: clock[0])
+
+    def screen(*args, **kwargs):
+        clock[0] += 10
+        return {**screen_report(), "elapsed_seconds": 10.}
+
+    result, transport, evaluator = run(
+        inputs, [turn(inputs[1], "screen_candidate")], screener=screen,
+        budget=DesignBudget(search_only=True, max_runtime_seconds=45),
+    )
+    state = DesignJournal(inputs[3]).restore()
+    assert result["status"] == "search_only" and result["stop_reason"] == "finalization_reserve"
+    assert result["candidate_attempts"] == result["screen_attempts"] == len(transport.contexts) == 1
+    assert state["candidates"][0]["source_sha256"] == state["screened_candidates"][0]["source_sha256"]
+    assert not evaluator.calls[0]["evaluate_confirmation"] and result["confirmation_attempts"] == 0
+
+
+@pytest.mark.parametrize(("remaining", "choice"), [(500, "best"), (80, "fast"), (5, "fast")])
+def test_last_validation_favors_a_candidate_that_can_finish(inputs, remaining, choice):
+    from harness.model_lab.orchestration.policy import finalization_reserve
+
+    recipe = referee.parse_recipe(execution_contract_to_referee_recipe(inputs[1]))
+    screens = [
+        dict(bundle_id=name, source_sha256=name, evaluation_status="completed",
+             quick_screen=dict(primary_score=score, elapsed_seconds=duration))
+        for name, score, duration in [("best", .15, 100), ("fast", .2, 10), ("failed", .12, 2)]
+    ]
+    state = dict(candidates=[dict(source_sha256="failed", evaluation_status="failed")],
+                 screened_candidates=screens)
+    cost, selected = finalization_reserve(state, recipe, remaining_seconds=remaining, search_only=True)
+    assert selected == choice and cost > 0
+
+
+def test_unrelated_fit_cannot_spend_the_last_full_validation_window(inputs, monkeypatch):
+    from harness.model_lab import kitchen
+
+    clock = [0.]
+    monkeypatch.setattr(kitchen.time, "monotonic", lambda: clock[0])
+    limits = []
+
+    def screen(*args, **kwargs):
+        clock[0] += 10.
+        return {**screen_report(), "elapsed_seconds": 10.}
+
+    class SlowChallenger(Evaluator):
+        def __call__(self, *args, **kwargs):
+            limits.append(kitchen._worker_timeout(120))
+            if len(limits) == 1:
+                clock[0] += limits[0]
+                raise RuntimeError("worker timeout")
+            return super().__call__(*args, **kwargs)
+
+    result, _, evaluator = run(
+        inputs, [turn(inputs[1], "screen_candidate"),
+                 turn(inputs[1], implementation_kind="compose", compose={"estimator_id": "hist_gbdt"})],
+        evaluator=SlowChallenger(), screener=screen,
+        budget=DesignBudget(search_only=True, max_runtime_seconds=100),
+    )
+    state = DesignJournal(inputs[3]).restore()
+    assert result["status"] == "search_only" and result["failed_attempts"] == 1
+    assert sum(limits) == 90 and min(limits) > 0
+    assert state["candidates"][-1]["source_sha256"] == state["screened_candidates"][0]["source_sha256"]
+    assert len(evaluator.calls) == 1 and not evaluator.calls[0]["evaluate_confirmation"]
+
+
+@pytest.mark.parametrize(("limit", "calls"), [(4.8, 1), (10., 2)])
+def test_live_development_reserves_completed_candidate_near_deadline(inputs, monkeypatch, limit, calls):
+    from harness.model_lab.orchestration import controller
+
+    clock = [0.]
+    monkeypatch.setattr(controller.time, "monotonic", lambda: clock[0])
+
+    class Timed(Transport):
+        live = True
+
+        def send(self, context):
+            clock[0] += 4.
+            return super().send(context)
+
+    transport = Timed([turn(inputs[1]), turn(inputs[1], "stop_and_promote")])
+    evaluator = Evaluator()
+    result = IterativeDesignController(transport, prompts_dir=PROMPTS, evaluator=evaluator,
+        budget=DesignBudget(max_runtime_seconds=limit, search_only=True)).run(*inputs)
+    assert len(transport.contexts) == calls and clock[0] < limit
+    assert result["status"] == "search_only" and result["selected_bundle_id"]
+    assert result["confirmation_attempts"] == 0 and len(evaluator.calls) == 1
+
+
+@pytest.mark.parametrize("reserve", [False, True])
+def test_development_deadline_preserves_completed_selection_without_new_work(inputs, reserve):
+    rejected = RuntimeError("host exhausted")
+    rejected.budget_status = "runtime_exhausted"
+    first = TransportResult("completed", json.dumps(turn(inputs[1])), input_tokens=10, output_tokens=2)
+    result, transport, evaluator = run(
+        inputs, [first, rejected], budget=DesignBudget(search_only=True, reserve_finalization=reserve),
+    )
+    assert result["status"] == "search_only" and result["stop_reason"] == "runtime_seconds"
+    assert result["selected_bundle_id"] and result["confirmation_attempts"] == 0
+    assert len(transport.contexts) == 2 and result["tokens_used"] == 12
+    assert len(evaluator.calls) == 1 and not evaluator.calls[0]["evaluate_confirmation"]
 
 
 def test_batch_checks_runtime_before_every_candidate(inputs, monkeypatch):
@@ -725,7 +857,7 @@ def test_screen_after_an_official_improvement_cannot_skip_convergence_review(inp
     assert result["status"] == "ready_for_holdout"
 
 
-def test_early_stop_review_is_limited_to_two_per_run(inputs):
+def test_convergence_review_follows_each_new_leader_only_once(inputs):
     contract = inputs[1]
     candidates = [
         turn(contract),
@@ -736,11 +868,12 @@ def test_early_stop_review_is_limited_to_two_per_run(inputs):
     replies = []
     for candidate, bundle in zip(candidates, bundles):
         replies.extend([candidate, turn(contract, "stop_and_promote", recommended_bundle_id=bundle.bundle_id)])
+    replies.append(replies[-1])  # Same leader after its review may now proceed.
     result, transport, _ = run(inputs, replies, evaluator=Evaluator(search_scores=(.5, .4, .3)),
                                budget=DesignBudget(challenge_early_promote=True))
 
     assert result["status"] == "ready_for_holdout" and result["selected_bundle_id"] == bundles[-1].bundle_id
-    assert result["turns"] == 6 and result["failed_attempts"] == 0
+    assert result["turns"] == 7 and result["failed_attempts"] == 0
     second_review = transport.contexts[4]["feedback"][-1]
     assert second_review["status"] == "review_requested"
     assert second_review["exploration_status"] == {
@@ -749,7 +882,7 @@ def test_early_stop_review_is_limited_to_two_per_run(inputs):
         "stale_rounds_since_best": 0,
         "best_official_score": .4,
     }
-    assert DesignJournal(inputs[3]).restore()["promote_challenges"] == 2
+    assert DesignJournal(inputs[3]).restore()["promote_challenges"] == 3
 
 
 @pytest.mark.parametrize("options", [
@@ -2303,6 +2436,26 @@ def test_inspection_validates_full_source_before_storing(inputs, monkeypatch):
     assert transport.contexts[-1]["feedback"][-1]["code"] == "output_policy_blocked"
     assert transport.contexts[-1]["inspected_candidates"] == []
     assert "C:/private" not in json.dumps(transport.contexts)
+
+
+def test_confirmation_workers_share_the_remaining_search_deadline(inputs, monkeypatch):
+    from harness.model_lab import kitchen
+
+    clock = [1.]
+    monkeypatch.setattr(kitchen.time, "monotonic", lambda: clock[0])
+    limits = []
+
+    class TimedEvaluator(Evaluator):
+        def __call__(self, *args, **kwargs):
+            limits.append(kitchen._worker_timeout(120))
+            clock[0] += 3.
+            return super().__call__(*args, **kwargs)
+
+    result, _, _ = run(inputs, [turn(inputs[1]), *stop_and_confirm(inputs[1])], TimedEvaluator(),
+                       budget=DesignBudget(max_runtime_seconds=20.))
+    assert result["confirmation_attempts"] == 1
+    assert limits == [20., 17.]
+    assert kitchen._worker_timeout(120) == 120.
 
 
 def test_runtime_budget_stops_before_next_external_effect(inputs, monkeypatch):

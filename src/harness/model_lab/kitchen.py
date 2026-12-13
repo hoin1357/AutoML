@@ -12,6 +12,7 @@ import math
 import pickle
 import struct
 import sys
+import time
 
 import numpy as np
 import pandas as pd
@@ -366,6 +367,31 @@ class _WorkerResponse(tuple):
         return result
 
 
+_WORKER_DEADLINES = ContextVar("model_lab_worker_deadlines", default=())
+
+
+@contextmanager
+def worker_deadline(deadline):
+    """Bound each worker of a multi-fold experiment by the same monotonic deadline."""
+    # Studio can pause its clock for a customer reply. Resolve its deadline
+    # at dispatch, independently of any shorter experiment budget.
+    token = _WORKER_DEADLINES.set((*_WORKER_DEADLINES.get(), deadline))
+    try:
+        yield
+    finally:
+        _WORKER_DEADLINES.reset(token)
+
+
+def _worker_timeout(timeout):
+    for source in _WORKER_DEADLINES.get():
+        deadline = source() if callable(source) else source
+        if deadline is not None:
+            timeout = min(timeout, deadline - time.monotonic())
+            if timeout <= 0:
+                raise SandboxError(reason_code="kitchen_timeout")
+    return timeout
+
+
 def _batch_timeout(batches, timeout):
     """Scale the default worker deadline for repeated, independently isolated predictions."""
     if timeout != DEFAULT_WORKER_TIMEOUT_SECONDS or len(batches) < 2:
@@ -389,6 +415,7 @@ def _request(payload, timeout):
     timeout = _batch_timeout(payload.get("batches", ()), timeout)
     try:
         stage = _DIAGNOSTIC_STAGE.get()
+        _worker_timeout(timeout)  # Avoid serializing more batches after expiry.
         payload = {**payload, "diagnostic_stage": stage}
         if payload["mode"] == "fit":
             head = {key: value for key, value in payload.items() if key != "batches"}
@@ -401,6 +428,7 @@ def _request(payload, timeout):
         else:
             request = pickle.dumps(payload, protocol=4)
         execution_profile = payload.get("execution_profile", OFFICIAL_REPRODUCIBLE)
+        timeout = _worker_timeout(timeout)
         if execution_profile == OFFICIAL_REPRODUCIBLE:
             answer = run_worker(request, timeout)
         else:

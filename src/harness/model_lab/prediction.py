@@ -34,6 +34,16 @@ def _approved_run(root, decision=None):
         digest, recipe.holdout_sha256, files.get("candidate_pipeline.py"), files["recipe.json"],
         files["model.joblib" if decision == "deploy_ml" else "policy.pkl"], recipe.holdout_identity_sha256,
     )
+    if recipe.contract_id:
+        from .._artifact_io import read_json
+        from ..contracts.common import canonical_sha256
+        from .design_package import ExecutionContract, execution_contract_to_referee_recipe
+
+        contract = ExecutionContract.model_validate(read_json(root / "05_splits/execution_contract.json"))
+        package = read_json(root / "04_package/design_package.json")
+        if (canonical_sha256(package) != contract.package_sha256
+                or execution_contract_to_referee_recipe(contract) != json.loads(run.read("recipe.json"))):
+            raise ValueError("Prediction scope differs from the evaluated plan. Revalidate the study.")
     # Read only the signed-off decision. Never re-open the evaluation rows or reclaim the holdout.
     state = ticket.state(None)
     encoded = (path / "holdout.json").read_bytes()

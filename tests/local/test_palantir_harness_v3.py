@@ -9,6 +9,7 @@ import random
 
 import pytest
 
+from harness.broker._capabilities_v1 import project as project_v1
 from harness.broker import (
     AutoMessageBroker,
     BrokerError,
@@ -16,7 +17,6 @@ from harness.broker import (
     RoleArtifact,
     RoleScope,
     ScriptedTransport,
-    build_data_capability_summary,
     provider_schema,
 )
 from harness.model_lab import model_design, onboard, onboard_agent
@@ -195,15 +195,15 @@ def test_operational_signals_keys_and_enrichment_only_from_visible_schema():
         for unit in ("_tonnes", "_units")
     ]
     source = {"tables": [{"table_id": "ledger", "columns": ["day", "product_code", *measures]}]}
-    summary = build_data_capability_summary(source)
+    summary = project_v1(source)
     for category in ("production", "factory_issue", "dispatch", "delivery"):
         assert summary["signals"][category]["status"] == "observed_column"
         assert not summary["signals"][category]["known_in_advance"]
     assert {"date", "item"} <= {k["dimension"] for k in summary["joinable_keys"]}
     assert "calendar" in {v["category"] for v in summary["enrichment_opportunities"]}
     assert any(["date"] in v["rollup_candidates"] for v in summary["supported_grains"])
-    assert build_data_capability_summary(summary) == summary
-    enriched = build_data_capability_summary(
+    assert project_v1(summary) == summary
+    enriched = project_v1(
         {"columns": ["date", "city", "category", "store_id", "session_id", "returns"]}
     )
     assert {"weather_forecast", "traffic_mobility", "category_price_index"} <= {
@@ -220,13 +220,13 @@ def test_rollup_through_auxiliary_keys_is_a_candidate_until_mapping_is_verified(
         {"table_id": "locations", "columns": ["site_id", "city_code"]},
         {"table_id": "different_keys", "columns": ["branch_id", "category_id"]},
     ]}
-    summary = build_data_capability_summary(profile)
+    summary = project_v1(profile)
     grain = next(g for g in summary["supported_grains"] if g["table_id"] == "observations")
     assert "region" not in grain["observed_dimensions"] and ["region", "date"] in grain["rollup_candidates"]
     assert ["category", "date"] not in grain["rollup_candidates"]
     weather = next(v for v in summary["enrichment_opportunities"] if v["category"] == "weather_forecast")
     assert weather["status"] == "candidate_via_lookup" and weather["via"]["lookup_table"] == "locations"
-    assert build_data_capability_summary(summary) == summary
+    assert project_v1(summary) == summary
 
 
 @pytest.mark.parametrize("track", ["rule_first", "blocked_needs_data"])

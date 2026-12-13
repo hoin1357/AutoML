@@ -14,11 +14,7 @@ from .studio_progress import current_upload, watch_rows
 _MAX_BYTES = 70_000_000  # Also enforced by the artifact reader used for partitioning.
 _INCOMPATIBLE_TABLES = ("파일을 한 표로 합칠 수 없어요. 열 구성이 같거나 공통 열이 하나이고 추가할 열이 있어야 해요. "
                         "서로 다른 분석은 프로젝트를 나눠 주세요.")
-_DATE_NAME = re.compile(
-    r"(?:^|[_ -])(?:origin|date|time|timestamp|datetime|target_on|available_on)(?:$|[_ -])"
-    r"|날짜|일자|일시|시각|시점|(?:거래|기준|주문|신청|접수|예측|입고|예약|확정|방문|판매|발생|등록|가입|결제|출고)일$", re.I
-)
-_DATE_VALUE = re.compile(r"(?:\d{4}[-./]\d{1,2}[-./]\d{1,2}|\d{1,2}/\d{1,2}/\d{4})(?:[ T].*)?")
+_DATE_VALUE = re.compile(r"\d{4}-(?:0[1-9]|1[0-2])|(?:\d{4}[-./]\d{1,2}[-./]\d{1,2}|\d{1,2}/\d{1,2}/\d{4})(?:[ T].*)?")
 _ID_NAME = re.compile(r"(?:^|[_ 가-힣-])(?i:id|key|no|uuid)$|ID$|Id$|번호$|식별자$|아이디$")
 
 
@@ -30,6 +26,48 @@ class _SizeLimit(_DataError):
     """A table that can be retried with the desktop disk-backed importer."""
 
 
+def _csv_delimiter(stream):
+    """Probe the first nonempty header without consuming records or guessing data types."""
+    try:
+        while True:
+            line = stream.readline(1_100_000)
+            if not line or len(line) == 1_100_000:
+                raise _DataError("열 이름이 없거나 너무 깁니다.")
+            if line.strip():
+                break
+        candidates = {}
+        for delimiter in (",", ";", "\t", "|"):
+            if delimiter not in line:
+                continue
+            try:
+                names = next(csv.reader([line], delimiter=delimiter, strict=True))
+            except csv.Error:
+                continue
+            if len(names) > 1:
+                candidates[delimiter] = len(names)
+        if len(candidates) <= 1:
+            return next(iter(candidates), ",")
+        # A literal separator in a name can make the header ambiguous.
+        # Prefer the existing comma format when both interpretations fit.
+        start = stream.tell()
+        for delimiter, width in candidates.items():
+            stream.seek(start)
+            try:
+                sample = csv.reader(iter(stream.readline, ""), delimiter=delimiter, strict=True)
+                for row in sample:
+                    if any(c.strip() for c in row) and len(row) != width:
+                        break
+                    if stream.tell() - start >= 65536:
+                        return delimiter
+                else:
+                    return delimiter
+            except csv.Error:
+                continue
+        raise _DataError("CSV 구분자가 일정하지 않습니다. 첫 행과 자료의 열 개수를 확인하세요.")
+    finally:
+        stream.seek(0)
+
+
 def _csv_rows(data, warnings):
     try:
         text = data.decode("utf-8-sig")
@@ -37,7 +75,7 @@ def _csv_rows(data, warnings):
         text = data.decode("cp949")
         warnings.append("한글 Windows 형식의 CSV를 UTF-8로 변환했습니다.")
     stream = io.StringIO(text, newline="")
-    return watch_rows(csv.reader(stream, strict=True), stream, len(text))
+    return watch_rows(csv.reader(stream, delimiter=_csv_delimiter(stream), strict=True), stream, len(text))
 
 
 def _cell_text(cell):
@@ -234,7 +272,7 @@ def _write_profile(rows, dest, warnings):
         stream = io.TextIOWrapper(output, encoding="utf-8", newline="")
         writer = csv.writer(stream)
         columns = next(rows)
-        dates = {i for i, name in enumerate(columns) if _DATE_NAME.search(name)}
+        dates = set()
         ids = {i: set() for i, name in enumerate(columns) if _ID_NAME.search(name)}
         writer.writerow(columns)
         for count, row in enumerate(rows, start=1):
@@ -294,7 +332,7 @@ def build_config(profile: dict, options: dict) -> dict:
             if lag is not None:
                 raise ValueError("결과가 확정되는 날짜 열과 소요 일수 중 하나만 지정하세요.")
             config["target_on_col"] = column("settled", "결과 확정 시점")
-        elif type(lag) is int and 0 <= lag <= 36500:
+        elif lag == "month_end" or (type(lag) is int and 0 <= lag <= 36500):
             config["target_maturity_days"] = lag
         else:
             raise ValueError("결과 확정 날짜 열이나 걸리는 일수(0~36,500일)를 지정하세요. 당일 확정은 0입니다.")

@@ -32,7 +32,8 @@ _ACTION_FIELD_DESCRIPTIONS = {
     "experiment": (
         "JSON string. Use estimator_id, parent_bundle_id, or members (1–3 Search IDs with weighting and calibration). "
         "Standard: params, param_grid, feature_cols, "
-        "remove_features, preprocessing, target_transform, feature_transform(frame, context) returning new columns. "
+        "remove_features, preprocessing, target_transform, feature_transform(frame, context) returning only new "
+        "columns as a one-row DataFrame or dict of Series with the original row index. pd and np are available. "
         "Custom parent: edits=[[old,new],...] on original Python. Batch: {shared,experiments:[...]}."
     ),
     "research_note": "Optional short replacement note on hypotheses, failures and next steps. Null keeps it.",

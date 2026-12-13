@@ -6,6 +6,37 @@ import pytest
 from harness import _artifact_io
 
 
+@pytest.mark.skipif(_artifact_io.os.name != "nt", reason="Windows file sharing")
+def test_reader_rechecks_file_after_a_transient_publish_lock(tmp_path, monkeypatch):
+    path = tmp_path / "pipeline_summary.json"
+    path.write_bytes(b"{}")
+    backoff = Mock()
+    read = Mock(side_effect=[PermissionError(), b'{"ready":true}'])
+    monkeypatch.setattr(_artifact_io, "sleep", backoff)
+    monkeypatch.setattr(Path, "read_bytes", read)
+    assert _artifact_io.read_json(path) == {"ready": True}
+    assert backoff.call_count == 1
+
+    # A replacement during the retry must still pass integrity and size checks.
+    read.side_effect = PermissionError()
+    backoff.side_effect = lambda _: path.write_bytes(b"oversized")
+    with pytest.raises(ValueError, match="size"):
+        _artifact_io.read_artifact_bytes(path, limit=2)
+
+
+@pytest.mark.skipif(_artifact_io.os.name != "nt", reason="Windows file sharing")
+def test_reader_propagates_persistent_denial(tmp_path, monkeypatch):
+    path = tmp_path / "state.json"
+    path.write_bytes(b"{}")
+    backoff = Mock()
+    denied = PermissionError()
+    monkeypatch.setattr(_artifact_io, "sleep", backoff)
+    monkeypatch.setattr(Path, "read_bytes", Mock(side_effect=denied))
+    with pytest.raises(PermissionError) as failure:
+        _artifact_io.read_json(path)
+    assert failure.value is denied and 0 < sum(call.args[0] for call in backoff.call_args_list) < 1
+
+
 @pytest.fixture
 def staged_directory(tmp_path):
     staging = tmp_path / "stage" / "result"

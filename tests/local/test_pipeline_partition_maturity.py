@@ -9,6 +9,46 @@ from harness.model_lab._referee_data import parse_recipe, prepare_frame
 pytestmark = pytest.mark.local_contract
 
 
+def test_split_clock_uses_values_and_requires_registration_for_ambiguity(tmp_path):
+    source = tmp_path / "source.csv"
+    source.write_text("origin,logged,y\nN,2025-01-01,1\nS,2025-01-02,2\n", encoding="utf-8")
+    result = partition_dataset(source, tmp_path / "run", target="y", target_maturity_days=0)
+    assert result.time_column == "logged"
+    source.write_text("origin,target_on,y\n2025-01-01,2025-01-01,1\n2025-01-02,2025-01-02,2\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="multiple date"):
+        partition_dataset(source, tmp_path / "ambiguous", target="y")
+    with pytest.raises(ValueError, match="explicit target_maturity_days"):
+        partition_dataset(source, tmp_path / "undeclared", time_column="origin", target="y")
+
+
+@pytest.mark.parametrize("mode", ["kfold", "stratified_kfold"])
+def test_studio_repeated_records_stay_together_in_every_split(tmp_path, mode):
+    from harness._pipeline_partition import group_development_copies, index_observations
+    from harness.model_lab._referee_data import make_confirmation_folds, make_folds
+
+    source = tmp_path / "source.csv"
+    rows = [f"{i},{i % 3},{i}" for i in range(120) for _ in range(1 + i % 4)]
+    source.write_text("x,y,duplicate_unit\n" + "\n".join(rows), encoding="utf-8")
+    part = index_observations(partition_dataset(source, tmp_path / "run", split_mode="kfold"))
+    grouped = group_development_copies(part)
+    unit = grouped.metadata["duplicate_unit_col"]
+    assert unit == "auto_duplicate_unit" and grouped.metadata["development_duplicate_rows"] > 0
+    assert part.holdout_sha256 == grouped.holdout_sha256
+    document = dict(task="multiclass", target_col="y", feature_cols=["x"], split_mode=mode, n_splits=3,
+                    duplicate_unit_col=unit, holdout_sha256=grouped.holdout_sha256, confirmation_fraction=.2)
+    recipe = parse_recipe(document)
+    all_rows = prepare_frame(grouped.development_path, recipe)
+    assert len(all_rows) == grouped.metadata["development_rows"]
+    confirmation = make_confirmation_folds(all_rows, recipe)[0]
+    search = prepare_frame(grouped.development_path, recipe, search_only=True, preserve_source_rows=True)
+    assert search.equals(confirmation.train)
+    for fold in [confirmation, *make_folds(search, recipe)]:
+        assert set(fold.train.x).isdisjoint(fold.evaluation.x)
+    assert sum(len(f.evaluation) for f in make_folds(search, recipe)) == len(search)
+    with pytest.raises(ValueError, match="Duplicate units"):
+        parse_recipe({**document, "feature_cols": ["x", unit]})
+
+
 def test_duplicate_inputs_keep_all_labels_on_one_side_and_ignore_outcome_changes(tmp_path):
     source = tmp_path / "source.csv"
     rows = [f"{i},{i % 5},{i % 2},{i}" for i in range(20)]

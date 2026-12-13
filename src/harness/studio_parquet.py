@@ -11,8 +11,8 @@ import duckdb
 
 from ._artifact_io import ArtifactIntegrityError, require_plain
 from ._resources import plan_resources
-from .studio_data import (_DATE_NAME, _DATE_VALUE, _ID_NAME, _INCOMPATIBLE_TABLES,
-                          _DataError, _excel_rows, _validated_rows)
+from .studio_data import (_DATE_VALUE, _ID_NAME, _INCOMPATIBLE_TABLES,
+                          _DataError, _csv_delimiter, _excel_rows, _validated_rows)
 from .studio_progress import watch_copy
 
 
@@ -34,6 +34,7 @@ def _quote(name):
 def _header(path):
     # DuckDB silently renames duplicate headers. Read only the header here.
     with path.open(encoding="utf-8-sig", newline="") as stream:
+        delimiter = _csv_delimiter(stream)
         skipped = 0
         while True:
             line = stream.readline(1_100_000)
@@ -42,22 +43,22 @@ def _header(path):
                 raise _DataError("열 이름이 없거나 너무 깁니다.")
             if line.strip():
                 break
-    names = [name.strip() for name in next(csv.reader([line], strict=True))]
+    names = [name.strip() for name in next(csv.reader([line], delimiter=delimiter, strict=True))]
     if len(names) > 1024 or any(len(name) > 256 or "\x00" in name for name in names):
         raise _DataError("열은 1,024개, 이름은 한 줄 256자까지 지원합니다.")
     if not all(names) or len(set(map(str.casefold, names))) != len(names):
         raise _DataError("첫 행의 열 이름이 비었거나 중복됐습니다. 대소문자만 다른 이름도 확인하세요.")
-    return names, skipped
+    return names, skipped, delimiter
 
 
-def _scan(path, names, skipped):
+def _scan(path, names, skipped, delimiter):
     # All values stay textual until a later training step explicitly converts them.
     values = ", ".join(map(_quote, names))
-    sql = f"""SELECT * FROM read_csv($path, auto_detect=false, header=false, skip=$skip,
+    sql = f"""SELECT * FROM read_csv($path, auto_detect=false, header=false, skip=$skip, delim=$delimiter,
               compression='none', columns=$columns, force_not_null=$names, hive_partitioning=false)
               WHERE CASE WHEN contains(concat({values}), chr(0)) THEN error('studio_nul')
                          ELSE trim(concat({values})) <> '' END"""
-    args = dict(path=str(path), skip=skipped, columns=dict.fromkeys(names, "VARCHAR"), names=names)
+    args = dict(path=str(path), skip=skipped, delimiter=delimiter, columns=dict.fromkeys(names, "VARCHAR"), names=names)
     return sql, args
 
 
@@ -70,16 +71,16 @@ def _bad_key(db, source, name, params=None):
 
 
 def _combine(db, paths, warnings):
-    base, skipped = _header(paths[0])
-    scan, args = _scan(paths[0], base, skipped)
+    base, skipped, delimiter = _header(paths[0])
+    scan, args = _scan(paths[0], base, skipped, delimiter)
     if len(paths) == 1:
         return scan, args, base
 
     output = list(base)
     references = []
     for index, path in enumerate(paths[1:]):
-        names, skip = _header(path)
-        other, params = _scan(path, names, skip)
+        names, skip, delimiter = _header(path)
+        other, params = _scan(path, names, skip, delimiter)
         same = set(names) == set(base)
         if index == 0:
             append = same
@@ -136,7 +137,7 @@ def _profile(db, table, columns, rows, warnings):
     dates, ids = [], []
     for i, name in enumerate(columns):
         sample = [row[i].strip() for row in head]
-        if _DATE_NAME.search(name) or any(_DATE_VALUE.fullmatch(value) for value in sample):
+        if any(_DATE_VALUE.fullmatch(value) for value in sample):
             dates.append(name)
         if _ID_NAME.search(name) and all(sample) and len(set(sample)) == len(sample):
             if not _bad_key(db, source, name, [str(table)]):

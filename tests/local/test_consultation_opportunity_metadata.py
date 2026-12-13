@@ -6,7 +6,7 @@ from copy import deepcopy
 
 import pytest
 
-from harness.broker.capabilities import build_data_capability_summary as project
+from harness.broker._capabilities_v1 import project
 
 
 pytestmark = pytest.mark.local_contract
@@ -26,9 +26,12 @@ def activity():
     }]}
 
 
-def test_column_caption_separator_preserves_the_source_label():
+@pytest.mark.parametrize("label", [
+    "Operations: Total recorded units", "Material (component 4)(kg in a m^3 mixture)",
+    "Observed pressure(MPa, megapascals)",
+])
+def test_column_caption_separator_preserves_the_source_label(label):
     raw = activity()
-    label = "Operations: Total recorded units"
     raw["tables"][0]["columns"].append(column(label, "number", "after_outcome"))
     summary = project(raw)
     assert label in {field["name"] for field in summary["tables"][0]["columns"]}
@@ -36,7 +39,7 @@ def test_column_caption_separator_preserves_the_source_label():
 
 
 @pytest.mark.parametrize("label", [
-    "https://data.example.org/metrics", "C:/Users/records.csv", "Operations: Total: units",
+    "Quantity (m^other)", "Quantity (a, b/private.csv)", "https://data.example.org/metrics", "C:/Users/records.csv", "Operations: Total: units",
     "Operations: sk-proj-123456789012345678", "Operations: 1234567890",
 ])
 def test_column_caption_does_not_admit_paths_or_secrets(label):

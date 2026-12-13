@@ -31,7 +31,14 @@ def test_search_restart_checks_frozen_recipe_without_writing_registry(tmp_path, 
     assert referee.registered_recipe(digests, development) is None
     referee.check_registered_recipe(digests, development, document)
     assert not ledger.exists()
-    referee._register_recipe(recipe, document, development)
+    with pytest.raises(ValueError, match="reserved evaluation"):
+        referee.register_search_recipe([digests[0]], development, document)
+    assert not ledger.exists()
+    referee.register_search_recipe(digests, development, document)
+    referee.register_search_recipe(digests, development, document)
+    with pytest.raises(ValueError, match="preregistered"):
+        referee.register_search_recipe(digests, development, {**document, "target_col": "returns"})
+    assert not (ledger / "confirmations").exists() and not (ledger / "holdouts").exists()
     before = {path: path.read_bytes() for path in ledger.rglob("*.json")}
     assert referee.registered_recipe(digests, development) == document
     assert referee.registered_recipe([digests[1]], development) == document

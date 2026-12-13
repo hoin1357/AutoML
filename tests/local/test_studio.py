@@ -18,6 +18,96 @@ ORIGIN = "http://127.0.0.1:41911"
 TEST_KEY = "private-test-credential"
 
 
+def test_current_prediction_derives_month_end_weekday_before_comparing_to_history(tmp_path):
+    from hashlib import sha256
+    from harness.model_lab._referee_data import parse_recipe, prepare_frame
+    from harness.studio_prediction import _observed_history
+
+    source = tmp_path / "input.csv"
+    source.write_text("t,y\n2024-01,8\n2024-02,12\n2024-03,3\n", encoding="utf-8")
+    split = tmp_path / "run/05_splits"
+    split.mkdir(parents=True)
+    (split / "data_partition.json").write_text(json.dumps({"calendar_inputs": {"w": "iso_weekday"}}))
+    recipe = parse_recipe(dict(
+        task="regression", split_mode="chronological", origin_col="t", target_maturity_days=0,
+        target_col="y", feature_cols=["w"], history_policy="rolling_observed",
+        folds=[dict(train_end="2024-01-31", validation_start="2024-02-29", validation_end="2024-02-29")],
+        holdout_start="2024-03-31", holdout_sha256=sha256(b"unused").hexdigest(),
+    ))
+    frozen = prepare_frame(b"w,t,y\n3,2024-01-31,8\n4,2024-02-29,12\n", recipe)
+    observed = _observed_history(source, recipe, frozen)
+    assert observed["w"].tolist() == [3, 4, 7]
+    assert observed["t"].dt.day.tolist() == [31, 29, 31]
+
+
+def test_month_end_settlement_is_shared_by_intake_folds_and_current_forecast(tmp_path):
+    from harness._pipeline_partition import partition_dataset
+    from harness.model_lab._referee_data import parse_recipe, prepare_frame
+    from harness.service_ontology.prediction_review import daily_inputs
+    from harness.studio_overview import OntologyOverview, prepare_choice
+    from harness.studio_prediction import _observed_history
+
+    review = OntologyOverview(direction="월말 확정", question="", strategy="single", suggested=[1],
+                              roles=["main"], mode="time", origin="t", lag="month_end", group="", settled="", id="")
+    profile = {"columns": ["t", "w", "y"], "rows": 4, "ids": [], "dates": ["t"]}
+    _, plan = prepare_choice(tmp_path, {"profile": profile},
+                             {"options": review.model_dump(), "indices": [0], "strategy": "single"})
+    source = tmp_path / "data.csv"
+    source.write_text("t,w,y\n2024-01-01,1,8\n2024-02-01,2,12\n2024-03-01,3,10\n2024-04-01,4,7\n")
+    split = partition_dataset(source, tmp_path / "run", target="y", time_column="t",
+                              holdout_start="2024-04-01", target_maturity_days=plan["target_maturity_days"])
+    recipe = parse_recipe(dict(
+        **plan, task="regression", target_col="y", feature_cols=["w"], history_policy="rolling_observed",
+        folds=[dict(train_end="2024-02-29", validation_start="2024-03-01", validation_end="2024-03-31")],
+        holdout_start=split.holdout_start, holdout_sha256=split.holdout_sha256,
+    ))
+    frozen = prepare_frame(split.development_path, recipe)
+    assert frozen[recipe.target_on_col].dt.day.tolist() == [31, 29, 31]
+    observed = _observed_history(source, recipe, frozen)
+    assert observed[recipe.target_on_col].dt.day.tolist() == [31, 29, 31, 30]
+    assert daily_inputs(recipe, observed) == {"w": "month"}
+    import pandas as pd
+    observed["t"] = pd.date_range("2024-01-01", periods=len(observed), tz="UTC")
+    assert daily_inputs(recipe, observed) is None
+
+
+def test_current_prediction_rederives_calendar_with_training_types_and_checks_history(tmp_path):
+    from hashlib import sha256
+    from harness.model_lab._referee_data import parse_recipe, prepare_frame
+    from harness.studio_prediction import _observed_history
+
+    source = tmp_path / "input.csv"
+    source.write_text("t,y\n2025-01-01,8\n2025-01-02,12\n2025-01-03,3\n", encoding="utf-8")
+    development = b"m,w,t,y\n1,3,2025-01-01,8\n1,4,2025-01-02,12\n"
+    split = tmp_path / "run/05_splits"
+    split.mkdir(parents=True)
+    (split / "data_partition.json").write_text(json.dumps({"calendar_inputs": {"w": "iso_weekday", "m": "month"}}))
+    recipe = parse_recipe(dict(
+        task="regression", split_mode="chronological", origin_col="t", target_maturity_days=0,
+        target_col="y", feature_cols=["w", "m"], history_policy="rolling_observed",
+        folds=[dict(train_end="2025-01-01", validation_start="2025-01-02", validation_end="2025-01-02")],
+        holdout_start="2025-01-03", holdout_sha256=sha256(b"unused").hexdigest(),
+    ))
+    frozen = prepare_frame(development, recipe)
+    assert _observed_history(source, recipe, frozen)["w"].tolist() == [3, 4, 5]
+    source.write_text(source.read_text().replace(",12", ",15"), encoding="utf-8")
+    with pytest.raises(ValueError, match="differs from the frozen"):
+        _observed_history(source, recipe, frozen)
+
+
+def test_forecast_period_requires_consistent_observed_spacing():
+    import pandas as pd
+    from harness.service_ontology.prediction_review import next_observation, observation_interval
+
+    days = pd.Series(pd.to_datetime(["2024-01-15", "2024-02-15", "2024-03-15", "2024-04-15"]))
+    interval = observation_interval(days)
+    assert next_observation(days.iloc[-1], interval) == pd.Timestamp("2024-05-15")
+    assert observation_interval(days.drop(index=1)) is None
+    assert observation_interval(days.iloc[:2]) is None
+    weekly = pd.Series(pd.date_range("2024-12-23", periods=4, freq="7D"))
+    assert next_observation(weekly.iloc[-1], observation_interval(weekly)) == pd.Timestamp("2025-01-20")
+
+
 @pytest.fixture
 def browser(tmp_path, monkeypatch):
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
@@ -168,6 +258,18 @@ def test_report_pdf_requires_studio_preparation_and_reuses_current_copy(browser,
     assert calls == [directory / "customer_report.pdf"]
     os.utime(calls[0], (1, 1))
     assert browser.post(url + "/pdf").is_success and len(calls) == 2
+
+
+def test_studio_demo_uses_the_bundled_dataset_without_rewriting_the_schema(browser, tmp_path):
+    _unlock(browser)
+    example = tmp_path / "benchmarks/studio_example.csv"
+    example.parent.mkdir()
+    data = "code,measurement\nA,12\nB,23\n"
+    example.write_text(data, encoding="utf-8")
+    profile = browser.post("/api/upload?demo=true").json()
+    assert profile["columns"] == ["code", "measurement"] and profile["rows"] == 2
+    draft = tmp_path / "projects/.drafts" / profile["id"] / "input.csv"
+    assert draft.read_text(encoding="utf-8") == example.read_text(encoding="utf-8") == data
 
 
 def test_folder_upload_creates_one_draft_with_all_parts(browser, tmp_path):
@@ -351,7 +453,7 @@ def test_resume_failed_consultation_keeps_exact_replies_and_usage(browser, prepa
     assert browser.post(url + "/resume", json={}).status_code == 409
 
 
-@pytest.mark.parametrize("interrupt", [False, True, "registered", "crash"])
+@pytest.mark.parametrize("interrupt", [False, True, "unregistered", "registered", "crash", "automatic", "memory"])
 def test_old_data_stop_resumes_with_checked_approval_without_repeating_interview(
         browser, prepared, tmp_path, monkeypatch, interrupt):
     from harness.broker import TransportResult
@@ -406,20 +508,30 @@ def test_old_data_stop_resumes_with_checked_approval_without_repeating_interview
 
         def stop_at_design(context):
             if context.role == "model_design":
+                if interrupt == "memory":
+                    class AllocationError(MemoryError):
+                        pass
+                    raise AllocationError
                 raise SystemExit
             return send(context)
 
         monkeypatch.setattr(service, "send", stop_at_design)
-        with pytest.raises(SystemExit):
-            studio_worker.run(folder, settings, prior_intake=settings.pop("prior_intake"))
-        crashed = interrupt == "crash"
+        if interrupt == "unregistered":
+            # Older imports only checked the ledger before exploratory calls.
+            from harness.model_lab import referee
+            monkeypatch.setattr(referee, "register_search_recipe", referee.check_registered_recipe)
+        if interrupt == "memory":
+            assert studio_worker.run(folder, settings, prior_intake=settings.pop("prior_intake")) == 1
+        else:
+            with pytest.raises(SystemExit):
+                studio_worker.run(folder, settings, prior_intake=settings.pop("prior_intake"))
+        crashed = interrupt in ("crash", "automatic", "memory")
         if not crashed:
             assert browser.post(url + "/cancel", json={}).is_success
         studio._save(folder / "worker.json", {})
-        if crashed:
-            from harness.model_lab import referee
-            splits = run / "05_splits"
-            referee.prepare_search_development(splits / "recipe.json", splits / "development.csv")
+        resume_saved = crashed or interrupt is True
+        if resume_saved:
+            # Even a cancelled job can restore the registered plan after explicit resume.
             for _ in range(4):  # The revalidated Search receipt already covers the two EDA turns.
                 next(replay)
         if interrupt == "registered":
@@ -428,7 +540,7 @@ def test_old_data_stop_resumes_with_checked_approval_without_repeating_interview
             import shutil
             from harness.model_lab import referee
             splits = run / "05_splits"
-            referee.prepare_search_development(splits / "recipe.json", splits / "development.csv")
+            referee.prepare_search_development(splits / "recipe.json", splits / "development_indexed.csv")
             locked = studio.read_json(splits / "recipe.json")
             archive = folder / "interrupted-registered"
             for stage in ("02_consultation", "03_ontology", "05_splits"):
@@ -441,7 +553,7 @@ def test_old_data_stop_resumes_with_checked_approval_without_repeating_interview
             next(replay)
         job = browser.get(url).json()
         assert job["status"] == ("failed" if crashed else "cancelled")
-        assert job["can_resume"] and job["resume_research"] and job["resume_design"] is crashed
+        assert job["can_resume"] and job["resume_research"] and job["resume_design"] is resume_saved
         journal = run / "07_design_run/orchestration_state.json"
         saved = studio.read_json(journal)
         studio._save(journal, {**saved, "confirmation": {"status": "reserved"}})
@@ -455,7 +567,19 @@ def test_old_data_stop_resumes_with_checked_approval_without_repeating_interview
             assert (folder / "cancel").exists() != crashed and studio.read_json(journal) == saved
         monkeypatch.setattr(service, "send", send)
         service._responses = replay
-        resumed = browser.post(url + "/resume", json={}).json()
+        if interrupt in ("automatic", "memory"):
+            raw = studio.read_json(folder / "state.json")
+            studio._save(folder / "state.json", {**raw, "llm_in_flight": True})
+            with pytest.raises(ValueError):
+                studio._resume_project(folder, settings, automatic=True)
+            studio._save(folder / "state.json", raw)
+            studio._resume_project(folder, settings, automatic=True)
+            resumed = browser.get(url).json()
+            assert resumed["worker_recoveries"] == [
+                dict(stage="design_run", completed=0, reason="memory" if interrupt == "memory" else "worker_exit")]
+            assert resumed["waited_seconds"] == raw["waited_seconds"]
+        else:
+            resumed = browser.post(url + "/resume", json={}).json()
         assert resumed["tokens"] == job["tokens"] == stopped["tokens"] + 4 * 67
         assert not (folder / "cancel").exists() and not journal.exists()
         assert len(list(folder.glob("interrupted-*/cancel"))) == int(not crashed)
@@ -464,8 +588,8 @@ def test_old_data_stop_resumes_with_checked_approval_without_repeating_interview
     final = browser.get(url).json()
     assert waits == [1, 2] and final["messages"] == stopped["messages"]
     assert studio.read_json(signed) == original and final["can_predict"] and not final["can_resume"]
-    new_calls = 7 if interrupt == "registered" else 9 if interrupt is True else 5
-    if interrupt == "crash":
+    new_calls = 7 if interrupt == "registered" else 9 if interrupt == "unregistered" else 5
+    if interrupt is True or interrupt in ("crash", "automatic", "memory"):
         stages = studio.read_json(run / "pipeline_summary.json")["stages"]
         assert stages["search_eda"]["restored"] and stages["design_run"]["resumed"]
     assert final["tokens"] == stopped["tokens"] + new_calls * 67
@@ -478,7 +602,7 @@ def test_old_data_stop_resumes_with_checked_approval_without_repeating_interview
         assert usage["previous_runs"]["known_tokens"] == job["tokens"]
     review = studio.read_json(run / "03_ontology/development_checks.json")
     assert review["tables"][0]["unique_non_null_key"] and review["prior_concerns"] == ["키 고유성 확인 필요"]
-    assert len(list(folder.glob("interrupted-*/08_report/customer_report.html"))) == 1
+    assert len(list(folder.glob("interrupted-*/08_report/customer_report.html"))) == 1 + int(interrupt == "memory")
 
 
 @pytest.mark.parametrize("prepared", ["csv", "parquet"], indirect=True)
@@ -553,8 +677,9 @@ def test_studio_defaults_to_no_caps_and_rejects_invalid_explicit_caps(browser, p
 
 
 @pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize("irregular", [False, True])
 def test_reference_prediction_uses_review_and_latest_history_without_rescoring(
-    browser, tmp_path, monkeypatch, existing,
+    browser, tmp_path, monkeypatch, existing, irregular,
 ):
     from datetime import date
     from hashlib import sha256
@@ -577,6 +702,8 @@ def test_reference_prediction_uses_review_and_latest_history_without_rescoring(
     rows = [f"00{k},2025-01-{day:02},{date(2025, 1, day).isoweekday()},private{k},{day + k*100}\n"
             for day in range(1, 21) for k in (1, 2)]
     for path, subset in [(development, rows[:32]), (sealed, rows[32:]), (source, rows)]:
+        if irregular:
+            subset = [row for row in subset if "2025-01-04" not in row]
         path.write_text(header + "".join(subset), encoding="utf-8")
     if existing:
         prepare_parquet([source], folder / "input.parquet")
@@ -603,7 +730,7 @@ def test_reference_prediction_uses_review_and_latest_history_without_rescoring(
         primary_metric_name="평균 절대 오차", lower_is_better=True, evaluation_window_summary="마지막 기간",
         timestamp_notice="확인 필요", pre_holdout_recommendation="deploy_rule", holdout_scored=True,
         deployment_conditions=conditions)
-    reply = dict(mode="next_day", reason="고정된 속성이 유지된다고 가정해 다음 날을 예측합니다.")
+    reply = dict(mode="new_rows" if irregular else "next_day", reason="고정된 속성이 유지된다고 가정해 다음 날을 예측합니다.")
     transport = RecordingTransport([TransportResult("completed", json.dumps(reply), input_tokens=37, output_tokens=8)])
     transport.live = True
     monkeypatch.setattr(studio_worker, "_transport", lambda settings: transport)
@@ -618,25 +745,39 @@ def test_reference_prediction_uses_review_and_latest_history_without_rescoring(
         assert browser.post(url + "/review-prediction").is_success
     assert browser.post(url + "/review-prediction").status_code == 409
     job = browser.get(url).json()
-    assert job["can_forecast"] and job["can_predict"] and job["reference_only"] and job["tokens"] == 45
+    assert job["can_forecast"] is (not irregular)
+    assert job["can_predict"] and job["reference_only"] and job["tokens"] == 45
     assert "참고용 예측 가능" in browser.get(url + "/files/report").text
     assert "마감 시각" in browser.get(url + "/files/markdown").text
     context, = transport.contexts
     assert context.role == "ontology_prediction" and "private1" not in str(context.messages)
-    assert json.loads(context.messages[1][1])["daily_inputs"] == {"weekday": "iso_weekday", "kind": "constant"}
+    expected_inputs = None if irregular else {"weekday": "iso_weekday", "kind": "constant"}
+    assert json.loads(context.messages[1][1])["daily_inputs"] == expected_inputs
     response = browser.post(url + "/predict-current")
-    assert response.is_success, response.text
-    assert response.json()["date"] == "2025-01-21"
-    csv_bytes = browser.get(url + "/files/" + response.json()["id"]).content
-    forecasts = list(csv.DictReader(csv_bytes.decode("utf-8-sig").splitlines()))
-    assert [(row["대상"], float(row["예측값"])) for row in forecasts] == [("001", 120), ("002", 220)]
-    assert all(row["용도"] == "참고용" for row in forecasts)
+    if irregular:
+        assert response.status_code == 409
+    else:
+        assert response.is_success, response.text
+        assert response.json()["date"] == "2025-01-21"
+        csv_bytes = browser.get(url + "/files/" + response.json()["id"]).content
+        forecasts = list(csv.DictReader(csv_bytes.decode("utf-8-sig").splitlines()))
+        assert [(row["대상"], float(row["예측값"])) for row in forecasts] == [("001", 120), ("002", 220)]
+        assert all(row["용도"] == "참고용" for row in forecasts)
     upload = {"file": ("new.csv", b"series,day,weekday,kind\n001,2025-01-21,2,private1\n")}
     predicted = browser.post(url + "/predict", files=upload)
     assert predicted.is_success and predicted.json()["actions"] is None
     result = browser.get(url + "/files/" + predicted.json()["id"]).text
-    assert "참고용" in result and "120" in result
-    if not existing:
+    row, = csv.DictReader(result.lstrip("\ufeff").splitlines())
+    assert row["prediction_use"] == "참고용" and float(row["prediction"]) == 120
+    if irregular:
+        # The source includes later measurements. An earlier origin may see only its own past.
+        earlier = {"file": ("rows.csv", b"series,day,weekday,kind\n001,2025-01-19,7,private1\n")}
+        previous = browser.post(url + "/predict", files=earlier)
+        assert previous.is_success
+        text = browser.get(url + "/files/" + previous.json()["id"]).text
+        entry, = csv.DictReader(text.lstrip("\ufeff").splitlines())
+        assert float(entry["prediction"]) == 118
+    if not existing and not irregular:
         source.write_text(source.read_text().replace("private1,120", "changed,120"))
         assert browser.post(url + "/predict-current").status_code == 400
         assert len(browser.get(url).json()["predictions"]) == 2

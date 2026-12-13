@@ -1,7 +1,7 @@
 import {useState,useEffect,useRef,type ReactNode} from 'react'
 import {createRoot} from 'react-dom/client'
 import {Activity,ArrowDownToLine,ArrowUpRight,Check,ChevronRight,CircleHelp,FileCheck2,FileDown,
-  House,KeyRound,LoaderCircle,MessageSquare,PanelLeft,Plus,Settings2,Square,Trash2,TriangleAlert,X,ChartNoAxesCombined,FolderOpen,Paperclip} from 'lucide-react'
+  Table2,KeyRound,LoaderCircle,MessageSquare,PanelLeft,Plus,Settings2,Square,Trash2,TriangleAlert,X,ChartNoAxesCombined,FolderOpen,Paperclip} from 'lucide-react'
 import {api,effortName,live,modelName,modes,nice,outcomes,researchModes,sample,stageNames,upload,type Connection,type Profile,type Project,type ResearchMode,type Summary,type Desktop} from './api'
 import {Budget,Composer,FileInfo,FilePicker,Help,Intake,Modal,Settings} from './controls'
 import {dropped,FolderPicker,importProfile,picked,tables,UploadProgress,useNativePicker,type TableFile,type NativeSelection} from './folder'
@@ -161,8 +161,8 @@ function Results({job,reload,desktop,recovery}:{job:Project,reload:()=>void,desk
       {job.reference_only&&<><h3>참고용 예측</h3>
         <p>{job.prediction_guidance} 업무에 반영하기 전에는 보고서의 확인 사항을 점검하세요.</p></>}
       {job.can_forecast&&<><button className="primary" disabled={busy||picker.busy} onClick={()=>useCurrent(false)}>
-        {busy?'예측 중…':'현재 자료로 다음 날 예측'}</button>
-        <p>마지막 기록일에 자료가 있는 대상만 예측해요. 예측일은 자료의 마지막 날짜 다음 날이에요.</p></>}
+        {busy?'예측 중…':'합의한 기간으로 예측'}</button>
+        <p>마지막 기록일에 자료가 있는 대상에 대해 검증한 관측 주기만큼 앞을 예측해요.</p></>}
       <h3>새 데이터로 예측</h3>
       <p>{desktop?'입력 양식에 맞춘 파일이나 폴더를 끌어 놓거나 선택하세요.':'입력 양식에 맞춘 CSV나 XLSX를 이곳에 끌어 놓거나 선택하세요.'} 큰 자료도 이 PC에서 학습된 모델로 예측해요.</p>
       <div className="row wrap">{busy||picker.busy?<LoaderCircle className="spin"/>:desktop?<><button className="primary" onClick={()=>picker.pick('files')}><Paperclip/>예측할 파일 선택</button>
@@ -494,7 +494,7 @@ function App(){
           <p>파일이나 폴더를 첨부하면 상담에서 AI가 표를 자동으로 분류해요.</p>
           {percent!==undefined?<UploadProgress percent={percent}/>:profile&&<FileInfo profile={profile} remove={discard}/>}
           <Composer text={message} change={write} disabled={busy||picker.busy||!conn} submit={submit}
-            placeholder={profile?'바로 보내도 돼요. 원하는 분석이 있다면 적어주세요.':'예를 들어, 이번 달에 어떤 고객이 이탈할지 알고 싶어요.'}>
+            placeholder={profile?'바로 보내도 돼요. 원하는 분석이 있다면 적어주세요.':'어떤 결정을 내리는 데 도움이 필요하세요?'}>
             {busy||picker.busy||!conn?<LoaderCircle className="spin"/>:device?<><button className="soft" onClick={()=>picker.pick('files')}><Paperclip/>{profile?'파일 변경':'파일 첨부'}</button>
               <button className="soft" onClick={()=>picker.pick('folder')}><FolderOpen/>{picker.canAdd?'폴더 추가':'폴더 첨부'}</button></>:<>
               <FilePicker multiple choose={files=>inspect(picked(files))} label={profile?'파일 변경':'파일 첨부'}/>
@@ -502,7 +502,7 @@ function App(){
             <Budget tokens={tokens} mins={mins} set={(t,m)=>{budget(t);duration(m)}}/>
           </Composer>
           <div className="hints"><span>{device?'CSV, XLSX, TSV, Parquet, JSON, JSONL, CSV.GZ, ZIP · 끌어놓기 지원':'CSV, XLSX · 합계 70MB까지'}</span>
-            <button disabled={busy||picker.busy} onClick={()=>choose()}><House/>주택 가격 예시로 시작<ChevronRight/></button></div>
+            <button disabled={busy||picker.busy} onClick={()=>choose()}><Table2/>예시 자료로 시작<ChevronRight/></button></div>
           {(drag||picker.drag)&&<div className="drop">파일이나 폴더를 여기에 놓으세요</div>}
         </div>
         <div className="hintbottom">이 PC에 프로젝트가 저장되고, 상담과 연구에 연결한 AI 계정이 사용돼요.</div>

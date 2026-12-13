@@ -233,6 +233,36 @@ def test_only_chosen_tables_can_be_combined_after_review(tmp_path, contents, exp
     assert (tmp_path / "input.csv").read_text(encoding="utf8") == expected
 
 
+def test_ambiguous_single_test_name_needs_customer_confirmation_before_preview(tmp_path):
+    meta = dict(max_tokens=10000, max_seconds=50, message="측정 결과를 비교해 주세요.",
+                profile=dict(filename="measurement_test.csv", rows=103, columns=["amount", "reading"], dates=[], ids=[]))
+    service = RecordingTransport([_preview(mode="static", origin="", settled="")])
+    session = worker._Session(tmp_path, meta, service, {"tokens": 0, "turn": 0, "messages": []})
+    atomic_json(tmp_path / "reply-1.json", {"text": "과거 기록"})
+    session.select_tables()
+    assert session.state["turn"] == 1 and session.state["messages"][-1]["text"] == "과거 기록"
+    assert "평가" in session.state["messages"][-2]["text"]
+    assert session.meta["config"]["split_mode"] == "kfold" and len(service.contexts) == 1
+    assert "measurement_test" not in str(service.contexts)
+    assert not (tmp_path / "run").exists()
+
+
+@pytest.mark.parametrize("filename,reply", [
+    ("measurement_test.csv", "아니요"), ("archive_test.csv", "과거 기록이 아닙니다"),
+    ("test.csv", "과거 기록"), ("test_01.csv", "과거 기록"), ("sales_holdout_test.csv", "과거 기록"),
+    ("submission_test.csv", "과거 기록"), ("private_predict_test.csv", "과거 기록"),
+])
+def test_prediction_or_evaluation_input_cannot_be_unlocked_by_a_role_guess(tmp_path, filename, reply):
+    meta = dict(max_tokens=10000, max_seconds=50, message="시작", profile=dict(
+        filename=filename, columns=["x", "y"], dates=[], ids=[]))
+    service = RecordingTransport([])
+    session = worker._Session(tmp_path, meta, service, {"tokens": 0, "turn": 0, "messages": []})
+    atomic_json(tmp_path / "reply-1.json", {"text": reply})
+    with pytest.raises(worker._Stopped, match="평가"):
+        session.select_tables()
+    assert not service.contexts and not (tmp_path / "run").exists()
+
+
 @pytest.mark.parametrize("filename", ["test_random.csv", "sample_submission_123.csv", "holdout.csv"])
 def test_ontology_cannot_mix_prediction_tables_into_training(tmp_path, filename):
     tables = [dict(columns=["x", "y"])] * 2

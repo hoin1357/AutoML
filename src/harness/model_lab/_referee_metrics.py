@@ -218,6 +218,17 @@ def _fit_numeric_rules(task, train, target, group_col, categorical_rule_baseline
                 "prediction": fallback, "group_col": column, "group_values": [grouped.agg(statistic).to_dict()],
                 "missing_prediction": statistic(missing) if len(missing) else fallback,
             }
+    if task == "regression" and len(categorical_rule_baselines) > 1:
+        # Tuple keys keep distinct category combinations separate, even with embedded delimiters.
+        columns = list(categorical_rule_baselines)
+        grouped = pd.Series(labels).groupby(
+            [train[c].reset_index(drop=True) for c in columns], observed=True, sort=False, dropna=True,
+        )
+        for name in statistics:
+            rules[f"joint_{name}"] = {
+                "prediction": rules[f"constant_{name}"]["prediction"],
+                "group_columns": columns, "lookup": grouped.agg(name),
+            }
     return rules
 
 
@@ -291,6 +302,9 @@ def _predict_rule(state, frame):
         present = feature.notna().to_numpy()
         estimates[present] = np.eye(len(classes))[_label_indices(feature[present], classes)]
         return estimates
+    if "group_columns" in state:
+        keys = pd.MultiIndex.from_frame(frame[state["group_columns"]])
+        return state["lookup"].reindex(keys).fillna(value).to_numpy(dtype=float)
     if "group_col" in state:
         group = frame[state["group_col"]]
         estimates = np.column_stack([

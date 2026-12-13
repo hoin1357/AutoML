@@ -48,6 +48,21 @@ def test_parquet_preserves_all_csv_partition_bytes_and_metadata(staged, tmp_path
     assert actual.holdout_path.read_bytes() == expected.holdout_path.read_bytes()
 
 
+def test_unknown_outcome_keeps_identical_source_records_in_one_partition(tmp_path):
+    source = tmp_path / "anonymous.csv"
+    source.write_text("reading,zone\n" + "".join(f"{i % 23},A\n" for i in range(230)))
+    parquet = tmp_path / "anonymous.parquet"
+    prepare_parquet([source], parquet)
+    for path in (source, parquet):
+        result = partition_dataset(path, tmp_path / path.suffix[1:], split_mode="kfold")
+        assert result.metadata["overlapping_holdout_rows"] == 0
+        development = result.development_path.read_text().splitlines()[1:]
+        held = result.holdout_path.read_text().splitlines()[1:]
+        assert len(development) + len(held) == 230
+        assert not set(development).intersection(held)
+        assert len(held) == 10 * len(set(held))
+
+
 def test_development_key_projection_preserves_leading_zeros_and_checks_digest(staged, tmp_path):
     _, source = staged
     with pytest.raises(ValueError, match="development CSV"):

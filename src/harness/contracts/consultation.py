@@ -1,5 +1,6 @@
 """Customer-owned consultation choices and handoff contracts."""
 
+import re
 from collections.abc import Iterable
 from typing import Literal, Self
 from unicodedata import normalize
@@ -17,6 +18,13 @@ class DecisionColumn(Contract):
     column: str
 
 
+class AgreedMetric(Contract):
+    """Metrics with no free parameters. Costs and capacity have separate consent fields."""
+
+    metric_id: Literal["mae", "rmse", "accuracy", "macro_f1", "balanced_accuracy",
+                       "log_loss", "brier", "pr_auc", "roc_auc", "f1"]
+
+
 class DecisionTerms(Contract):
     """Customer-approved terms that can be compared to a later design."""
 
@@ -31,6 +39,9 @@ class DecisionTerms(Contract):
     grain_columns: list[DecisionColumn]
     signal_columns: list[DecisionColumn]
     outcome_columns: list[DecisionColumn]
+    alternative_outcomes: list[DecisionColumn] | None = Field(
+        default=None, description="고객이 별도 개발 연구를 허용한 수치 결과만 지정합니다. outcome_columns에도 포함하고 주결과 한 개를 남깁니다. 없으면 null입니다.",
+    )
     accepted_external_tables: list[str]
     approved_public_sources: list[Text] | None = Field(
         default=None, description="첫 상담에서 조회를 허용한 public_holidays, weather_forecast, macro_indicator, crossref(공개 주제 논문 검색) 또는 공개 CSV·JSON의 정확한 HTTPS 주소. 미합의 시 null.",
@@ -41,6 +52,15 @@ class DecisionTerms(Contract):
     false_alarm_cost: float | None = None
     under_cost: float | None = Field(default=None, description="고객이 합의한 수량 1단위 과소 예측 비용 또는 상대 가중치입니다.")
     over_cost: float | None = Field(default=None, description="같은 단위의 과대 예측 비용 또는 상대 가중치입니다. 수치 합의가 없으면 둘 다 null입니다.")
+    prediction_kind: Literal["category", "quantity"] | None = Field(
+        default=None, description="결과가 종류·여부·그 확률이면 category, 크기·개수 등 수치면 quantity. 숫자 코드도 종류면 category입니다.",
+    )
+    objective_spec: AgreedMetric | None = Field(
+        default=None, description="고객이 선택한 주 평가 지표만 적습니다. 단위별 비용, 처리 한도, 미합의 지표는 null입니다.",
+    )
+    preserve_class_ratio: bool | None = Field(
+        default=None, description="독립된 분류 표본을 개발 단계에서 종류별 비율을 유지해 나누기로 합의한 경우에만 true입니다.",
+    )
     prediction_target: Text | None = Field(default=None, description="고객이 예측하려는 대상을 일상 언어로 적습니다.")
     prediction_horizon: Text | None = Field(default=None, description="결정 시점에서 얼마나 앞선 때를 예측하는지 적습니다.")
     error_importance: Text | None = Field(default=None, description="어떤 오차가 업무에 어떤 손해를 주는지 고객의 말로 적습니다.")
@@ -48,7 +68,22 @@ class DecisionTerms(Contract):
     critical_slices: list[Text] | None = Field(default=None, description="고객이 특히 중시하는 날짜, 상황 또는 집단입니다.")
 
     @model_validator(mode="after")
+    def check_alternatives(self) -> Self:
+        if not self.alternative_outcomes:
+            return self
+        outcomes = {(r.table_id, r.column) for r in self.outcome_columns}
+        separate = {(r.table_id, r.column) for r in self.alternative_outcomes}
+        inputs = {(r.table_id, r.column) for r in (*self.grain_columns, *self.signal_columns)}
+        if (self.prediction_kind != "quantity" or not separate < outcomes or len(outcomes - separate) != 1
+                or len(outcomes) != len(self.outcome_columns) or len(separate) != len(self.alternative_outcomes)
+                or len({table for table, _ in outcomes}) != 1 or outcomes & inputs):
+            raise ValueError("Separate research requires one primary and distinct same-table numerical outcomes.")
+        return self
+
+    @model_validator(mode="after")
     def check_regression_costs(self) -> Self:
+        if self.preserve_class_ratio and self.prediction_kind != "category":
+            raise ValueError("Preserving class proportions requires a classification decision.")
         under, over = self.under_cost, self.over_cost
         if under is None and over is None:
             return self
@@ -179,7 +214,25 @@ class ConsultationHandoff(Contract):
         return self
 
 
-def render_consultation_offer(payload: dict) -> str:
+def explicit_acceptance(text: str) -> bool:
+    """Match a whole endorsement of the displayed offer, never a conditional answer."""
+    return re.fullmatch(
+        r"(?:(?:네|예)[, .!]+)?(?:(?:이|해당) ?제안(?:에|을) ?)?"
+        r"(?:수락|동의)(?:합니다|해요|하겠습니다)?"
+        r"(?:[,.! ]+(?:이대로|그대로|제안(?:하신)? ?대로) ?진행해 ?주세요)?[.!]*",
+        " ".join(text.split()),
+    ) is not None
+
+
+def matches_consultation_offer(displayed: str, payload: dict) -> bool:
+    """Reconstruct both exact display versions for receipts issued before the heading changed."""
+    return displayed == render_consultation_offer(payload) or (
+        bool(payload.get("enrichment_suggestions"))
+        and displayed == render_consultation_offer(payload, legacy_label=True)
+    )
+
+
+def render_consultation_offer(payload: dict, *, legacy_label: bool = False) -> str:
     terms = payload["decision_terms"]
     track = {
         "predictive_modeling": "처음 요청한 결과를 예측합니다.",
@@ -209,6 +262,18 @@ def render_consultation_offer(payload: dict) -> str:
         "over_cost": "과대 예측 비용",
     }
     lines.extend(f"{label} — {terms[key]}" for key, label in labels.items() if terms.get(key) is not None)
+    if terms.get("prediction_kind"):
+        meaning = {"category": "종류나 여부를 구분", "quantity": "크기나 개수를 추정"}
+        lines.append("결과의 의미 — " + meaning[terms["prediction_kind"]])
+    if terms.get("objective_spec"):
+        labels = {"accuracy": "전체 정답률", "balanced_accuracy": "종류별 정답률의 평균",
+                  "macro_f1": "종류별 F1 점수의 평균", "mae": "평균 절대오차", "rmse": "제곱평균제곱근 오차",
+                  "log_loss": "로그 손실", "brier": "확률의 평균 제곱오차", "pr_auc": "정밀도·재현율 곡선 아래 면적",
+                  "roc_auc": "ROC 곡선 아래 면적", "f1": "F1 점수"}
+        metric = terms["objective_spec"]["metric_id"]
+        lines.append("주 평가 기준 — " + labels.get(metric, metric))
+    if terms.get("preserve_class_ratio"):
+        lines.append("개발 자료 분할 — 종류별 비율을 유지해 비교")
     if terms.get("capacity") is None:
         lines.append("검토 가능 건수 — 정하지 않음")
     if all(terms.get(key) is None for key in ("miss_cost", "false_alarm_cost", "under_cost", "over_cost")):
@@ -217,6 +282,11 @@ def render_consultation_offer(payload: dict) -> str:
     for key, label in (("grain_columns", "단위를 구분할 열"), ("signal_columns", "입력"), ("outcome_columns", "결과")):
         if terms[key]:
             lines.append(f"{label} — " + ", ".join(f"{item['table_id']}.{item['column']}" for item in terms[key]))
+    if alternatives := terms.get("alternative_outcomes"):
+        primary, = [r for r in terms["outcome_columns"] if r not in alternatives]
+        names = ", ".join(f"{r['table_id']}.{r['column']}" for r in alternatives)
+        lines.append(f"주결과 — {primary['table_id']}.{primary['column']}")
+        lines.append(f"별도 연구 — {names} · 남은 예산 안에서 개발 자료로만 비교합니다. 업무 적용 대상에서 제외합니다.")
     for key, label in (("accepted_external_tables", "사용할 외부 자료"), ("rejected_external_tables", "제외할 외부 자료"),
                        ("critical_slices", "중요한 구간")):
         if terms.get(key):
@@ -227,7 +297,8 @@ def render_consultation_offer(payload: dict) -> str:
     lines.append("공개 자료 조회 허용 — " + (", ".join(allowed) or "없음"))
     for key, label in (
         ("infeasible_requests", "현재 자료로 어려운 요청"), ("required_additional_data", "추가로 필요한 자료"),
-        ("enrichment_suggestions", "확인할 외부 자료"), ("accepted_terms", "포함 조건"),
+        ("enrichment_suggestions", "확인할 외부 자료" if legacy_label else "추가 활용 제안"),
+        ("accepted_terms", "포함 조건"),
         ("rejected_terms", "제외 조건"), ("rejected_external_tables", "제외할 외부 자료"),
         ("excluded_inputs", "제외할 입력"), ("open_hypotheses", "미확인 가설"),
         ("data_limitations", "자료 한계"), ("unobserved_signals", "자료에서 확인되지 않은 항목"),

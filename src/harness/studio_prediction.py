@@ -13,9 +13,11 @@ import pyarrow.csv as arrow_csv
 import pyarrow.parquet as pq
 
 from .model_lab import prediction
+from .model_lab._referee_data import _target_maturity_times
 from ._artifact_io import read_json, require_plain
 from ._resources import plan_resources
-from .service_ontology.prediction_review import calendar_values, daily_inputs, reviewed_run
+from .service_ontology.prediction_review import (calendar_values, daily_inputs, next_observation,
+                                                   observation_interval, reviewed_run)
 from .studio_parquet import _quote, prepare_parquet
 
 
@@ -26,36 +28,48 @@ def _observed_history(source, recipe, development):
     """After scoring, use the customer's dated observations as history, never as new training data."""
     require_plain(source)
     columns = [*prediction._columns(recipe, recipe.feature_cols), recipe.target_col]
+    receipt = source.parent / "run/05_splits/data_partition.json"
+    calendar = read_json(receipt).get("calendar_inputs", {}) if receipt.is_file() else {}
+    physical = [name for name in columns if name not in calendar]
     if source.suffix == ".parquet":
         # Match the frozen CSV parser, especially for identifiers with leading zeros.
         with TemporaryDirectory(dir=source.parent) as tmp, pq.ParquetFile(source) as table:
             path = Path(tmp) / "observations.csv"
-            schema = pa.schema([table.schema_arrow.field(c) for c in columns])
+            schema = pa.schema([table.schema_arrow.field(c) for c in physical])
             with path.open("wb") as stream, arrow_csv.CSVWriter(stream, schema) as writer:
-                for batch in table.iter_batches(columns=columns, use_threads=False):
+                for batch in table.iter_batches(columns=physical, use_threads=False):
                     writer.write_batch(batch)
             frame = prediction._read_frame(path, recipe)
     else:
-        frame = prediction._read_frame(source, recipe)[columns]
+        frame = prediction._read_frame(source, recipe)[physical]
+    # Normalize month labels and timestamps exactly as in development before
+    # deriving any calendar features from the customer's observation clock.
     prediction._normalize_input_types(frame, recipe)
+    if calendar:
+        values = calendar_values(frame[recipe.origin_col])
+        for name in set(columns).intersection(calendar):
+            if calendar[name] not in values:
+                raise ValueError("Unknown calendar input.")
+            # Indexed CSV fields are read as int64. pandas date components can be int32.
+            frame[name] = values[calendar[name]].astype("int64")
     frame[recipe.target_col] = pd.to_numeric(frame[recipe.target_col], errors="raise")
-    if not np.isfinite(frame[recipe.target_col]).all() or recipe.target_maturity_days != 0:
+    if not np.isfinite(frame[recipe.target_col]).all() or recipe.target_maturity_days not in (0, "month_end"):
         raise ValueError("Complete settled observations are required.")
-    frame[recipe.target_on_col] = frame[recipe.origin_col]
+    frame[recipe.target_on_col] = _target_maturity_times(frame[recipe.origin_col], recipe.target_maturity_days)
     past = frame.loc[frame[recipe.origin_col] < recipe.holdout_start, columns]
     if not past.reset_index(drop=True).equals(development[columns].reset_index(drop=True)):
         raise ValueError("Observed history differs from the frozen development input.")
     return frame
 
 
-def forecast_next_day(run_dir, source, output):
-    """Build unlabelled rows only for the day following the last observed day."""
+def forecast_next_period(run_dir, source, output):
+    """Advance by one verified observation period, without recursive extrapolation."""
     summary = read_json(run_dir / "pipeline_summary.json")
     run = reviewed_run(run_dir, summary)
     review = summary["prediction_review"]
     recipe = run.recipe
-    if review["mode"] != "next_day" or not review["daily_inputs"]:
-        raise ValueError("A reviewed daily forecast is required.")
+    if review["mode"] not in {"next_period", "next_day"} or not review["daily_inputs"]:
+        raise ValueError("A reviewed forecast interval is required.")
     development = pickle.loads(run.read("development.pkl"))
     rules = daily_inputs(recipe, development)
     if not rules or rules != review["daily_inputs"]:
@@ -63,13 +77,15 @@ def forecast_next_day(run_dir, source, output):
     policy = pickle.loads(run.read("policy.pkl"))
     subsets = prediction.all_feature_subsets(development, recipe)
     history = _observed_history(source, recipe, development)
-    if daily_inputs(recipe, history) != rules:
+    interval = observation_interval(development[recipe.origin_col])
+    if (not interval or interval != review["interval"] or observation_interval(history[recipe.origin_col]) != interval
+            or daily_inputs(recipe, history) != rules):
         raise ValueError("Latest observations no longer support the reviewed assumptions.")
     origin, group = recipe.origin_col, recipe.group_col
     last = history[origin].max()
     columns = prediction._columns(recipe, recipe.feature_cols)
     future = history.loc[history[origin].eq(last), columns].reset_index(drop=True)
-    future[origin] = last + pd.Timedelta(days=1)
+    future[origin] = next_observation(last, interval)
     calendar = calendar_values(future[origin])
     for name, rule in rules.items():
         if rule != "constant":
@@ -82,7 +98,8 @@ def forecast_next_day(run_dir, source, output):
     if len(scores) != len(future) or not np.isfinite(scores).all():
         raise ValueError("Incomplete forecast.")
     day = future[origin].iloc[0].date().isoformat()
-    result = pd.DataFrame({"예측일": day, "예측값": scores, "자료 기준일": last.date().isoformat(), "용도": "참고용"})
+    settled = history[recipe.target_on_col].max()
+    result = pd.DataFrame({"예측일": day, "예측값": scores, "자료 기준일": settled.date().isoformat(), "용도": "참고용"})
     if group:
         result.insert(0, "대상", prediction._safe_text(rows[group]))
     prediction.referee._write_once(output, result.to_csv(index=False).encode("utf-8-sig"))
@@ -174,6 +191,11 @@ def _export(db, recipe, threshold, summary, dest):
     if recipe.task == "multiclass":
         sql = f"SELECT {columns}, probability FROM scored"
     if summary.get("reference_only"):
+        if recipe.task == "binary":
+            # A reference score is uninterpretable without the class it refers to.
+            label = prediction._safe_text(pd.Series([recipe.classes[1]])).iloc[0]
+            db.execute("CREATE TEMP TABLE labelled AS SELECT *, ? AS positive_class FROM scored", [str(label)])
+            sql = f"SELECT {columns}, positive_class FROM labelled"
         sql = f"SELECT *, '참고용' AS prediction_use FROM ({sql})"
     elif recipe.task in {"binary", "ranking"}:
         # Apply capacity once over each complete decision scope, never per chunk.
@@ -212,7 +234,11 @@ def predict_new_data(run_dir, data, output, *, observed_source=None):
     policy = pickle.loads(run.read("policy.pkl"))
     recipe = prediction.referee._frozen_recipe(run.recipe, policy, development)
     subsets = prediction.all_feature_subsets(development, recipe)
-    if reference and observed_source and study["prediction_review"]["mode"] == "next_day":
+    # Irregular observations require uploaded dates, but the approved history
+    # policy still applies. _predict filters settled events before each origin.
+    if (reference and observed_source and recipe.task == "regression"
+            and recipe.history_policy == "rolling_observed" and recipe.target_maturity_days in (0, "month_end")
+            and not (recipe.cohort_on_col or recipe.available_on_col or recipe.feature_available_on)):
         development = _observed_history(observed_source, recipe, development)
     source, target = Path(data).resolve(strict=True), Path(output).absolute()
     target.parent.mkdir(parents=True, exist_ok=True)

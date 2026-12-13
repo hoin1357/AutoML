@@ -42,6 +42,7 @@ _SHADOW_ROWS = 64
 _OBSERVED_TIER = "tier_1_observed_available_at"
 _CSV_TIER = "tier_2_csv_conservative_lag"
 ROLLING_OBSERVED = "rolling_observed"
+MaturityLag = int | Literal["month_end"]
 _DERIVED_TARGET_ON = "_harness_target_on"
 _LEGACY_TEMPORAL_ASSUMPTION = (
     "기존 CSV는 행의 특성을 origin부터 사용할 수 있다고 가정하고, "
@@ -111,7 +112,8 @@ class Recipe:
     primary_slice_id: str | None = None
     contract_id: str | None = None
     holdout_identity_sha256: str | None = None
-    target_maturity_days: int | None = None
+    duplicate_unit_col: str | None = None
+    target_maturity_days: MaturityLag | None = None
     auxiliary_target_cols: tuple[str, ...] = ()
 
     @property
@@ -353,7 +355,7 @@ def parse_recipe(document: dict) -> Recipe:
         "regression_large_shortfall_threshold",
         "min_promotion_gain",
         "final_fit_scope", "objective_spec", "column_types", "slice_specs", "primary_slice_id",
-        "contract_id", "holdout_identity_sha256",
+        "contract_id", "holdout_identity_sha256", "duplicate_unit_col",
     }
     if not required <= document.keys() <= required | optional:
         raise ValueError("Invalid referee recipe keys.")
@@ -437,7 +439,10 @@ def parse_recipe(document: dict) -> Recipe:
     if max_lead is not None:
         max_lead = _integer(max_lead, "cohort_max_lead_days", 0, 36500)
     tier, assumption = _availability(document, available_on, chronological=mode == "chronological")
-    metadata = [column for column in (target, origin, target_on, available_on, cohort_on, group, row_id)
+    unit = _name(document.get("duplicate_unit_col"), "duplicate_unit_col", optional=True)
+    if unit and (mode not in {"kfold", "stratified_kfold"} or not document.get("feature_cols")):
+        raise ValueError("Duplicate units require an independent static split with explicit features.")
+    metadata = [column for column in (target, origin, target_on, available_on, cohort_on, group, row_id, unit)
                 if column is not None]
     if len(set(metadata)) != len(metadata):
         raise ValueError("Target, time, group and row identity columns must have distinct names.")
@@ -448,7 +453,7 @@ def parse_recipe(document: dict) -> Recipe:
         _name(feature, "feature_available_on"): _name(column, "feature publication column")
         for feature, column in publications.items()
     }
-    if set(publications) & set(metadata) or set(publications.values()) & {target, origin, group, row_id, cohort_on}:
+    if set(publications) & set(metadata) or set(publications.values()) & {target, origin, group, row_id, cohort_on, unit}:
         raise ValueError("Feature publication columns cannot overwrite predictors or structural columns.")
     if set(publications) & set(publications.values()):
         raise ValueError("Feature publication columns cannot also be mapped features.")
@@ -501,6 +506,8 @@ def parse_recipe(document: dict) -> Recipe:
     subsets = {_name(name, "feature subset name"): _names(cols, name) for name, cols in subsets.items()}
     feature_cols = _names(document["feature_cols"], "feature_cols") if "feature_cols" in document else None
     rules = _names(document.get("rule_baselines", ()), "rule_baselines")
+    if unit and unit in {*feature_cols, *rules, *categorical_rules, *(c for cols in subsets.values() for c in cols)}:
+        raise ValueError("Duplicate units cannot be model inputs or rules.")
     auxiliary = _names(document.get("auxiliary_target_cols", ()), "auxiliary_target_cols")
     if auxiliary:
         # A separate settlement clock is required before a chronological task
@@ -562,6 +569,7 @@ def parse_recipe(document: dict) -> Recipe:
         seed=_integer(document.get("seed", 0), "seed", 0, 2**32 - 1),
         classes=_classes(document.get("classes", ()), task),
         group_col=group,
+        duplicate_unit_col=unit,
         row_id_col=row_id,
         origin_col=origin,
         target_on_col=target_on,
@@ -675,7 +683,12 @@ def _read_csv_frame(stream, recipe, search_only, preserve_source_rows, allow_chr
         stream.seek(0)
         if not static_search:
             return pd.read_csv(stream, index_col=False, on_bad_lines="error", converters=converters)
-        if recipe.split_mode == "kfold":
+        if recipe.duplicate_unit_col:
+            keys = [recipe.duplicate_unit_col]
+            if recipe.split_mode == "stratified_kfold":
+                keys.append(recipe.target_col)
+            split_keys = pd.read_csv(stream, usecols=keys, converters=converters)
+        elif recipe.split_mode == "kfold":
             split_keys = pd.DataFrame(index=pd.RangeIndex(count))
         else:
             split_keys = pd.read_csv(stream, usecols=[split_column], converters=converters)
@@ -737,10 +750,19 @@ def _contains_dates(frame: pd.DataFrame, target_col: str, *, active_columns: set
     return False
 
 
+def _period_end(value):
+    # A month label describes a whole period. Do not expose its outcome
+    # at the start of the month or relax the syntax of fold boundaries.
+    if isinstance(value, str) and len(value) == 7 and re.fullmatch(r"\d{4}-(?:0[1-9]|1[0-2])", value):
+        return (pd.Timestamp(value + "-01") + pd.offsets.MonthEnd(0)).date().isoformat()
+    return value
+
+
 def _timestamp_series(series: pd.Series, *, nullable: bool) -> pd.Series:
     if pd.api.types.is_numeric_dtype(series) or pd.api.types.is_bool_dtype(series):
         raise ValueError(f"Column {series.name} requires ISO calendar dates or timestamps.")
     if not pd.api.types.is_datetime64_any_dtype(series):
+        series = series.map(_period_end, na_action="ignore")
         for value in series.dropna():
             if not isinstance(value, (date, datetime, np.datetime64)) and (
                 not isinstance(value, str) or not _ISO_BOUNDARY.fullmatch(value)
@@ -752,17 +774,20 @@ def _timestamp_series(series: pd.Series, *, nullable: bool) -> pd.Series:
     return parsed
 
 
-def _settlement_column(target_on_col: str | None, maturity_days: int | None) -> str | None:
+def _settlement_column(target_on_col: str | None, maturity_days: MaturityLag | None) -> str | None:
     return _DERIVED_TARGET_ON if maturity_days is not None else target_on_col
 
 
-def _target_maturity_days(value) -> int | None:
+def _target_maturity_days(value) -> MaturityLag | None:
+    if value == "month_end":
+        return value
     return None if value is None else _integer(value, "target_maturity_days", 0, 36500)
 
 
-def _target_maturity_times(origins: pd.Series, days: int) -> pd.Series:
+def _target_maturity_times(origins: pd.Series, days: MaturityLag) -> pd.Series:
     try:
-        return origins + pd.Timedelta(days=days)
+        delay = pd.offsets.MonthEnd(0) if days == "month_end" else pd.Timedelta(days=days)
+        return origins + delay
     except (OverflowError, pd.errors.OutOfBoundsDatetime):
         raise ValueError("target_maturity_days places settlement outside the supported calendar range.") from None
 
@@ -846,6 +871,8 @@ def prepare_frame(
     required.update(column for columns in recipe.feature_subsets.values() for column in columns)
     if recipe.group_col:
         required.add(recipe.group_col)
+    if recipe.duplicate_unit_col and not holdout:
+        required.add(recipe.duplicate_unit_col)
     if recipe.row_id_col:
         required.add(recipe.row_id_col)
     if not required <= set(frame.columns):
@@ -945,6 +972,26 @@ def _check_fold(fold: Fold) -> Fold:
     return fold
 
 
+def _split_units(frame, recipe):
+    """Build one selection per original record, then restore all copies and their order."""
+    column = recipe.duplicate_unit_col
+    if not column:
+        return frame, lambda indices: indices
+    if column not in frame or frame[column].isna().any():
+        raise ValueError("Duplicate units require a complete development key.")
+    codes, _ = pd.factorize(frame[column], sort=False)
+    units = frame.loc[~frame[column].duplicated()]
+    if recipe.split_mode == "stratified_kfold":
+        labels = frame[recipe.target_col].to_numpy()
+        if not np.array_equal(labels, units[recipe.target_col].to_numpy()[codes]):
+            raise ValueError("Copies must share a class for stratified splitting.")
+
+    def expand(indices):
+        return np.flatnonzero(np.isin(codes, indices))
+
+    return units, expand
+
+
 def make_folds(frame: pd.DataFrame, recipe: Recipe, *, fold_id: str | None = None) -> list[Fold]:
     if recipe.chronological:
         windows = recipe.folds
@@ -953,16 +1000,17 @@ def make_folds(frame: pd.DataFrame, recipe: Recipe, *, fold_id: str | None = Non
             if not windows:
                 raise ValueError("The requested fold is not a registered Search fold.")
         return _make_time_folds(frame, recipe, windows)
+    units, expand = _split_units(frame, recipe)
     if recipe.split_mode == "stratified_kfold":
-        labels = frame[recipe.target_col]
+        labels = units[recipe.target_col]
         counts = labels.value_counts().reindex(recipe.classes or labels.unique(), fill_value=0)
         if counts.empty or counts.min() < recipe.n_splits:
             raise ValueError("Every class needs at least n_splits search rows for stratified_kfold.")
         splitter = StratifiedKFold(n_splits=recipe.n_splits, shuffle=True, random_state=recipe.seed)
-        indices = splitter.split(frame, labels)
+        indices = splitter.split(units, labels)
     elif recipe.split_mode == "kfold":
         splitter = KFold(n_splits=recipe.n_splits, shuffle=True, random_state=recipe.seed)
-        indices = splitter.split(frame)
+        indices = splitter.split(units)
     else:
         groups = static_ranking_query_keys(frame, recipe) if recipe.static_ranking else frame[recipe.group_col]
         if groups.nunique() < recipe.n_splits:
@@ -970,7 +1018,7 @@ def make_folds(frame: pd.DataFrame, recipe: Recipe, *, fold_id: str | None = Non
         splitter = GroupKFold(n_splits=recipe.n_splits)
         indices = splitter.split(frame, groups=groups)
     folds = [
-        _check_fold(Fold(f"fold-{index}", frame.iloc[train], frame.iloc[evaluation]))
+        _check_fold(Fold(f"fold-{index}", frame.iloc[expand(train)], frame.iloc[expand(evaluation)]))
         for index, (train, evaluation) in enumerate(indices, 1)
         if fold_id is None or fold_id == f"fold-{index}"
     ]
@@ -990,10 +1038,11 @@ def make_folds(frame: pd.DataFrame, recipe: Recipe, *, fold_id: str | None = Non
 
 
 def static_confirmation_indices(frame: pd.DataFrame, recipe: Recipe) -> tuple[np.ndarray, np.ndarray]:
+    units, expand = _split_units(frame, recipe)
     if recipe.split_mode == "kfold":
         splitter = ShuffleSplit(n_splits=1, test_size=recipe.confirmation_fraction, random_state=recipe.seed)
-        train, evaluation = next(splitter.split(frame))
-        return np.sort(train), np.sort(evaluation)
+        train, evaluation = next(splitter.split(units))
+        return expand(np.sort(train)), expand(np.sort(evaluation))
     if recipe.split_mode == "group_kfold":
         groups = (static_ranking_query_keys(frame, recipe) if recipe.static_ranking
                   else frame[recipe.group_col].astype("string"))
@@ -1008,13 +1057,13 @@ def static_confirmation_indices(frame: pd.DataFrame, recipe: Recipe) -> tuple[np
             check_ranking_query_partition(groups.iloc[train], groups.iloc[evaluation],
                                           boundary="Search and Confirmation", source_keys=groups)
         return np.sort(train), np.sort(evaluation)
-    labels = frame[recipe.target_col]
+    labels = units[recipe.target_col]
     splitter = StratifiedShuffleSplit(n_splits=1, test_size=recipe.confirmation_fraction, random_state=recipe.seed)
     try:
-        train, evaluation = next(splitter.split(frame, labels))
+        train, evaluation = next(splitter.split(units, labels))
     except ValueError as exc:
         raise ValueError("confirmation_fraction cannot produce a stratified confirmation split.") from exc
-    return np.sort(train), np.sort(evaluation)
+    return expand(np.sort(train)), expand(np.sort(evaluation))
 
 
 def make_confirmation_folds(frame: pd.DataFrame, recipe: Recipe) -> list[Fold]:

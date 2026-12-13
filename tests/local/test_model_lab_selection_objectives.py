@@ -109,6 +109,15 @@ def test_binary_precision_recall_scores_single_class_folds(label, expected):
     assert result["roc_auc"] is None
 
 
+def test_binary_accuracy_obeys_the_fitted_decision_and_capacity():
+    objective = ObjectiveSpec(metric_id="accuracy")
+    labels, probabilities = [0, 1, 1, 0], [.2, .8, .6, .1]
+    assert _score_objective("binary", objective.model_dump(), labels, probabilities) == 1.
+    assert score_fold("binary", labels, probabilities, objective=objective, threshold=.7)["accuracy"] == .75
+    assert score_fold("binary", labels, probabilities, objective=objective, threshold=.5,
+                      capacity=1, origins=[0] * 4, row_ids=list(range(4)))["accuracy"] == .75
+
+
 def test_zero_miss_cost_policy_never_alerts_even_at_probability_one():
     objective = ObjectiveSpec(metric_id="avg_decision_cost", params={"miss_cost": 0, "false_alarm_cost": 2})
     observed, estimates = [0, 1], [1.0, 1.0]
@@ -138,6 +147,7 @@ def test_binary_undefined_primary_fails_the_entire_fold_aggregate():
 
 @pytest.mark.parametrize(("metric_id", "expected"), [
     ("log_loss", -math.log(0.9 * 0.2 * 0.9 * 0.9) / 4),
+    ("accuracy", 3 / 4),
     ("macro_f1", 7 / 9),
     ("balanced_accuracy", 5 / 6),
 ])

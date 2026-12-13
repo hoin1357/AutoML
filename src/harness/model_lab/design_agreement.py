@@ -11,7 +11,7 @@ from typing import Literal
 from pydantic import Field
 
 from harness.contracts.common import Contract, ID, SHA256, Text, canonical_json, canonical_sha256
-from harness.contracts.consultation import ConsultationHandoff, DecisionTerms, Transcript, _scope_keys, render_consultation_offer
+from harness.contracts.consultation import ConsultationHandoff, DecisionTerms, Transcript, _scope_keys, matches_consultation_offer
 from harness.service_ontology.catalog import ColumnRef
 
 
@@ -103,7 +103,10 @@ def _recorded_exclusion_revision(calls, previous_index, current_index, turns, in
                     or not isinstance(response.get("proposal_turn_id"), str)
                     or response.get("choice") not in ("accept", "keep_original", "revise", "decline"))):
             return False
-    if (prefix[-1].get("scope_response") != {"proposal_turn_id": previous_id, "choice": "revise"}
+    # A clarification can answer an earlier request for changes. Require the
+    # linked choice and replay the intervening displayed questions below.
+    choice = {"proposal_turn_id": previous_id, "choice": "revise"}
+    if (choice not in (prefix[start + 1].get("scope_response"), prefix[-1].get("scope_response"))
             or prefix[-1]["turn_id"] not in revised.source_turn_ids):
         return False
 
@@ -336,7 +339,7 @@ def bind_customer_decision(handoff, *, consultation_receipt, transcript):
         _require(index == len(turns) - 1 and offer_indices[-1] == len(envelopes) - 2
                  and response == {"proposal_turn_id": offer_id, "choice": "accept"}
                  and final.get("offer_request_id") == envelopes[-2].get("request_id")
-                 and displayed == render_consultation_offer(offer),
+                 and matches_consultation_offer(displayed, offer),
                  "The displayed offer differs from the accepted consultation.")
     terms = handoff.get("decision_terms")
     _require(isinstance(terms, dict)

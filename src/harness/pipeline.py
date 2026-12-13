@@ -6,6 +6,7 @@ from contextlib import contextmanager
 import csv
 import json
 from pathlib import Path
+from time import monotonic
 
 from . import _dashboard
 from ._artifact_io import read_json, require_plain
@@ -23,6 +24,23 @@ def _config_object(config):
     if not isinstance(config, dict):
         raise ValueError("Pipeline config must be a JSON object.")
     return dict(config)
+
+
+def _reuse_search_registration(result, registered):
+    """Keep the current agreement but reuse the exact, unclaimed evaluation recipe."""
+    from .contracts.common import canonical_sha256
+    from .model_lab.design_package import execution_contract_to_referee_recipe
+
+    proposed = result["contract"]
+    changes = {"contract_id": registered["contract_id"]}
+    if proposed.slice_specs in (None, []) and registered.get("slice_specs") in (None, []):
+        changes["slice_specs"] = registered.get("slice_specs")
+    contract = proposed.model_copy(update=changes)
+    recipe = execution_contract_to_referee_recipe(contract)
+    if canonical_sha256(recipe) != canonical_sha256(registered):
+        raise ValueError("This holdout already has a different preregistered referee recipe or development data.")
+    return {**result, "contract": contract, "recipe": recipe,
+            "plan": {**result["plan"], "slice_specs": contract.slice_specs}}
 
 
 def _objective_task(objective):
@@ -52,7 +70,7 @@ def _infer_task(path, target, kind, classes):
     return "multiclass" if categorical else "regression"
 
 
-def _execution_config(config, package, partition, development_path, *, profile=None):
+def _execution_config(config, package, partition, development_path, *, profile=None, automatic_static=False):
     from .model_lab._referee_data import ROLLING_OBSERVED, validate_static_ranking_split
     from .model_lab.design_package import _target_type
 
@@ -64,6 +82,12 @@ def _execution_config(config, package, partition, development_path, *, profile=N
     auxiliary = set(config.get("auxiliary_target_cols", []))
     if auxiliary - approved_outcomes:
         raise ValueError("Auxiliary targets must be agreed outcomes materialized in the modeling CSV.")
+    separate = (package.decision_terms or {}).get("alternative_outcomes") or []
+    for ref in separate:
+        column = ref["column"]
+        if outcome_sources.get(column) != ref or column in auxiliary:
+            raise ValueError("Separate research needs an agreed outcome distinct from training-only targets.")
+        approved_outcomes.discard(column)
     approved_outcomes -= auxiliary
     if "target_col" not in config:
         if len(approved_outcomes) != 1:
@@ -76,14 +100,22 @@ def _execution_config(config, package, partition, development_path, *, profile=N
     if config.get("target_source") not in (None, target_source):
         raise ValueError("config.target_source differs from the modeling CSV's agreed physical outcome.")
     config["target_source"] = target_source
+    terms = package.decision_terms or {}
+    meaning = terms.get("prediction_kind")
     if "task" not in config:
-        terms = package.decision_terms or {}
         objective_task = _objective_task(config.get("objective_spec") or terms.get("objective_spec"))
         source = (target_source["table_id"], target_source["column"])
         kind = _target_type(package.outcome_bindings[target][source])
-        if terms.get("under_cost") is not None:
+        # The approved decision defines what a label means. Numeric category
+        # codes and measurements can have the same storage type and cardinality.
+        if meaning == "category":
+            kind = "categorical"
+        if terms.get("under_cost") is not None or meaning == "quantity" and not objective_task:
             objective_task = "regression"
         config["task"] = objective_task or _infer_task(development_path, target, kind, config.get("classes"))
+    if ((meaning == "category" and config["task"] == "regression")
+            or (meaning == "quantity" and config["task"] in {"binary", "multiclass"})):
+        raise ValueError("The configured task conflicts with the agreed prediction kind.")
 
     if partition.holdout_start is not None:
         config.update(split_mode="chronological", holdout_start=partition.holdout_start)
@@ -91,8 +123,6 @@ def _execution_config(config, package, partition, development_path, *, profile=N
         config["target_on_col"] = partition.metadata["target_on_column"]
         config["target_maturity_days"] = partition.metadata["target_maturity_days"]
         config.setdefault("history_policy", ROLLING_OBSERVED)
-        if "available_on" in columns:
-            config.setdefault("available_on_col", "available_on")
         # The time split is already sealed. Bind the approved series identifier
         # as metadata so lag baselines do not pool unrelated entities.
         grain = (package.decision_terms or {}).get("grain_columns") or []
@@ -125,6 +155,19 @@ def _execution_config(config, package, partition, development_path, *, profile=N
     validate_static_ranking_split(config["task"], partition.metadata["strategy"], config.get("group_col"))
     reserved = {target, *auxiliary, *(config.get(key) for key in ("origin_col", "target_on_col", "available_on_col",
                 "cohort_on_col", "group_col", "row_id_col")), *package.feature_available_on.values()}
+    if duplicate_unit := partition.metadata.get("duplicate_unit_col"):
+        reserved.add(duplicate_unit)
+        config["duplicate_unit_col"] = duplicate_unit
+    observation_key = partition.metadata.get("observation_key")
+    if observation_key:
+        if observation_key == target or observation_key in (config.get("feature_cols") or []):
+            raise ValueError("An observation number cannot be an outcome or feature.")
+        reserved.add(observation_key)
+    # The holdout is reserved before Studio learns the outcome. Its static strategy
+    # must not constrain the development folds, whether IDs are supplied or derived.
+    if ((automatic_static or observation_key) and config.get("split_mode") == "kfold"
+            and config["task"] in {"binary", "multiclass"}):
+        config.pop("split_mode")
     if "feature_cols" not in config:
         config["feature_cols"] = [name for name in package.approved_inputs if name in columns and name not in reserved]
     if not config["feature_cols"] or set(config["feature_cols"]) - columns:
@@ -209,7 +252,7 @@ def _stage(summary, name, directory, *, prior_attempts=()):
         with observe_attempts(record_attempt):
             yield record
     except Exception as error:
-        record.update(status="failed", error_type=type(error).__name__)
+        record.update(status="failed", error_type="MemoryError" if isinstance(error, MemoryError) else type(error).__name__)
         if isinstance(error, (BrokerError, TransportFailure)) and error.transport_status is not None:
             record["transport_status"] = error.transport_status
         summary["status"] = "failed"
@@ -221,7 +264,8 @@ def _stage(summary, name, directory, *, prior_attempts=()):
         _dashboard.update()
 
 
-def _finish_pipeline(output, summary, status, build_report, pdf, *, service_client=None, prompts_dir=None):
+def _finish_pipeline(output, summary, status, build_report, pdf, *, service_client=None, prompts_dir=None,
+                     supplement=None):
     from .reporting.customer_report import _brief, render_and_export_customer_report
     from .reporting._narrative import request_narrative
 
@@ -249,6 +293,8 @@ def _finish_pipeline(output, summary, status, build_report, pdf, *, service_clie
                 step["narrative"] = "usage_missing"
             else:
                 report.narrative, step["narrative"] = request_narrative(service_client, prompts_dir, _brief(report))
+        if supplement is not None:
+            supplement(report)
         render_and_export_customer_report(
             report, md_path=report_dir / "customer_report.md", html_path=report_dir / "customer_report.html",
             json_path=report_dir / "customer_report.json", pdf_path=report_dir / "customer_report.pdf" if pdf else None,
@@ -330,7 +376,7 @@ def run_pipeline(
     *, output_dir: str | Path, service_client, data=None, sources=None, customer_card=None,
     customer_client=None, agreement=None, config=None, primary_table=None, holdout=None,
     holdout_start=None, holdout_sha256=None, offline=False, no_public_data=False, pdf=False, evaluate_holdout=True,
-    ontology_options=None, design_budget=None, max_attempts=3, intake_max_attempts=4, search_eda_max_turns=12,
+    ontology_options=None, design_budget=None, max_attempts=3, intake_max_attempts=4, search_eda_max_turns=None,
     split_min_train_rows=20, split_min_val_rows=5, root=None, intake_attempts=(), max_consultation_turns=8,
 ) -> dict:
     """Run one new forecast case and return the persisted JSON summary.
@@ -342,7 +388,7 @@ def run_pipeline(
     """
     from ._pipeline_intake import (IntakeConclusion, _blocking_conditions, _prepared_agreement, _validate_consultation_source,
                                    attach_modeling_tables, resolve_sources, run_intake)
-    from ._pipeline_partition import partition_dataset
+    from ._pipeline_partition import group_development_copies, index_observations, partition_dataset
     from .model_lab import referee
     from .model_lab.design_package import build_design_package, save_design_package
     from .model_lab.orchestration import DesignBudget, IterativeDesignController
@@ -354,6 +400,8 @@ def run_pipeline(
     if offline:
         if any(getattr(client, "live", False) for client in (service_client, customer_client)):
             raise ValueError("Offline runs require local scripted transports. Use --no-public-data for remote LLMs.")
+    if "duplicate_unit_col" in config:
+        raise ValueError("The pipeline derives duplicate units from the reserved input.")
     if "holdout_identity_sha256" in config:
         raise ValueError("The pipeline derives the Holdout identity from the reserved input.")
     _validate_consultation_source(agreement, customer_card, customer_client)
@@ -421,6 +469,15 @@ def run_pipeline(
             holdout_sha256=holdout_sha256 or config.get("holdout_sha256"), split_mode=config.get("split_mode"),
             task=config.get("task") or _objective_task(config.get("objective_spec")),
         )
+        automatic_observations = getattr(service_client, "derive_observation_fields", False) and holdout is None
+        if (automatic_observations
+                and ((partition.metadata["strategy"] == "kfold" and not config.get("row_id_col"))
+                     or partition.metadata["strategy"] == "chronological")):
+            partition = index_observations(partition)
+            service_client.consultation_hint = {
+                **(service_client.consultation_hint or {}),
+                **{k: partition.metadata[k] for k in ("observation_key", "calendar_inputs") if k in partition.metadata},
+            }
         if (prior := getattr(service_client, "consultation_prefix", None)) and prior["partition"] != partition.metadata:
             raise ValueError("Cannot resume a consultation with a different partition.")
         atomic_json(split_dir / "data_partition.json", partition.metadata)
@@ -432,6 +489,9 @@ def run_pipeline(
             service_client=service_client, customer_client=customer_client, output_dir=output, root=root,
             offline=offline or no_public_data, ontology_options=ontology_options, reserved_source_paths=reserved_paths,
             has_decision_clock=bool(config.get("origin_col") or partition.time_column),
+            source_clocks={primary_table: {"origin": partition.metadata["origin_column"],
+                                           "target_on": partition.metadata["target_on_column"],
+                                           "available_on": config.get("available_on_col")}},
             intake_max_attempts=intake_max_attempts, max_consultation_turns=max_consultation_turns,
         )
         step.update(profile="01_profile", consultation="02_consultation")
@@ -453,7 +513,7 @@ def run_pipeline(
         step["design_package"] = "04_package/design_package.json"
 
     with _stage(summary, "design_splits", split_dir) as step:
-        from .model_lab.referee import check_registered_recipe
+        from .model_lab.referee import register_search_recipe
 
         registration = (prior or {}).get("registration")
         holdout_identity = partition.metadata.get("holdout_identity_sha256", partition.holdout_sha256)
@@ -461,8 +521,12 @@ def run_pipeline(
             intake, partition, output_dir=output, origin_column=config.get("origin_col") or partition.time_column,
             outcome_bindings=package.outcome_bindings, approved_inputs=package.approved_inputs + package.history_only_inputs,
         )
+        partition = group_development_copies(partition)
         development_path = partition.development_path
-        base = _execution_config(config, package, partition, development_path, profile=intake.profile)
+        base = _execution_config(
+            config, package, partition, development_path, profile=intake.profile,
+            automatic_static=automatic_observations and partition.metadata["strategy"] == "kfold",
+        )
         if holdout_identity != partition.holdout_sha256:
             base["holdout_identity_sha256"] = holdout_identity
             atomic_json(split_dir / "modeling_partition.json", partition.metadata)
@@ -472,28 +536,43 @@ def run_pipeline(
                 prompts_dir=root / "prompts", max_attempts=max_attempts,
                 min_train_rows=split_min_train_rows, min_val_rows=split_min_val_rows,
                 **({"registered_plan": registration["plan"]} if registration else {}),
+                **({"allow_diagnostic_gaps": True} if customer_card is not None else {}),
             )
         except UnresolvedEvaluationCriteria as error:
             step["outcome"] = "evaluation_criteria_unresolved"
             return conclude(IntakeConclusion(step["outcome"], intake.agreement["handoff"], error.limitations))
+        if repeats := partition.metadata.get("development_duplicate_rows"):
+            step["development_duplicate_rows"] = repeats
+        if excluded := result["metadata"].get("outcome_component_exclusions"):
+            step["outcome_component_exclusions"] = excluded
         if conditions := result["metadata"].get("deployment_conditions"):
             summary.setdefault("deployment_conditions", []).extend(conditions)
+        digests = {holdout_identity, partition.holdout_sha256}
+        development_hash = partition.metadata["development_sha256"]
+        repeat_search = False
+        if not registration and not evaluate_holdout:
+            registered = referee.registered_recipe(digests, development_hash)
+            if registered is not None and registered != result["recipe"] and "contract_id" in registered:
+                limits = design_budget() if callable(design_budget) else design_budget
+                if limits is not None and limits.search_only:
+                    step["proposed_contract_id"] = result["contract"].contract_id
+                    result = _reuse_search_registration(result, registered)
+                    step["search_registration_reused"] = repeat_search = True
         contract = result["contract"]
         if registration:
             if (result["recipe"] != registration["recipe"]
                     or contract.model_dump(mode="json") != registration["contract"]):
                 raise ValueError("Revalidated study differs from the registered evaluation.")
             step["registration_reused"] = True
-        # Check before EDA can see a different Search window, and before any
-        # model requests. The referee still verifies and claims atomically.
-        check_registered_recipe({holdout_identity, partition.holdout_sha256},
-                                partition.metadata["development_sha256"], result["recipe"])
         contract_path = split_dir / "execution_contract.json"
         recipe_path = split_dir / "recipe.json"
         atomic_json(contract_path, contract.model_dump(mode="json"))
         atomic_json(split_dir / "split_plan.json", result["plan"])
         atomic_json(recipe_path, result["recipe"])
         atomic_json(split_dir / "split_metadata.json", result["metadata"])
+        # Persist the plan for recovery, then acquire its binding before any
+        # exploratory calls. A competing plan cannot be fixed by another fit.
+        register_search_recipe(digests, development_hash, result["recipe"])
         step.update(contract_id=contract.contract_id, attempts=result["attempts"],
                     split_mode=contract.split_mode, contract="05_splits/execution_contract.json",
                     split_plan="05_splits/split_plan.json", recipe="05_splits/recipe.json")
@@ -506,7 +585,8 @@ def run_pipeline(
         else:
             eda = explore_search(
                 service_client, design_package=package, execution_contract=contract, development_path=development_path,
-                output_dir=output / "06_search_eda", prompts_dir=root / "prompts", max_turns=search_eda_max_turns,
+                output_dir=output / "06_search_eda", prompts_dir=root / "prompts",
+                **({"max_turns": search_eda_max_turns} if search_eda_max_turns is not None else {}),
             )
         eda_path = Path(eda["ontology"])
         step.update(search_rows=eda["search_rows"], observations_added=eda["observations_added"],
@@ -517,6 +597,8 @@ def run_pipeline(
         # An interactive host can allocate just the budget left after intake and EDA.
         if callable(design_budget):
             design_budget = design_budget()
+        if repeat_search and not design_budget.search_only:
+            raise ValueError("A repeated development study cannot enable confirmation.")
         if offline or no_public_data:
             design_budget = (design_budget or DesignBudget()).model_copy(update={"allow_library_install": False})
         if resume:
@@ -526,10 +608,14 @@ def run_pipeline(
                 k: saved_budget[k] for k in ("max_tokens", "max_runtime_seconds")
             })
             step["resumed"] = True
-        design = IterativeDesignController(service_client, prompts_dir=root / "prompts", budget=design_budget).run(
+        def controller(budget):
+            return IterativeDesignController(service_client, prompts_dir=root / "prompts", budget=budget)
+
+        design = controller(design_budget).run(
             package_path, contract_path, development_path, run_dir, search_eda_dir=eda_path.parent, resume=resume,
             skip_remaining_comparisons=resume and prior.get("skip_remaining_comparisons") is True,
         )
+        finished_design = monotonic()
         atomic_json(run_dir / "design_result.json", design)
         step.update(outcome=design["status"], selected_bundle_id=design.get("selected_bundle_id"),
                     stop_reason=design.get("stop_reason"), elapsed_seconds=design.get("elapsed_seconds"),
@@ -573,7 +659,26 @@ def run_pipeline(
             status = "pending_operations"
             summary["deployment_recommendation"] = None
 
+    def supplement(report):
+        from .model_lab.alternatives import investigate
+        from .reporting.customer_report import AlternativeComparison
+
+        directory = output / "alternative_research"
+        state = read_json(run_dir / "orchestration_state.json")
+        with _stage(summary, "alternative_research", directory) as step:
+            results = investigate(
+                package, contract, development_path, directory, make_controller=controller, budget=design_budget,
+                primary_state=state, elapsed=state["elapsed_seconds"] + monotonic() - finished_design,
+                extra_tokens=summary["stages"]["customer_report"]["llm_usage"]["known_tokens"],
+                min_train=split_min_train_rows, min_eval=split_min_val_rows,
+            )
+            step.update(studies=results, holdout_scored=False)
+            report.alternative_results = [AlternativeComparison.model_validate({
+                key: row[key] for key in AlternativeComparison.model_fields if key in row
+            }) for row in results]
+
     return _finish_pipeline(output, summary, status, lambda: build_report_from_run(
         run_dir, design_package_path=package_path, ontology_path=eda_path,
         operator_requests_path=intake.operator_requests_path,
-    ), pdf, service_client=service_client, prompts_dir=root / "prompts")
+    ), pdf, service_client=service_client, prompts_dir=root / "prompts",
+        supplement=supplement if (package.decision_terms or {}).get("alternative_outcomes") else None)

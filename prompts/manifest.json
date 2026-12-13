@@ -1,8 +1,8 @@
 {
   "schema_version": "3.0",
   "version": "3.0.0",
-  "revision": "v3.5-research-recovery.2",
-  "change_reason": "탐색 자료의 시간대와 열 접근법, 결측·빈 구간 처리 방식을 알리고 모델 설계 도구의 입력 오류 복구를 개선한다.",
+  "revision": "v3.5-research-recovery.21",
+  "change_reason": "예측 단위와 검증 방법, 원본 입력과 파생 특성을 구분한다.",
   "common": "common_rules.md",
   "context_builder_version": "7",
   "roles": {

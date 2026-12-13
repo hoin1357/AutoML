@@ -28,6 +28,7 @@ class DesignBudget(BaseModel):
     max_tokens: int | None = Field(default=1_000_000, ge=0)
     reserve_finalization: bool = False  # Studio budgets also cover the work after model design.
     challenge_early_promote: bool = False
+    search_only: bool = False
     allow_library_install: bool = True
     approved_installable_packages: tuple[str, ...] = (
         "torch", "imbalanced-learn", "skrub", "prophet", "tabpfn", "neuralforecast", "mlforecast",
@@ -41,7 +42,49 @@ class DesignBudget(BaseModel):
         value = handler(self)
         if not self.reserve_finalization:
             value.pop("reserve_finalization", None)
+        if not self.search_only:
+            value.pop("search_only", None)
         return value
+
+
+def best_screen(entries, lower):
+    scored = (entry for entry in entries if entry.get("evaluation_status") == "completed"
+              and entry.get("quick_screen", {}).get("primary_score") is not None)
+    return min(scored, key=lambda entry: (1 if lower else -1) * entry["quick_screen"]["primary_score"], default=None)
+
+
+def finalization_reserve(state, recipe, *, search_only=False, remaining_seconds=None):
+    """Estimate remaining local work using only public Search timings and scores."""
+    candidates = state["candidates"]
+    eligible = qualified_search_candidates(candidates, recipe)
+    # Leave room for the one private confirmation, refit, holdout and report.
+    if eligible:
+        if search_only:
+            return 0., None
+        return max(5., 2 * max(entry.get("search_seconds", 0.) for entry in eligible)), None
+    # Reserve a full trial for an untried source. A fast screen cannot
+    # qualify by itself and its time covers only a subset of the folds.
+    attempted = {entry["source_sha256"] for entry in candidates}
+    available = [entry for entry in state["screened_candidates"]
+                 if entry["source_sha256"] not in attempted and entry["evaluation_status"] == "completed"
+                 and entry.get("quick_screen", {}).get("primary_score") is not None]
+    if not available:
+        return 0., None
+
+    def cost(entry):
+        trial = entry["quick_screen"]
+        coverage = len(recipe.search_fold_ids) / max(1, len(trial.get("folds") or ()))
+        estimate = max(5., max(3., coverage) * (trial.get("elapsed_seconds") or 0.))
+        return estimate if search_only else 3 * estimate
+
+    feasible = [entry for entry in available if remaining_seconds is None or cost(entry) <= remaining_seconds]
+    if feasible:
+        screen = best_screen(feasible, referee.lower_is_better(objective_for(recipe)))
+    else:
+        # The estimate is not a hard minimum. Give the cheapest remaining
+        # candidate one bounded attempt instead of leaving the window idle.
+        screen = min(available, key=cost)
+    return cost(screen), screen["bundle_id"]
 
 
 def budget_signal(remaining, *, turns, tokens_used, elapsed_seconds, prompt_reserve):

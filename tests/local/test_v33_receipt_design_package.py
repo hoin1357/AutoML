@@ -257,6 +257,9 @@ def test_simple_dict_can_express_three_columns_and_reject_overlaps():
 
 
 @pytest.mark.parametrize("basis,approved", [(None, []), ("Published after the decision", []),
+                                            ("예측 대상일보다 앞선 날짜 중 결정 시점까지 확정된 실적만 과거 신호로 사용한다.", []),
+                                            ("Prior dates only. Available before the decision.", []),
+                                            ("이미 시차를 적용한 값으로 결정 전 조회 가능", ["count", "prior"]),
                                             ("Published before the decision", ["count", "prior"])])
 def test_close_time_feature_and_its_alias_need_a_predecision_basis(basis, approved):
     accepted = _accepted()

@@ -556,7 +556,7 @@ class ExecutionContract(Contract):
     split_mode: str
     origin_col: str | None = None
     target_on_col: str | None = None
-    target_maturity_days: StrictInt | None = None
+    target_maturity_days: StrictInt | Literal["month_end"] | None = None
     available_on_col: str | None = None
     cohort_on_col: str | None = None
     cohort_max_lead_days: int | None = None
@@ -570,6 +570,7 @@ class ExecutionContract(Contract):
     holdout_start: str | None = None
     holdout_sha256: SHA256
     holdout_identity_sha256: SHA256 | None = None
+    duplicate_unit_col: str | None = None
     gate: dict = Field(default_factory=dict)
     gate_metric: str | None = None
     secondary_gates: dict = Field(default_factory=dict)
@@ -609,6 +610,8 @@ class ExecutionContract(Contract):
             document.pop("target_source", None)
         if self.target_maturity_days is None:
             document.pop("target_maturity_days", None)
+        if self.duplicate_unit_col is None:
+            document.pop("duplicate_unit_col", None)
         if self.holdout_identity_sha256 is None:
             document.pop("holdout_identity_sha256", None)
         if self.release_error_examples is None:
@@ -838,6 +841,8 @@ def build_execution_contract(package: ValidatedDesignPackage, config: dict) -> E
             if name in values and values[name] != terms[name]:
                 raise ValueError(f"config cannot override agreed {name}.")
             values[name] = terms[name]
+    if terms.get("preserve_class_ratio") and values.get("split_mode") != "stratified_kfold":
+        raise ValueError("config cannot override agreed class proportions.")
     agreed_objective = terms.get("objective_spec")
     cost_objective = regression_cost_objective(terms, values)
     if cost_objective is not None:

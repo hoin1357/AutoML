@@ -14,6 +14,7 @@ from harness.reporting.customer_report import (
     AuditReceiptItem,
     CustomerFeedbackReport,
     DecisionOverview,
+    DesignJournalSummary,
     LargeErrorCase,
     MetricComparisonItem,
     OperatorRequestItem,
@@ -21,10 +22,12 @@ from harness.reporting.customer_report import (
     SearchDiagnosticItem,
     WaveSummaryItem,
     _brief,
+    _purpose,
     build_consultation_report,
     build_report_from_lifecycle,
     build_report_from_run,
     find_pdf_browser,
+    humanize_rule,
     render_and_export_customer_report,
     render_customer_report_html,
     render_customer_report_markdown,
@@ -123,6 +126,43 @@ def _sample_report(*, living: bool = True) -> CustomerFeedbackReport:
     )
 
 
+def test_alternative_includes_measured_median_when_mean_is_stronger():
+    from harness.model_lab.alternatives import verified_comparison
+    from harness.reporting.customer_report import AlternativeComparison
+
+    evidence = dict(search_qualified=True, gates={"leakage": True, "reproducibility": True},
+                    strongest_baseline="constant_mean", metrics={"mae": .78188622},
+                    baselines={"constant_mean": {"mae": 8.59197}, "constant_median": {"mae": 8.79641}})
+    state = {"candidates": [{"bundle_id": "first", "search": evidence}]}
+    values = verified_comparison(state, "first", "mae")
+    assert values["rule"] == "constant_mean" and values["baseline"] == 8.59197
+    report = _sample_report(living=False)
+    report.alternative_results = [AlternativeComparison(target="다른 결과", status="search_only", **values)]
+    for view in (render_customer_report_html(report), render_customer_report_markdown(report)):
+        assert "전체 중앙값 8.796" in view and "전체 평균 8.592" in view
+        assert "새 예측 0.7819" in view and "독립 평가 전" in view
+    evidence["gates"]["leakage"] = False
+    with pytest.raises(ValueError):
+        verified_comparison(state, "first", "mae")
+
+
+def test_supplement_stays_separate_from_primary_approval_in_both_customer_formats():
+    from harness.reporting.customer_report import AlternativeComparison
+
+    report = _sample_report(living=False)
+    decision = report.recommendation_code
+    report.alternative_results = [
+        AlternativeComparison(target="항목<보조>", status="search_only", metric="mae", baseline=7.5, score=3.125),
+        AlternativeComparison(target="비공개", status="unavailable", metric="mae", score=494.8, baseline=746.3),
+    ]
+    html = render_customer_report_html(report)
+    assert "항목&lt;보조&gt;" in html and "항목<보조>" not in html
+    for rendered in (html, render_customer_report_markdown(report)):
+        assert all(s in rendered for s in ("별도 연구", "기준 7.5", "새 예측 3.125", "독립 평가 전", "비공개"))
+        assert "494.8" not in rendered and "746.3" not in rendered
+    assert report.recommendation_code == decision
+
+
 def test_html_renders_korean_structure_svg_and_escapes_html():
     report = _sample_report(living=True)
     report.report_title = "<매장> 방문 수 예측"
@@ -135,6 +175,50 @@ def test_html_renders_korean_structure_svg_and_escapes_html():
     assert not any(text in html for text in ("온톨로지", "개발 탐색", "convex_blend", "RMSE", "해시"))
     assert '<svg class="art"' in html and html.count('class="bar"') == 3
     assert "<script>alert" not in html
+
+
+@pytest.mark.parametrize("with_training_count", [False, True])
+def test_display_accuracy_as_a_percentage_with_only_verified_overall_counts(with_training_count):
+    report = _sample_report(living=False)
+    if with_training_count:
+        report.decision_overview = DecisionOverview(development_count=320, objective_explanation="전체 정답 비율로 비교합니다.")
+    report.evaluation_count = 80
+    report.comparisons = [MetricComparisonItem(
+        label="전체 정답률", model_value=.875, baseline_value=.4, is_primary=True, lower_is_better=False,
+        unit="비율(0~1)",
+    )]
+    for render in (render_customer_report_markdown, render_customer_report_html):
+        output = render(report)
+        assert "87.50%" in output and "40.00%" in output and "80건 중 70건 정답" in output
+        report.primary_slice_id = "main"
+        assert "70건 정답" not in render(report)
+        report.primary_slice_id = None
+        report.evaluation_count = 81
+        assert "건 정답" not in render(report)
+        report.evaluation_count = 80
+
+
+def test_verified_alternative_does_not_claim_to_have_scored_the_original_request():
+    from harness.reporting.customer_report import _consultation_summary
+
+    report = _sample_report(living=False)
+    report.consultation_summary = _consultation_summary(
+        {"recommended_track": "reframed_prediction"},
+        {"original_option": "안내가 실제 이용에 미치는 효과", "prediction_target": "다음 날 이용 건수"},
+    )
+    for render in (render_customer_report_markdown, render_customer_report_html):
+        text = render(report)
+        assert "별도 대안" in text and "대안에만 적용" in text
+        assert "안내가 실제 이용에 미치는 효과" in text
+
+
+def test_report_preserves_the_agreed_action_without_appending_another_verb():
+    for action, expected in (
+        ("예상 가격을 매입 여부와 매입가 판단에 참고", "활용 목적 · 예상 가격을 매입 여부와 매입가 판단에 참고"),
+        ("담당자가 측정 직후 표본별로 분류합니다.", "담당자가 측정 직후 표본별로 분류합니다."),
+    ):
+        terms = DecisionOverview(action=action, objective_explanation="조건을 확인한 뒤 검토합니다.")
+        assert _purpose(terms, "") == expected
 
 
 def test_report_writer_sees_only_customer_summary_and_reuses_validated_text():
@@ -251,6 +335,66 @@ def test_consultation_only_explains_scope_without_promising_predictions(status, 
         assert all(item in rendered for item in ("&lt;매장&gt; 방문 수", "일별 방문 수", "현재 자료로 확인할 수 있는 범위",
                                                 "시간별 방문 수", "입장 시각", advice, "독립 평가를 진행하지 않았습니다"))
         assert "harness predict" not in rendered and "성적표" not in rendered
+
+
+def test_temporal_caption_uses_the_registered_interval_instead_of_the_rule_name():
+    key = "same_weekday_four_weeks"
+    label = humanize_rule("temporal:" + key, temporal_rules={key: {"operation": "month_lag", "periods": 9}})
+    assert label == "9개월 전 실적 규칙"
+    assert "4주" not in humanize_rule("temporal:" + key)
+
+
+def test_development_comparison_shows_evidence_but_never_grants_approval():
+    report = _sample_report(living=False)
+    report.recommendation_code = "search_only"
+    report.holdout_scored = False
+    report.comparison_stage = "개발 탐색"
+    report.design_summary = DesignJournalSummary(
+        status="search_only", completed_search=3, selected_bundle_id="private-identifier",
+    )
+    report.evaluation_count = 100
+    report.comparisons = [MetricComparisonItem(
+        label="전체 정답률", model_value=.875, baseline_value=.75, unit="비율(0~1)",
+        lower_is_better=False, is_primary=True,
+    )]
+    brief = _brief(report)
+    assert not brief.approved and not brief.reuse
+    for text in render_customer_report_html(report), render_customer_report_markdown(report):
+        for value in ("87.50%", "75.00%", "정답률", "개발 자료", "독립 평가를 실시하지 않아", "기존 업무 절차"):
+            assert value in text
+        for value in ("최종 평가", "검증 100건", "시범 사용 권고", "private-identifier", "입력 양식 받기"):
+            assert value not in text
+    report.design_summary.selected_bundle_id = None
+    assert not _brief(report).values
+    report.design_summary.selected_bundle_id = "private-identifier"
+    report.comparison_stage = "공식 봉인 평가"
+    assert not _brief(report).values
+
+
+@pytest.mark.parametrize(("receipt", "explanation", "step"), [
+    ("미달", "따로 남겨 둔 자료에서 기준을 통과하지 못했습니다", "새 자료"),
+    ("실행 실패", "검증을 완료하지 못했습니다", "실행 기록"),
+    ("기록 미확인", "검증을 완료하지 못했습니다", "실행 기록"),
+    ("통과", "추가 확인이 필요합니다", "재현성"),
+])
+def test_pre_holdout_report_distinguishes_verification_outcomes(receipt, explanation, step):
+    report = _sample_report(living=False)
+    report.recommendation_code = "confirmation_failed"
+    report.holdout_scored = False
+    report.safety_gates = []
+    report.audit_receipts = [AuditReceiptItem(label="숨은 검증", value=receipt)]
+    report.design_summary = DesignJournalSummary(
+        status="confirmation_failed", failure_stage="confirmation", completed_search=11,
+        selected_bundle_id="model-identifier",
+    )
+    brief = _brief(report)
+    assert not brief.values and not brief.reuse and not brief.approved
+    for text in render_customer_report_html(report), render_customer_report_markdown(report):
+        for value in (explanation, step, "기존 절차", "적용 보류"):
+            assert value in text
+        if receipt != "미달":
+            assert "기준 미달" not in text
+        assert "시범 사용 권고" not in text and "model-identifier" not in text
 
 
 def test_blocked_research_only_lists_current_questions_after_acceptance():
@@ -430,7 +574,7 @@ def test_markdown_uses_plain_language_and_averages_development_importance(tmp_pa
     for output in (rendered, render_customer_report_html(restored)):
         assert all(word in output for word in ("당일 혼잡 발생 여부", "안내 인력 배치", "주말 7건", "검증 11건",
                                                 "관측 기온", "전날 수요", "0.75점", "0.5점"))
-        assert not re.search(r"ROC[ -]AUC|PR[ -]AUC|Brier|RMSLE?|K-fold|Holdout|Confirmation|OOF|Leakage|ECE|baseline_gain|static|정적 스냅샷", output, re.I)
+        assert not re.search(r"ROC[ -]AUC|PR[ -]AUC|Brier|RMSLE?|K-fold|Holdout|Confirmation|OOF|Leakage|\bECE\b|baseline_gain|static|정적 스냅샷", output, re.I)
         assert not any(word in output for word in ("previous_demand", "temp_raw", "linear_regularized",
                                                    "행사|예약", "확률 제곱", "입력 6", "측정 구간", "중요도"))
     assert "전날 수요 \\| 확정 실적" in rendered
@@ -469,6 +613,39 @@ def test_summary_uses_agreed_unit_and_actual_rules_for_overall_and_critical_slic
         assert not any(item in summary for item in ("feature:", "model_raw_id", "실제값 단위"))
 
 
+def test_secondary_reference_stays_on_its_own_evaluation_and_never_changes_the_decision(tmp_path):
+    _write_json(tmp_path, "recipe.json", {"task": "regression", "target_col": "y"})
+    _write_json(tmp_path, "design_package.json", {"decision_terms": {"prediction_target": "측정값(MPa)"}})
+    search = {
+        "stage": "confirmation", "status": "QUALIFIED", "search_qualified": True,
+        "primary_metric": "mae", "strongest_baseline": "constant_mean", "metrics": {"mae": 1.13},
+        "baselines": {"constant_mean": {"mae": 6.30}, "constant_median": {"mae": 6.37}},
+    }
+    _write_json(tmp_path, "report.json", search)
+    evidence = {
+        "status": "OFFICIAL_HOLDOUT_SCORED", "deployment_recommendation": "deploy_ml",
+        "pre_holdout_recommendation": "deploy_ml", "primary_metric": "mae", "metrics": {"mae": 0.81},
+        "strongest_baseline": "constant_mean", "strongest_baseline_result": {"metrics": {"mae": 5.38}},
+    }
+    _write_json(tmp_path, "holdout.json", evidence)
+    old = build_report_from_run(tmp_path)
+    assert old.target_unit == "MPa"
+    for page in (render_customer_report_markdown(old), render_customer_report_html(old)):
+        assert "개발 자료에서만 비교" in page and "전체 중앙값 6.37MPa" in page
+        assert "새 예측 1.13MPa" in page and "5.24MPa 감소" in page
+        assert "5.38MPa" in page and "0.81MPa" in page
+    _write_json(tmp_path, "report.json", {**search, "search_qualified": False})
+    assert "6.37MPa" not in render_customer_report_markdown(build_report_from_run(tmp_path))
+    _write_json(tmp_path, "report.json", search)
+    evidence["registered_baseline_metrics"] = {"constant_mean": {"mae": 5.38}, "constant_median": {"mae": .7}}
+    _write_json(tmp_path, "holdout.json", evidence)
+    new = build_report_from_run(tmp_path)
+    assert old.comparisons == new.comparisons and old.recommendation_code == new.recommendation_code
+    for page in (render_customer_report_markdown(new), render_customer_report_html(new)):
+        assert "독립 평가 추가 비교" in page and "전체 중앙값 0.7MPa" in page and "0.11MPa 증가" in page
+        assert "개발 자료에서만 비교" not in page and "6.37MPa" not in page
+
+
 def test_report_never_infers_target_unit_from_columns_or_incidental_time_mentions(tmp_path):
     _write_json(tmp_path, "recipe.json", {"task": "regression", "target_col": "waiting_min"})
     _write_json(tmp_path, "design_package.json", {"decision_terms": {
@@ -479,6 +656,31 @@ def test_report_never_infers_target_unit_from_columns_or_incidental_time_mention
     assert report.target_unit == report.comparisons[0].unit == ""
     assert "실제값 단위" not in render_customer_report_markdown(report)
     assert build_report_from_run(tmp_path, metric_unit="명").comparisons[0].unit == "명"
+
+
+@pytest.mark.parametrize("timing, expected", [
+    ("각 달의 monthly_total이 확정됐다고 가정한 월말", "각 달의 기록값이 확정됐다고 가정한 월말"),
+    ("매월 말 당월 reading 값이 확정된다고 가정한 시점", "매월 말 당월 기록값이 확정된다고 가정한 시점"),
+    ("매월 말 count가 확정된 직후", "매월 말 기록값이 확정된 직후"),
+    ("월말에 집계가 확정된 직후", "월말에 집계가 확정된 직후"),
+])
+def test_report_keeps_timing_and_assumptions_when_hiding_column_ids(tmp_path, timing, expected):
+    _write_json(tmp_path, "recipe.json", {"task": "regression"})
+    _write_json(tmp_path, "design_package.json", {"decision_terms": {
+        "prediction_target": "다음 달 합계", "action": "기록 대조", "decision_time": timing,
+    }})
+    _write_json(tmp_path, "report.json", {"task": "regression"})
+    _write_json(tmp_path, "holdout.json", {
+        "status": "OFFICIAL_HOLDOUT_SCORED", "deployment_recommendation": "deploy_ml",
+        "primary_metric": "mae", "metrics": {"mae": 3},
+        "strongest_baseline_result": {"metrics": {"mae": 4}},
+    })
+    report = build_report_from_run(tmp_path)
+    assert report.decision_overview.decision_time == timing
+    for output in (render_customer_report_markdown(report), render_customer_report_html(report)):
+        assert expected in output
+        if timing != expected:
+            assert timing not in output
 
 
 def test_numeric_report_uses_published_difference_in_customer_units_and_explains_priority(tmp_path):
@@ -499,7 +701,7 @@ def test_numeric_report_uses_published_difference_in_customer_units_and_explains
     assert next(row for row in report.comparisons if row.is_primary).model_value == 61
     for output in (render_customer_report_markdown(report), render_customer_report_html(report)):
         assert all(text in output for text in (
-            "다음 날 버스 이용객 수", "배차 계획에 참고", "전날 오후 5시", "평균 오차", "28명", "35명",
+            "다음 날 버스 이용객 수", "활용 목적 · 배차 계획", "전날 오후 5시", "평균 오차", "28명", "35명",
             "실제보다 적게 예측하는 일에 3배",
         ))
         assert "61점" not in output and "항공편" not in output
@@ -517,6 +719,27 @@ def test_customer_exports_keep_technical_details_in_json_and_prioritize_failed_c
     for output in (render_customer_report_markdown(report), render_customer_report_html(report)):
         assert "기준 미달" in output and "허용 범위" in output and "시범 사용 권고" not in output
     assert "action-" in report.model_dump_json() and "published_at" in report.model_dump_json()
+
+
+@pytest.mark.parametrize("metric, label", [("roc_auc", "구별 점수"), ("brier", "확률 오차")])
+def test_binary_score_is_not_replaced_by_a_default_threshold(tmp_path, metric, label):
+    _write_json(tmp_path, "recipe.json", {"task": "binary", "objective_spec": {"metric_id": metric}})
+    _write_json(tmp_path, "report.json", {"task": "binary"})
+    _write_json(tmp_path, "holdout.json", {
+        "task": "binary", "status": "OFFICIAL_HOLDOUT_SCORED", "deployment_recommendation": "deploy_ml",
+        "primary_metric": metric, "metrics": {metric: 0.81764 if metric == "roc_auc" else 0.18236},
+        "error_diagnostics": {"confusion_matrix": [[75, 5], [15, 25]]},
+        "strongest_baseline": "class_prior", "strongest_baseline_result": {
+            "metrics": {metric: 0.5 if metric == "roc_auc" else 0.25},
+            "error_diagnostics": {"confusion_matrix": [[0, 80], [0, 40]]},
+        },
+    })
+    report = build_report_from_run(tmp_path)
+    for output in (render_customer_report_html(report), render_customer_report_markdown(report)):
+        assert label in output
+        assert ("0.8176" if metric == "roc_auc" else "0.1824") in output
+        assert ("0.5" if metric == "roc_auc" else "0.25") in output
+        assert "예측으로 고른 대상" not in output
 
 
 def test_binary_tradeoff_is_displayed_only_for_matching_final_populations(tmp_path):
@@ -542,9 +765,10 @@ def test_binary_tradeoff_is_displayed_only_for_matching_final_populations(tmp_pa
     for output in (render_customer_report_html(result), render_customer_report_markdown(result)):
         text = re.sub("<[^>]+>", "", output).replace("**", "")
         assert all(term in text for term in (
-            "호텔 예약마다 취소 가능성을 예측", "입실 전", "최대 40건", "보증금 종류별 취소율", "과거 예약 120건",
-            "실제로 취소된 예약 40건 중", "취소될 것으로 본 예약 34건 중", "12건 더", "3건 더",
+            "호텔 예약 취소 여부", "입실 전", "최대 40건", "보증금 유형별 과거 비율", "과거 120건",
+            "실제 대상 40건 중", "예측으로 고른 대상 34건 중", "12건 더", "잘못 고른 건수",
         ))
+        assert ("3건 더 많음" in text or "3건 늘었습니다" in text)
         assert text.count("28건") == 2
         assert not any(term in output for term in ("deposit_type", "lightgbm", "정확도", "수익", "성적표",
                                                     "비용점/건", "매긴 점수", "100건 중", "전화"))
@@ -552,7 +776,7 @@ def test_binary_tradeoff_is_displayed_only_for_matching_final_populations(tmp_pa
         reference["error_diagnostics"]["confusion_matrix"] = matrix
         _write_json(tmp_path, "holdout.json", holdout)
         markdown = render_customer_report_markdown(build_report_from_run(tmp_path))
-        assert "실제로 취소된 예약 40건 중 **28건**" in markdown
+        assert "실제 대상 40건 중 **28건**" in markdown
         assert "보증금" not in markdown and "건 더" not in markdown
 
 
@@ -571,10 +795,10 @@ def test_customer_report_explains_phone_priority_using_two_distinct_groups(tmp_p
     _write_json(tmp_path, "holdout.json", holdout)
     report = build_report_from_run(tmp_path)
     md = render_customer_report_markdown(report)
-    assert md.startswith("# 어떤 예약부터 확인 전화를 걸까요?")
-    assert "호텔 예약마다 취소 가능성을 예측" in md and "대기 손님" in md and "체크인 전" in md
-    assert "실제로 취소된 예약 100건 중 **약 67건**을 찾아냈습니다." in md
-    assert "취소될 것으로 본 예약 100건 중 **약 92건**이 실제로 취소됐습니다." in md
+    assert md.startswith("# 호텔 예약 취소 여부")
+    assert "취소 위험이 큰 예약부터 확인 전화를 걸고 대기 손님을 받습니다." in md and "체크인 전" in md
+    assert "실제 대상 100건 중 **약 67건**을 찾아냈습니다." in md
+    assert "예측으로 고른 대상 100건 중 **약 92건**이 실제 대상이었습니다." in md
     html = render_customer_report_html(report)
     panels = re.findall(r'<div class="marks" aria-hidden="true">(.+?)</div>', html)
     assert [panel.count('class="hit"') for panel in panels] == [67, 92]
@@ -583,7 +807,7 @@ def test_customer_report_explains_phone_priority_using_two_distinct_groups(tmp_p
     holdout["error_diagnostics"]["confusion_matrix"] = [[14981, 0], [8897, 0]]
     _write_json(tmp_path, "holdout.json", holdout)
     empty = render_customer_report_markdown(build_report_from_run(tmp_path))
-    assert "실제로 취소된 예약 8,897건 중 **0건**" in empty and "취소될 것으로 본 예약" not in empty
+    assert "실제 대상 8,897건 중 **0건**" in empty and "예측으로 고른 대상" not in empty
 
 
 def test_gate_report_explains_arrival_time_and_keeps_the_operational_check(tmp_path):
@@ -605,11 +829,11 @@ def test_gate_report_explains_arrival_time_and_keeps_the_operational_check(tmp_p
     report = build_report_from_run(tmp_path)
     for output in (render_customer_report_markdown(report), render_customer_report_html(report)):
         assert all(text in output for text in (
-            "비행기가 몇 분 뒤에 도착할까요?", "마중 나갈 시간", "출발 알림을 받는 즉시", "실제 도착 시각과 평균",
-            "4분 15초", "6분 30초", "시간표보다 평균 2분 15초 덜", "20분 이상 늦게 출발한 항공편 204편",
-            "시간표가 평균 7분, 새 예측이 평균 8분", "출발 알림을 받은 시각과 그때의 시간표",
+            "출발 게이트에서 도착 게이트까지 걸리는 시간(분)", "출발 알림을 받는 즉시", "예측과 실제 결과는 평균",
+            "4분 15초", "6분 30초", "2분 15초", "출발 지연 시간이 20분 이상인 항공편 204건",
+            "비교 기준 7분 → 새 예측 8분 (성능 하락)", "운영 전 알림 수신 시각과 시간표를 확인하세요.",
         ))
-        assert not any(text in output for text in ("예약", "8분 48초", "schedule", "mae"))
+        assert not any(text in output for text in ("마중 나갈 시간", "예약", "8분 48초", "schedule", "mae"))
 
 
 def test_matched_partition_supplies_sample_sizes_and_overlap_warning(tmp_path):

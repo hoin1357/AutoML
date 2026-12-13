@@ -29,6 +29,12 @@ PREDECISION_BASIS = re.compile(
     re.IGNORECASE,
 )
 LATE_BASIS = re.compile(
+    # Historical access does not grant access to that observation's current value.
+    r"\b(?:history|historical|lagged|prior (?:rows|dates|periods))[- ]only\b|"
+    r"(?:과거|이전|앞선|전일|전날)(?:의)?\s*(?:날짜|일자|관측|실적|기록|행|값|자료|신호|이력)(?:의)?\s*(?:만|으로만)|"
+    r"(?:과거|이력|시차)\s*(?:신호|정보|자료|값)?(?:으)?로만|"
+    r"(?:예측\s*)?대상(?:일|시점)(?:의)?\s*(?:값|실적|기록|정보|자료)?(?:은|는|을|를)?\s*(?:입력에서\s*)?제외|"
+    r"(?:보다\s*앞선|이전)\s*(?:날짜|시점|일자|행)[^.!?\n]{0,35}(?:만\s*과거|만\s*이력)|"
     r"\b(?:not|never)\s+(?:available|known|released|published)\s+(?:[\w-]+\s+){0,3}(?:before|by)\b|"
     r"\b(?:available|known|released|published)\s+(?:only\s+)?after\s+(?:the\s+)?(?:decision|cutoff)\b|"
     rf"(?:{_DECISION}\s*전(?:에는?)?|{_SNAPSHOT}|사전)[^.!?\n]{{0,16}}"

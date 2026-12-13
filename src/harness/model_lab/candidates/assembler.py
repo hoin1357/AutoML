@@ -86,6 +86,7 @@ def _compose_source(options, slots, contract):
     hook = "None" if slots["feature_transform"] == _EMPTY_FEATURE else "feature_transform"
     header = (
         '"""Assembled candidate: fixed contract, explicit replaceable slots."""\n\n'
+        "import numpy as np\n"
         "import pandas as pd\n"
         "from harness.model_lab.components import ModularPipeline, make_standard_estimator\n\n\n"
     )
@@ -269,7 +270,9 @@ def assemble_candidate(turn: CandidateDesignTurn, contract: ExecutionContract, *
                 raise ValueError("Parent bundle has invalid slots.")
             for slot, code in slots.items():
                 validate_slot_signature(slot, code)
-            if _compose_source(options, slots, contract) != parent.source_code:
+            expected = _compose_source(options, slots, contract)
+            # Saved experiments before the NumPy binding have the same slots and boundary.
+            if parent.source_code not in (expected, expected.replace("import numpy as np\n", "", 1)):
                 raise ValueError("Parent source does not match its declared pipeline and slots.")
             if experiment:
                 if isinstance(experiment.get("params"), dict):

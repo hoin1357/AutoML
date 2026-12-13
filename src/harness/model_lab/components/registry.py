@@ -57,7 +57,7 @@ _CALLS = {
     'ConvexBlendEnsemble': "specs = [{'feature_cols': ['x'], 'estimator_id': 'linear_regularized', 'params': {'alpha': alpha}} for alpha in [0.01, 1., 10., 100.]]\nmodel = ConvexBlendEnsemble('regression', specs, split_options={'n_inner_folds': 3})\nstate = model.fit(train_df, 'target')\npred = model.predict(eval_df, state)",
     'TwoStageResidualPipeline': "model = TwoStageResidualPipeline(['x'], {'estimator_id': 'linear_regularized'}, {'estimator_id': 'hist_gbdt'}, split_options={'n_inner_folds': 3})\nstate = model.fit(train_df, 'target')\npred = model.predict(eval_df, state)",
     'tune_estimator': "tune_estimator(train_features, y, estimator_id='hist_gbdt', candidates=[{'max_leaf_nodes': 15}, {'max_leaf_nodes': 31}], split=(inner_train, inner_valid))",
-    'tune_with_optuna': "result = tune_with_optuna(train_features, y, estimator_id='hist_gbdt', search_space={'max_leaf_nodes': {'type': 'int', 'low': 15, 'high': 31}}, n_trials=20, split=(inner_train, inner_valid))",
+    'tune_with_optuna': "result = tune_with_optuna(train_features, y, estimator_id='hist_gbdt', search_space={'max_leaf_nodes': {'type': 'int', 'low': 15, 'high': 31}}, n_trials=trial_budget, split=(inner_train, inner_valid))",
     'fit_estimator': "fit_estimator(estimator, X_train, y_train, task='regression')",
     'predict_estimator': "predict_estimator(estimator, X_eval, task='regression')",
     'fit_postprocessor': "fit_postprocessor(inner_y, inner_pred, mode='residual_median')",

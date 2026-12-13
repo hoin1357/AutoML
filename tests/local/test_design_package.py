@@ -47,6 +47,108 @@ def agreement():
                 approved_inputs=["x", "late", "unknown", "excluded", "leaky_alias"], outcome_columns=["outcome"])
 
 
+def _alternative_fixture(tmp_path, *, authorize=False):
+    from harness.model_lab._referee_data import prepare_frame
+
+    catalog = ontology()
+    next(p for p in catalog.entities[0].properties if p.name == "late").role = "outcome"
+    primary = dict(table_id="source", column="outcome")
+    other = dict(table_id="source", column="late")
+    approved = {**agreement(), "approved_inputs": ["x"], "outcome_columns": ["outcome", "late"]}
+    if authorize:
+        catalog.entities[0].properties = [p for p in catalog.entities[0].properties if p.name != "leaky_alias"]
+        approved.update(accepted_terms=[], decision_terms={"alternative_outcomes": [other],
+                                                         "outcome_columns": [primary, other]})
+    package = build_design_package(ontology=catalog, design_agreement=approved)
+    contract = build_execution_contract(package, {
+        **config(), "split_mode": "kfold", "gate": {}, "group_col": None, "feature_cols": ["x"],
+        "target_source": primary, "objective_spec": {"metric_id": "mae"},
+    })
+    data = pd.DataFrame({"x": np.arange(250), "late": np.arange(250) * 3., "outcome": np.arange(250) + 1.,
+                         "unapproved": np.arange(250) * 2.})
+    source = tmp_path / "dev.csv"
+    data.to_csv(source, index=False)
+    recipe = referee.parse_recipe(execution_contract_to_referee_recipe(contract))
+    rows = prepare_frame(source, recipe, search_only=True)
+    return package, contract, other, source, rows
+
+
+def test_nested_alternative_separates_targets_and_never_reads_confirmation(tmp_path):
+    from harness.model_lab.alternatives import _prepare
+
+    package, contract, other, _, rows = _alternative_fixture(tmp_path)
+    alt, data = _prepare(package, contract, rows, other, tmp_path / "other", 20, 5)
+    frame = pd.read_csv(data)
+    assert alt.target_col == "late" and contract.target_col == "outcome"
+    assert alt.feature_cols == contract.feature_cols == ["x"]
+    assert alt.holdout_sha256 != contract.holdout_sha256 and alt.contract_id != contract.contract_id
+    assert set(frame.x) <= set(rows.x) and len(rows) < 250
+    assert not {"outcome", "unapproved"}.intersection(frame)
+    with pytest.raises(ValueError):
+        _prepare(package, contract, rows, {**other, "table_id": "elsewhere"}, tmp_path / "bad", 20, 5)
+    with pytest.raises(ValueError):
+        _prepare(package, contract, rows.assign(late=rows.x), other, tmp_path / "copy", 20, 5)
+
+
+def test_separate_search_reduces_fold_count_to_fit_and_preserves_approved_primary(tmp_path):
+    from harness.model_lab.alternatives import _prepare
+    from harness.model_lab._referee_data import make_folds, prepare_frame
+
+    package, contract, other, _, rows = _alternative_fixture(tmp_path)
+    original = contract.model_copy(update={"n_splits": 40, "screen_fold_ids": ["fold-1", "fold-40"]})
+    alt, data = _prepare(package, original, rows, other, tmp_path / "other", 20, 5)
+    recipe = referee.parse_recipe(execution_contract_to_referee_recipe(alt))
+    folds = make_folds(prepare_frame(data, recipe, search_only=True), recipe)
+    assert 2 <= len(folds) == alt.n_splits < original.n_splits
+    assert all(len(f.train) >= 20 and len(f.evaluation) >= 5 for f in folds)
+    assert set(alt.screen_fold_ids) <= {f.fold_id for f in folds}
+    assert original.n_splits == 40 and original.screen_fold_ids == ["fold-1", "fold-40"]
+
+
+def test_failed_secondary_study_preserves_primary_and_never_enters_confirmation(tmp_path):
+    from harness.model_lab.alternatives import investigate
+    from harness.model_lab.orchestration import DesignBudget
+
+    package, contract, _, source, _ = _alternative_fixture(tmp_path, authorize=True)
+    state = dict(token_usage={"input": 80, "output": 50})
+
+    class RejectingController:
+        def __init__(self, budget):
+            assert budget.search_only and not budget.allow_library_install
+            assert budget.max_tokens == 850 and 0 < budget.max_runtime_seconds <= 60
+
+        def run(self, _, alternate, data, run):
+            assert alternate.target_col == "late" and contract.target_col == "outcome"
+            raise ValueError("do not leak raw data or paths")
+
+    results = investigate(package, contract, source, tmp_path / "separate", make_controller=RejectingController,
+                          budget=DesignBudget(max_runtime_seconds=90, max_tokens=1000), primary_state=state,
+                          elapsed=30, extra_tokens=20, min_train=20, min_eval=5)
+    assert results == [{"target": "late", "status": "unavailable", "error_type": "ValueError"}]
+    assert state == {"token_usage": {"input": 80, "output": 50}}
+
+
+def test_no_implicit_alternative_and_no_new_budget_on_secondary_task(tmp_path):
+    from harness.model_lab.alternatives import _remaining, investigate
+    from harness.model_lab.orchestration import DesignBudget
+
+    package, contract, _, source, _ = _alternative_fixture(tmp_path)
+    budget = DesignBudget(max_runtime_seconds=60, max_tokens=1234, max_turns=4, max_candidates=5,
+                          max_failed_attempts=4, max_inspect_turns=3)
+    state = dict(turns=2, candidate_attempts=2, failed_attempts=1, inspect_turns=1)
+    left = _remaining(budget, [state], 35, 1111)
+    assert left.search_only and not left.allow_library_install
+    assert (left.max_turns, left.max_candidates, left.max_failed_attempts, left.max_inspect_turns) == (2, 3, 3, 2)
+    assert (left.max_runtime_seconds, left.max_tokens) == (25, 123)
+    assert _remaining(budget, [state, state], 35, 1111) is None
+    assert _remaining(budget, [state], 60, 1111) is None
+    assert _remaining(budget, [state], 0, 1234) is None
+    assert investigate(package, contract, source, tmp_path / "disabled",
+                       make_controller=lambda _: pytest.fail("unapproved"), budget=budget, primary_state=state,
+                       elapsed=0, extra_tokens=0, min_train=20, min_eval=5) == []
+    assert not (tmp_path / "disabled").exists()
+
+
 def config(task="regression"):
     result = dict(task=task, target_col="outcome", split_mode="group_kfold", group_col="group",
                   holdout_sha256="a" * 64, gate={"mean_max": 1., "worst_max": 2., "min_gain": 0.},
@@ -58,6 +160,35 @@ def config(task="regression"):
         result.update(split_mode="stratified_kfold", group_col=None,
                       classes=["no", "yes"] if task == "binary" else ["low", "medium", "high"])
     return result
+
+
+def test_repeat_search_keeps_current_consent_and_frozen_evaluation_settings(tmp_path, monkeypatch):
+    from harness.pipeline import _reuse_search_registration
+
+    ledger = tmp_path / "ledger"
+    monkeypatch.setenv("HARNESS_REFEREE_LEDGER", str(ledger))
+    package = build_design_package(ontology=ontology(), design_agreement=agreement())
+    original = build_execution_contract(package, config())
+    registered = execution_contract_to_referee_recipe(original)
+    digests = {original.holdout_sha256}
+    development = "b" * 64
+    referee.register_search_recipe(digests, development, registered)
+    before = {p: p.read_bytes() for p in ledger.rglob("*.json")}
+    proposed = build_execution_contract(package, dict(config(), contract_id="another-interview", slice_specs=[]))
+    result = dict(contract=proposed, plan={"slice_specs": []})
+    reused = _reuse_search_registration(result, referee.registered_recipe(digests, development))
+    assert reused["recipe"] == registered
+    assert reused["contract"].agreement_sha256 == proposed.agreement_sha256
+    assert reused["contract"].package_sha256 == proposed.package_sha256
+    assert proposed.contract_id == "another-interview" and proposed.slice_specs == []
+    referee.register_search_recipe(digests, development, reused["recipe"])
+    for change in (dict(target_col="other"), dict(n_splits=6), dict(feature_cols=["different"]),
+                   dict(slice_specs=[{"column": "x"}]), dict(holdout_sha256="c" * 64),
+                   dict(gate={"min_gain": 0.5}), dict(seed=12)):
+        with pytest.raises(ValueError, match="preregistered"):
+            _reuse_search_registration(result, registered | change)
+    assert {p: p.read_bytes() for p in ledger.rglob("*.json")} == before
+    assert not (ledger / "confirmations").exists() and not (ledger / "holdouts").exists()
 
 
 @pytest.mark.parametrize("task", ["regression", "binary", "multiclass", "ranking"])

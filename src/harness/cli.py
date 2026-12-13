@@ -42,7 +42,7 @@ def create_parser():
     pipeline.add_argument("--max-attempts", type=int, default=3, help="Maximum split proposal attempts (default 3)")
     pipeline.add_argument("--intake-max-attempts", type=int, default=4,
                           help="Maximum attempts per customer, consultation or first ontology turn (default 4)")
-    pipeline.add_argument("--search-eda-max-turns", type=int, default=12, help="Maximum Search EDA turns (default 12)")
+    pipeline.add_argument("--search-eda-max-turns", type=int, help="Optional cap on Search EDA turns")
     pipeline.add_argument("--max-turns", type=int, help="Optional cap on model design turns")
     _design_limits(pipeline)
     network = pipeline.add_mutually_exclusive_group()
@@ -98,7 +98,7 @@ def create_parser():
     _transport_arguments(explore)
     for name in ("design-package", "contract", "development", "output-dir"):
         explore.add_argument(f"--{name}", type=Path, required=True)
-    explore.add_argument("--max-turns", type=int, help="Maximum agent turns (default 12)")
+    explore.add_argument("--max-turns", type=int, help="Optional cap on Search EDA turns")
     enrich = ontology.add_parser("enrich", help="Resolve public data, attach approved tables, and write the operator worklist")
     enrich.add_argument("--ontology", type=Path, required=True)
     enrich.add_argument("--output-dir", type=Path, required=True)
@@ -182,13 +182,13 @@ def execute(args, root):
         if args.action == "explore-search":
             from .model_lab.cli import _make_transport
             from .model_lab.design_package import ExecutionContract, load_design_package
-            from .service_ontology.search_eda import DEFAULT_MAX_TURNS, explore_search
+            from .service_ontology.search_eda import explore_search
 
             return explore_search(
                 _make_transport(args, root), design_package=load_design_package(args.design_package),
                 execution_contract=ExecutionContract.model_validate_json(args.contract.read_bytes()),
                 development_path=args.development, output_dir=args.output_dir, prompts_dir=root / "prompts",
-                max_turns=DEFAULT_MAX_TURNS if args.max_turns is None else args.max_turns,
+                max_turns=args.max_turns,
             )
         if args.action == "attach-events":
             from .service_ontology.enrichment import attach_scheduled_events_asof

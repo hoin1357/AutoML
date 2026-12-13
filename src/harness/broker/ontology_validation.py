@@ -43,14 +43,15 @@ _SPECIAL_VALUES = "invalid_ontology_special_values"
 class OntologyValidationError(ValueError):
     """An ontology validation failure with a static retry reason."""
 
-    def __init__(self, message: str, *, reason: str = "invalid_ontology") -> None:
+    def __init__(self, message: str, *, reason: str = "invalid_ontology", detail_code=None) -> None:
         super().__init__(message)
         self.reason: str = reason
+        self.detail_code = detail_code
 
 
-def _require(condition, message, *, reason="invalid_ontology"):
+def _require(condition, message, *, reason="invalid_ontology", detail_code=None):
     if not condition:
-        raise OntologyValidationError(message, reason=reason)
+        raise OntologyValidationError(message, reason=reason, detail_code=detail_code)
 
 
 def _text(value):
@@ -724,24 +725,24 @@ def _check_actions_and_gaps(payload, bindings):
     _unique(gaps, "gap_id", reason=_GAP)
     for gap in gaps:
         _require(not (gap.deployment_only and gap.blocks_decisions),
-                 "Deployment-only conditions cannot block historical research.", reason=_GAP)
-        _require(set(gap.affected_entities) <= bindings.keys(), "A gap identifies an unknown entity.", reason=_GAP)
+                 "Deployment-only conditions cannot block historical research.", reason=_GAP, detail_code="gap_deployment")
+        _require(set(gap.affected_entities) <= bindings.keys(), "A gap identifies an unknown entity.", reason=_GAP, detail_code="gap_entities")
         if gap.resolution == "service_operator":
             _require(gap.data_category is not None and _text(gap.required_source),
-                     "An operator gap needs a category and a concrete data source.", reason=_GAP)
+                     "An operator gap needs a category and a concrete data source.", reason=_GAP, detail_code="gap_operator")
             for fields in (gap.join_keys or [], gap.required_columns or []):
                 _require(len(fields) == len(set(fields)) and all(_text(field) for field in fields),
-                         "Operator data fields must be named and unique.", reason=_GAP)
+                         "Operator data fields must be named and unique.", reason=_GAP, detail_code="gap_unique")
             _require(all(value is None or _text(value) for value in (
                 gap.required_timestamp_column, gap.expected_cadence,
-            )), "An operator gap timestamp column and cadence must be named if present.", reason=_GAP)
+            )), "An operator gap timestamp column and cadence must be named if present.", reason=_GAP, detail_code="gap_empty")
             _require(gap.reference_id is None or gap.reference_id in references,
-                     "An operator gap identifies an unknown external reference.", reason=_GAP)
+                     "An operator gap identifies an unknown external reference.", reason=_GAP, detail_code="gap_reference")
         else:
             _require(all(value is None for value in (
                 gap.data_category, gap.join_keys, gap.required_columns, gap.required_timestamp_column,
                 gap.expected_cadence, gap.reference_id,
-            )), "Provisioning metadata needs an operator gap.", reason=_GAP)
+            )), "Provisioning metadata needs an operator gap.", reason=_GAP, detail_code="gap_provisioning")
     for action in actions:
         _require(action.entity_name in bindings and _text(action.target_property), "An action needs a known target.",
                  reason=_ACTION)

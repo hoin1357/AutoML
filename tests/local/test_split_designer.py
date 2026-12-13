@@ -126,6 +126,15 @@ def test_multiseason_contract_and_immutable_config(package, frame):
     assert contract.confirmation_fraction is None
 
 
+def test_fixed_split_exposes_only_registered_mode_and_does_not_mutate_other_requests():
+    available = split_plan_wire_schema()["properties"]["split_mode"]["enum"]
+    for mode in available:
+        assert split_plan_wire_schema(mode)["properties"]["split_mode"]["enum"] == [mode]
+    assert len(available) > 1 and split_plan_wire_schema()["properties"]["split_mode"]["enum"] == available
+    with pytest.raises(ValueError, match="Invalid fixed split mode"):
+        split_plan_wire_schema("unsupported")
+
+
 def test_proposal_cannot_change_registered_split_mode(package, frame):
     settings = {**chronological_config(), "split_mode": "group_kfold"}
     with pytest.raises(ValueError, match="fixed_split_mode_mismatch"):
@@ -564,6 +573,46 @@ def test_regression_terms_reach_split_and_lock_weighted_cost_rules_and_slices(fr
     assert result["recipe"]["history_policy"] == "rolling_observed"
 
 
+def test_agreed_classification_metric_and_split_survive_a_conflicting_proposal(tmp_path):
+    terms = {"prediction_kind": "category", "preserve_class_ratio": True,
+             "objective_spec": {"metric_id": "accuracy"}}
+    package = build_design_package(ontology=ontology(), design_agreement={**agreement(), "decision_terms": terms})
+    path = tmp_path / "samples.csv"
+    options = config("multiclass")
+    options.pop("split_mode")
+    options["gate"] = {}
+    pd.DataFrame({"x": range(150), "outcome": options["classes"] * 50}).to_csv(path, index=False)
+    plan = SplitPlanProposal(split_mode="stratified_kfold", n_splits=3, confirmation_fraction=.2,
+                             screen_fold_ids=["fold-1"], rationale="Same class proportions.",
+                             objective_spec=ObjectiveSpec(metric_id="macro_f1"))
+    wrong = plan.model_copy(update={"split_mode": "kfold"})
+    transport = RecordingTransport([wire(wrong), wire(plan)])
+    result = design_splits_with_llm(transport, package=package, data_path=path, base_config=options,
+                                    prompts_dir=PROMPTS, max_attempts=2)
+    assert result["attempts"] == 2
+    for item in (result["recipe"], result["plan"]):
+        assert item["split_mode"] == "stratified_kfold"
+        assert item["objective_spec"]["metric_id"] == "accuracy"
+    with pytest.raises(UnresolvedEvaluationCriteria):
+        design_splits_with_llm(RecordingTransport([]), package=package, data_path=path,
+                               base_config={**options, "split_mode": "chronological"}, prompts_dir=PROMPTS)
+
+
+def test_outcome_reconstruction_uses_complete_vectors_and_ignores_history():
+    from types import SimpleNamespace
+    from harness.model_lab.split_designer import _outcome_components
+
+    data = pd.DataFrame({"first": range(40), "second": [i % 4 for i in range(40)]})
+    data["total"] = data["first"] + data["second"]
+    data["duplicate"] = data["prior"] = data["timed"] = data["total"]
+    recipe = SimpleNamespace(target_col="total", feature_cols=["first", "second", "duplicate", "prior", "timed"],
+                             history_feature_cols=["prior"], feature_available_on={"timed": "released"})
+    assert _outcome_components(data, recipe, min_rows=20) == ["duplicate", "first", "second"]
+    data.loc[1, "second"] += 1
+    assert _outcome_components(data, recipe, min_rows=20) == ["duplicate"]
+    assert not _outcome_components(data.iloc[:10], recipe, min_rows=20)
+
+
 def test_typed_regression_costs_lock_the_objective_without_llm_guesswork(frame, tmp_path):
     costs = {"under_cost": 3.0, "over_cost": 1.0}
     package = build_design_package(ontology=ontology(), design_agreement={**agreement(), "decision_terms": costs})
@@ -662,6 +711,13 @@ def test_critical_slice_must_match_visible_search_evaluation_data(frame, tmp_pat
         design_splits_with_llm(RecordingTransport([wire(plan)]), package=package, data_path=path,
                                base_config=chronological_config(), prompts_dir=PROMPTS, max_attempts=1)
     assert "중요 구간" in error.value.limitations[0]
+    # An advisory comparison cannot change the main population or claim a missing diagnostic.
+    reviewed = design_splits_with_llm(RecordingTransport([wire(plan), wire(plan)]),
+        package=package, data_path=path, base_config=chronological_config(), prompts_dir=PROMPTS,
+        max_attempts=2, allow_diagnostic_gaps=True)
+    assert reviewed["attempts"] == 2 and reviewed["contract"].primary_slice_id is None
+    assert "Quiet" in reviewed["metadata"]["deployment_conditions"][0]
+    assert reviewed["recipe"]["slice_specs"] == plan.slice_specs
     frame.loc[frame.origin.dt.month == 4, "x"] = 0
     assert validate_split_plan(plan, frame, package, chronological_config()).slice_specs == plan.slice_specs
 
@@ -762,7 +818,7 @@ def test_retry_is_safe_and_second_attempt_succeeds(package, frame, tmp_path):
     assert json.loads(retry)["validation_error"] == "invalid_fold_order"
     assert "private-target-value" not in retry and "private-data" not in retry and "918273645" not in retry
     assert "holdout_sha256" not in retry
-    assert json.loads(transport.contexts[0].schema_json) == split_plan_wire_schema()
+    assert json.loads(transport.contexts[0].schema_json) == split_plan_wire_schema("chronological")
 
 
 def test_retry_reports_unapproved_slice_without_private_values(package, frame, tmp_path):
@@ -930,7 +986,7 @@ def test_real_transport_adapters_use_same_closed_schema(package, frame, tmp_path
     from harness.broker import codex_transport
 
     output = json.dumps(wire(chronological_plan()))
-    expected = json.loads(json.dumps(split_plan_wire_schema()),
+    expected = json.loads(json.dumps(split_plan_wire_schema("chronological")),
                           object_hook=lambda node: {key: value for key, value in node.items() if key != "title"})
     calls = []
     if provider == "openai":

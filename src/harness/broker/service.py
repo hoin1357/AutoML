@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
-from harness.contracts.consultation import render_consultation_offer, validate_consultation_scope
+from harness.contracts.consultation import _scope_keys, explicit_acceptance, render_consultation_offer, validate_consultation_scope
 
 from . import injection_guard
 from .capabilities import DATA_KINDS
@@ -169,7 +169,16 @@ class _ScopeAdjustment:
         if customer["role"] != "customer" or (response is not None
                 and response["proposal_turn_id"] != turns[self.prefix_size]["turn_id"]):
             return None
-        return customer["turn_id"], response["choice"] if response is not None else None
+        if response is not None:
+            return customer["turn_id"], response["choice"]
+        # A reply to a linked clarification continues the customer's explicit
+        # edit. It cannot accept a proposal or override an intervening refusal.
+        original = self.displayed_reply(turns, latest=False)
+        if (original and original[1] == "revise" and all(
+                not turn.get("scope_response") and not _STOP.search(_normalize(turn["text"]))
+                and not _explicit_decline(turn["text"]) for turn in turns[self.prefix_size + 3::2])):
+            return customer["turn_id"], "revise"
+        return customer["turn_id"], None
 
     def has_legacy_reply(self, turns, refs):
         # A reference to the original request (or an earlier yes) cannot
@@ -259,6 +268,8 @@ class AutoMessageBroker:
                 reply = pending.latest_revision_reply(turns) if pending else None
                 context = context.for_consultation(
                     revision=bool(reply and reply[1] in {"revise", "keep_original"}),
+                    proposal_turn_id=turns[pending.prefix_size]["turn_id"] if pending and reply else None,
+                    revision_scope=json.loads(pending.scope_signature) if pending and reply and pending.scope_signature else None,
                     visuals=json.loads(self.release.model_config_json).get("consultation_visuals", False),
                     public_research=state.get("public_research"),
                 )
@@ -312,7 +323,7 @@ class AutoMessageBroker:
 
     def finalize_consultation(self, scope: RoleScope, artifacts: tuple[RoleArtifact, ...], offer: dict | None) -> dict:
         """Close a displayed offer locally without asking either party to repeat it."""
-        context = self._builder.build(scope, artifacts)
+        context = self._builder.build(scope, artifacts, structural_only=True)
         turns = _consultation_turns(json.loads(context.messages[1][1])["artifacts"])
         with self._lock:
             pending = self._pending_directions.get(scope)
@@ -427,7 +438,15 @@ class AutoMessageBroker:
             proposal = ROLE_DTOS[actor].model_validate(data)
         except injection_guard.InjectionBlocked:
             raise BrokerError("LLM_PROMPT_INJECTION_BLOCKED") from None
-        except (ValidationError, ValueError, TypeError):
+        except ValidationError as error:
+            # Send only an allowlisted field name back, never a raw value or validation message.
+            fields = {part for issue in error.errors(include_input=False, include_context=False)
+                      for part in issue["loc"] if isinstance(part, str)}
+            for field in ("objective_spec", "signal_columns", "preserve_class_ratio"):
+                if actor == "consultation" and field in fields:
+                    raise BrokerError("LLM_SCHEMA_INVALID", reason=f"invalid_{field}") from None
+            raise BrokerError("LLM_SCHEMA_INVALID", reason="invalid_response_shape") from None
+        except (ValueError, TypeError):
             raise BrokerError("LLM_SCHEMA_INVALID", reason="invalid_response_shape") from None
         try:
             schema = json.loads(request.validation_context.schema_json)
@@ -525,7 +544,10 @@ def _merge_revision(data, previous, pending, request):
     turns = _consultation_turns(json.loads(request.validation_context.messages[1][1])["artifacts"])
     reply = pending.latest_revision_reply(turns)
     edit = data["payload"]
-    schema = json.loads(request.context.schema_json)["properties"]["payload"]["anyOf"][0]
+    options = json.loads(request.context.schema_json)["properties"]["payload"].get("anyOf", [])
+    if not options:
+        raise ValueError("A clarification cannot revise the displayed scope.")
+    schema = options[0]
     if (not reply or reply[1] not in {"revise", "keep_original"} or "properties" not in schema
             or data.get("action") != "propose_scope_adjustment" or set(edit) != set(schema["required"])
             or not isinstance(edit["changes"], list) or not edit["changes"]):
@@ -605,7 +627,7 @@ def _defer_input_selection(payload, context):
     def requested(ref):
         if (ref.table_id, ref.column) not in internal:
             return True
-        label = _input_mentions(_input_labels(f"{ref.table_id}.{ref.column}"))
+        label = _input_mentions(_input_labels(ref.column, ref.table_id))
         return any(re.search(label, clause) and _requests_named_input(label, clause) for clause in clauses)
 
     payload.decision_terms = terms.model_copy(update={"signal_columns": [r for r in terms.signal_columns if requested(r)]})
@@ -624,7 +646,7 @@ def _defer_input_selection(payload, context):
         keys = closed.intersection((_normalize(name), _normalize(full)))
         if not keys:
             continue
-        label = _input_mentions(_input_labels(full))
+        label = _input_mentions(_input_labels(name, table))
         vetoes = {clause for clause in clauses if _customer_excluded_input(label, [clause])}
         unmatched.difference_update(vetoes)
         if not vetoes and (table, name) not in fixed and not column_input_exclusion(name, column):
@@ -647,7 +669,7 @@ def _explicit_decline(text):
 def _plain_acceptance(text: str, offer: str) -> bool:
     """Accept closed assent and affirmative restatements using the offer's own words."""
     words = _normalize(text).rstrip(".! ")
-    if re.fullmatch(
+    if explicit_acceptance(text) or re.fullmatch(
         r"(?:네|예|좋습니다|동의합니다|수락합니다|yes|agreed|i (?:agree|accept))"
         r"(?:[, ]+ *(?:그렇게 (?:해 ?주세요|하겠습니다)|제안(?:하신)? ?대로 (?:진행해 ?주세요|하겠습니다)"
         r"|(?:please )?proceed (?:as proposed|with the proposal)|i (?:agree|accept)(?: the proposal)?))?",
@@ -672,21 +694,20 @@ def _plain_acceptance(text: str, offer: str) -> bool:
 
 # These patterns address explicit assertions about the entire supplied source.
 # A missing *decision-time* value and an observed historical column can coexist.
-_SIGNAL_LABELS = {
-    "sales": ("판매량", "판매수량", "매출액", "판매기록", "매출", "sales"),
-    "inventory_quantity": ("가용재고", "재고수량", "재고량", "on-hand quantity"),
-    "confirmed_inbound": ("확정 입고 수량", "확정 입고량", "confirmed inbound"),
-    "stock_status": ("품절 기록", "품절 시간", "품절 여부", "stock status"),
-    "returns": ("반품 기록", "반품량", "returns"),
-}
-
-
 def _claims_missing_observed_column(gaps, visible):
     labels = set()
     for content in visible:
+        aliases = {}
+        if "supported_grains" in content or "joinable_keys" not in content:
+            from ._capabilities_v1 import SIGNAL_LABELS
+
+            aliases = SIGNAL_LABELS
+        for table in content["tables"]:
+            if table["source_status"] == "profiled":
+                labels.update(c["name"] for c in table["columns"] if c.get("missing_rate") != 1)
         for key, signal in content["signals"].items():
             if signal["status"] == "observed_column":
-                labels.update(_SIGNAL_LABELS.get(key, ()))
+                labels.update(aliases.get(key, ()))
                 labels.add(key.replace("_", " "))
                 labels.update(ref["column"] for ref in signal["columns"])
     for gap in gaps:
@@ -807,7 +828,7 @@ def _revision_sentences(message):
 
 def _revision_clauses(message):
     """Find active clauses in a native revision, or None for a stop."""
-    if _STOP.search(_normalize(message)):
+    if _STOP.search(_LIFT_INPUT_LIMIT.sub("", _normalize(message))):
         return None
     active, held = [], False
     for sentence in _revision_sentences(message):
@@ -827,11 +848,14 @@ def _revision_clauses(message):
     return None if held and not _revision_focus(active) else active
 
 
+_KEEP_INPUTS = re.compile(r"(?:기존\s*)?입력(?:\s*(?:조건|항목|열))?(?:은|는|을|를)?\s*그대로(?:\s*유지)?(?:해|해\s*주세요|합니다)?$")
+
+
 def _revision_focus(clauses):
     # An explicit request takes precedence over edit vocabulary in an explanation.
     for pattern in (_REQUEST, _EDIT):
         for clause in reversed(clauses):
-            if pattern.search(clause):
+            if pattern.search(clause) and not _KEEP_INPUTS.fullmatch(clause):
                 return clause
     return ""
 
@@ -841,6 +865,10 @@ _KOREAN_MULTIPLIER = re.compile(
     rf"(?<!\w)({'|'.join(_MULTIPLIER_WORDS)})\s*(?=배(?:로|가|를|는|의|라고|라는|보다)?(?!\w))"
 )
 _SOURCE_ROW_COUNT = re.compile(
+    # A description of the complete collection to split. A subset, a requested
+    # window or a separate operational limit must still match the counteroffer.
+    r"(?:지금|현재)\s*가진\s+(?:\d+\s*년치\s+)?(?:약\s*)?\d[\d,]*\s*(?:천|만)?\s*건"
+    r"(?=\s*(?:을|안에서)\s+(?:공정하게\s+)?(?:나눠|나누|분할))|"
     r"(?:(?:지금|현재)\s+있는|기존|원본|제공된)\s+\d[\d,]*\s*행(?:짜리)?(?=\s*(?:csv(?![a-z0-9_])|파일|데이터))"
 )
 _NUMERIC_CAVEAT = re.compile(
@@ -852,9 +880,30 @@ def _revision_numbers(value):
     return set(re.findall(r"\d+", _KOREAN_MULTIPLIER.sub(lambda match: _MULTIPLIER_WORDS[match[1]], value)))
 
 
+# Discard only limits explicitly withdrawn in this clause. Keep replacement
+# quantities, comparison costs and dates elsewhere in the same request.
+_WITHDRAWN_LIMIT = re.compile(
+    r"(?<![\d.])\d[\d,]*\s*(?:개|건|명|줄|열|회|일|주|개월|시간|분|장)"
+    r"(?:으로|로)?\s*(?:(?:한정|제한|고정)하지\s*(?:말고|마세요|말아)|말고|대신|(?:이\s*)?아니라)"
+)
+
+
+_REPLACED_CAPACITY = re.compile(
+    r"(?<![\d.])(\d[\d,]*)\s*(건|명|줄)(?:이?라고\s*했(?:지만|는데)|이?었(?:지만|는데)|에서)"
+    r"[^.!?\n]{0,42}?(?<!\d)(\d[\d,]*)\s*\2(?:까지만|만|으로|로|까지)"
+)
+
+
+# A reported prevalence explains the request. A threshold ("at least", "target")
+# or a requested proportion still has to appear in the agreed terms.
+_DESCRIPTIVE_PERCENT = re.compile(
+    r"(?<![\d.])\d+(?:\.\d+)?\s*%\s*(?:정도라|수준이라|가량이라|정도여서)(?=\s|$)"
+)
+
+
 def _requested_numbers(message):
     return _revision_numbers(" ".join(
-        _SOURCE_ROW_COUNT.sub("", clause)
+        _WITHDRAWN_LIMIT.sub("", _SOURCE_ROW_COUNT.sub("", _DESCRIPTIVE_PERCENT.sub("", clause)))
         for sentence in _revision_sentences(message)
         for clause in re.split(r",\s+", sentence)
         if _REQUEST.search(clause) or not _NUMERIC_CAVEAT.search(clause)
@@ -872,9 +921,9 @@ _KOREAN_PREDICATE_END = (
     rf"[가-힣]*(?=\s*(?:$|,|(?:{_KOREAN_REQUEST_AUXILIARY}|싶|보고|예측|비교|검증|진행|사용|활용)\w*\b))"
 )
 _KOREAN_INPUT_COMMAND = (
-    r"(?:(?:도|다|함께|같이|다시|그대로|바로|입력으로|입력에|모델에)\s+)*"
+    r"(?:(?:도|다|함께|같이|다시|그대로|바로|폭넓게|입력으로|입력에|모델에)\s+)*"
     r"(?:써|쓰(?:세|십|겠|고|며)|쓸게|씁|쓴다|넣(?:어|으세|으십|겠|습)"
-    r"|(?:사용|포함|활용|반영|검증)(?:\s*(?:해|하(?:세|십|여|고|겠|며)|할게|합|한다)|(?=\s*(?:$|,|부탁))))"
+    r"|(?:사용|포함|활용|반영|검증)(?:\s*(?:해|하(?:세|십|여|고|겠|며|는\s+(?:걸|것으)로\s+해)|할게|합|한다)|(?=\s*(?:$|,|부탁))))"
     rf"{_KOREAN_PREDICATE_END}"
 )
 _KOREAN_CHANGE_COMMAND = (
@@ -887,12 +936,16 @@ _KOREAN_EXCLUSION_REVOCATION = (
     rf"(?:{_KOREAN_CHANGE_COMMAND}|(?:없애|풀어){_KOREAN_PREDICATE_END}))"
 )
 _INPUT_ATTRIBUTES = r"(?:변수|특성|속성|정보|항목|입력(?:값| 열)?|열|컬럼)"
+_LIFT_INPUT_LIMIT = re.compile(
+    rf"(?<!\w){_INPUT_ATTRIBUTES}\s*(?:수\s*)?(?:제한|금지|제외)(?:을|를)?\s*"
+    r"(?:취소|철회|해제)(?:하고|하며|합니다|할게요|해\s*주세요)(?!\w)"
+)
 _KOREAN_COUNT = r"\d+\s*개"
 _KOREAN_INPUT_OBJECT = rf"{_INPUT_ATTRIBUTES}(?:\s*{_KOREAN_COUNT})?(?:을|를|이|가|은|는|도|과|와|으로|로)?(?!\w)"
 _KOREAN_INPUT_MODIFIER = r"(?![\w·/-]+(?:을|를)\s)[\w·/-]+\s+"
 _KOREAN_ALL_INPUT_SCOPE = (
     rf"(?<!\w)(?:(?:모든|전체|전부|모두|나머지)\s+(?:{_KOREAN_INPUT_MODIFIER}){{0,3}}{_KOREAN_INPUT_OBJECT}"
-    rf"|{_KOREAN_INPUT_OBJECT}\s+(?:모두|전부|전체|다)(?:을|를|도|로)?(?!\w))"
+    rf"|{_KOREAN_INPUT_OBJECT}\s+(?:최대한\s+)?(?:모두|전부|전체|다)(?:을|를|도|로)?(?!\w))"
 )
 _ALL_INPUTS = re.compile(
     rf"{_INPUT_COMMAND}(?:use|include)\s+(?:(?:all|every)(?:\s+of)?(?:\s+the)?|the(?=\s+remaining\b))"
@@ -932,34 +985,68 @@ _INPUT_NEGATION = re.compile(
     r"|(?:쓰지|넣지|(?:사용|포함|활용|반영|검증)하지)\s*(?:않|말|마)"
     r"|(?:포함|사용|활용|반영|검증|쓰|넣)[^.!?]{0,6}지\s*마"
 )
-_INPUT_ALIASES = {
-    "id": ("식별자", "식별 번호", "ids", "identifier", "identifiers", "record id"),
-    "duration": ("통화 시간", "통화 지속 시간", "call duration"),
-    "mosold": ("거래 월", "거래 연월", "매매 연월", "판매 연월", "sale month", "month sold", "sale year and month"),
-    "yrsold": ("거래 연도", "거래 연월", "매매 연월", "판매 연월", "sale year", "year sold", "sale year and month"),
-    "saletype": ("거래 유형", "매매 유형", "판매 유형"),
-    "salecondition": ("거래 조건", "매매 조건", "판매 조건"),
-}
 _COLUMN_LIST = r"(?:[\w.-]+\s*(?:,\s*|and\s+))*"
-_KOREAN_INPUT_LIST = r"(?:\s*(?:[,·]|와|과|랑|및|and)\s*(?:(?:거래|매매|판매)\s+)?[\w.-]+)*"
-_KOREAN_TRANSACTION_LIST = re.compile(r"\b(거래|매매|판매)\s+(연월|유형|조건)((?:\s*·\s*(?:연월|유형|조건))+)")
+_KOREAN_INPUT_LIST = r"(?:\s*(?:[,·]|와|과|랑|및|and)\s*(?:[가-힣]+\s+)?[\w.-]+)*"
+_QUALIFIED_LIST = re.compile(r"\b([가-힣]+)\s+([가-힣]+)((?:\s*·\s*[가-힣]+)+)")
 
 
-def _input_labels(name):
-    column = name.rsplit(".", 1)[-1]
+def _input_labels(column, table=None):
+    # Periods may belong to the physical name. Never infer a column by
+    # splitting on punctuation, which can yield a match for the empty string.
+    name = f"{table}.{column}" if table else column
     spaced = re.sub(r"(?<=[a-z\d])(?=[A-Z])", " ", column).replace("_", " ")
-    key = _normalize(column)
-    return {_normalize(name), key, _normalize(spaced), *_INPUT_ALIASES.get(key, ())}
+    labels = {_normalize(name), _normalize(column), _normalize(spaced)}
+    if "id" in labels:
+        labels.update(("식별자", "식별 번호", "ids", "identifier", "identifiers", "record id"))
+    return labels - {""}
+
+
+def _displayed_input_labels(scope, refs):
+    """Use a displayed qualifier and a unique structural role, never a dataset's column list."""
+    roles = {"mo": ("월", "연월"), "month": ("월", "연월"), "yr": ("연도", "연월"),
+             "year": ("연도", "연월"), "type": ("유형",), "condition": ("조건",)}
+    direction = _normalize(scope.get("proposed_direction") or "")
+    qualifiers = set(re.findall(r"(?<!\w)([가-힣]+)\s+(?:연월|연도|월|유형|조건)", direction))
+    if len(qualifiers) != 1:
+        return {}
+    qualifier, = qualifiers
+    aliases = {}
+    by_role = {}
+    # Count competing columns that were left out of the proposed edit as
+    # well. A model cannot disambiguate a request by omitting a candidate.
+    names = {(ref["table_id"], ref["column"]) for ref in refs}
+    for value in scope.get("excluded_inputs") or ():
+        table, _, name = value.rpartition(".")
+        if not any(_normalize(name) == _normalize(column) and (not table or table == source)
+                   for source, column in names):
+            names.add((table, name))
+    for table, name in names:
+        words = re.sub(r"(?<=[a-z\d])(?=[A-Z])", " ", name).replace("_", " ").casefold().split()
+        if len(words) != 2:
+            continue
+        for index, word in enumerate(words):
+            if word in roles:
+                family = (table, words[1 - index])
+                for suffix in roles[word]:
+                    by_role.setdefault(suffix, {}).setdefault(family, []).append(name)
+    for suffix, families in by_role.items():
+        if len(families) == 1:
+            for name in next(iter(families.values())):
+                aliases.setdefault(name, set()).add(f"{qualifier} {suffix}")
+    return aliases
 
 
 def _input_mentions(labels):
+    labels = {label for label in labels if label}
+    if not labels:
+        return r"(?!)"
     alternatives = "|".join(re.escape(value) for value in sorted(labels, key=lambda value: (-len(value), value)))
     # Korean particles can attach directly to a physical column name.
     return rf"(?<![^\W가-힣])(?<!\.)(?:{alternatives})(?![^\W가-힣]|\.\w)"
 
 
 def _input_clauses(text):
-    def expand_transaction(match):
+    def expand_list(match):
         prefix, first, rest = match.groups()
         return "·".join(f"{prefix} {term.strip()}" for term in (first, *rest.split("·")[1:]))
 
@@ -967,7 +1054,7 @@ def _input_clauses(text):
     parts = re.split(r"(\?)|[!;\n]+|\.(?=\s|$)|(?:으니|으니까|지만|다만)\s+", text)
     clauses = [re.sub(r"""[`'"“‘]([\w.-]+)[`'"”’]""", r"\1", _normalize(part))
                for part in parts if part and part.strip()]
-    return [_KOREAN_TRANSACTION_LIST.sub(expand_transaction, clause) for clause in clauses]
+    return [_QUALIFIED_LIST.sub(expand_list, clause) for clause in clauses]
 
 
 def _korean_input_count(scope):
@@ -1004,7 +1091,8 @@ def _customer_excluded_input(label, clauses):
         if re.search(
             rf"{label}(?:은|는|을|를|도|만)?{_KOREAN_INPUT_LIST}"
             rf"\s*(?:(?:열|컬럼|변수)(?:은|는|을|를)?\s+)?"
-            rf"(?:(?:입력|변수|모델)(?:에(?:는)?|에서|으로)\s+)?{_INPUT_EXCLUSION_SUFFIX}", clause
+            rf"(?:(?:(?:어떤|모든)\s+)?모델(?:에도|에서도|에서)\s+)?"
+            rf"(?:(?:입력|변수|모델)(?:에(?:는|도)?|에서|으로)\s+)?{_INPUT_EXCLUSION_SUFFIX}", clause
         ) or re.search(
             rf"\bleave\s+(?:the\s+)?{label}(?:\s+(?:column|feature|input))?\s+out\b", clause
         ):
@@ -1051,9 +1139,8 @@ _INPUT_TOTAL = re.compile(rf"(?:총|합계|모두)\s*(\d+)\s*개(?:\s*{_INPUT_AT
 _INPUT_BINDING = re.compile(r'''[“"‘']([^“”"'‘’()\n]{2,60})[”"’']\s*\(([^()\n]+)\)''')
 
 
-def _quoted_input_requests(direction, additions, requests, clauses):
+def _quoted_input_requests(bindings, additions, requests, clauses):
     """Check a one-to-one, customer-visible mapping before permitting a new offer."""
-    bindings = [(label.strip(), name.strip()) for label, name in _INPUT_BINDING.findall(_normalize(direction))]
     if not bindings:
         return False
     labels = {label for label, _ in bindings}
@@ -1082,6 +1169,34 @@ def _quoted_input_requests(direction, additions, requests, clauses):
     return requested == labels
 
 
+def _conditional_input_request(message):
+    """A subsequent deployment criterion is separate from consent to test inputs."""
+    for index, sentence in enumerate(_revision_sentences(message)):
+        text = _KOREAN_POLITE_WISH.sub("", sentence)
+        condition = _CONDITIONAL.search(text) or re.search(r"(?<=[가-힣])면(?=\s|$)", text)
+        if not condition:
+            continue
+        if (index and re.search(r"검증|성능|정확도|오차|손실|기준보다", sentence[:condition.start()])
+                and re.search(r"도입|현장에 적용|운영에 (?:적용|참고)|현장에서 참고", sentence[condition.end():])
+                and not re.search(r"활용|입력|허용|추가|제외|포함|사용|철회|동의", sentence)):
+            continue
+        return True
+    return False
+
+
+def _explicit_input_release(bindings, restored, requests, latest_clauses, dropped):
+    """Bind a withdrawn input restriction to each named column in the new offer."""
+    names = {_normalize(f'{ref["table_id"]}.{ref["column"]}') for ref in restored}
+    bindings = [(label, name) for label, name in bindings if name in names]
+    if not names or not _quoted_input_requests(bindings, names, requests, latest_clauses):
+        return False
+    # Free-text vetoes can also cover unrelated work. Only an entire list of
+    # the explicitly reopened input names may be withdrawn with the columns.
+    label = "(?:" + "|".join(re.escape(key) for key, _ in bindings) + ")"
+    restriction = rf"{label}(?:\s*(?:과|와|및|[,·])\s*{label})*(?:의)?\s*(?:사용|입력|활용|포함)(?:\s*(?:금지|제외))?"
+    return all(re.fullmatch(restriction, term) for term in dropped)
+
+
 def _valid_exclusion_revision(previous, current, turns):
     """Authorize only customer-directed restoration of explicitly listed inputs."""
     removed = _removed_scope_values(previous, current, "excluded_inputs")
@@ -1094,7 +1209,7 @@ def _valid_exclusion_revision(previous, current, turns):
         return False
     clauses = [clause for turn in turns if turn["role"] == "customer" for clause in _input_clauses(turn["text"])]
     latest = _normalize(turns[-1]["text"])
-    if _STOP.search(latest) or _CONDITIONAL.search(_KOREAN_POLITE_WISH.sub("", latest)):
+    if _STOP.search(_LIFT_INPUT_LIMIT.sub("", latest)) or _conditional_input_request(latest):
         return False
     latest_clauses = _input_clauses(turns[-1]["text"])
     requests = [clause for clause in latest_clauses
@@ -1104,19 +1219,33 @@ def _valid_exclusion_revision(previous, current, turns):
     if any(count is not None and count.lstrip("0") != str(len(signals)) for count in counts):
         return False
     additions = {_normalize(f'{ref["table_id"]}.{ref["column"]}') for ref in signals if ref not in previous_signals}
+    direction = _normalize(current.get("proposed_direction") or "")
+    bindings = [(label.strip(), name.strip()) for label, name in _INPUT_BINDING.findall(direction)]
     quoted = (all(ref in signals for ref in previous_signals)
-              and _quoted_input_requests(current.get("proposed_direction") or "", additions, requests, clauses))
-    for ref in signals:
-        if ref not in previous_signals:
-            label = _input_mentions(_input_labels(ref["column"]) | _scope_column_keys(ref))
-            if _customer_excluded_input(label, clauses):
-                return False
+              and _quoted_input_requests(bindings, additions, requests, clauses))
+    added_refs = [ref for ref in signals if ref not in previous_signals]
+    restored = [ref for ref in added_refs if _scope_column_keys(ref) & removed]
+    dropped = _removed_scope_values(previous, current, "rejected_terms")
+    release = bool(_LIFT_INPUT_LIMIT.search(latest)) and _explicit_input_release(
+        bindings, restored, requests, latest_clauses, dropped)
+    if dropped and not release:
+        return False
+    aliases = _displayed_input_labels(previous, added_refs)
+
+    def mention(ref):
+        return _input_mentions(_input_labels(ref["column"]) | _scope_column_keys(ref)
+                               | aliases.get(ref["column"], set()))
+
+    for ref in added_refs:
+        label = mention(ref)
+        if _customer_excluded_input(label, latest_clauses if release and ref in restored else clauses):
+            return False
     for value in removed:
         matches = [ref for ref in signals if value in _scope_column_keys(ref)]
         if len(matches) != 1:
             return False
-        label = _input_mentions(_input_labels(matches[0]["column"]) | _scope_column_keys(matches[0]))
-        if not (quoted or all_inputs or any(_requests_named_input(label, clause) for clause in requests)):
+        label = mention(matches[0])
+        if not (release or quoted or all_inputs or any(_requests_named_input(label, clause) for clause in requests)):
             return False
     return True
 
@@ -1142,9 +1271,12 @@ def _recorded_revision(payload, pending, turns, old, restored_inputs):
     clauses = [_revision_clauses(message) for message in messages]
     if any(parts is None for parts in clauses):
         return False
-    if any(_ORIGINAL_CHOICE.search(_normalize(message)) for message in messages):
-        return None
+    keep_original = any(_ORIGINAL_CHOICE.search(_normalize(message)) for message in messages)
     terms = _decision_terms_dump(payload.decision_terms)
+    if (any(_KEEP_INPUTS.fullmatch(clause) for parts in clauses for clause in parts)
+            and (restored_inputs or terms.get("signal_columns") != old["decision_terms"].get("signal_columns")
+                 or _scope_keys(payload.excluded_inputs or ()) != _scope_keys(old.get("excluded_inputs") or ()))):
+        return False
     changed = [after for _, after in _changed_terms(payload, old)]
     direction = _normalize(payload.proposed_direction or "")
     if not changed or direction == _normalize(pending.direction):
@@ -1165,29 +1297,78 @@ def _recorded_revision(payload, pending, turns, old, restored_inputs):
     numeric_scope.extend((payload.accepted_terms, payload.data_limitations))
     numbers = _revision_numbers(canonical_json(numeric_scope))
     all_inputs = []
-    if restored_inputs:
-        # An explicitly requested feature count is represented by the signal list.
+    if restored_inputs or terms["signal_columns"] != old["decision_terms"]["signal_columns"]:
+        # Newly named inputs can also have been deferred rather than excluded.
+        # A number elsewhere in the offer cannot stand in for their count.
         all_inputs = _all_input_counts(_input_clauses(messages[-1]))
         requested_counts = {count for count in [*all_inputs, *_INPUT_TOTAL.findall(messages[-1])]
-                            if count is not None and count.lstrip("0") == str(len(terms["signal_columns"]))}
+                            if count is not None}
+        if any((count.lstrip("0") or "0") != str(len(terms["signal_columns"])) for count in requested_counts):
+            return False
         numbers.update(requested_counts)
         change_words.update(requested_counts)
 
     def focus(parts):
         return _request_words(_revision_focus(parts) or " ".join(parts))
 
-    if not restored_inputs and not any(
+    # The last request can concern how to display the edit. A newly excluded
+    # column explicitly named by the customer binds the edit to the earlier
+    # removal request, even when the explanation and request span sentences.
+    current_scope = _payload_dump(payload)
+    exclusions = _removed_scope_values(current_scope, old, "excluded_inputs")
+    table_names = {_normalize(ref["table_id"]) for role in ("grain_columns", "outcome_columns", "signal_columns")
+                   for ref in old["decision_terms"][role]}
+    removed_labels = []
+    for name in exclusions:
+        table, _, column = name.partition(".")
+        labels = _input_labels(column, table) if table in table_names and column else _input_labels(name)
+        removed_labels.append(_input_mentions(labels))
+    explicit_veto = bool(removed_labels and any(
+        all(_customer_excluded_input(label, parts) for label in removed_labels)
+        for parts in map(_input_clauses, messages)
+    ))
+    # Keeping the other terms is compatible with withdrawing a named input.
+    # It does not authorize changes to the target, cost or comparison rule.
+    if keep_original and (not explicit_veto or any(
+            terms.get(key) != value for key, value in old["decision_terms"].items() if key != "signal_columns"
+    )):
+        return None
+    named_removal = bool(removed_labels and _REMOVAL.search(direction) and (
+        explicit_veto or any(_REMOVAL.search(message) and all(
+            re.search(label, _normalize(message)) for label in removed_labels
+        ) for message in messages)
+    ))
+    # A translation of the displayed terms is still an offer, never consent.
+    # No new objective, permissions, inputs, capacity or numeric cost can ride
+    # along with a display-only request.
+    restatement = (
+        len(messages) == 1 and re.search(r"번역|[가-힣]+어로|다시\s*(?:표현|설명)|\b(?:translate|rephrase)\b", messages[0], re.I)
+        and payload.accepted_terms != old.get("accepted_terms")
+        and all(current_scope.get(key) == old.get(key) for key in _SCOPE_FIELDS
+                if key not in {"proposed_direction", "adjustment_reason", "accepted_terms"})
+        and _revision_numbers(canonical_json(payload.accepted_terms)) == _revision_numbers(canonical_json(old.get("accepted_terms")))
+    )
+
+    if (terms.get("capacity") is not None and terms.get("capacity") == old["decision_terms"].get("capacity")
+            and any(str(terms["capacity"]) in _revision_numbers(match[0])
+                    for message in messages for match in _WITHDRAWN_LIMIT.finditer(message)
+                    if re.search(r"건|명|줄", match[0]))):
+        return False
+    if not (restored_inputs or named_removal or restatement) and not any(
         words & change_words and len(words & (change_words | offer_words)) >= min(2, len(words))
         for words in (focus(clauses[0]), focus(clauses[-1]))
     ):
         return False
-    restored_labels = [_input_mentions(_input_labels(value)) for value in sorted(restored_inputs)]
+    restored_refs = [ref for ref in terms["signal_columns"] if _scope_column_keys(ref) & restored_inputs]
+    aliases = _displayed_input_labels(current_scope, restored_refs)
+    restored_labels = [_input_mentions(_input_labels(ref["column"]) | _scope_column_keys(ref)
+                                        | aliases.get(ref["column"], set())) for ref in restored_refs]
     offer_clauses = _input_clauses(direction)
     restored_in_offer = restored_labels and (
         all(any(re.search(label, clause) for clause in offer_clauses) for label in restored_labels)
         or all_inputs and _all_input_counts(offer_clauses)
     )
-    if not restored_in_offer and not any(
+    if not (restored_in_offer or restatement) and not any(
         len(words & offer_words) >= min(2, len(words)) for words in map(_request_words, messages)
         if words
     ):
@@ -1196,7 +1377,29 @@ def _recorded_revision(payload, pending, turns, old, restored_inputs):
         numeric_message = _normalize(message) if restored_labels else message
         for label in restored_labels:
             numeric_message = re.sub(label, "", numeric_message)
-        if not _requested_numbers(numeric_message) <= numbers:
+        # A reference to the existing inputs is already recorded by their actual count.
+        count = len(terms.get("signal_columns") or ())
+        if count and terms["signal_columns"] == old["decision_terms"].get("signal_columns"):
+            numeric_message = re.sub(
+                rf"(?:제안하신|합의한|기존(?:의)?)\s*{count}\s*개\s*{_INPUT_ATTRIBUTES}(?![가-힣]*[만])",
+                "", numeric_message,
+            )
+        # A customer may reject the old input count before requesting the remaining
+        # inputs. Only drop that exact count when the proposal actually expands it.
+        prior_count = len(old["decision_terms"].get("signal_columns") or ())
+        if all_inputs and restored_labels and 0 < prior_count < count:
+            numeric_message = re.sub(
+                rf"(?<![\d.]){prior_count}\s*개만\s*(?:쓰|사용하|활용하|넣)"
+                r"(?:겠다는|는다는|다는|는)\s*(?:건|것은|게)\s*(?:제\s*)?"
+                r"(?:요청|말|뜻|의도)(?:과|와|이랑|랑)\s*(?:다르|달라)", "", numeric_message,
+            )
+        requested = _requested_numbers(numeric_message)
+        for prior, _, revised in _REPLACED_CAPACITY.findall(numeric_message):
+            if (int(prior.replace(",", "")) != old["decision_terms"].get("capacity")
+                    or int(revised.replace(",", "")) != terms.get("capacity")):
+                return False
+            requested.difference_update(_revision_numbers(prior))
+        if not requested <= numbers:
             return False
         # A separately stated prerequisite must survive the counteroffer. A
         # native edit does not turn it into unconditional permission.
@@ -1288,6 +1491,9 @@ def _validate_scope_terms(payload, inputs, turns, pending, action, revision_vers
         raise BrokerError("LLM_SEMANTIC_INVALID", reason="invalid_unobserved_signals")
     for signal in missing:
         if (not any(signal in source["signals"] for source in selected)
+                or any(col["name"] == signal and col.get("missing_rate") != 1
+                       for source in visible for table in source["tables"]
+                       if table["source_status"] in {"profiled", "documented"} for col in table["columns"])
                 or any(source["signals"][signal].get("status") not in {"not_identified", "all_missing"}
                        for source in visible if signal in source["signals"])):
             raise BrokerError("LLM_SEMANTIC_INVALID", reason="invalid_unobserved_signals")
@@ -1326,11 +1532,12 @@ def _validate_scope_terms(payload, inputs, turns, pending, action, revision_vers
                               detail_code="invalid_scope_revision_displayed_reply")
         if extended_consultation:
             current = _payload_dump(payload)
-            if any(_removed_scope_values(original, current, group)
-                   for group in ("rejected_terms", "rejected_external_tables")):
+            restored_inputs = _removed_scope_values(original, current, "excluded_inputs")
+            if (_removed_scope_values(original, current, "rejected_external_tables")
+                    or (_removed_scope_values(original, current, "rejected_terms")
+                        and not (restored_inputs and _LIFT_INPUT_LIMIT.search(_normalize(turns[-1]["text"]))))):
                 raise BrokerError("LLM_SEMANTIC_INVALID", reason="invalid_scope_revision",
                                   detail_code="invalid_scope_revision_rejected_drop")
-            restored_inputs = _removed_scope_values(original, current, "excluded_inputs")
             if restored_inputs and (reason != "customer_revision" or reply[1] != "revise"
                                     or not _valid_exclusion_revision(original, current, turns)):
                 raise BrokerError("LLM_SEMANTIC_INVALID", reason="invalid_scope_revision",
@@ -1477,7 +1684,7 @@ def _validate_meaning(proposal, context: RoleContext, pending=None, *, require_t
         try:
             validate_ontology(proposal.action, payload, inputs, extended=extended_ontology)
         except OntologyValidationError as error:
-            raise BrokerError("LLM_SEMANTIC_INVALID", reason=error.reason) from None
+            raise BrokerError("LLM_SEMANTIC_INVALID", reason=error.reason, detail_code=error.detail_code) from None
         except (ValueError, TypeError, KeyError):
             raise BrokerError("LLM_SEMANTIC_INVALID", reason="invalid_ontology") from None
     elif actor == "model_design":

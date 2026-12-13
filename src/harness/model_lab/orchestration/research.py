@@ -12,8 +12,7 @@ def research_state(budget):
     result = {"requested_mode": mode, "mode": mode, "proposals": []}
     if mode == "team":
         # Three independent full proposals and at least one joint decision.
-        if ((budget.max_turns is not None and budget.max_turns < 4)
-                or (budget.max_candidates is not None and budget.max_candidates < 4)):
+        if any(limit is not None and limit <= len(PERSPECTIVES) for limit in (budget.max_turns, budget.max_candidates)):
             result.update(mode="guided", fallback="opening_budget")
     return result
 
@@ -137,33 +136,37 @@ def _estimated_seconds(spec, durations):
     return sum(durations.get(m, 0.) for m in spec["members"]) * (4 if spec.get("calibration") else 2)
 
 
-def reserve_comparisons(research, remaining, candidates, recipe):
+def _comparison_reserve(durations, finalization_seconds, search_only):
+    # Development-only runs never enter confirmation or refit.
+    return 0. if search_only else max(finalization_seconds, max(durations.values(), default=0.))
+
+
+def reserve_comparisons(research, remaining, candidates, recipe, *, finalization_seconds=0., search_only=False):
     """Hold back only slots that have a specific trial and a plausible runtime."""
     if research["mode"] == "legacy" or opening_role(research):
         return False
     if research["mode"] == "team" and not research.get("reviewed"):
         return False
     slots, seconds = remaining["candidates"], remaining["runtime_seconds"]
-    if len(candidates) < 2 or (seconds is None and (slots is None or slots > 3)):
+    if not candidates or (seconds is None and slots is None):
+        return False
+    plan = comparison_plan(candidates, recipe)
+    if not plan:
         return False
     durations = {c["bundle_id"]: c.get("search_seconds", 0.) for c in candidates}
     longest = max(durations.values())
-    # Upper bound for the plan (4 + 4 + 8), one more proposal and confirmation.
-    if (slots is None or slots > 3) and seconds > 18 * longest:
-        return False
-    plan = comparison_plan(candidates, recipe)
-    if len(plan) < 2:
-        return False
-    count, estimate = 0, longest
+    count, estimate = 0, _comparison_reserve(durations, finalization_seconds, search_only)
     for trial in plan:
         cost = _estimated_seconds(trial["experiment"], durations)
         if seconds is None or estimate + cost <= seconds:
             count += 1
             estimate += cost
+    if not count:
+        return False
     return (slots is not None and slots <= count) or (seconds is not None and seconds <= estimate + longest)
 
 
-def comparison_limit(remaining, spec, candidates, finalization_seconds=0.):
+def comparison_limit(remaining, spec, candidates, finalization_seconds=0., *, search_only=False):
     for key in ("candidates", "failed_attempts", "consecutive_failures", "runtime_seconds"):
         if remaining[key] == 0:
             return key
@@ -171,6 +174,7 @@ def comparison_limit(remaining, spec, candidates, finalization_seconds=0.):
     if left is not None:
         # Leave time for the single private confirmation, including final fit.
         durations = {c["bundle_id"]: c.get("search_seconds", 0.) for c in candidates}
-        if left < _estimated_seconds(spec, durations) + max(finalization_seconds, max(durations.values(), default=0.)):
-            return "confirmation_reserve"
+        reserve = _comparison_reserve(durations, finalization_seconds, search_only)
+        if left < _estimated_seconds(spec, durations) + reserve:
+            return "runtime_seconds" if search_only else "confirmation_reserve"
     return None

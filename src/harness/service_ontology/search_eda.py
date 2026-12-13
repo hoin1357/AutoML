@@ -32,7 +32,8 @@ from harness.model_lab.orchestration.workspace import SearchWorkspace, SummaryTo
 from .catalog import OntologyObservation, ServiceOntology
 
 
-DEFAULT_MAX_TURNS = 12
+# Bound the serialized evidence, independently of a customer’s exploration budget.
+_RECEIPT_TOOL_LIMIT = 24
 _LOG = logging.getLogger(__name__)
 _DIRECTORY = "search_eda"
 _RECEIPT = "search_eda.json"
@@ -98,7 +99,7 @@ class SearchObservation(OntologyObservation):
         max_length=32, description="known_ontology_properties에 있는 속성 이름만 적습니다.",
     )
     evidence_tool_ids: list[str] = Field(
-        min_length=1, max_length=24,
+        min_length=1, max_length=_RECEIPT_TOOL_LIMIT,
         description="eligible_evidence_tool_ids에 포함된 완료된 read_file/run_python 도구 ID만 적습니다(list_files 제외).",
     )
 
@@ -275,7 +276,7 @@ def _inspected_search(tool):
 def _inspection_tail(tools, attempts):
     """Bind a discarded final response to the last actual tool, without fabricating a tool call."""
     last = tools[-1]
-    if type(attempts) is not int or not 2 <= attempts <= 24 or last["tool_id"] > f"tool-{attempts:02}":
+    if type(attempts) is not int or not 2 <= attempts <= _RECEIPT_TOOL_LIMIT or last["tool_id"] > f"tool-{attempts:02}":
         raise ValueError("Invalid final Search EDA attempt.")
     if last["tool_id"] != f"tool-{attempts:02}":
         reason = "invalid_response"
@@ -342,13 +343,17 @@ def _run_agent(transport, instruction, workspace, ontology, decision_summary, co
     transport_status = None
     transport_failures = 0
     limit_turns = getattr(transport, "eda_turns_left", None)
-    for attempt in range(1, max_turns + 1):
+    attempt = 0
+    while attempt < max_turns:
+        attempt += 1
         remaining_turns = max_turns - attempt + 1
         if limit_turns is not None:
             # A rejected tool is not evidence. Request a repair before asking
             # for a final response, even when the soft exploration budget is low.
             minimum = 1 if any(_inspected_search(tool) for tool in tools) else 2
             remaining_turns = min(remaining_turns, max(minimum, limit_turns(remaining_turns)))
+            if remaining_turns == 1:
+                max_turns = attempt
         context = {
             "consultation_agreement": decision_summary,
             "execution_contract_id": contract_id,
@@ -457,11 +462,13 @@ def _run_agent(transport, instruction, workspace, ontology, decision_summary, co
 
 def explore_search(
     transport: APITransport, *, design_package, execution_contract, development_path,
-    output_dir, prompts_dir: Path, max_turns: int = DEFAULT_MAX_TURNS,
+    output_dir, prompts_dir: Path, max_turns: int | None = None,
 ) -> dict:
     """Publish an observation-only overlay without modifying the package or split contract."""
-    if type(max_turns) is not int or not 2 <= max_turns <= 24:
-        raise ValueError("Search EDA requires 2 to 24 turns.")
+    if max_turns is None:
+        max_turns = _RECEIPT_TOOL_LIMIT
+    if type(max_turns) is not int or not 2 <= max_turns <= _RECEIPT_TOOL_LIMIT:
+        raise ValueError(f"Search EDA requires 2 to {_RECEIPT_TOOL_LIMIT} turns.")
     if isinstance(design_package, ValidatedDesignPackage):
         design_package = design_package.model_dump(mode="json")
     if isinstance(execution_contract, ExecutionContract):

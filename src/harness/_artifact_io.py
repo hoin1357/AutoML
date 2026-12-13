@@ -29,6 +29,19 @@ def write_atomic_bytes(path: Path, content: bytes) -> None:
     write_atomic_chunks(path, (content,))
 
 
+def _retry_windows_lock(operation, *, retries):
+    """Windows may briefly deny reads as well as replacement during publication."""
+    delay = 0.025
+    for attempt in range(retries + 1):
+        try:
+            return operation()
+        except PermissionError:
+            if os.name != "nt" or attempt == retries:
+                raise
+            sleep(delay)
+            delay = min(delay * 2, 0.25)
+
+
 def write_atomic_chunks(path: Path, chunks: Iterable[bytes]) -> None:
     """Publish only after the input has been fully consumed and flushed."""
     temporary = None
@@ -38,19 +51,8 @@ def write_atomic_chunks(path: Path, chunks: Iterable[bytes]) -> None:
             stream.writelines(chunks)
             stream.flush()
             os.fsync(stream.fileno())
-        delay = 0.025
-        # Windows readers (including file preview tools) can temporarily deny
-        # replacement of a journal. Keep the original intact while they close.
-        for attempt in range(28):
-            try:
-                os.replace(temporary, path)
-                temporary = None
-                break
-            except PermissionError:
-                if os.name != "nt" or attempt == 27:
-                    raise
-                sleep(delay)
-                delay = min(delay * 2.0, 0.25)
+        _retry_windows_lock(lambda: os.replace(temporary, path), retries=27)
+        temporary = None
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
@@ -94,10 +96,13 @@ def publish_staged_directory(
 
 
 def read_artifact_bytes(path: Path, *, limit=70_000_000):
-    meta = require_plain(path)
-    if not stat.S_ISREG(meta.st_mode) or not 0 < meta.st_size <= limit:
-        raise ValueError("Invalid regular artifact file or size.")
-    return path.read_bytes()
+    def read():
+        meta = require_plain(path)
+        if not stat.S_ISREG(meta.st_mode) or not 0 < meta.st_size <= limit:
+            raise ValueError("Invalid regular artifact file or size.")
+        return path.read_bytes()
+
+    return _retry_windows_lock(read, retries=4)
 
 
 def read_json(path):

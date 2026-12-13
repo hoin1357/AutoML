@@ -95,6 +95,36 @@ def test_fixed_comparison_must_outscore_single_and_uses_no_more_llm_calls(inputs
     assert "hidden_secret" not in json.dumps(result)
 
 
+def test_unaffordable_comparison_does_not_end_exploration(monkeypatch):
+    from harness.model_lab.orchestration import research
+
+    spec = {"members": ["base"], "calibration": "sigmoid"}
+    monkeypatch.setattr(research, "comparison_plan", lambda *_: [{"experiment": spec}])
+    candidates = [{"bundle_id": "base", "search_seconds": 10.}]
+    remaining = dict(candidates=3, runtime_seconds=16., failed_attempts=3, consecutive_failures=2)
+    assert not research.reserve_comparisons({"mode": "guided"}, remaining, candidates, None)
+    team = {"mode": "team", "reviewed": True, "proposals": list(research.PERSPECTIVES)}
+    assert not research.reserve_comparisons(team, remaining, candidates, None)
+
+
+def test_comparison_reserves_only_time_needed_for_the_requested_work(monkeypatch):
+    from harness.model_lab.orchestration import research
+
+    spec = {"members": ["base"], "calibration": "sigmoid"}
+    monkeypatch.setattr(research, "comparison_plan", lambda *_: [{"experiment": spec}])
+    candidates = [{"bundle_id": "base", "search_seconds": 10.}]
+    remaining = dict(candidates=1, runtime_seconds=42., failed_attempts=3, consecutive_failures=2)
+    assert not research.reserve_comparisons({"mode": "guided"}, remaining, candidates, None)
+    assert research.comparison_limit(remaining, spec, candidates) == "confirmation_reserve"
+    assert research.reserve_comparisons({"mode": "guided"}, remaining, candidates, None, search_only=True)
+    assert research.comparison_limit(remaining, spec, candidates, search_only=True) is None
+    remaining["runtime_seconds"] = 52.
+    assert not research.reserve_comparisons({"mode": "guided"}, remaining, candidates, None, finalization_seconds=20.)
+    assert research.comparison_limit(remaining, spec, candidates, 20.) == "confirmation_reserve"
+    remaining["runtime_seconds"] = 39.
+    assert research.comparison_limit(remaining, spec, candidates, search_only=True) == "runtime_seconds"
+
+
 def test_comparison_honors_candidate_cap_and_keeps_original_on_tie(inputs):
     c = inputs[1]
     result, transport, _ = run(inputs, proposals(c), FoldEvaluator(search_scores=[.5, .6, .5]),

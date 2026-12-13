@@ -42,6 +42,42 @@ def fixture(name):
     return json.loads((GOLDEN / f"{name}.json").read_text(encoding="utf-8-sig"))
 
 
+def test_input_meaning_belongs_to_the_displayed_scope_and_must_be_unambiguous():
+    from harness.broker.service import _displayed_input_labels
+
+    names = [ref("InspectionYear", "items"), ref("InspectionMonth", "items")]
+    scope = {"proposed_direction": "검사 연월을 뺍니다.", "excluded_inputs": ["items.InspectionMonth", "items.InspectionYear"]}
+    result = _displayed_input_labels(scope, names)
+    assert all("검사 연월" in result[column["column"]] for column in names)
+    assert all("배송 연월" not in labels for labels in result.values())
+    scope["excluded_inputs"].append("items.DispatchMonth")
+    assert "검사 연월" not in _displayed_input_labels(scope, names).get("InspectionYear", set())
+
+
+def test_preserving_inputs_does_not_hide_a_separate_requested_revision():
+    from harness.broker.service import _revision_clauses, _revision_focus
+
+    edit = "전체 반응 수를 별도 연구 대상으로 지정해 주세요"
+    assert _revision_focus(_revision_clauses(edit + ". 입력 조건은 그대로 유지해 주세요.")) == edit
+    assert not _revision_focus(_revision_clauses("입력 조건은 그대로 유지해 주세요."))
+    assert "10건" in _revision_focus(_revision_clauses("입력 조건은 그대로 유지해 주세요. 10건으로 바꿔 주세요."))
+
+
+def test_offer_revision_schema_accepts_the_same_structured_metric_as_the_original():
+    from harness.broker.dto import consultation_revision_schema
+
+    revision = consultation_revision_schema(provider_schema("consultation"))
+    validator = Draft202012Validator(revision)
+    change = {"field": "decision_terms.objective_spec", "value": {"metric_id": "mae"}}
+    payload = {"action": "propose_scope_adjustment", "payload": {
+        "proposed_direction": "단가의 평균 절대오차로 비교합니다.", "questions": ["진행할까요?"], "changes": [change]}}
+    validator.validate(payload)
+    change["value"] = {"metric_id": "unregistered"}
+    assert not validator.is_valid(payload)
+    change["value"] = None
+    validator.validate(payload)
+
+
 def consultation_inputs():
     scope = RoleScope("case", "episode", "consultation", "CONSULTING")
     state = {"case_id": scope.case_id, "episode_id": scope.episode_id, "workflow_state": scope.stage}
@@ -601,6 +637,18 @@ def test_interactive_scope_keeps_unselected_columns_open(house_price_revision, f
     assert "t.MoSold" in _interactive_offer(first, opening, sources["meta"])[field]
 
 
+def test_punctuation_in_physical_columns_never_authorizes_a_blank_or_partial_name():
+    from harness.broker.service import _input_labels, _input_mentions, _requests_named_input
+
+    for qualified in ("ledger.Length avg.", "ledger.Depth avg.", "ledger.raw.depth"):
+        labels = _input_labels(qualified.partition(".")[2], "ledger")
+        assert "" not in labels and "depth" not in labels
+        mention = _input_mentions(labels)
+        assert not _requests_named_input(mention, "검토 순서를 정하는 용도로만 씁니다")
+        assert not _requests_named_input(mention, "depth를 입력에 포함해 주세요")
+        assert _requests_named_input(mention, qualified.partition(".")[2].lower() + "를 입력에 포함해 주세요")
+
+
 @pytest.mark.parametrize("public_research", [True, False])
 def test_sales_offer_defers_unrequested_inputs_and_respects_customer_vetoes(public_research):
     goal = "내일 매장별 매출을 예측해 주세요."
@@ -633,6 +681,105 @@ def test_sales_offer_defers_unrequested_inputs_and_respects_customer_vetoes(publ
     requested = _interactive_offer(proposal, turn, profile, public_research=public_research)
     assert requested["decision_terms"]["signal_columns"] == [ref("SchoolHoliday")]
     assert requested["excluded_inputs"] == ["ledger.Promo"]
+
+
+@pytest.mark.parametrize("reply, allowed", [
+    ("사전 속성 79개를 모두 사용해 주세요.", True),
+    ("사전 속성 78개만 사용해 주세요.", False),
+    ("이 작업은 중단하겠습니다.", False),
+])
+def test_revision_survives_a_clarifying_question_but_still_needs_acceptance(house_price_revision, reply, allowed):
+    opening, first, revised, sources = house_price_revision
+    ask = question(source_turn_ids=["u2"], questions=["빠진 속성도 포함해 모두 몇 개를 쓸까요?"])
+    edit = {"action": "propose_scope_adjustment", "payload": {
+        "proposed_direction": revised["payload"]["proposed_direction"],
+        "questions": revised["payload"]["questions"],
+        "changes": [
+            {"field": "excluded_inputs", "value": revised["payload"]["excluded_inputs"]},
+            {"field": "decision_terms.signal_columns", "value": revised["payload"]["decision_terms"]["signal_columns"]},
+        ],
+    }}
+    final = handoff(revised, "u4")
+    final["payload"]["ready_for_ontology"] = True
+    broker = broker_for(first, ask, edit, final)
+    draft = dispatch(broker, [opening], sources=sources)
+    turns = [opening, *exchange(draft, "revise", _HOUSE_PRICE_REQUEST)]
+    followup = dispatch(broker, turns, sources=sources)
+    turns.extend([{"turn_id": "q2", "role": "consultation", "text": ask["payload"]["questions"][0]},
+                  {"turn_id": "u3", "role": "customer", "text": reply}])
+    state = dict(case_id=SCOPE.case_id, episode_id=SCOPE.episode_id, workflow_state=SCOPE.stage, awaiting_offer=True)
+    artifacts = tuple(
+        RoleArtifact.freeze(name, kind, SCOPE.case_id, SCOPE.episode_id, frozenset({SCOPE.actor}), content)
+        for name, kind, content in (
+            ("dialogue", "transcript", {"turns": turns}), ("meta", "data_profile", sources["meta"]),
+        )
+    )
+    request = broker.prepare(SCOPE, state, artifacts)
+    if not allowed:
+        with pytest.raises(BrokerError):
+            broker.accept(request, broker.send(request), current_state=state)
+        return
+    assert "previous_selection" in json.loads(request.context.messages[1][1])
+    counteroffer = broker.accept(request, broker.send(request), current_state=state).envelope
+    assert counteroffer["action"] == "propose_scope_adjustment"
+    assert counteroffer["payload"]["rejected_terms"] == first["payload"]["rejected_terms"]
+    turns.extend(exchange(counteroffer, index=3, text="네, 그대로 진행해 주세요."))
+    accepted = dispatch(broker, turns, sources=sources)
+    decision = _bind_house_price_decision(
+        turns, (draft, "q1"), (followup, "q2"), (counteroffer, "q3"), (accepted, "c4"),
+    )
+    assert decision.evidence["acceptance"]["customer_turn_id"] == "u4"
+    assert decision.handoff["excluded_inputs"] == revised["payload"]["excluded_inputs"]
+
+
+@pytest.mark.parametrize(("customer", "allowed"), [
+    ("SaleType은 어떤 모델에도 입력으로 쓰지 마세요. 기존 비교 기준은 유지합니다. 바뀐 제안을 보여 주세요.", True),
+    ("SaleType을 넣지 마세요. 나머지 속성으로 바뀐 제안을 보여 주세요.", True),
+    ("SaleType은 그대로 두고 다른 입력을 쓰지 마세요. 바뀐 제안을 보여 주세요.", False),
+    ("SaleType은 입력으로 쓰지 마세요. 전체 작업은 중단해 주세요.", False),
+])
+def test_named_veto_before_a_display_request_must_match_the_actual_exclusion(house_price_revision, customer, allowed):
+    opening, first, _, sources = house_price_revision
+    first["payload"]["decision_terms"]["signal_columns"] = []
+    counter = deepcopy(first)
+    counter["payload"].update(source_turn_ids=["u1", "u2"], questions=["제외한 조건으로 진행할까요?"],
+                              proposed_direction="SaleType은 입력에서 제외하고 나머지 속성으로 비교합니다.",
+                              adjustment_reason="customer_revision")
+    counter["payload"]["excluded_inputs"].append("t.SaleType")
+    broker = broker_for(first, counter)
+    draft = dispatch(broker, [opening], sources=sources)
+    turns = [opening, *exchange(draft, "revise", customer)]
+    if not allowed:
+        with pytest.raises(BrokerError):
+            dispatch(broker, turns, sources=sources)
+        return
+    proposal = dispatch(broker, turns, sources=sources)
+    assert proposal["action"] == "propose_scope_adjustment"
+    assert "t.SaleType" in proposal["payload"]["excluded_inputs"]
+
+
+@pytest.mark.parametrize(("total", "valid"), [(3, True), (4, False)])
+def test_newly_named_inputs_count_towards_total_even_when_not_previously_excluded(house_price_revision, total, valid):
+    opening, first, _, sources = house_price_revision
+    cols = ["Feature avg.", "Value", "Raw amount"]
+    sources["meta"]["tables"][0]["columns"].extend(cols)
+    first["payload"]["decision_terms"]["signal_columns"] = [ref(cols[0], "t")]
+    counter = deepcopy(first)
+    counter["payload"]["decision_terms"]["signal_columns"] = [ref(c, "t") for c in cols]
+    counter["payload"].update(
+        source_turn_ids=["u1", "u2"], questions=["추가한 조건으로 진행할까요?"],
+        proposed_direction="Value, Raw amount를 입력에 추가하고 Feature avg.도 그대로 포함합니다.",
+        adjustment_reason="customer_revision")
+    broker = broker_for(first, counter)
+    draft = dispatch(broker, [opening], sources=sources)
+    text = f"Value, Raw amount를 입력에 추가하고 Feature avg.도 그대로 포함해서 총 {total}개 입력으로 수정해 주세요. 나머지 조건은 그대로입니다."
+    turns = [opening, *exchange(draft, "revise", text)]
+    if not valid:
+        with pytest.raises(BrokerError):
+            dispatch(broker, turns, sources=sources)
+        return
+    result = dispatch(broker, turns, sources=sources)
+    assert result["payload"]["decision_terms"]["signal_columns"] == [ref(c, "t") for c in cols]
 
 
 def test_customer_revision_restores_adviser_excluded_inputs_to_an_accepted_handoff(house_price_revision):
@@ -711,6 +858,7 @@ def test_customer_can_name_excluded_signals_in_korean_without_column_ids(change)
     ("displayed_reply", "keep_original"),
     ("original_option", "original_option"),
     ("rejected_drop", "rejected_terms"),
+    ("rejected_drop", "changes에서"),
     ("excluded_restore", "excluded_inputs"),
     ("unmatched", "ask_questions"),
 ])
@@ -909,6 +1057,17 @@ def test_ames_rmsle_revision_restores_sale_attributes_but_not_id(
     # The request and offer share no keywords, and the offer names no restored column.
     pytest.param("거래 전에 확인한 모든 변수를 활용해 주세요.", "사전 특성 전체를 사용합니다.",
                  ["MoSold", "YrSold", "SaleType", "SaleCondition"], id="korean-all-input-offer"),
+    pytest.param("아직도 75개만 쓰겠다는 건 제 요청과 달라요. 나머지 사전 정보는 전부 활용해 주세요.",
+                 "사전 특성 전체를 사용합니다.", ["MoSold", "YrSold", "SaleType", "SaleCondition"],
+                 id="old-count-rejected"),
+    pytest.param("나머지 사전 정보는 다 활용해 주세요. 손실이 줄어드는 게 숫자로 보이면 바로 운영에 참고하겠습니다.",
+                 "사전 특성 전체를 사용합니다.", ["MoSold", "YrSold"], id="separate-deployment-decision"),
+    pytest.param("나머지 사전 정보는 전부 폭넓게 써 주세요. 지금 가진 3년치 약 12만 건을 공정하게 나눠 시험해 봅시다.",
+                 "사전 특성 전체를 사용합니다.", ["MoSold", "YrSold"], id="existing-collection-description"),
+    pytest.param("총 79개로 해 주세요. 사전에 알 수 있는 정보는 최대한 다 활용합시다.",
+                 "사전 특성 전체를 사용합니다.", ["MoSold", "YrSold"], id="all-available-with-count"),
+    pytest.param("나머지 사전 정보는 다 활용해 주세요. 지금 가진 3년치 약 12만 건 안에서 공정하게 나눠 시험해 봅시다.",
+                 "사전 특성 전체를 사용합니다.", ["MoSold", "YrSold"], id="existing-collection-split"),
     pytest.param("Include every available attribute.", "Use all pre-decision features.",
                  ["MoSold", "YrSold", "SaleType", "SaleCondition"], id="english-all-input-offer"),
 ])
@@ -932,6 +1091,22 @@ def test_customer_revision_can_restore_an_adviser_excluded_input(house_price_rev
     result = dispatch(broker, turns, sources=sources)["payload"]
     assert set(result["excluded_inputs"]) == set(first["payload"]["excluded_inputs"]) - {f"t.{column}" for column in columns}
     assert all(ref(column, "t") in result["decision_terms"]["signal_columns"] for column in columns)
+
+
+@pytest.mark.parametrize("condition", [
+    "손실이 줄면 운영에 참고할 입력을 추가해 주세요.",
+    "지금 가진 3년치 중에서 2만 건만 시험해 주세요.",
+    "지금 가진 3년치 약 12만 건 중 최근 2년만 시험해 주세요.",
+    "지금 가진 3년치 약 12만 건을 공정하게 나누고 매일 18건까지만 확인해 주세요.",
+])
+def test_customer_revision_keeps_conditions_on_inputs_and_limits(house_price_revision, condition):
+    opening, first, revised, sources = house_price_revision
+    broker = broker_for(first, revised)
+    draft = dispatch(broker, [opening], sources=sources)
+    turns = [opening, *exchange(draft, "revise", "나머지 사전 정보는 다 활용해 주세요. " + condition)]
+    with pytest.raises(BrokerError) as error:
+        dispatch(broker, turns, sources=sources)
+    assert error.value.reason == "invalid_scope_revision"
 
 
 @pytest.mark.parametrize("field, replacement", [
@@ -1041,6 +1216,66 @@ def test_customer_revision_cannot_restore_an_input_the_customer_previously_exclu
     with pytest.raises(BrokerError, match="^LLM_SEMANTIC_INVALID$") as error:
         dispatch(broker, turns, sources=sources)
     assert error.value.reason == "invalid_scope_revision"
+
+
+@pytest.mark.parametrize("case", [
+    "restore", "unspecified-first-inputs", "unrelated-ban", "external-data", "stop", "conditional",
+    "missing-name", "prior-veto", "extra-input", "wrong-total", "outcome", "negation",
+])
+def test_explicit_input_limit_change_requires_named_permission_and_preserves_other_bans(case):
+    text = "측정값을 이용해 종류를 구분해 주세요."
+    opening = dict(role="customer", turn_id="u1", text=text + " 길이와 폭만 쓰고 무게와 온도는 제외해 주세요.")
+    sources = {"meta": {"tables": [{"table_id": "t", "status": "profiled",
+                                    "columns": ["id", "a", "b", "c", "d", "other", "category"]}]}}
+    first = offer()
+    first["payload"].update(
+        questions=["두 입력으로 진행할까요?"], recommended_track="predictive_modeling",
+        proposed_direction="길이와 폭만으로 종류를 구분합니다.", adjustment_reason=None,
+        excluded_inputs=["c", "d", "other", "category"], rejected_terms=["무게와 온도 사용", "운영 승인"],
+        rejected_external_tables=["extra"], proposed_grain="측정 한 건")
+    first["payload"]["decision_terms"].update(
+        original_option=text, action="측정 기록 분류", decision_time="접수 직후", comparison="최빈값",
+        grain_columns=[ref("id", "t")], outcome_columns=[ref("category", "t")],
+        signal_columns=[] if case == "unspecified-first-inputs" else [ref(k, "t") for k in ("a", "b")])
+    revised = deepcopy(first)
+    updated = revised["payload"]
+    updated.update(
+        source_turn_ids=["u1", "u2"], questions=["수정한 범위로 진행할까요?"], adjustment_reason="customer_revision",
+        proposed_direction="길이와 폭에 “무게”(t.c)와 “온도”(t.d)를 추가해 종류를 구분합니다.",
+        excluded_inputs=["other", "category"], rejected_terms=["운영 승인"])
+    updated["decision_terms"]["signal_columns"] = [ref(k, "t") for k in ("a", "b", "c", "d")]
+    change = "두 항목 제한을 취소하고, 접수 때 아는 무게와 온도도 포함해 주세요."
+    if case == "unrelated-ban":
+        updated["rejected_terms"] = []
+    if case == "external-data":
+        updated["rejected_external_tables"] = []
+    if case == "stop":
+        change += " 연구는 취소해 주세요."
+    if case == "conditional":
+        change = "가능하면 " + change
+    if case == "missing-name":
+        change = change.replace("무게와 ", "")
+    if case == "prior-veto":
+        change = "무게와 온도도 포함해 주세요."
+    if case == "negation":
+        change = change.replace("포함해", "포함하지 말아")
+    if case == "wrong-total":
+        change += " 총 5개로 해 주세요."
+    if case in {"extra-input", "outcome"}:
+        extra = "category" if case == "outcome" else "other"
+        updated["excluded_inputs"].remove(extra)
+        updated["decision_terms"]["signal_columns"].append(ref(extra, "t"))
+    broker = broker_for(first, revised)
+    draft = dispatch(broker, [opening], sources=sources)
+    turns = [opening, *exchange(draft, "revise", change)]
+    if case in {"restore", "unspecified-first-inputs"}:
+        result = dispatch(broker, turns, sources=sources)
+        assert result["action"] == "propose_scope_adjustment"
+        assert result["payload"]["rejected_terms"] == ["운영 승인"]
+        assert result["payload"]["excluded_inputs"] == ["other", "category"]
+    else:
+        with pytest.raises(BrokerError, match="LLM_SEMANTIC_INVALID"):
+            dispatch(broker, turns, sources=sources)
 
 
 _HOTEL_BOOKING_REVISION = (
@@ -1247,6 +1482,86 @@ def test_ontology_input_clock_feedback_has_static_korean_guidance():
         "결정 전 전일 값 조회", "predictive_modeling", "reframed_prediction", "signal_columns",
     ):
         assert text in feedback["hint"]
+
+
+def test_repeated_input_failure_asks_a_question_for_simulated_customers(house_price_revision, tmp_path, monkeypatch):
+    opening, first, revised, sources = house_price_revision
+    edit = {"action": "propose_scope_adjustment", "payload": {
+        "proposed_direction": revised["payload"]["proposed_direction"],
+        "questions": revised["payload"]["questions"],
+        "changes": [{"field": "excluded_inputs", "value": []}],
+    }}
+    retry = question(source_turn_ids=["u2"], questions=["사용할 수 있는 입력을 확인해 주시겠어요?"])
+    transport = ScriptedTransport([first, edit, edit, retry])
+    send_response = transport.send
+    views = []
+
+    def record_context(context):
+        views.append(context)
+        return send_response(context)
+
+    monkeypatch.setattr(transport, "send", record_context)
+    audit_dir = tmp_path / "attempts"
+    broker = intake_broker(ROOT, transport, audit_dir, 4)
+    draft = dispatch(broker, [opening], sources=sources)
+    turns = [opening, *exchange(draft, "revise", _HOUSE_PRICE_REQUEST)]
+    artifacts = tuple(
+        RoleArtifact.freeze(name, kind, SCOPE.case_id, SCOPE.episode_id, frozenset({SCOPE.actor}), content)
+        for name, kind, content in (
+            ("dialogue", "transcript", {"turns": turns}), ("meta", "data_profile", sources["meta"]),
+        )
+    )
+    receipt, _ = dispatch_intake(broker, SCOPE, artifacts, audit_dir=audit_dir, max_attempts=3, awaiting_offer=True)
+    assert receipt["action"] == "ask_questions"
+    assert json.loads(views[-1].schema_json)["properties"]["action"]["enum"] == ["ask_questions"]
+    assert "confirmed_scope" not in json.loads(views[-1].messages[1][1])
+
+
+def test_input_restoration_retry_preserves_active_offer_and_asks_for_clarification():
+    scope, _, _ = consultation_inputs()
+    turns = [
+        ("customer", "표에 있는 기호를 구분하고 싶어요."),
+        ("consultation", "처음 요청 — 기호 구분\n제안 — 첫 제안\n제외 조건 — 이전 제외 목록"),
+        ("customer", "다시 제안해 주세요."),
+        ("consultation", "처음 요청 — 기호 구분\n제안 — 두 번째 제안\n제외 조건 — x와 y"),
+        ("customer", "나머지 사전 정보는 폭넓게 써 주세요."),
+        ("consultation", "측정 기록도 볼 수 있나요?"),
+        ("customer", "네, 둘 다 넣어 주세요."),
+    ]
+    transcript = RoleArtifact.freeze(
+        "dialogue", "transcript", scope.case_id, scope.episode_id, frozenset({"consultation"}),
+        {"turns": [{"turn_id": f"t{i}", "role": role, "text": text} for i, (role, text) in enumerate(turns)]},
+    )
+    context = ContextBuilder(PromptRelease.load(PROMPTS)).build(scope, (transcript,))
+    error = {"code": "LLM_SEMANTIC_INVALID", "reason": "invalid_scope_revision",
+             "detail_code": "invalid_scope_revision_excluded_restore"}
+    for repeated in (False, True):
+        retry = context.with_previous_validation_error(error, repeated=repeated)
+        view = retry.for_consultation(revision=True, proposal_turn_id="t3")
+        assert "제외 조건 — x와 y" in view.messages[1][1]
+        assert "이전 제외 목록" not in view.messages[1][1]
+        assert "이전 제외 목록" in retry.messages[1][1]
+        fields = json.loads(view.schema_json)["properties"]
+        assert ("propose_scope_adjustment" in fields["action"]["enum"]) is not repeated
+        if repeated:
+            assert fields["action"]["enum"] == ["ask_questions"]
+            assert fields["payload"] == {"$ref": "#/$defs/ConsultationQuestions"}
+    prior = {"rejected_terms": ["제삼자 자료 제외"], "excluded_inputs": ["x", "y"],
+             "decision_terms": {"signal_columns": [{"table_id": "t", "column": "v"}]}}
+    protected = context.with_previous_validation_error(dict(error, detail_code="invalid_scope_revision_rejected_drop"))
+    recovery = protected.for_consultation(revision=True, proposal_turn_id="t3", revision_scope=prior)
+    selection = json.loads(recovery.messages[1][1])["previous_selection"]
+    assert selection["rejected_terms"] == prior["rejected_terms"]
+    assert selection["excluded_inputs"] == ["x", "y"]
+    assert "표 이름 유무까지 원문 그대로" in recovery.messages[0][1]
+    assert "이미 답한 항목은 되묻지 않는다" in recovery.messages[0][1]
+    assert selection["signal_columns"] == prior["decision_terms"]["signal_columns"]
+    changes = json.loads(recovery.schema_json)["properties"]["payload"]["anyOf"][0]["properties"]["changes"]
+    allowed = changes["items"]["properties"]["field"]["enum"]
+    assert "rejected_terms" not in allowed and "rejected_external_tables" not in allowed
+    assert "excluded_inputs" in allowed and "decision_terms.signal_columns" in allowed
+    normal = context.for_consultation(revision=True, proposal_turn_id="t3")
+    assert "propose_scope_adjustment" in json.loads(normal.schema_json)["properties"]["action"]["enum"]
 
 
 def test_broker_validation_feedback_uses_only_static_hints():

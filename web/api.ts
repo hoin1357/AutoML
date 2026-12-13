@@ -57,7 +57,7 @@ export function upload(...files:File[]){
 }
 export const nice=(value:number)=>value.toLocaleString('ko-KR',{maximumFractionDigits:Math.abs(value)<1?5:2})
 export const live=(j:Summary)=>j.status==='running'||j.status==='waiting'
-export const sample='새 매물의 거래 가격을 예상하고 싶어요. 품질 등급, 건축 연도, 거주 면적, 차고와 지하실 정보는 매물을 처음 볼 때 알고 있어요. 과거 가격의 평균이나 중앙값 중 더 잘 맞는 방식에 비해 오차가 평균 몇 달러 줄어드는지 알려주세요.'
+export const sample='이 자료로 어떤 일을 개선할 수 있을까요? 실제로 확인할 수 있는 결과를 기준으로 추천해 주세요.'
 export const modes=[{name:'시간 제한 없음',mins:null},{name:'빠른 연구',mins:30},{name:'표준 연구',mins:180},{name:'심층 연구',mins:1440}]
 export const stageNames:Record<string,string>={
   reserve_data:'평가 자료 분리',intake:'상담 및 데이터 이해',build_package:'분석 자료 구성',

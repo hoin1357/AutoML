@@ -38,6 +38,19 @@ print(db.query(statement).fetchall())
     assert "10)" in result["stdout"]
 
 
+def test_lazy_analysis_bindings_are_fresh_and_reads_are_real(workspace):
+    workspace.aggregate_only = True
+    unused = workspace.run_python("if False: a = df\nemit(8, used=0)", track_search_reads=True)
+    assert unused["exit_code"] == 0 and not unused["search_rows_consumed"]
+    result = workspace.run_python(
+        "a = pd.to_numeric(df['x'])\nemit(len(df), average=np.mean(a))", track_search_reads=True,
+    )
+    assert result["exit_code"] == 0 and result["search_rows_consumed"], result
+    assert json.loads(result["stdout"]) == {"n": 2, "average": 15.}
+    separate = workspace.run_python("emit(5, previous=len(a))")
+    assert separate["exit_code"] and separate["reason_code"] == "NameError"
+
+
 def test_imports_run_in_python_control_flow(workspace):
     result = workspace.run_python('''if False:
     import math.not_installed
@@ -252,6 +265,45 @@ def test_error_summary_uses_only_search_predictions_and_anonymous_groups(
     assert metrics["g1_n"] == 5 and metrics["g1_mae"] == delta
     assert metrics["g2_mean_residual"] == -delta / 2 and "g3_n" not in metrics
     assert metrics["rmse"] == pytest.approx(delta * math.sqrt(6.5 / 11))
+
+
+@pytest.mark.parametrize("use_id", [True, False])
+def test_paired_multiclass_accuracy_never_discloses_labels_or_pairs_conflicting_rows(workspace, use_id):
+    workspace.aggregate_only = True
+    root = workspace.workspace_dir
+    contract = {"task": "multiclass", "row_id_col": "code" if use_id else None, "feature_cols": ["code"]}
+    (root / "execution_contract.json").write_text(json.dumps(contract), encoding="utf-8")
+    labels = ["private", "other", "private", "last", "last"]
+    files = {}
+    for name, guesses in [("one", [*labels[:2], "other", "other", "last"]),
+                          ("two", [*labels[:4], "other"])]:
+        folder = root / "candidates" / name
+        folder.mkdir()
+        files[name] = path = folder / "search_predictions.csv"
+        rows = [f"f,0{i},{label},{guess},0.{i}" for i, (label, guess) in enumerate(zip(labels, guesses))]
+        if use_id:
+            rows[-1] = "g" + rows[-1][1:]
+        else:
+            rows.append(rows[0])
+        path.write_text("fold_id,code,actual,predicted_class,prob_private\n" +
+                        "\n".join(rows[::-1] if use_id and name == "two" else rows), encoding="utf-8")
+    code = "lab.compare_features('one','two')"
+    result = workspace.run_python(code)
+    assert result["exit_code"] == 0 and "private" not in str(result), result
+    values = json.loads(result["stdout"])
+    total = 5 if use_id else 6
+    assert values["n"] == total and values["accuracy_gain"] == pytest.approx(1 / total)
+    assert values["first_accuracy"] == pytest.approx((total - 2) / total)
+    assert values["second_accuracy"] == pytest.approx((total - 1) / total)
+    assert values["first_fold_mean_accuracy"] == pytest.approx(.75 if use_id else 4 / 6)
+    assert values["second_fold_mean_accuracy"] == pytest.approx(.5 if use_id else 5 / 6)
+    assert values["improved_rate"] == pytest.approx(2 / total)
+    assert values["worsened_rate"] == pytest.approx(1 / total)
+    text = path.read_text(encoding="utf-8")
+    path.write_text(text.replace("f,00,private,private", "f,00,other,private" if use_id else
+                                "f,00,private,other", 1), encoding="utf-8")
+    rejected = workspace.run_python(code)
+    assert rejected["exit_code"] != 0 and not rejected["stdout"]
 
 
 @pytest.mark.parametrize("row_id", ["code", None])

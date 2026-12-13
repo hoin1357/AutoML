@@ -219,6 +219,15 @@ def check_registered_recipe(holdout_digests, development_sha256, document):
         raise ValueError("This holdout already has a different preregistered referee recipe or development data.")
 
 
+def register_search_recipe(holdout_digests, development_sha256, document):
+    """Pin the validated split before EDA. Do not claim confirmation or holdout."""
+    recipe = parse_recipe(document)
+    if set(holdout_digests) - {None} != set(recipe.holdout_digests):
+        raise ValueError("The split does not match the reserved evaluation partition.")
+    check_registered_recipe(holdout_digests, development_sha256, document)
+    _register_recipe(recipe, document, development_sha256)
+
+
 def _confirmation_is_claimed(recipe):
     return any(path.exists() for path in _holdout_ledger_paths("confirmations", recipe.holdout_digests))
 
@@ -977,9 +986,9 @@ def _freeze_state(source, development, recipe, subsets, selected, best_rule, dep
     rule_train = candidate_train(raw_train, recipe, subsets["all_features"])
     fitted_rules = _fit_rules(recipe, rule_train)
     names = {best_rule, deployed_rule} - {None}
-    if recipe.regression_large_shortfall_threshold is not None:
-        # Keep every registered comparator so the sealed phase can compare against
-        # its strongest benchmark without fitting or changing any rule.
+    if recipe.task == "regression":
+        # Fit every registered reference before sealing. The receipt can then
+        # show each comparison without a second evaluation or any refitting.
         names.update(fitted_rules)
         names.update(f"temporal:{name}" for name in recipe.temporal_rule_baselines)
     temporal_names = sorted(names - fitted_rules.keys())
@@ -1831,11 +1840,14 @@ def _score_holdout(recipe, development, policy, report, decision, source, model_
         )
         rule_outputs.update({name: outputs[name] for name in policy["temporal_rules"]})
     baseline_scores = None
-    if recipe.regression_large_shortfall_threshold is not None:
+    if recipe.task == "regression":
+        # Record the frozen references in the same claim. Only the registered
+        # shortfall policy selects a comparator on the evaluation partition.
         baseline_scores = {name: _score(recipe, scored, prediction[mask]) for name, prediction in rule_outputs.items()}
-        best_rule = min(baseline_scores, key=lambda name: (
-            _direction(recipe, baseline_scores[name][_primary_metric(recipe)]), name,
-        ))
+        if recipe.regression_large_shortfall_threshold is not None:
+            best_rule = min(baseline_scores, key=lambda name: (
+                _direction(recipe, baseline_scores[name][_primary_metric(recipe)]), name,
+            ))
         rule = baseline_scores[best_rule]
     else:
         rule = _score(recipe, scored, rule_outputs[best_rule][mask], policy["rule_thresholds"].get(best_rule))
@@ -1909,15 +1921,16 @@ def _score_holdout(recipe, development, policy, report, decision, source, model_
             )
     if recipe.secondary_gates:
         result["secondary_gate_results"] = _secondary_results(recipe, official)
-    if baseline_scores is not None:
+    if recipe.regression_large_shortfall_threshold is not None:
         result.update(
             search_strongest_baseline=search_best_rule,
             regression_large_shortfall_threshold=recipe.regression_large_shortfall_threshold,
-            registered_baseline_metrics={
-                name: _aggregate(recipe, [{**score, **_shortfall_gains(recipe, score, rule)}])
-                for name, score in baseline_scores.items()
-            },
         )
+    if baseline_scores is not None:
+        result["registered_baseline_metrics"] = {
+            name: _aggregate(recipe, [{**score, **_shortfall_gains(recipe, score, rule)}])
+            for name, score in baseline_scores.items()
+        }
     if _forward_evidence is not None:
         # It runs inside the official claim with the already verified bytes, so a
         # lifecycle comparison never needs to reopen its challenger's sealed file.

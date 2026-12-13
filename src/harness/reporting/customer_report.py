@@ -9,7 +9,7 @@ from hashlib import sha256
 from html import escape
 import json
 from io import BytesIO
-from math import isfinite
+from math import isclose, isfinite
 import os
 from pathlib import Path
 import re
@@ -42,6 +42,7 @@ RECOMMENDATION_LABELS: dict[str, tuple[str, str]] = {
     "deploy_rule": ("단순 규칙 시범 사용 권고", "blue"),
     "pending_operations": ("독립 평가 통과 · 업무 적용 전 확인 필요", "amber"),
     "ready_for_holdout": ("공식 평가 대기", "blue"),
+    "search_only": ("개발 자료 비교 완료", "blue"),
     "promote_challenger": ("신규 AI 모델 승격", "emerald"),
     "retain_champion": ("기존 AI 모델 유지", "blue"),
     "fallback_to_rule": ("단순 규칙 유지 권고", "amber"),
@@ -80,6 +81,7 @@ METRIC_LABELS: dict[str, tuple[str, bool]] = {
     "ndcg_at_k": ("상위 K 순위 품질", False),
     "ndcg": ("상위 점검 목록의 순위 품질", False),
     "unit_capture": ("상위 점검 목록의 실적 포착 비율", False),
+    "accuracy": ("전체 정답률", False),
     "macro_f1": ("범주별 F1의 평균", False),
     "balanced_accuracy": ("범주별 포착률의 평균", False),
     "asymmetric_cost": ("과소·과대 예측 가중 비용", True),
@@ -148,12 +150,10 @@ def _plain_customer_text(value: str) -> str:
 
 
 _RULE_PREFIX_LABELS: dict[str, str] = {
-    "temporal:same_weekday_four_weeks": "최근 4주 같은 요일 평균 규칙",
-    "temporal:same_weekday_eight_weeks": "최근 8주 같은 요일 평균 규칙",
-    "temporal:same_weekday_previous": "직전 같은 요일 실적 규칙",
-    "temporal:trailing_seven_eligible_days": "최근 7일 평균 규칙",
     "constant_mean": "전체 평균 기준 규칙",
     "constant_median": "전체 중앙값 기준 규칙",
+    "joint_mean": "지정한 항목의 조합별 과거 평균",
+    "joint_median": "지정한 항목의 조합별 과거 중앙값",
     "class_prior": "전체 과거 발생 비율 규칙",
     "majority_class": "다수 범주 예측 규칙",
     "group_prior": "대상별 과거 비율 규칙",
@@ -180,7 +180,8 @@ def humanize_metric(metric_name: str | None) -> tuple[str, bool]:
     return "미기록", True
 
 
-def humanize_rule(rule_name: str | None, meanings: dict[str, str] | None = None) -> str:
+def humanize_rule(rule_name: str | None, meanings: dict[str, str] | None = None, *,
+                  temporal_rules: dict | None = None) -> str:
     if not rule_name:
         return "규칙 이름 미기록"
     if rule_name in _RULE_PREFIX_LABELS:
@@ -196,7 +197,19 @@ def humanize_rule(rule_name: str | None, meanings: dict[str, str] | None = None)
     if rule_name.startswith("category_median:"):
         return f"구분({col})별 중앙값 규칙"
     if rule_name.startswith("temporal:"):
-        return f"과거 시계열 단순 규칙({rule_name.split(':', 1)[1]})"
+        # The registered definition, not the model's arbitrary ID, sets the interval.
+        rule = (temporal_rules or {}).get(column) or {}
+        count = rule.get("periods")
+        if type(count) is int and count > 0:
+            label = {
+                "lag": f"{count}일 전 실적",
+                "month_lag": f"{count}개월 전 실적",
+                "trailing_mean": f"최근 {count}회 평균",
+                "same_weekday_mean": f"같은 요일 최근 {count}회 평균",
+            }.get(rule.get("operation"))
+            if label:
+                return f"{label} 규칙"
+        return "과거 실적 비교 규칙"
     return rule_name
 
 
@@ -211,10 +224,13 @@ def humanize_model_name(model_id: str | None) -> str:
 _COUNT_UNITS = {"초", "분", "시간", "일", "주", "개월", "년", "명", "건", "개", "대", "원", "만원", "회"}
 
 
+_SI_SYMBOL = re.compile(r"[qryzafpnµμmcdhkMGTPEZYRQ]?(?:mol|cd|Pa|Hz|W|J|N|V|A|K|m|g|s|L|F|Ω|T|C|Wb|H|Bq|Gy|Sv|kat)|°C")
+
+
 def _target_label_unit(target: str) -> str:
     # Only an explicit unit suffix on the agreed target, never a time horizon or column name.
     match = re.search(r"\(([^()]+)\)\s*$", target)
-    return match[1] if match and match[1] in _COUNT_UNITS else ""
+    return match[1] if match and (match[1] in _COUNT_UNITS or _SI_SYMBOL.fullmatch(match[1])) else ""
 
 
 def format_number(value: float | int | None, unit: str = "") -> str:
@@ -380,6 +396,34 @@ class SliceComparisonItem(Contract):
     status: Text
 
 
+class AlternativeComparison(Contract):
+    target: Text
+    status: Text
+    metric: Literal["mae", "rmse"] | None = None
+    score: float | None = None
+    baseline: float | None = None
+    rule: Text | None = Field(default=None, exclude_if=lambda value: value is None)
+    other_baselines: dict[str, float] = Field(default_factory=dict, exclude_if=lambda values: not values)
+
+    def note(self):
+        if self.status == "search_only" and self.metric and self.score is not None and self.baseline is not None:
+            measure = "평균 절대오차" if self.metric == "mae" else "제곱평균제곱근 오차"
+            reference = _reference(self.rule) if self.rule else "기준"
+            comparisons = [f"{reference} {self.baseline:,.4g}"]
+            comparisons.extend(f"{_reference(name)} {value:,.4g}" for name, value in self.other_baselines.items())
+            return (f"개발 자료의 {measure}는 {', '.join(comparisons)}, 새 예측 {self.score:,.4g}입니다. "
+                    "독립 평가 전이므로 업무에 적용하지 마세요.")
+        if self.status in {"budget", "runtime_exhausted", "token_budget_exhausted"}:
+            return "남은 연구 예산으로 검증을 끝내지 못했습니다. 추가 연구 전까지 기존 절차를 유지하세요."
+        if self.status == "unavailable":
+            return "별도 연구를 완료하지 못했습니다. 실행 기록을 확인하고 다시 검증하기 전까지 사용하지 마세요."
+        if self.status == "unsupported":
+            return "현재 조건으로 별도 비교가 어렵습니다. 같은 시점과 단위에서 확인할 수 있는 수치 결과가 필요합니다."
+        if self.status == "insufficient":
+            return "결과 기록, 검증 표본 수 또는 입력의 사용 시점을 확인한 뒤 다시 비교하세요."
+        return "검증을 통과한 결과가 없어 적용을 보류합니다. 기존 절차를 유지하세요."
+
+
 class CustomerFeedbackReport(Contract):
     schema_version: Literal["customer-feedback.v1"] = "customer-feedback.v1"
     report_title: Text
@@ -416,6 +460,9 @@ class CustomerFeedbackReport(Contract):
     feature_importance: list[FeatureImportancePartition] = Field(default_factory=list)
     executive_points: list[Text] = Field(default_factory=list)
     comparisons: list[MetricComparisonItem] = Field(default_factory=list)
+    additional_references: list[MetricComparisonItem] = Field(default_factory=list, exclude_if=lambda values: not values)
+    references_development_only: bool = Field(default=False, exclude_if=lambda value: not value)
+    alternative_results: list[AlternativeComparison] = Field(default_factory=list, exclude_if=lambda values: not values)
     safety_gates: list[SafetyGateItem] = Field(default_factory=list)
     search_diagnostics: list[SearchDiagnosticItem] = Field(default_factory=list)
     waves: list[WaveSummaryItem] = Field(default_factory=list)
@@ -452,6 +499,8 @@ def _consultation_summary(handoff: dict, terms: dict) -> dict[str, str]:
     }.get(handoff.get("adjustment_reason"))
     fields = {
         "처음 요청": terms.get("original_option"),
+        "별도 대안": (terms.get("prediction_target") or handoff.get("proposed_direction"))
+                   if handoff.get("recommended_track") == "reframed_prediction" else None,
         "상담에서 정한 방향": handoff.get("proposed_direction"),
         "조정 이유": reason,
         "현재 확인하기 어려운 요청": " · ".join(handoff.get("infeasible_requests") or []),
@@ -514,6 +563,8 @@ def _metric_unit(metric: str | None, target_unit: str) -> str:
 
 def _settlement_notice(recipe: dict[str, Any]) -> str:
     days = recipe.get("target_maturity_days")
+    if days == "month_end":
+        return "기록된 날짜가 속한 달의 말일에 결과가 확정된다고 가정했습니다."
     if type(days) is int:
         return f"의사결정 시각으로부터 {days}일 후에 결과가 확정된다는 설정을 적용했습니다."
     if column := recipe.get("target_on_col"):
@@ -646,7 +697,7 @@ def _search_evidence(
 
 def _slice_comparisons(
     evidence: dict[str, Any], stage: str, metric: str | None, target_unit: str,
-    meanings: dict[str, str],
+    meanings: dict[str, str], temporal_rules: dict | None = None,
 ) -> list[SliceComparisonItem]:
     items = []
     rows = evidence.get("slices") or []
@@ -660,7 +711,8 @@ def _slice_comparisons(
             slice_id=row["slice_id"], partition=f"{stage} · {fold}" if fold and fold != "holdout" else stage,
             row_count=row["row_count"], partition_row_count=row.get("fold_row_count"),
             query_count=row.get("query_count"), label=label,
-            rule_name=humanize_rule(row.get("strongest_rule"), meanings), model_score=_finite(row.get("model_score")),
+            rule_name=humanize_rule(row.get("strongest_rule"), meanings, temporal_rules=temporal_rules),
+            model_score=_finite(row.get("model_score")),
             rule_score=_finite(row.get("rule_score")), unit=_metric_unit(key, target_unit),
             lower_is_better=lower, status=row["status"],
         ))
@@ -938,7 +990,7 @@ def build_report_from_lifecycle(
             )
 
     strongest_rule = active_ev.get("strongest_baseline") or latest_promo.get("fallback_rule") or "등록된 최강 단순 규칙"
-    strongest_rule_label = humanize_rule(strongest_rule)
+    strongest_rule_label = humanize_rule(strongest_rule, temporal_rules=latest_recipe.get("temporal_rule_baselines"))
     latest_wave_res = _read_json(latest_wave_dir / "wave-result.json") if latest_wave_dir and (latest_wave_dir / "wave-result.json").is_file() else {}
     winner_id = latest_wave_res.get("confirmation", {}).get("winner_id") if latest_promo["decision"] == "promote_challenger" else None
     official_model_label = (
@@ -1096,6 +1148,31 @@ def _binary_counts(result: dict[str, Any]) -> tuple[int, int, int, int] | None:
     return tn, fp, fn, tp
 
 
+def _additional_references(
+    evaluation: dict, development: dict, primary: str | None, unit: str,
+) -> tuple[list[MetricComparisonItem], bool]:
+    """Pair each extra reference with the model score from the same evidence."""
+    if primary not in {"mae", "rmse"} or evaluation.get("status") != "OFFICIAL_HOLDOUT_SCORED":
+        return [], False
+    development_only = "registered_baseline_metrics" not in evaluation
+    source = development if development_only else evaluation
+    if development_only and (development.get("stage") != "confirmation" or development.get("status") != "QUALIFIED"
+                             or development.get("search_qualified") is not True
+                             or development.get("strongest_baseline") != evaluation.get("strongest_baseline")):
+        return [], False
+    score = _finite((source.get("metrics") or {}).get(primary))
+    references = source.get("baselines" if development_only else "registered_baseline_metrics")
+    if score is None or not isinstance(references, dict) or source.get("primary_metric") != primary:
+        return [], False
+    rows = []
+    for name, values in references.items():
+        if name == evaluation.get("strongest_baseline") or not isinstance(values, dict):
+            continue
+        if (value := _finite(values.get(primary))) is not None:
+            rows.append(MetricComparisonItem(label=name, model_value=score, baseline_value=value, unit=unit))
+    return rows, bool(rows) and development_only
+
+
 def build_report_from_run(
     run_root: str | Path,
     *,
@@ -1211,6 +1288,8 @@ def build_report_from_run(
             rec_code = "hold_needs_data_or_enrichment"
         elif deployment_conditions and rec_code in {"deploy_ml", "deploy_rule"}:
             rec_code = "pending_operations"
+    elif status == "search_only":
+        rec_code = status
     elif status in {"ready_for_holdout", "deploy_rule"} or (not status and pre_holdout in {"deploy_ml", "deploy_rule"}):
         rec_code = "ready_for_holdout"
     elif status in {"token_budget_exhausted", "runtime_exhausted"}:
@@ -1222,12 +1301,14 @@ def build_report_from_run(
 
     rule_id = (evaluation.get("deployed_rule") if holdout_scored else report.get("deployed_rule")) or rule.get("eligible_rule") or baseline_id
     meanings = _ontology_feature_meanings(ontology)
-    rule_label = humanize_rule(baseline_id or rule_id, meanings)
+    temporal_rules = recipe.get("temporal_rule_baselines")
+    rule_label = humanize_rule(baseline_id or rule_id, meanings, temporal_rules=temporal_rules)
+    adopted_label = humanize_rule(rule_id, meanings, temporal_rules=temporal_rules)
     model_id = chosen_entry.get("family_id") or report.get("family_id") or report.get("candidate_id")
     model_label = humanize_model_name(model_id) if model_id else "평가 모델"
     rule_adopted = rec_code in {"deploy_rule", "use_simple_rule", "fallback_to_rule"}
     if rule_adopted:
-        official_label = humanize_rule(rule_id, meanings)
+        official_label = adopted_label
     elif rec_code == "deploy_ml":
         official_label = model_label
     else:
@@ -1235,7 +1316,7 @@ def build_report_from_run(
 
     comparison_stage = "공식 봉인 평가" if holdout_scored else "개발 탐색"
     rule_scores = pre_holdout == "deploy_rule" or rule_adopted
-    comparison_subject = humanize_rule(rule_id, meanings) if rule_scores else model_label
+    comparison_subject = adopted_label if rule_scores else model_label
     if not evidence and rule.get("eligible_rule"):
         evidence = rule
         metrics = evidence.get("metrics") or {}
@@ -1261,7 +1342,8 @@ def build_report_from_run(
     eligible = sum((entry.get("search", {}).get("gates") or {}).get("search") is True for entry in completed)
     selection_explanation = ""
     if recommended_rule := rule.get("eligible_rule"):
-        selection_explanation = f"개발 자료에서 적용 기준을 충족한 {humanize_rule(recommended_rule, meanings)}을 추천했습니다."
+        label = humanize_rule(recommended_rule, meanings, temporal_rules=temporal_rules)
+        selection_explanation = f"개발 자료에서 적용 기준을 충족한 {label}을 추천했습니다."
     elif selected:
         reason = (state.get("selection_audit") or {}).get("reason")
         selection_explanation = {
@@ -1324,6 +1406,12 @@ def build_report_from_run(
         if seal.get(key):
             receipts.append(AuditReceiptItem(label=label, value=seal[key]))
 
+    design_step = (pipeline.get("stages") or {}).get("design_splits") or {}
+    if copies := design_step.get("development_duplicate_rows"):
+        receipts.append(AuditReceiptItem(label="개발 자료 중복 처리", value=f"중복 {copies:,}행을 원본과 같은 묶음으로 검증"))
+    if excluded := design_step.get("outcome_component_exclusions"):
+        receipts.append(AuditReceiptItem(label="결과를 재구성할 수 있어 제외한 입력", value=", ".join(excluded)))
+
     safety = [
         SafetyGateItem(name=GATE_LABELS.get(key, key), passed=passed, detail=comparison_stage)
         for key, passed in gates.items() if type(passed) is bool
@@ -1360,7 +1448,7 @@ def build_report_from_run(
         decision.target = meanings[decision.target]
     slice_evidence = evaluation if holdout_scored else (report or chosen or rule)
     slice_stage = "공식 봉인 평가" if slice_evidence is evaluation else "개발 탐색"
-    slices = _slice_comparisons(slice_evidence, slice_stage, primary, target_unit, meanings)
+    slices = _slice_comparisons(slice_evidence, slice_stage, primary, target_unit, meanings, temporal_rules)
     primary_slice_id = slice_evidence.get("primary_slice_id") or recipe.get("primary_slice_id")
     task = evaluation.get("task") or recipe.get("task") or ""
     count = None
@@ -1437,7 +1525,9 @@ def build_report_from_run(
     importance = _feature_importance(report if "feature_importance" in report else chosen, primary, target_unit)
     if not rule_scores:
         decision.input_examples = _input_examples(importance, meanings)
+    references, development_only = ([], False) if rule_scores else _additional_references(evaluation, report, primary, unit)
     customer_report = CustomerFeedbackReport(
+        additional_references=references, references_development_only=development_only,
         report_title=resolved_title, service_name=resolved_service,
         recommendation_code=rec_code, recommendation_headline=f"{headline} · {official_label}" if approved else headline,
         pre_holdout_recommendation=pre_holdout, deployment_conditions=deployment_conditions,
@@ -1546,7 +1636,7 @@ _MEASURES = {
     "mae": "평균 오차", "rmse": "큰 실수에 더 무게를 둔 오차", "rmsle": "비율로 본 오차",
     "avg_decision_cost": "실수에 매긴 점수", "asymmetric_cost": "오차 점수",
     "brier": "확률 오차", "adaptive_ece": "예측 확률과 실제 비율의 차이",
-    "roc_auc": "구별 점수", "log_loss": "잘못된 확신에 매긴 벌점",
+    "roc_auc": "구별 점수", "accuracy": "정답률", "log_loss": "잘못된 확신에 매긴 벌점",
     "ndcg": "우선순위 점수", "hit_rate_at_k": "대상을 한 건 이상 찾은 비율",
     "pinball": "예측 방향에 따라 다르게 매긴 오차",
 }
@@ -1579,6 +1669,8 @@ def _metric_id(label: str) -> str:
 
 
 def _amount(value: float, unit: str, metric: str = "") -> str:
+    if metric == "accuracy":
+        return f"{value:.2%}"
     if unit == "분" and metric == "mae" and abs(value) < 60 and value >= 1 / 60:
         minutes, seconds = divmod(round(value * 60), 60)
         return " ".join(filter(None, [f"{minutes}분" if minutes else "", f"{seconds}초" if seconds else ""]))
@@ -1623,14 +1715,14 @@ def _cost_note(decision: DecisionOverview | None, metric: str) -> str:
     return "실수의 부담을 점수로 비교했습니다. 실제 손실액은 따로 확인해야 합니다."
 
 
-def _priority_note(decision: DecisionOverview, *, phone: bool) -> str:
+def _priority_note(decision: DecisionOverview) -> str:
     """Explain the agreed trade-off without requiring a customer to read cost points."""
     spec = decision.objective_spec
     if not spec or spec.metric_id not in _COST_METRICS:
         return ""
     if spec.metric_id == "avg_decision_cost":
         left, right = "miss_cost", "false_alarm_cost"
-        errors = ("취소를 놓치는 일", "불필요한 확인 전화") if phone else ("놓치는 일", "잘못 고르는 일")
+        errors = ("놓치는 일", "잘못 고르는 일")
     else:
         left, right = "under_cost", "over_cost"
         errors = ("실제보다 적게 예측하는 일", "실제보다 많이 예측하는 일")
@@ -1681,32 +1773,28 @@ def _finding(group: str, found: int, total: int, outcome: str) -> _Finding:
     return _Finding(f"{group} 100건 중", f"약 {rounded}건", outcome, ratio, per_hundred=True)
 
 
-def _binary_findings(result: BinaryOutcome, cancellation: bool) -> tuple[_Finding, ...]:
+def _binary_findings(result: BinaryOutcome) -> tuple[_Finding, ...]:
     actual, chosen = result.found + result.missed, result.found + result.false_alarms
     items = []
     if actual:
-        items.append(_finding("실제로 취소된 예약" if cancellation else "실제로 일어난 사례",
+        items.append(_finding("실제 대상",
                               result.found, actual, "을 찾아냈습니다"))
     if chosen:
-        items.append(_finding("취소될 것으로 본 예약" if cancellation else "일어날 것으로 본 사례",
-                              result.found, chosen, "이 실제로 취소됐습니다" if cancellation else "이 실제로 일어났습니다"))
+        items.append(_finding("예측으로 고른 대상",
+                              result.found, chosen, "이 실제 대상이었습니다"))
     return tuple(items)
 
 
-def _comparison_note(errors: list[MetricComparisonItem], reference: str, cancellation: bool) -> str:
+def _comparison_note(errors: list[MetricComparisonItem], reference: str) -> str:
     if not errors:
         return ""
     missed, extra = errors
     more_found = int(missed.baseline_value - missed.model_value)
     more_false = int(extra.model_value - extra.baseline_value)
-    if cancellation:
-        reference = reference.replace("유형별 과거 비율", "종류별 취소율")
-    event = "취소된 예약" if cancellation else "찾아야 할 대상"
+    event = "실제 대상"
     found = (f"{event}을 {abs(more_found):,}건 {'더' if more_found > 0 else '덜'} 찾았습니다."
              if more_found else "찾아낸 건수는 같았습니다.")
-    if more_false and cancellation:
-        tradeoff = f"취소되지 않은 예약은 {abs(more_false):,}건 {'더' if more_false > 0 else '덜'} 골랐습니다."
-    elif more_false:
+    if more_false:
         tradeoff = f"잘못 고른 건수는 {abs(more_false):,}건 {'늘었습니다' if more_false > 0 else '줄었습니다'}."
     else:
         tradeoff = "잘못 고른 건수는 같았습니다."
@@ -1722,10 +1810,10 @@ def _purpose(decision: DecisionOverview, target: str) -> str:
         return ""
     if use.endswith(("다.", "요.", "다", "요")):
         return use
-    return f"{use.rstrip('.')}에 참고할 수 있습니다."
+    return f"활용 목적 · {use.rstrip('.')}"
 
 
-def _important_slice(report: CustomerFeedbackReport, *, flight_time: bool = False) -> str:
+def _important_slice(report: CustomerFeedbackReport) -> str:
     decision = report.decision_overview
     important = decision.critical_slices if decision else []
     results = [s for s in report.slice_comparisons if s.status == "scored" and s.row_count
@@ -1745,13 +1833,27 @@ def _important_slice(report: CustomerFeedbackReport, *, flight_time: bool = Fals
         unit = _target_label_unit(decision.target)
     before = _amount(focus.rule_score, unit, metric)
     after = _amount(focus.model_score, unit, metric)
-    if flight_time and metric == "mae" and focus.rule_name == report.strongest_rule_name and "시간표" in focus.rule_name:
-        delay = re.fullmatch(r"출발 지연 시간이 (\d+)분 이상인 항공편", label)
-        if delay:
-            label = f"{delay[1]}분 이상 늦게 출발한 항공편"
-        return f"{label} {focus.row_count:,}편에서는 시간표가 평균 {before}, 새 예측이 평균 {after} 빗나갔습니다."
     message = f"{label} {focus.row_count:,}건 · {reference} {before} → 새 예측 {after}"
     return message + (" (성능 하락)" if worse else "")
+
+
+def _confirmation_notice(report: CustomerFeedbackReport) -> tuple[str, str, str]:
+    """Use the released decision only. Hidden scores never enter the customer view."""
+    outcome = next((item.value for item in report.audit_receipts if item.label == "숨은 검증"), None)
+    if outcome == "미달":
+        return (
+            "기준 미달 · 적용 보류", "후보 선정 후 따로 남겨 둔 자료에서 기준을 통과하지 못했습니다",
+            "기존 절차를 유지하세요. 개발 자료에서 오차가 큰 경우를 점검하고 새 자료로 검증하세요.",
+        )
+    if outcome == "통과":
+        return (
+            "적용 보류", "후보 검증은 통과했지만 추가 확인이 필요합니다",
+            "기존 절차를 유지하세요. 정보 누출 여부와 결과의 재현성, 적용 조건을 확인하세요.",
+        )
+    return (
+        "적용 보류", "후보 선정 후 검증을 완료하지 못했습니다",
+        "기존 절차를 유지하세요. 실행 기록에서 중단 원인과 검증 완료 여부를 확인하세요.",
+    )
 
 
 def _brief(report: CustomerFeedbackReport) -> _Brief:
@@ -1817,9 +1919,15 @@ def _brief(report: CustomerFeedbackReport) -> _Brief:
     elif condition and condition.failure_stage == "finalization":
         headline = "최종 예측을 준비하지 못했습니다"
         action = "기존 절차를 유지하고 담당자에게 재실행을 요청하세요."
+    elif code == "search_only":
+        status, headline = "개발 자료 비교 완료", "개발 자료로만 비교했습니다"
+        warning = "독립 평가를 실시하지 않아 실제 업무에서의 성능은 확인되지 않았습니다."
+        action = "개발 결과를 검토하고 기존 업무 절차를 유지하세요."
     elif code in {"ready_for_holdout", "deploy_ml", "deploy_rule"} and not scored:
         status, headline = "평가 대기", "최종 평가가 남았습니다"
         action = "별도로 남겨 둔 자료에서 결과를 확인할 때까지 기존 절차를 유지하세요."
+    elif code == "confirmation_failed" and not scored and not failed:
+        status, headline, action = _confirmation_notice(report)
     elif failed or code in {"no_qualified_candidate", "confirmation_failed", "reject_pipeline"}:
         status = "기준 미달 · 적용 보류"
         headline = "합의한 기준을 통과하지 못했습니다"
@@ -1848,7 +1956,13 @@ def _brief(report: CustomerFeedbackReport) -> _Brief:
         prior_warning = [warning] if warning and warning not in report.deployment_conditions else []
         warning = " · ".join([*prior_warning, *report.deployment_conditions])
 
-    primary = next((row for row in report.comparisons if row.is_primary), None) if scored else None
+    # A development comparison is evidence about model selection only.
+    # Never reuse the independent sample count, decision counts or approval.
+    development = (code == "search_only" and report.holdout_scored is False
+                   and report.comparison_stage == "개발 탐색" and condition is not None
+                   and condition.status == code and condition.selected_bundle_id is not None
+                   and not condition.failure_stage)
+    primary = next((row for row in report.comparisons if row.is_primary), None) if scored or development else None
     # A measured difference in customer units is easier to use than a weighted score.
     # The agreed objective still governs approval and remains primary in the evidence.
     if primary and approved and not ruled and _metric_id(primary.label) in _NUMERIC_SCORES:
@@ -1865,10 +1979,6 @@ def _brief(report: CustomerFeedbackReport) -> _Brief:
         unit = _target_label_unit(decision.target)
     metric_label = _MEASURES.get(metric) or (_short(primary.label) if primary else "") or "평가 점수"
     target = (decision.target if decision else "") or title
-    reservation = bool(report.binary_outcome and not ruled and "예약" in target and "취소" in target
-                       and not re.search("미취소|취소하지 않|취소되지 않|취소 안|취소 없이", target))
-    flight_time = (metric == "mae" and unit == "분" and not ruled
-                   and all(word in target for word in ("게이트", "출발", "도착")))
     values, errors = [], []
     scope, context = "", ""
     findings = ()
@@ -1881,13 +1991,22 @@ def _brief(report: CustomerFeedbackReport) -> _Brief:
         if approved and not same_rule and code != "retain_champion":
             headline = _result_line(primary, metric_label, metric, unit)
         scope = f"검증 {report.evaluation_count:,}건" if report.evaluation_count else "최종 평가"
-        if not ruled:
-            counts = {row.label: row for row in report.comparisons if row.label in _COUNT_LABELS}
-            if len(counts) == len(_COUNT_LABELS):
-                errors = [counts[label] for label in _COUNT_LABELS]
-            context = _important_slice(report, flight_time=flight_time)
-            if report.binary_outcome:
-                findings = _binary_findings(report.binary_outcome, reservation)
+        if development:
+            scope = "개발 자료의 검증 묶음별 평균"
+        elif metric == "accuracy" and report.evaluation_count and not report.primary_slice_id:
+            hits = primary.model_value * report.evaluation_count
+            if 0 <= hits <= report.evaluation_count and isclose(hits, round(hits), rel_tol=0, abs_tol=1e-8):
+                scope = f"검증 {report.evaluation_count:,}건 중 {round(hits):,}건 정답"
+        if not ruled and not development:
+            context = _important_slice(report)
+            # Counts explain a decision policy. A default threshold does not
+            # describe a ranking or probability score agreed with the customer.
+            if metric == "avg_decision_cost":
+                counts = {row.label: row for row in report.comparisons if row.label in _COUNT_LABELS}
+                if len(counts) == len(_COUNT_LABELS):
+                    errors = [counts[label] for label in _COUNT_LABELS]
+                if report.binary_outcome:
+                    findings = _binary_findings(report.binary_outcome)
         if metric == "mae" and primary.baseline_value > 0 and not same_rule:
             gain = 1 - primary.model_value / primary.baseline_value
             if abs(gain) >= 0.0005:
@@ -1901,68 +2020,38 @@ def _brief(report: CustomerFeedbackReport) -> _Brief:
         action = "비교 결과를 확인할 때까지 기존 절차를 유지하세요."
     if findings:
         if approved:
-            headline = "취소될 예약을 얼마나 잘 찾았나요?" if reservation else "얼마나 잘 찾아냈나요?"
-        scope = f"과거 {'예약 ' if reservation else ''}{report.evaluation_count:,}건으로 확인" if report.evaluation_count else "과거 자료로 확인"
-        comparison = _comparison_note(errors, reference, reservation)
+            headline = "실제 대상을 얼마나 잘 찾아냈나요?"
+        scope = f"과거 {report.evaluation_count:,}건으로 확인" if report.evaluation_count else "과거 자료로 확인"
+        comparison = _comparison_note(errors, reference)
         if comparison and "성능 하락" not in context:
             context = comparison
     question, purpose = "", ""
     facts = list(report.consultation_summary.items()) if code in {"failed", "research_budget_exhausted"} else []
     if decision:
-        when = _short(decision.decision_time) or _short(re.split(r"(?<=\.)\s+", decision.decision_time)[0])
-        phone = reservation and ("전화" in decision.action or "전화" in decision.decision_time)
-        if approved:
+        # A column identifier must not erase a timing assumption such as
+        # "after the monthly value is assumed final". Keep the evidence verbatim.
+        timing = decision.decision_time
+        if not _short(timing):
+            timing = re.sub(r"(?<!\S)[a-zA-Z][a-zA-Z0-9_]*(?:\s*값)?[이가](?=\s+확정)", "기록값이", timing)
+        when = _short(timing) or _short(re.split(r"(?<=\.)\s+", timing)[0])
+        if approved or (code == "pending_operations" and report.prediction_template):
             purpose = _purpose(decision, target)
-            if reservation:
-                question = "어떤 예약부터 확인 전화를 걸까요?" if phone else "어떤 예약이 취소될 가능성이 높을까요?"
-                booking = "호텔 예약" if "호텔" in target else "예약"
-                purpose = (f"{booking}마다 취소 가능성을 예측해 먼저 전화할 순서를 알려줍니다."
-                           if phone else f"{booking}마다 취소 가능성을 예측해 어떤 예약부터 확인할지 알려줍니다.")
-                if phone and "대기" in decision.action:
-                    purpose += " 빈방이 생기면 대기 손님에게 더 일찍 연락할 수 있습니다."
-                if phone and not blocking and code == "deploy_ml" and not check:
-                    status = "새 예약으로 시험 필요"
-                    action = "확인 전화 순서를 정할 때만 쓰고, 손님이 직접 취소할 때까지 예약은 유지하세요."
-            elif flight_time:
-                question = "비행기가 몇 분 뒤에 도착할까요?"
-                purpose = "비행기가 출발 게이트를 떠난 뒤 도착 게이트까지 몇 분 걸릴지 예측합니다."
-                if "마중" in decision.error_importance or "마중" in decision.action:
-                    purpose += " 도착지 직원이 마중 나갈 시간을 정할 때 쓸 수 있습니다."
-                headline = f"실제 도착 시각과 평균 {_amount(primary.model_value, unit, metric)} 차이 났습니다"
-                scope = f"과거 항공편 {report.evaluation_count:,}편으로 확인" if report.evaluation_count else "과거 항공편으로 확인"
-                if "알림" in decision.decision_time and "즉시" in decision.decision_time:
-                    when = "출발 알림을 받는 즉시"
-                if "시간표" in reference:
-                    values[0] = ("시간표로 예상", primary.baseline_value)
-                    change = primary.baseline_value - primary.model_value
-                    delta = _amount(abs(change), unit, metric)
-                    difference = (f"시간표보다 평균 {delta} {'덜' if change > 0 else '더'} 빗나갔습니다."
-                                  if change else "시간표와 평균 차이가 같았습니다.")
-                    context = f"{difference} {context}".strip()
-                if "알림" in warning and "수신 기록이 없어" in warning:
-                    warning = "출발 알림이 실제로 얼마나 늦게 왔는지는 기록이 없어 알 수 없습니다."
-                if "시간표" in action and "알림" in action:
-                    status = "사용 전 확인 필요"
-                    action = "실제로 출발 알림을 받은 시각과 그때의 시간표로 다시 시험하세요."
-            elif not purpose and report.binary_outcome:
-                purpose = "새 자료를 넣으면 한 건씩 가능성을 계산해 먼저 확인할 순서를 알려줍니다."
+        else:
+            purpose = action
         if not question and (label := _short(target, 86)) and label not in title:
             facts.append(("예측 대상", label))
         if when:
             facts.append(("예측 시점", when))
         if decision.input_examples and not ruled:
             names = [label for name in decision.input_examples if (label := _short(name, 24))]
-            if flight_time:
-                names = [name.replace("시간표상 게이트 간 예정 소요 시간(분)", "시간표상 소요 시간")
-                         .replace(" 공항 코드", " 공항") for name in names]
             if names:
                 facts.append(("참고한 정보", " · ".join(names[:3])))
         if decision.capacity and not ruled:
             facts.append(("확인할 건수", f"한 번에 최대 {decision.capacity:,}건"))
-        priority = _priority_note(decision, phone=phone) if findings or metric == "mae" else ""
+        priority = _priority_note(decision) if findings or metric == "mae" else ""
         if priority:
             facts.append(("우선한 점", priority))
-        elif not findings and not (flight_time and approved):
+        elif not findings:
             explanation = _cost_note(decision, metric) or {
                 "roc_auc": "실제로 발생한 사례에 더 높은 점수를 주는지 확인했습니다.",
                 "brier": "예측한 확률이 실제 결과와 얼마나 다른지 확인했습니다.",
@@ -1970,17 +2059,34 @@ def _brief(report: CustomerFeedbackReport) -> _Brief:
             }.get(metric)
             if explanation:
                 facts.append(("평가 기준", explanation))
-            elif decision.development_count and report.evaluation_count:
+            elif not development and decision.development_count and report.evaluation_count:
                 facts.append(("사용한 자료", f"예측을 만드는 데 {decision.development_count:,}건, 결과를 확인하는 데 {report.evaluation_count:,}건을 썼습니다."))
-                scope = scope.partition(" · ")[2] or "최종 평가"
+                if metric != "accuracy":
+                    scope = scope.partition(" · ")[2] or "최종 평가"
             elif error := _short(decision.error_asymmetry, 52):
                 facts.append(("평가 기준", error))
-            elif (period := _short(decision.prediction_horizon, 45)) and period != title:
-                facts.append(("예측 범위", period))
+        if (period := _short(decision.prediction_horizon, 70)) and period not in {title, when}:
+            facts.append(("예측 범위", period))
+    if report.consultation_summary.get("별도 대안"):
+        status = f"별도 대안 · {status}"
+        if original := _short(report.consultation_summary.get("처음 요청", ""), 92):
+            facts.insert(0, ("처음 요청", original))
+        facts.insert(0, ("검증 범위", "아래 수치는 상담에서 합의한 대안에만 적용됩니다."))
     if report.primary_slice_id:
         label = _short(report.primary_slice_id, 32)
         population = f"‘{label}’ 구간만 평가" if label else "미리 정한 대상만 평가"
         scope = population + (f" · {scope}" if scope else "")
+    reference_metric = _metric_id(report.primary_metric_name)
+    for item in report.additional_references:
+        stage = "개발 자료에서만 비교" if report.references_development_only else "독립 평가 추가 비교"
+        difference = item.model_value - item.baseline_value
+        change = (_amount(abs(difference), item.unit, reference_metric) + (" 증가" if difference > 0 else " 감소")
+                  if difference else "차이 없음")
+        measure = "평균 절대오차" if reference_metric == "mae" else "제곱평균제곱근 오차"
+        baseline = _amount(item.baseline_value, item.unit, reference_metric)
+        model = _amount(item.model_value, item.unit, reference_metric)
+        facts.append((stage, f"{measure} · {_reference(item.label)} {baseline}, 새 예측 {model} ({change})"))
+    facts.extend((f"별도 연구 · {item.target}", item.note()) for item in report.alternative_results)
     reusable = bool(report.prediction_template and (
         approved and code in {"deploy_ml", "deploy_rule"} and report.prediction_command
         or code == "pending_operations" and scored and report.prediction_guidance))
@@ -1988,47 +2094,9 @@ def _brief(report: CustomerFeedbackReport) -> _Brief:
                   warning, action, reusable, question, purpose, findings)
 
 
-def _illustration(title: str) -> str:
-    """Small vector illustrations also work offline and in print. They contain no result data."""
-    if re.search("항공|비행기|공항|게이트", title):
-        picture = """
-        <circle cx="204" cy="49" r="29" fill="#ffcb66"/>
-        <path d="M7 79a15 15 0 0117-12 22 22 0 0143-2q19-1 23 14zm156 32q3-10 14-10a18 18 0 0135-4q15-1 19 14z" fill="white"/>
-        <path d="M24 127C79 117 137 174 210 125" fill="none" stroke="#43978b" stroke-width="2" stroke-dasharray="4 6"/>
-        <circle cx="24" cy="127" r="5" fill="white" stroke="#087466" stroke-width="3"/>
-        <path d="M217 126c-3-4-14-15-14-24a14 14 0 1128 0c0 9-11 20-14 24" fill="#087466"/>
-        <circle cx="217" cy="102" r="5" fill="#fff"/>
-        <g transform="rotate(-22 127 78)" stroke-linejoin="round">
-          <path d="M96 72L73 32h14l49 39" fill="#17877a"/>
-          <path d="M37 76l-6-28h13l20 20 109-3q15 0 27 11 20 13-6 16H70Q44 91 37 76" fill="#fff" stroke="#07534e" stroke-width="2"/>
-          <path d="M38 77l-6-28h12l22 22-13 13z" fill="#087569"/>
-          <path d="M48 84h157q-1 8-16 8H72q-15 0-24-8" fill="#48bba5"/>
-          <path d="M199 76h-17l-6-7h13z" fill="#123b43"/>
-          <path d="M73 76h90" fill="none" stroke="#13534f" stroke-width="5" stroke-linecap="round" stroke-dasharray="1 11"/>
-          <rect x="118" y="95" width="31" height="12" rx="5" fill="#064d48"/>
-          <path d="M113 84h31l-56 43H67z" fill="#18a08d" stroke="#07534e" stroke-width="1.8"/>
-          <path d="M97 116l-11 10H70l9-10z" fill="#ffcb66"/>
-        </g>"""
-    elif re.search("호텔|객실|투숙|숙박|체크인|리조트", title):
-        windows = "".join(f'<rect x="{x}" y="{y}" width="10" height="13" rx="1.5"/>'
-                          for x in range(83, 166, 20) for y in (56, 80))
-        picture = f"""
-        <circle cx="206" cy="49" r="28" fill="#ffcb66"/>
-        <path d="M4 71q3-9 14-9a17 17 0 0134-5q14 0 18 14zm171 8q5-10 20-10a19 19 0 0137-4q13 1 15 14z" fill="#fff"/>
-        <path d="M42 141V69h160v72M71 45h113v96H71z" fill="#7acad0" stroke="#165951" stroke-width="2"/>
-        <rect x="68" y="38" width="118" height="103" fill="#fff" stroke="#104f4d" stroke-width="2"/>
-        <path d="M63 34h128v9H63zM48 78h14v13H48zm145 0h14v13h-14z" fill="#08786c"/>
-        <g fill="#196e67">{windows}</g>
-        <path d="M107 109h40v32h-40z" fill="#104844"/>
-        <path d="M127 117v24" stroke="#e6faf6" stroke-width="2"/>
-        <path d="M95 102h64l9 13H86z" fill="#ffcb66" stroke="#795729" stroke-width="1.5"/>
-        <path d="M127 33V11l24 8-24 7" fill="#118678" stroke="#114b49" stroke-width="2"/>
-        <g fill="#139580"><ellipse cx="40" cy="112" rx="14" ry="23"/><ellipse cx="208" cy="109" rx="16" ry="25"/></g>
-        <path d="M40 110v32m168-34v34M15 142h219" stroke="#114b49" stroke-width="2.5" stroke-linecap="round"/>
-        <path d="M57 84c-4-5-19-20-19-32a19 19 0 1138 0c0 12-15 27-19 32" fill="#085950"/>
-        <circle cx="57" cy="52" r="8" fill="white"/>"""
-    else:
-        picture = """
+def _illustration() -> str:
+    """Use the same illustration for every task."""
+    picture = """
         <circle cx="192" cy="54" r="35" fill="#ffcb66"/>
         <g transform="rotate(9 130 78)">
           <rect x="90" y="22" width="96" height="123" rx="10" fill="#78cabc" stroke="#125952" stroke-width="2"/>
@@ -2291,15 +2359,12 @@ def _comparison_html(brief: _Brief) -> str:
     context = f'<p class="context">{escape(brief.context)}</p>' if brief.context else ""
     if not brief.findings or not brief.errors or "성능 하락" in brief.context:
         return context
-    cancellation = "예약" in brief.findings[0].group
     reference = brief.values[0][0]
-    if cancellation:
-        reference = reference.replace("유형별 과거 비율", "종류별 취소율")
     missed, extra = brief.errors
     changes = (
-        ("실제로 취소된 예약을 찾아낸 건수" if cancellation else "실제로 일어난 사례를 찾아낸 건수",
+        ("실제 대상을 찾아낸 건수",
          int(missed.baseline_value - missed.model_value)),
-        ("취소되지 않았는데 확인 대상으로 고른 건수" if cancellation else "잘못 고른 건수",
+        ("잘못 고른 건수",
          int(extra.model_value - extra.baseline_value)),
     )
     rows = []
@@ -2327,6 +2392,12 @@ def _guide(report: CustomerFeedbackReport, brief: _Brief) -> tuple[str, str, lis
                 ("실제 업무 조건을 확인하세요.", "예측할 때 필요한 정보가 그 시점에 준비되는지 점검하세요."),
                 ("적용 여부를 다시 검토하세요.", "확인한 조건에 맞춰 다시 검증한 뒤 업무에 쓸지 결정하세요."),
             ]
+        if report.recommendation_code == "search_only":
+            return "", "업무에 적용하기 전에", [
+                ("기존 업무 절차를 유지하세요.", "이번 비교에는 예측 방법을 고르는 데 쓴 자료가 포함됐습니다."),
+                ("예측 시점을 확인하세요.", "그때 실제로 알 수 있었던 정보만 사용했는지 점검하세요."),
+                ("독립 평가를 진행하세요.", "연구에 사용하지 않은 자료에서 같은 기준으로 한 번 확인하세요."),
+            ]
         if report.recommendation_code in _CONSULTATION:
             return "", "상담 후 준비할 일", [
                 ("상담에서 정한 범위를 확인하세요.", "원하는 업무와 지금 가진 자료로 확인할 수 있는 범위를 구분하세요."),
@@ -2342,13 +2413,6 @@ def _guide(report: CustomerFeedbackReport, brief: _Brief) -> tuple[str, str, lis
     if narrative:
         takeaway = narrative.takeaway
         steps = [narrative.prepare, narrative.record, narrative.compare]
-    elif "확인 전화" in brief.question:
-        takeaway = "확인 전화를 걸 대상을 고를 때는 취소를 놓친 경우와 불필요한 연락을 함께 살펴보세요."
-        steps = [
-            "체크인 전에 알 수 있는 예약 정보만 준비하세요.",
-            "전화는 평소대로 걸고 취소 가능성이 높은 예약을 같은 건수만큼 따로 표시하세요.",
-            "결과가 확정되면 두 목록에 실제로 취소된 예약이 각각 몇 건인지 비교하세요.",
-        ]
     else:
         takeaway = "과거 자료에서 얻은 결과가 새 자료에서도 이어지는지 확인하세요."
         steps = [
@@ -2419,16 +2483,22 @@ def render_customer_report_html(report: CustomerFeedbackReport, *, template_avai
     caution = "새 자료로 먼저 확인하세요" if brief.approved else "사용을 보류해 주세요"
     if not brief.approved and brief.reuse:
         caution = "업무에 적용하기 전 확인할 점"
-    if brief.status == "새 예약으로 시험 필요":
-        caution = "새 예약으로 먼저 확인하세요"
-    elif report.recommendation_code in _CONSULTATION:
+    if report.recommendation_code in _CONSULTATION:
         caution = "상담에서 확인한 범위"
     warning = brief.warning or ("현장에서의 효과는 따로 확인해야 합니다." if brief.approved else brief.headline)
     guide = "".join(
         f'<li class="step"><span class="num">{index}</span><div><h3>{escape(label)}</h3><p>{escape(text)}</p></div></li>'
         for index, (label, text) in enumerate(steps, 1)
     )
-    # Leave room for the charts by putting their supporting conditions on the second sheet.
+    # Keep the agreed use, timing and main limitation ahead of the scores.
+    timing = next((value for label, value in brief.facts if label == "예측 시점"), "")
+    caution_text = next((part for part in re.split(r"(?<=\.)\s+|\s+·\s+", warning)
+                         if _short(part, 96)), "")
+    if caution_text:
+        warning = warning.replace(caution_text, "", 1).strip(" ·") or brief.action
+    else:
+        caution_text = "사용 조건을 확인하기 전에는 기존 절차를 유지하세요."
+    lead = " · ".join(filter(None, (timing, caution_text)))
     later = bool(brief.findings)
     fact_size = sum(len(value) for _, value in brief.facts)
     compact_first = len(brief.title) > 36 or len(brief.context) > 100 or (not later and fact_size > 120)
@@ -2446,7 +2516,8 @@ def render_customer_report_html(report: CustomerFeedbackReport, *, template_avai
 <body><main class="{'ready' if brief.approved else 'hold'}">
 <article class="summary{' compact' if compact_first else ''}">
 {mast("결과 요약")}
-<header><div><div class="tag">{escape(brief.status)}</div><h1>{question}</h1>{purpose}</div>{_illustration(brief.title)}</header>
+<header><div><div class="tag">{escape(brief.status)}</div><h1>{question}</h1>{purpose}</div>{_illustration()}</header>
+<p class="intro">{escape(lead)}</p>
 <section>{caption}<div class="blocktitle"><h2>{headline}</h2>{scope}</div>{_chart(brief)}</section>
 {_comparison_html(brief)}{'' if later else conditions}{interpretation}
 {footer(1)}
@@ -2471,6 +2542,11 @@ def render_customer_report_markdown(report: CustomerFeedbackReport) -> str:
     lines = [f"# {_markdown_text(brief.question or brief.title)}", "", f"**{brief.status}**", ""]
     if brief.purpose:
         lines.extend([_markdown_text(brief.purpose), ""])
+    timing = next((value for label, value in brief.facts if label == "예측 시점"), "")
+    if timing:
+        lines.extend([f"**예측 시점** · {_markdown_text(timing)}", ""])
+    if brief.warning:
+        lines.extend([f"**확인할 점** · {_markdown_text(brief.warning)}", ""])
     lines.extend([f"## {_markdown_text(brief.headline)}", ""])
     if brief.findings:
         lines.extend([_markdown_text(brief.scope), ""])
@@ -2494,13 +2570,11 @@ def render_customer_report_markdown(report: CustomerFeedbackReport) -> str:
     if takeaway:
         lines.extend([_markdown_text(takeaway), ""])
     lines.extend(["---", "", f"**{guide_title}**", ""])
-    if brief.warning:
-        lines.extend([f"**확인할 점** · {_markdown_text(brief.warning)}", ""])
     for index, (label, text) in enumerate(steps, 1):
         lines.append(f"{index}. **{_markdown_text(label)}** · {_markdown_text(text)}")
     lines.append("")
     if brief.facts:
-        lines.extend(f"- **{_markdown_text(label)}** · {_markdown_text(value)}" for label, value in brief.facts)
+        lines.extend(f"- **{_markdown_text(label)}** · {_markdown_text(value)}" for label, value in brief.facts if label != "예측 시점")
         lines.append("")
     lines.append(f"**다음 단계** · {_markdown_text(brief.action)}")
     return "\n".join(lines) + "\n"

@@ -29,6 +29,29 @@ def _clocked(rows):
     return frame
 
 
+@pytest.mark.parametrize("out_of_order", [False, True])
+def test_month_lag_uses_the_actual_calendar_month_even_across_leap_days(out_of_order):
+    rules = parse_temporal_rules({
+        "a": {"operation": "month_lag", "periods": 12},
+        "b": {"operation": "month_lag", "periods": 1},
+    }, chronological=True, task="regression")
+    recipe = SimpleNamespace(temporal_rule_baselines=rules, target_col="value", origin_col="issue",
+                             target_on_col="target_day", available_on_col="publication", group_col="series",
+                             history_policy="rolling_observed")
+    source = _clocked([
+        ("x", "2019-02-28", "2019-02-28", "2019-02-28", 7),
+        ("x", "2020-02-29", "2020-02-29", "2020-02-29", 12),
+        ("x", "2020-03-31", "2020-03-31", "2021-03-31" if out_of_order else "2020-03-31", 23),
+        ("x", "2021-02-28", "2021-02-28", "2021-02-28", 26),
+        ("y", "2020-02-29", "2020-02-29", "2020-02-29", 50),
+    ])
+    evaluation = _clocked([("x", date, date, date, 999)
+                           for date in ("2021-03-31", "2021-02-28", "2020-02-29")])
+    result = predict_temporal_rules(recipe, source, evaluation, fallback=-1)
+    np.testing.assert_array_equal(result["temporal:a"], [-1 if out_of_order else 23, 12, 7])
+    np.testing.assert_array_equal(result["temporal:b"], [26, -1, -1])
+
+
 def test_temporal_rules_use_only_mature_prior_same_series_outcomes():
     rules = parse_temporal_rules({
         "previous": {"operation": "lag", "periods": 1},

@@ -1,4 +1,4 @@
-"""Project source *metadata* onto the small vocabulary available to consultation."""
+"""Project measured structure and verified metadata for consultation."""
 
 import re
 from datetime import date, datetime, time, timedelta
@@ -22,91 +22,11 @@ _COLUMN_ALTERNATIVES = re.compile(r"(?<=[^\W\d_])/(?=[^\W\d_]+ )")
 _COLUMN_CAPTION_SEPARATOR = re.compile(r"(?<=[\w)]): (?=[^\W\d_])")
 _SECRET = re.compile(r"(?:KGAT_|sk-(?:proj-|svcacct-)?|gh[pousr]_|AKIA)[\w-]{10,}|\d{7,}", re.I)
 
-# Match physical column names, never descriptions, ontology gaps or sample values.
-_SIGNAL_NAMES = {
-    "sales": {"sales", "saleamount", "salesamount", "unitssold", "salesunits", "soldquantity", "salesqty",
-              "salesquantity", "hourssale", "salesvolume", "판매량", "판매수량", "매출액"},
-    "inventory_quantity": {"onhand", "onhandqty", "onhandunits", "stockonhand", "quantityonhand",
-                           "inventoryunits", "inventoryquantity", "inventorylevel", "availablestock",
-                           "stockqty", "inventoryqty", "stockquantity", "openingstockqty", "가용재고", "재고수량"},
-    "stock_status": {"hoursstockstatus", "stockhour622cnt", "stockout", "stockoutflag", "stockouthours",
-                     "instock", "instockflag", "stockstatus", "availabilityflag", "품절여부", "품절시간"},
-    "confirmed_inbound": {"confirmedinbound", "confirmedinboundqty", "confirmedinboundquantity",
-                          "confirmedinboundunits", "확정입고량", "확정입고수량"},
-    "inbound_receipts": {"receivedqty", "quantityreceived", "inboundqty", "receivedat", "입고량", "입고일시"},
-    "supplier_cutoff": {"supplierordercutoff", "suppliercutoff", "nextsuppliercutoff", "ordercutoff",
-                        "발주마감", "발주마감시각"},
-    "price": {"price", "unitprice", "sellingprice", "단가", "판매가격"},
-    "discount": {"discount", "discountrate", "discountamount", "할인율", "할인액"},
-    "promotion": {"activityflag", "promotion", "promotionflag", "promoflag", "promotionid", "행사여부"},
-    "holiday": {"holiday", "holidayflag", "isholiday", "공휴일", "휴일여부"},
-    "weather": {"precpt", "precipitation", "rainfall", "temperature", "avgtemperature", "humidity",
-                "avghumidity", "avgwindlevel", "기온", "강수량"},
-    "shipping": {"shippedat", "deliveredat", "deliverydate", "orderdeliveredcustomerdate",
-                 "trackingstatus", "shippingstatus", "배송상태", "배송완료일"},
-    "clickstream": {"clickevent", "clickid", "clicktype", "pageview", "buttonevent", "buttonclick", "클릭이벤트"},
-}
-_INVOICE_KEYS = {"invoice", "invoiceno", "invoiceid", "orderid", "orderno", "주문번호", "송장번호"}
-_OPERATIONS = {
-    "production": {"production", "productionqty", "producedquantity", "productionvolume", "생산", "생산량"},
-    "factory_issue": {"factoryissue", "factoryissues", "factoryoutbound", "공장반출", "공장출고", "출고이슈"},
-    "dispatch": {"dispatch", "dispatched", "dispatchdate", "dispatchtime", "distributor_dispatch",
-                 "deliverytodistributor", "deliverytodistributors", "배차", "배차시각", "출고", "출고량"},
-    "delivery": {"delivery", "deliverydate", "deliveredat", "leadtime", "deliveryleadtime", "shippingdays",
-                 "deliverytodistributor", "deliverytodistributors", "distributor_dispatch", "배송", "배송일", "리드타임"},
-    "customer_behavior": {"click", "clicks", "clickevent", "pageview", "view", "session", "sessionid", "cart",
-                          "addtocart", "buttonevent", "클릭", "장바구니", "세션", "페이지조회"},
-    "returns": {"return", "returns", "returned", "returnqty", "returnflag", "refund", "cancellation",
-                "cancelled", "canceled", "cancelledat", "반품", "반품량", "취소", "취소여부"},
-}
-_MEASURE_SUFFIXES = ("units","tonnes","tons","kg","count","qty","quantity","amount","volume","days","hours","량","수량")
-_KEYS = {
-    "date": {"date", "day", "origin", "businessdate", "orderdate", "invoicedate", "eventdate", "observationdate",
-             "servicedate", "transactiondate", "calendardate", "timestamp", "날짜", "일자", "영업일"},
-    "region": {"region", "regionid", "regioncode", "city", "cityid", "citycode", "district", "country",
-               "countrycode", "postalcode", "지역", "도시", "국가"},
-    "category": {"category", "categoryid", "groupcode", "subgroupcode", "productgroup", "categorycode",
-                 "카테고리", "상품군"},
-    "site": {"site", "siteid", "facility", "facilityid", "store", "storeid", "branchid", "plant", "plantid",
-             "warehouseid", "storagelocation", "매장", "시설", "창고"},
-    "item": {"item", "itemid", "itemcode", "sku", "skuid", "productcode", "productid", "stockcode",
-             "품목코드", "상품코드"},
-}
-_ENRICHMENTS = (
-    ("calendar", {"date"}, "Use the calendar edition published by origin; verify jurisdiction and effective date."),
-    ("weather_forecast", {"date","region"}, "Match location and valid date; require forecast issue time at or before origin."),
-    ("traffic_mobility", {"date","region"}, "Check geographic coverage, reporting lag and the available historical vintage."),
-    ("macro_price_index", {"date","region"}, "Use the release available at origin; do not substitute later revised figures."),
-    ("category_price_index", {"date","category"}, "Verify category mapping, effective period, release time and vintage."),
-)
-_RETAIL_KEYS = {"customerid", "customer", "buyerid", "sellingprice", "unitprice", "price", "고객번호", "판매단가"}
-_AS_OF_NOTES = [
-    "열의 존재는 결정 시점의 조회 가능성을 보장하지 않는다. 최초 조회 시각과 마감 시각을 대조한다.",
-    "판매·품절·실측 날씨와 사후 집계는 결정 전에 확정된 과거 기록만 검토한다.",
-    "할인·행사·휴일은 당시 공지본이나 버전 기록이 있어야 사전 입력으로 쓸 수 있다.",
-    "품절 기록만으로 놓친 수요, 남은 수량, 확정 입고량을 알 수 없다.",
-]
 _DECISION_NOTES = [
     "열의 존재와 결정 전에 받은 값을 구분한다. 사건 시각, 최초 수신 시각, 정답 확정 시각을 대조한다.",
     "사전 공표 자료는 그때 공개됐던 판본을 확인한다. 이후 수정치와 사후 실측치는 과거 결정을 재현할 때 제외한다.",
     "공통 키의 단위, 시간대, 행 중복과 합산 가능성을 확인한 뒤 외부 자료를 연결하고 행동 단위를 정한다.",
 ]
-_DIMENSION_NAMES = set().union(*_KEYS.values())
-
-# A quantity is distinct from an order ID, price or status. Prefixes identify
-# the direction of recorded orders, not a particular dataset or customer.
-_ORDER_ROOTS = {"order", "orders", "ordered", "주문", "발주"}
-_ORDER_PARTIES = {"", "purchase", "sales", "customer", "buyer", "supplier", "distributor"}
-_ORDER_UNITS = {"units", "qty", "quantity", "count", "cnt", "tonnes", "tons", "kg", "volume", "량", "수량", "건수"}
-_EXTRA_SIGNALS = {
-    "orders": {"orders", "주문량", "발주량"} | {
-        party + root + unit for party in _ORDER_PARTIES for root in _ORDER_ROOTS for unit in _ORDER_UNITS
-    },
-    "usage_count": {
-        root + unit for root in ("use", "usage", "uses", "visit", "visits", "rental", "rentals", "이용", "사용", "방문", "대여")
-        for unit in ("cnt", "count", "건수", "횟수")
-    },
-}
 _NUMERIC_TYPES = {"integer", "number", "integer[]", "number[]"}
 _TEMPORAL_TYPES = {"date", "timestamp"}
 _COLUMN_CARDINALITIES = {"unique", "mostly_unique", "repeated", "low", "constant"}
@@ -117,19 +37,12 @@ _GENERIC_SIGNALS = {
     "indicator": set(),
     "numeric_measure": set(),
 }
-_OUTCOMES = ("sales", "orders", "usage_count", "stock_status", "production", "factory_issue", "dispatch",
-             "delivery", "returns", "inventory_quantity", "inbound_receipts")
-_TOTAL_CANDIDATES = {"sales", "orders", "usage_count", "production", "factory_issue", "dispatch", "count"}
 _CLOCK_FACTS_VERSION = "consultation-source-clock-facts.v1"
 _PUBLICATION_KINDS = {"listed_modification_date", "press_release_date", "gazette_date"}
 _TIME_WORDS = re.compile(r"(?<=[a-z])(?=[A-Z])|[\W_]+")
 _ADMIN_DATES = {"published", "publication", "release", "received", "confirmed", "effective", "valid",
                 "issue", "modified", "updated", "ingested", "processed", "loaded", "cutoff", "deadline"}
 _DNS_HOST = re.compile(r"(?=.{1,253}\Z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}\Z")
-
-
-def _key(name):
-    return re.sub(r"[\W_]+", "", name.casefold())
 
 
 def _name(value):
@@ -144,6 +57,12 @@ def _column_name(value):
     if not isinstance(value, str):
         return _name(value)
     normalized = _COLUMN_APOSTROPHE.sub(" ", value)
+    # Permit measurement exponents and spelled-out units in a parenthesized caption.
+    normalized = re.sub(
+        r"\([\w .,^()-]*?\)",
+        lambda match: re.sub(r"(?<=[^\W\d_])(?:\^(?=\d)|,(?= [^\W\d_]))", " ", match[0]),
+        normalized,
+    )
     if normalized.count("/") == 1 and "." not in normalized:
         normalized = _COLUMN_ALTERNATIVES.sub(" ", normalized)
     if normalized.count(":") == 1:
@@ -340,7 +259,7 @@ def _inferred_date(column, parts):
 def _generic_signal(column, parts):
     data_type = column["data_type"]
     profile = column.get("column_profile", {})
-    if _identifier(column, parts) or _key(column["name"]) in _DIMENSION_NAMES or _inferred_date(column, parts):
+    if _identifier(column, parts) or _inferred_date(column, parts):
         return None
     if data_type in {"boolean", "boolean[]"}:
         return "indicator"
@@ -405,149 +324,44 @@ def _safe_columns(table, table_id, clocks, case_id, episode_id, *, column_profil
     return columns
 
 
-def _signals(tables, *, legacy, extended=False, physical_names_only=False, column_profiles=False):
-    vocabulary = dict(_SIGNAL_NAMES)
-    if not legacy:
-        for kind, aliases in _OPERATIONS.items():
-            roots = {_key(alias) for alias in aliases}
-            vocabulary[kind] = roots | {base + suffix for base in roots for suffix in _MEASURE_SUFFIXES}
-    if extended:
-        vocabulary.update(_EXTRA_SIGNALS)
-    if column_profiles:
-        vocabulary.update(dict.fromkeys(_GENERIC_SIGNALS, ()))
-    signals = {kind: {"status": "not_identified", "columns": [], "known_in_advance": False}
-               for kind in vocabulary}
-    for table in tables:
-        documented = extended and table["source_status"] == "documented"
-        if table["source_status"] != "profiled" and not documented:
+def structural_evidence(content):
+    """Project measured structure and verified roles without assigning an industry."""
+    signals, keys = {}, []
+    missing = {}
+    available = set()
+    roles = {(entry["table_id"], entry["column"]): entry["role"]
+             for entry in content.get("publisher_column_roles", ())}
+    for table in content["tables"]:
+        if table["source_status"] != "profiled":
             continue
-        names = {_key(col["name"]) for col in table["columns"]}
-        retail_invoice = bool(names & _INVOICE_KEYS) and bool(names & _RETAIL_KEYS)
-        for col in table["columns"]:
-            if extended and LABEL_COLUMN.search(col["name"]):
-                continue
-            name = _key(col["name"])
-            generic = _generic_signal(col, _words(col["name"])) if column_profiles and not documented else None
-            for kind, aliases in vocabulary.items():
-                if documented and kind not in _EXTRA_SIGNALS:
-                    continue
-                if kind in _EXTRA_SIGNALS and col["data_type"] not in _NUMERIC_TYPES | {"unknown"}:
-                    continue
-                invoice_units = kind == "sales" and name in {"quantity", "qty", "수량"} and retail_invoice
-                wide_measure = (not physical_names_only and kind in _OPERATIONS and _key(table["table_id"]) in aliases
-                                and col["data_type"] in {"integer","number"} and name not in _DIMENSION_NAMES)
-                if name in aliases or invoice_units or wide_measure or kind == generic:
-                    signal = signals[kind]
-                    ref = {"table_id": table["table_id"], "column": col["name"]}
-                    if documented:
-                        if signal["status"] in {"not_identified", "documented_column"}:
-                            signal["status"] = "documented_column"
-                            signal["columns"].append(ref)
-                        continue
-                    if signal["status"] == "documented_column":
-                        signal["columns"].clear()
-                    if col["missing_rate"] == 1:
-                        if signal["status"] != "observed_column":
-                            signal["status"] = "all_missing"
-                            signal["columns"].append(ref)
-                        continue
-                    if signal["status"] == "all_missing":
-                        signal["columns"].clear()
-                    signal["status"] = "observed_column"
-                    signal["columns"].append(ref)
-                    if col["availability"] == "known_in_advance":
-                        signal["known_in_advance"] = True
-    return signals
-
-
-def _dimensions(table, *, extended=False, verified_roles=(), column_profiles=False):
-    found = {}
-    verified = {role["column"]: role["role"] for role in verified_roles if role["table_id"] == table["table_id"]}
-    for column in table["columns"]:
-        if column["missing_rate"] == 1 or column["availability"] == "after_outcome":
-            continue
-        name = column["name"]
-        parts = _words(name) if extended else ()
-        roles = []
-        for role, aliases in _KEYS.items():
-            matched = _key(name) in aliases
-            if parts and role == "date":
-                date_suffix = parts[-1] in {"date", "dt"}
-                temporal = column["data_type"] in {"date", "timestamp"}
-                matched |= date_suffix and _ADMIN_DATES.isdisjoint(parts) and (
-                    temporal or (_key(name) == "dt" and table["time_resolution"] in {"day", "week", "month"})
-                )
-            if column_profiles and role == "date":
-                matched |= _inferred_date(column, parts)
-            if name in verified:
-                matched = verified[name] == role
-            if matched:
-                roles.append(role)
-        if not roles and column_profiles and name not in verified:
-            profile = column.get("column_profile", {})
-            cardinality = profile.get("cardinality")
-            if _identifier(column, parts):
-                if cardinality == "unique":
-                    roles.append("record_key")
-                elif cardinality in {"low", "repeated", "mostly_unique"}:
-                    roles.append("entity")
-            elif column["data_type"] == "text" and cardinality == "low":
-                roles.append("category")
-        for role in roles:
-            found.setdefault(role, []).append(name)
-    return found
-
-
-def _join_diagnosis(tables, *, extended=False, verified_roles=(), column_profiles=False):
-    keys, grains, opportunities = [], [], []
-    profiled = [table for table in tables if table["source_status"] == "profiled"]
-    layouts = {t["table_id"]: _dimensions(t, extended=extended, verified_roles=verified_roles,
-                                          column_profiles=column_profiles) for t in profiled}
-    for table in profiled:
         table_id = table["table_id"]
-        found = layouts[table_id]
-        keys.extend({"table_id": table_id, "dimension": role, "columns": cols} for role, cols in found.items())
-        dimensions = [role for role in found if role not in {"date", "record_key"}]
-        if "date" not in found:
-            if dimensions:
-                grains.append({"table_id": table_id, "observed_dimensions": dimensions,
-                               "time_resolution": table["time_resolution"], "rollup_candidates": [],
-                               "verification": "Verify the object key and effective dates before using this lookup."})
-            continue
-        candidates = [[d, "date"] for d in dimensions if extended or d != "item"] + [["date"]]
-        lookups = []
-        for other_id, other in layouts.items():
-            if other_id == table_id or "date" in other:
+        for col in table["columns"]:
+            name = col["name"]
+            if col["availability"] == "after_outcome":
                 continue
-            # A shared role alone (e.g. city vs country) does not establish a common identifier.
-            for dimension in ("item", "site", "category", "entity"):
-                left = {_key(c): c for c in found.get(dimension, [])}
-                right_columns = other.get(dimension, [])
-                if dimension == "entity":
-                    right_columns = [*right_columns, *other.get("record_key", [])]
-                right = {_key(c): c for c in right_columns}
-                shared = sorted(left.keys() & right.keys())
-                if len(shared) != 1:
-                    continue
-                for upper in sorted((other.keys() - found.keys()) & {"region", "category", "site"}):
-                    lookup = {"lookup_table": other_id, "left_column": left[shared[0]],
-                              "right_column": right[shared[0]], "adds_dimension": upper}
-                    lookups.append(lookup)
-                    if [upper, "date"] not in candidates:
-                        candidates.append([upper, "date"])
-                    for category, needed, caution in _ENRICHMENTS:
-                        if upper in needed and needed <= found.keys() | {upper}:
-                            opportunities.append({"table_id": table_id, "category": category, "key_dimensions": sorted(needed),
-                                                  "status": "candidate_via_lookup", "via": lookup, "as_of_caution": caution})
-        grains.append({"table_id": table_id, "observed_dimensions": [*dimensions, "date"],
-                       "time_resolution": table["time_resolution"], "rollup_candidates": candidates,
-                       "candidate_lookups": lookups,
-                       "verification": "Verify key namespace, many-to-one mapping, effective dates and additivity before rollup."})
-        for category, needed, caution in _ENRICHMENTS:
-            if needed <= found.keys():
-                opportunities.append({"table_id":table_id,"category":category,"key_dimensions":sorted(needed),
-                                      "status":"candidate","as_of_caution":caution})
-    return {"joinable_keys":keys, "enrichment_opportunities":opportunities, "supported_grains":grains}
+            if col.get("missing_rate") == 1:
+                missing.setdefault(name, []).append(dict(table_id=table_id, column=name))
+                continue
+            available.add(name)
+            parts = _words(name)
+            role = roles.get((table_id, name))
+            if not role and _inferred_date(col, parts):
+                role = "date"
+            if not role and _identifier(col, parts):
+                role = "record_key" if col.get("column_profile", {}).get("cardinality") == "unique" else "entity"
+            if role and role != "measure":
+                keys.append(dict(table_id=table_id, dimension=role, columns=[name]))
+                continue
+            kind = role or _generic_signal(col, parts)
+            if kind:
+                signals.setdefault(kind, dict(status="observed_column", columns=[]))["columns"].append(
+                    dict(table_id=table_id, column=name))
+    for name, refs in missing.items():
+        if name not in available:
+            signals.setdefault(name, dict(status="all_missing", columns=refs))
+    content.update(signals=signals, joinable_keys=keys)
+    for field in ("decision_opportunities", "enrichment_opportunities", "supported_grains"):
+        content.pop(field, None)
 
 
 def _source_proof(entry, allowed_kinds):
@@ -597,7 +411,7 @@ def _public_source_facts(metadata, tables, case_id, episode_id):
     roles = []
     for entry in eligible("column_roles"):
         role, table, name = entry.get("role"), entry["table_id"], entry.get("column")
-        if not isinstance(role, str) or role not in _KEYS.keys() | {"measure"}:
+        if not isinstance(role, str) or role not in {"date", "region", "category", "site", "item", "measure"}:
             continue
         if not isinstance(name, str) or name not in columns[table] or reserved_identifier(name):
             continue
@@ -642,81 +456,6 @@ def _public_source_facts(metadata, tables, case_id, episode_id):
     return windows, roles
 
 
-def _decision_opportunities(tables, verified_roles, *, column_profiles=False):
-    options = []
-    for table in tables:
-        status, period, resolution = table["source_status"], table["observation_period"], table["time_resolution"]
-        if status not in {"profiled", "documented"} or not period or resolution == "unknown":
-            continue
-        start, end = (date.fromisoformat(period[key]) for key in ("start", "end"))
-        if start == end or (resolution == "month" and (start.year, start.month) == (end.year, end.month)):
-            continue
-        if resolution == "week" and start.isocalendar()[:2] == end.isocalendar()[:2]:
-            continue
-        keys = _dimensions(table, extended=True, verified_roles=verified_roles, column_profiles=column_profiles)
-        keys.pop("record_key", None)
-        if "date" not in keys or not (keys.keys() - {"date"}):
-            continue
-        table_id = table["table_id"]
-        columns = {c["name"]: c for c in table["columns"]}
-        measures = {}
-        # A better-profiled table elsewhere cannot replace this table's own
-        # evidence. A table title alone does not identify a numeric column.
-        signals = _signals([table], legacy=False, extended=True, physical_names_only=True,
-                           column_profiles=column_profiles)
-        outcomes = (*_OUTCOMES, *_GENERIC_SIGNALS) if column_profiles else _OUTCOMES
-        key_columns = {name for names in keys.values() for name in names}
-        for role in outcomes:
-            for ref in signals[role]["columns"]:
-                if ref["column"] in measures:
-                    continue
-                col = columns[ref["column"]]
-                if role in _GENERIC_SIGNALS and (
-                    col["name"] in key_columns or col["availability"] in {"static", "known_in_advance"}
-                ):
-                    continue
-                if col["data_type"] in _NUMERIC_TYPES | {"boolean", "boolean[]"} and col["missing_rate"] != 1:
-                    measures[col["name"]] = role
-        for record in verified_roles:
-            if record["table_id"] == table_id and record["role"] == "measure":
-                col = columns[record["column"]]
-                if col["data_type"] in _NUMERIC_TYPES and col["missing_rate"] != 1:
-                    measures.setdefault(col["name"], "recorded_measure")
-        if not measures:
-            continue
-
-        def add(kind, names, question, checks):
-            options.append({
-                "kind": kind, "status": "hypothesis", "table_id": table_id, "source_status": status,
-                "question": question, "grouping_keys_to_check": keys, "time_resolution": resolution,
-                "calendar_days_in_reported_period": (end - start).days + 1, "complete_time_series_verified": False,
-                "measure_columns": [{"column": n, "signal": measures[n], "availability": columns[n]["availability"],
-                                     "missing_rate": columns[n]["missing_rate"]} for n in names],
-                "checks": ["verify_observation_coverage", "verify_receipt_before_decision", *checks],
-            })
-
-        totals = [n for n, role in measures.items() if role in _TOTAL_CANDIDATES and
-                  columns[n]["data_type"] in {"integer", "number"}]
-        if totals:
-            add("aggregate_to_action_grain", totals,
-                "지금 보는 수치를 실제로 한 번에 처리하는 단위로 묶으면 어느 곳에 먼저 손을 쓸지 정하기 쉬워질까요?",
-                ["confirm_action_grain", "verify_key_uniqueness_and_additivity", "align_measure_units"])
-        if status != "profiled":
-            continue
-        if len(set(measures.values())) >= 2:
-            add("compare_recorded_outcomes", measures,
-                "지금 보시는 표와 함께, 같은 대상에 기록된 다른 결과까지 보면 먼저 확인할 대상이 달라질까요?",
-                ["choose_outcome_with_customer", "compare_to_existing_order", "exclude_later_outcomes_from_inputs"])
-        slots = [n for n in measures if columns[n]["data_type"].endswith("[]") and
-                 {"hour", "hours", "hourly", "minute", "minutes"} & {s.casefold() for s in _TIME_WORDS.split(n)}]
-        if slots:
-            add("align_outcome_with_work_window", slots,
-                "하루 전체 합계와 직원이 일하는 시간대의 결과를 따로 보면, 기존 순서에서 놓치는 대상을 확인할 수 있을까요?",
-                ["verify_slot_timestamps_and_missing_slots", "separate_predecision_inputs_and_later_outcome",
-                 "agree_action_and_comparison_with_customer"])
-    return options
-
-
 def _published_period(metadata, table, case_id, episode_id):
     """Bind the date envelope to the selected file hash (and worksheet, if any)."""
     expected = table.get("sha256")
@@ -748,7 +487,7 @@ def _source_status(table, external, descriptions_only):
 
 def build_data_capability_summary(profile: dict, *, table_ids=None, case_id=None, episode_id=None,
                                   source_metadata=None, descriptions_only=False, legacy=False,
-                                  opportunity_metadata=True, column_profile_metadata=True) -> dict:
+                                  opportunity_metadata=True, column_profile_metadata=True, structural_only=True) -> dict:
     """Accept a Model Lab profile, ontology inventory or structured file descriptions.
 
     Read only schema metadata. Unknown rates/clocks stay unknown. Project an
@@ -805,8 +544,9 @@ def build_data_capability_summary(profile: dict, *, table_ids=None, case_id=None
         grain = table.get("grain", "")
         resolution = table.get("time_resolution", table.get("granularity"))
         if resolution is None and legacy:
-            resolution = {"원본 송장품목 관측 행": "event", "매장×상품×영업일": "day",
-                          "하루 한 행": "day"}.get(grain, "unknown")
+            from . import _capabilities_v1
+
+            resolution = _capabilities_v1.resolution(grain)
         elif resolution is None and isinstance(grain, str):
             units = {"hour": r"\bhour(?:ly)?\b|시간별", "day": r"\b(?:daily|day|date)\b|영업일|일별|하루",
                      "week": r"\bweek(?:ly)?\b|주별|주간", "month": r"\bmonth(?:ly)?\b|월별|월간",
@@ -835,18 +575,19 @@ def build_data_capability_summary(profile: dict, *, table_ids=None, case_id=None
             "time_resolution": resolution if isinstance(resolution, str) and resolution in _RESOLUTION else "unknown",
         })
     result = {"schema_version": VERSION, "tables": safe_tables,
-              "signals": _signals(safe_tables, legacy=legacy, extended=extended, column_profiles=column_profiles),
-              "as_of_cautions": list(_AS_OF_NOTES if legacy else _DECISION_NOTES)}
+              "as_of_cautions": list(_DECISION_NOTES)}
     verified_roles = []
     if extended:
         windows, verified_roles = _public_source_facts(source_metadata, safe_tables, case_id, episode_id)
         result["publication_windows"] = windows
         result["publisher_column_roles"] = verified_roles
-        result["decision_opportunities"] = _decision_opportunities(safe_tables, verified_roles,
-                                                                   column_profiles=column_profiles)
-    if not legacy:
-        result.update(_join_diagnosis(safe_tables, extended=extended, verified_roles=verified_roles,
-                                      column_profiles=column_profiles))
+    if structural_only and not legacy:
+        structural_evidence(result)
+    else:
+        from . import _capabilities_v1
+
+        _capabilities_v1.add_context(result, legacy=legacy, extended=extended, verified_roles=verified_roles,
+                                     column_profiles=column_profiles)
     if any(item.get("artifact_scope") == "test_only" for item in (profile, source_metadata or {}, *selected.values())):
         result["artifact_scope"] = "test_only"
     elif profile.get("artifact_scope") == "service":

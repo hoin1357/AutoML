@@ -7,6 +7,7 @@ from shutil import copytree
 
 import pytest
 
+from harness.broker._capabilities_v1 import project as project_v1
 from harness.broker import (AutoMessageBroker, BrokerError, ContextBuilder, PromptRelease, RoleArtifact,
                             RoleScope, ScriptedTransport, build_data_capability_summary, provider_schema,
                             replay_consultation)
@@ -87,9 +88,9 @@ def test_original_envelope_and_provider_schema_contract():
 
 def test_structural_column_metadata_preserves_safe_display_punctuation():
     columns = ["Vendor's category", "Buyer’s code", "Regular/expedited delivery"]
-    summary = build_data_capability_summary({"tables": [{"table_id": "orders", "columns": columns}]})
+    summary = project_v1({"tables": [{"table_id": "orders", "columns": columns}]})
     assert [item["name"] for item in summary["tables"][0]["columns"]] == columns
-    assert build_data_capability_summary(summary) == summary
+    assert project_v1(summary) == summary
 
 
 @pytest.mark.parametrize(("table_id", "column"), [
@@ -102,11 +103,12 @@ def test_structural_column_metadata_preserves_safe_display_punctuation():
 ])
 def test_punctuation_does_not_admit_locators_or_secrets(table_id, column):
     with pytest.raises(ValueError, match="Invalid metadata identifier"):
-        build_data_capability_summary({"tables": [{"table_id": table_id, "columns": [column]}]})
+        project_v1({"tables": [{"table_id": table_id, "columns": [column]}]})
 
 
 @pytest.mark.parametrize("kind", ["data_profile", "data_capability_summary", "file_descriptions"])
-def test_metadata_is_reprojected_on_every_entry(kind):
+@pytest.mark.parametrize("version", [None, "2.4.0"])
+def test_metadata_is_reprojected_on_every_entry(kind, version):
     raw = {"case_id": "D23", "tables": [
         {"table_id": "sales", "rows": [{"buyer": "PII_CANARY"}], "time_resolution": "hour",
          "observation_period": {"start": "2024-01-01", "end": "2024-01-31", "details": "HIDDEN"},
@@ -118,14 +120,18 @@ def test_metadata_is_reprojected_on_every_entry(kind):
         "target_sign_counts": {"positive": 12345678}, "other_customers": ["UNRELATED_CUSTOMER"]}
     ref = artifact("D23", kind, raw)
     scope = RoleScope("D23", "ep", "consultation", "CONSULTING")
-    message = ContextBuilder(PromptRelease.load(PROMPTS)).build(scope, (ref,)).messages[1][1]
+    message = ContextBuilder(PromptRelease.load(PROMPTS, version=version)).build(scope, (ref,)).messages[1][1]
     projected = json.loads(message)["artifacts"][0]["content"]
     assert projected["tables"][0]["columns"] == [
         {"name": "units_sold", "data_type": "integer", "nullable": True, "missing_rate": .25, "availability": "unknown"}]
     assert projected["tables"][0]["observation_period"]["end"] == "2024-01-31"
     assert projected["tables"][0]["time_resolution"] == "hour"
-    assert projected["signals"]["inventory_quantity"]["status"] == "not_identified"
-    assert projected == build_data_capability_summary(projected)
+    if version:
+        assert projected["signals"]["inventory_quantity"]["status"] == "not_identified"
+        assert projected == project_v1(projected, column_profile_metadata=False)
+    else:
+        assert "inventory_quantity" not in projected["signals"]
+        assert projected == build_data_capability_summary(projected)
     for sentinel in ("CANARY", "HIDDEN", "SECRET_RESERVED", "FORGED", "SPOOFED", "12345678", "UNRELATED_CUSTOMER", ".12345"):
         assert sentinel not in message
 
@@ -149,14 +155,14 @@ def test_raw_profile_measured_rates_and_development_profile_drops_outcomes(tmp_p
     path = tmp_path / "orders.csv"
     path.write_text("Invoice,Quantity,Customer ID\nA,1,buyer_private\nB,3,\n", encoding="utf-8")
     raw = inspect_sources({"orders": path}, include_missing_rates=True)
-    summary = build_data_capability_summary(raw)
+    summary = project_v1(raw)
     columns = {col["name"]: col for col in summary["tables"][0]["columns"]}
     assert columns["Customer ID"]["missing_rate"] == .5
     assert "buyer_private" not in json.dumps(summary)
     assert summary["signals"]["sales"]["status"] == "observed_column"
-    old = build_data_capability_summary(inspect_sources({"orders": path}))
+    old = project_v1(inspect_sources({"orders": path}))
     assert all(col["missing_rate"] is None for col in old["tables"][0]["columns"])
-    dev = build_data_capability_summary({"schema_version": "model-lab-development-profile.v1",
+    dev = project_v1({"schema_version": "model-lab-development-profile.v1",
                                          "first_origin": "2020-01-01", "last_origin": "2021-01-01",
                                          "target_sign_counts": {"private_outcome": 10}})
     assert dev["development_origin_period"] == {"start": "2020-01-01", "end": "2021-01-01"}
@@ -171,16 +177,16 @@ def test_outcome_metadata_and_dates_require_correct_provenance():
         {"name": "holiday", "data_type": "boolean"}]}], "entities": [{"properties": [
             {"name": "holiday", "availability": "known_in_advance", "sources": [{"table_id": "orders", "column": "holiday"}]}]}]}
     meta = {"files": {"train.csv": {"sha256": "b" * 64, "start": "2024-01-01", "end": "2024-01-31"}}}
-    summary = build_data_capability_summary(raw, source_metadata=meta)
+    summary = project_v1(raw, source_metadata=meta)
     assert summary["tables"][0]["observation_period"] is None
     assert summary["tables"][0]["columns"][0] == {"name": "label", "data_type": "integer", "nullable": None,
                                                   "missing_rate": None, "availability": "after_outcome"}
     assert summary["signals"]["holiday"]["known_in_advance"]
     meta["files"]["train.csv"]["sha256"] = "a" * 64
-    assert build_data_capability_summary(raw, source_metadata=meta)["tables"][0]["observation_period"]["end"] == "2024-01-31"
+    assert project_v1(raw, source_metadata=meta)["tables"][0]["observation_period"]["end"] == "2024-01-31"
     raw["entities"][0]["properties"][0]["name"] = "historical_holiday_rate"
-    assert not build_data_capability_summary(raw)["signals"]["holiday"]["known_in_advance"]
-    assert build_data_capability_summary({"columns": ["order_id", "quantity"]})["signals"]["sales"]["status"] == "not_identified"
+    assert not project_v1(raw)["signals"]["holiday"]["known_in_advance"]
+    assert project_v1({"columns": ["order_id", "quantity"]})["signals"]["sales"]["status"] == "not_identified"
 
 
 def test_documented_unlinked_empty_or_all_missing_inventory_is_not_usable_stock():
@@ -191,22 +197,22 @@ def test_documented_unlinked_empty_or_all_missing_inventory_is_not_usable_stock(
                          {"table_id": "empty", "rows": 0, "columns": ["inventory_units"]},
                          {"table_id": "other_retailer", "external_reference_id": "external", "columns": ["inventory_qty"]}],
            "external_references": [{"reference_id": "external", "status": "reference_only"}]}
-    summary = build_data_capability_summary(raw)
+    summary = project_v1(raw)
     inventory = summary["signals"]["inventory_quantity"]
     assert inventory == {"status": "all_missing", "columns": [{"table_id": "log", "column": "on_hand_qty"}],
                          "known_in_advance": False}
     assert summary["signals"]["confirmed_inbound"]["status"] == "not_identified"
     assert [t["source_status"] for t in summary["tables"]] == ["profiled", "documented", "unavailable", "empty", "unlinked"]
-    assert build_data_capability_summary(summary) == summary
+    assert project_v1(summary) == summary
     raw["inventory"].append({"table_id": "measured", "columns": ["stock_qty"]})
-    assert build_data_capability_summary(raw)["signals"]["inventory_quantity"]["columns"] == [
+    assert project_v1(raw)["signals"]["inventory_quantity"]["columns"] == [
         {"table_id": "measured", "column": "stock_qty"}]
 
 
 @pytest.mark.parametrize("case,track", [("D01", "reframed_prediction"), ("D01", "blocked_needs_data"),
                                        ("D23", "rule_first"), ("D23", "reframed_prediction")])
 def test_retail_consultation_negotiates_with_data_and_customer(case, track):
-    data = build_data_capability_summary(ledger(case))
+    data = project_v1(ledger(case))
     assert data["signals"]["inventory_quantity"]["status"] == data["signals"]["confirmed_inbound"]["status"] == "not_identified"
     if case == "D01":
         assert data["signals"]["sales"]["status"] == "observed_column"

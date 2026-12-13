@@ -533,12 +533,15 @@ def main(payload):
         else:
             print(*args, **kwargs)
 
-    def prediction_rows(bundle_id):
+    def _prediction_table(bundle_id):
         if type(bundle_id) is not str or not re.fullmatch(r"[A-Za-z0-9_-]+", bundle_id):
             raise ValueError("Expected a candidate ID.")
         pd = approved_import("pandas")
         path = f"candidates/{bundle_id}/search_predictions.csv"
-        data = pd.read_csv(path, dtype=str, keep_default_na=False)
+        return pd.read_csv(path, dtype=str, keep_default_na=False)
+
+    def prediction_rows(bundle_id):
+        data = _prediction_table(bundle_id)
         prediction_columns = {"predicted", "predicted_prob"}.intersection(data)
         if len(prediction_columns) != 1 or {"predicted_class", "predicted_score"}.intersection(data):
             raise ValueError("Expected regression predictions or binary probabilities.")
@@ -569,14 +572,9 @@ def main(payload):
                 data[name] = pd.to_numeric(data[name].replace("", float("nan")), errors="raise")
         return data
 
-    def compare_features(first, second, min_n=5):
-        if type(min_n) is not int or min_n < 5:
-            raise ValueError("Expected min_n >= 5.")
-        left, right = prediction_rows(first), prediction_rows(second)
+    def _paired_rows(left, right, row_id, outputs):
         if len(left) != len(right) or ("predicted" in left) != ("predicted" in right):
             raise ValueError("Search row counts or prediction types differ.")
-        with open("execution_contract.json", encoding="utf-8") as stream:
-            row_id = json.load(stream).get("row_id_col")
         if row_id:
             keys = ["fold_id", row_id]
             if left[keys].eq("").any().any() or right[keys].eq("").any().any():
@@ -585,13 +583,46 @@ def main(payload):
             right = right.set_index(keys, verify_integrity=True).reindex(left.index)
         else:
             # Without an ID only unambiguous, identical public rows in the same order qualify.
-            outputs = ["predicted" if "predicted" in left else "predicted_prob", "residual", "abs_error"]
             rows = left.drop(columns=outputs)
-            if ("fold_id" not in rows or len(rows.columns) <= 2 or rows.duplicated().any()
+            if ("fold_id" not in rows or len(rows.columns) <= 2
                     or not rows.equals(right.drop(columns=outputs))):
                 raise ValueError("Expected identical Search rows.")
+            if rows.duplicated().any():
+                # Copies can be paired only if permuting them cannot change
+                # any reported comparison. Never resolve ambiguity by row order.
+                for data in (left, right):
+                    if not rows.duplicated().equals(data.duplicated()):
+                        raise ValueError("Ambiguous repeated Search rows.")
         if not left.actual.equals(right.actual):
             raise ValueError("Search rows or labels differ.")
+        return left, right
+
+    def compare_features(first, second, min_n=5):
+        if type(min_n) is not int or min_n < 5:
+            raise ValueError("Expected min_n >= 5.")
+        with open("execution_contract.json", encoding="utf-8") as stream:
+            contract = json.load(stream)
+        row_id = contract.get("row_id_col")
+        if contract.get("task") == "multiclass":
+            left, right = _prediction_table(first), _prediction_table(second)
+            features = set(contract.get("feature_cols", ()))
+            outputs = ["predicted_class", *(key for key in left if key.startswith("prob_") and key not in features)]
+            left, right = _paired_rows(left, right, row_id, outputs)
+            if len(left) < min_n:
+                return emit(len(left))
+            correct = left.actual == left.predicted_class
+            other = right.actual == right.predicted_class
+            folds = left.index.get_level_values("fold_id") if row_id else left["fold_id"]
+            return emit(len(left), first_accuracy=correct.mean(), second_accuracy=other.mean(),
+                        first_fold_mean_accuracy=correct.groupby(folds, sort=False).mean().mean(),
+                        second_fold_mean_accuracy=other.groupby(folds, sort=False).mean().mean(),
+                        accuracy_gain=other.mean() - correct.mean(), improved_rate=(~correct & other).mean(),
+                        worsened_rate=(correct & ~other).mean(), tied_rate=(correct == other).mean(),
+                        both_wrong_rate=(~correct & ~other).mean(),
+                        disagreement_rate=(left.predicted_class != right.predicted_class).mean())
+        left, right = prediction_rows(first), prediction_rows(second)
+        outputs = ["predicted" if "predicted" in left else "predicted_prob", "residual", "abs_error"]
+        left, right = _paired_rows(left, right, row_id, outputs)
         if len(left) < min_n:
             return emit(len(left))
         gain = left.abs_error - right.abs_error
@@ -646,8 +677,21 @@ def main(payload):
     if search_read_marker:
         safe_builtins["open"] = io.open = tracked_open
     lab = types.SimpleNamespace(residuals=residuals, error_summary=error_summary, compare_features=compare_features)
-    scope = {"__builtins__": safe_builtins, "__name__": "workspace", "_guarded_member": guarded_member, "lab": lab,
-             "_set_columns": set_columns, "emit": emit, "error_summary": error_summary}
+    class WorkspaceScope(dict):
+        def __missing__(self, name):
+            # Each call starts fresh. Load the masked Search table only when
+            # code actually uses it, via the normal tracked import and reader.
+            if name in ("pd", "np"):
+                value = approved_import("pandas" if name == "pd" else "numpy")
+            elif name == "df":
+                value = approved_import("pandas").read_csv("search_data.csv")
+            else:
+                raise KeyError(name)
+            self[name] = value
+            return value
+
+    scope = WorkspaceScope(__builtins__=safe_builtins, __name__="workspace", _guarded_member=guarded_member,
+                           lab=lab, _set_columns=set_columns, emit=emit, error_summary=error_summary)
     exec(compile(tree, "workspace_code.py", "exec"), scope, scope)
     if search_rows_consumed:
         print(search_read_marker, file=sys.stderr)

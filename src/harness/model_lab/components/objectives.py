@@ -459,6 +459,8 @@ def _binary(y_true, estimates, classes, threshold, miss_cost, false_alarm_cost, 
             "calibration": _calibration(labels, estimates),
         },
     }
+    if metric_id == "accuracy":
+        scores["accuracy"] = _measure("accuracy", labels, alerts)
     if metric_id == "log_loss":
         scores["log_loss"] = _measure("log_loss", np.where(labels, estimates, 1 - estimates))
     if "adaptive_ece_max" in secondary_gates:
@@ -489,6 +491,10 @@ def _calibration(labels, estimates):
             for index, count in enumerate(counts) if count
         ],
     }
+
+
+def _accuracy(labels, predicted):
+    return float(np.mean(labels == predicted))
 
 
 def _macro_f1(labels, predicted, class_count):
@@ -525,7 +531,7 @@ def _multiclass(y_true, probabilities, classes, metric_id=None):
     scores = {
         "log_loss": _measure("log_loss", actual_probability),
         "macro_f1": _measure("macro_f1", labels, predicted, len(order)),
-        "accuracy": float(np.mean(labels == predicted)),
+        "accuracy": _measure("accuracy", labels, predicted),
         "error_diagnostics": {
             "classes": per_class,
             "confusion_matrix": counts.tolist(),
@@ -607,6 +613,7 @@ METRIC_REGISTRY = {
     "pr_auc": _MetricDefinition(("binary",), False, "PR AUC", _pr_auc),
     "roc_auc": _MetricDefinition(("binary",), False, "ROC AUC", _roc_auc),
     "f1": _MetricDefinition(("binary",), False, "F1", _f1),
+    "accuracy": _MetricDefinition(("binary", "multiclass"), False, "Overall accuracy", _accuracy),
     "macro_f1": _MetricDefinition(("multiclass",), False, "Macro F1", _macro_f1),
     "balanced_accuracy": _MetricDefinition(("multiclass",), False, "Balanced accuracy", _balanced_accuracy),
     "ndcg": _MetricDefinition(

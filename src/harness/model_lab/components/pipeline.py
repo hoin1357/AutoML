@@ -126,11 +126,23 @@ def _pack_frame(frame):
     return result
 
 
+def _feature_row(extra, index):
+    """Normalize a single feature hook result without implicit row alignment."""
+    if isinstance(extra, dict) and extra:
+        if not all(isinstance(v, pd.Series) and v.index.equals(index) for v in extra.values()):
+            raise ValueError('feature_hook series must use the input row index.')
+        extra = pd.DataFrame(extra)
+    if not isinstance(extra, pd.DataFrame) or len(extra) != 1 or not extra.columns.is_unique:
+        raise ValueError('feature_hook must return one-row DataFrame with unique columns.')
+    return extra.reset_index(drop=True)
+
+
 class ModularPipeline:
     """Fit on training data, replay a pure-dict artifact on independent rows.
 
-    feature_hook(row_frame, context) returns extra feature columns; it receives
-    one row without its target, so batch statistics cannot leak between rows.
+    feature_hook(row_frame, context) returns a single-row DataFrame or a dict
+    of Series indexed like the input row. Each call sees one row without its
+    target, so batch statistics cannot leak between rows.
     postprocess_hook(prediction, postprocess_state, context) similarly runs per row.
     Hooks must be deterministic and are provided again by candidate code at replay;
     closures/functions are never serialized. estimator_factory has the standard
@@ -214,9 +226,7 @@ class ModularPipeline:
             for pos in range(len(frame)):
                 row = frame.iloc[[pos]].copy()
                 extra = self.feature_hook(row, _row_context(row, history, target_col, rules, hook_context))
-                if not isinstance(extra, pd.DataFrame) or len(extra) != 1 or not extra.columns.is_unique:
-                    raise ValueError('feature_hook must return one-row DataFrame with unique columns.')
-                rows.append(extra.reset_index(drop=True))
+                rows.append(_feature_row(extra, row.index))
             if rows:
                 if any(list(row.columns) != list(rows[0].columns) for row in rows):
                     raise ValueError('feature_hook columns must be stable across rows.')

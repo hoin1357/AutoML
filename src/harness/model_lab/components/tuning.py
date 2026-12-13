@@ -609,9 +609,10 @@ def tune_estimator(frame, y, *, estimator_id='hist_gbdt', task='regression', obj
     return {**best, 'trials': trials}
 
 
-def tune_with_optuna(frame, y, *, search_space, n_trials=20, seed=42, fixed_params=None, **tuning_options):
+def tune_with_optuna(frame, y, *, search_space, n_trials, seed=42, fixed_params=None, **tuning_options):
     """Search one seeded TPE trial at a time with the same inner splits and scorer.
 
+    Set n_trials in the candidate design to keep the same search budget on replay.
     Each search-space entry accepts an Optuna distribution or a dictionary with
     type 'int', 'float' or 'categorical' and that distribution's arguments.
     """

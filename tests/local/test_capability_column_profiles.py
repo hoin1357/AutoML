@@ -5,11 +5,38 @@ import json
 import pytest
 
 from harness.broker import ContextBuilder, PromptRelease, RoleArtifact, RoleScope, build_data_capability_summary
+from harness.broker._capabilities_v1 import project as project_v1
 from harness.model_lab.onboard import inspect_sources
 from harness.paths import project_root
 
 
 pytestmark = pytest.mark.local_contract
+
+
+def test_new_projection_never_guesses_sales_even_when_headers_match_an_old_demo():
+    columns = [{"name": name, "dtype": "float64", "n_unique": 17}
+               for name in ("invoice", "unit_price", "quantity")]
+    result = build_data_capability_summary({"tables": [{"table_id": "sample", "rows": 30, "columns": columns}]})
+    assert "sales" not in result["signals"]
+    assert not {"decision_opportunities", "enrichment_opportunities"} & result.keys()
+
+
+def test_live_capabilities_do_not_infer_a_business_from_the_column_names(monkeypatch):
+    from harness.broker import _capabilities_v1
+
+    def disallow(*args, **kwargs):
+        pytest.fail("Live consultations must use measured evidence only.")
+
+    for name in ("_signals", "_decision_opportunities", "_join_diagnosis"):
+        monkeypatch.setattr(_capabilities_v1, name, disallow)
+    for label in ("sales", "inventory_quantity", "undocumented"):
+        result = build_data_capability_summary({"tables": [{
+            "table_id": "input", "rows": 200,
+            "columns": [{"name": label, "dtype": "float64", "n_unique": 120}],
+        }]}, structural_only=True)
+        assert "sales" not in result["signals"]
+        assert "inventory_quantity" not in result["signals"]
+        assert "decision_opportunities" not in result
 
 
 @pytest.mark.parametrize("dimension,measure,dtype,signal", [
@@ -39,7 +66,7 @@ def test_domain_independent_dimensions_and_signals(dimension, measure, dtype, si
         ],
         "observation_period": {"start": "2025-02-01", "end": "2025-02-14"},
     }]}
-    summary = build_data_capability_summary(raw)
+    summary = project_v1(raw)
     assert summary["tables"][0]["time_resolution"] == "hour"
     assert {item["dimension"]: item["columns"] for item in summary["joinable_keys"]} == {
         "date": ["observed_at"], "entity": [dimension], "record_key": ["row_id"], "category": ["status"]
@@ -50,7 +77,7 @@ def test_domain_independent_dimensions_and_signals(dimension, measure, dtype, si
     }
     assert summary["signals"]["sales"]["status"] == "not_identified"
     assert "record_key" not in summary["supported_grains"][0]["observed_dimensions"]
-    assert build_data_capability_summary(summary) == summary
+    assert project_v1(summary) == summary
 
 
 def test_profiled_counts_add_an_action_grain_without_including_row_keys():
@@ -68,7 +95,7 @@ def test_profiled_counts_add_an_action_grain_without_including_row_keys():
         ],
         "observation_period": {"start": "2025-02-01", "end": "2025-02-14"},
     }]}
-    summary = build_data_capability_summary(raw)
+    summary = project_v1(raw)
     assert summary["tables"][0]["time_resolution"] == "day"
     assert [ref["column"] for ref in summary["signals"]["count"]["columns"]] == ["member_count"]
     assert [ref["column"] for ref in summary["signals"]["numeric_measure"]["columns"]] == ["net_count"]
@@ -76,7 +103,7 @@ def test_profiled_counts_add_an_action_grain_without_including_row_keys():
     aggregate = by_kind["aggregate_to_action_grain"]
     assert aggregate["grouping_keys_to_check"] == {"date": ["observed"], "entity": ["location_key"]}
     assert [entry["column"] for entry in aggregate["measure_columns"]] == ["member_count"]
-    assert build_data_capability_summary(summary) == summary
+    assert project_v1(summary) == summary
 
 
 def test_source_profiler_and_broker_project_only_approved_aggregate_shapes(tmp_path):
@@ -137,7 +164,7 @@ def test_repeated_and_unique_versions_of_the_same_key_supply_a_lookup_candidate(
         {"name": "route_key", "dtype": "string", "is_unique": True},
         {"name": "city_code", "dtype": "string"},
     ]}
-    result = build_data_capability_summary({"tables": [observations, lookup]})
+    result = project_v1({"tables": [observations, lookup]})
     assert result["supported_grains"][0]["candidate_lookups"] == [
         {"lookup_table": "routes", "left_column": "route_key", "right_column": "route_key",
          "adds_dimension": "region"}
@@ -145,4 +172,4 @@ def test_repeated_and_unique_versions_of_the_same_key_supply_a_lookup_candidate(
     options = result["enrichment_opportunities"]
     assert any(option["category"] == "traffic_mobility" and option["status"] == "candidate_via_lookup"
                for option in options)
-    assert build_data_capability_summary(result) == result
+    assert project_v1(result) == result

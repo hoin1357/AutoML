@@ -5,6 +5,7 @@ from hashlib import sha256
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from harness.model_lab import referee
 from harness.model_lab.design_package import build_design_package, build_execution_contract
@@ -72,8 +73,18 @@ def test_team_compares_grouped_binary_models_before_single_confirmation(tmp_path
     assert receipt["deployment_recommendation"] == "deploy_ml"
     summary = {"status": "deploy_ml", "deployment_recommendation": "deploy_ml"}
     (tmp_path / "pipeline_summary.json").write_text(json.dumps(summary))
+    (tmp_path / "04_package").mkdir()
+    (tmp_path / "05_splits").mkdir()
+    plan = tmp_path / "04_package/design_package.json"
+    plan.write_text(package.model_dump_json(), encoding="utf-8")
+    (tmp_path / "05_splits/execution_contract.json").write_text(contract.model_dump_json(), encoding="utf-8")
     future, prediction = tmp_path / "new.csv", tmp_path / "predicted.csv"
     future.write_text("x,group\n-3.4,31\n3.4,32\n")
     assert predict_new_data(tmp_path, future, prediction)["rows"] == 2
     low, high = pd.read_csv(prediction)["prediction"]
     assert 0 <= low < .5 < high <= 1
+    altered = json.loads(plan.read_bytes())
+    altered["prediction_horizon"] = "different period"
+    plan.write_text(json.dumps(altered), encoding="utf-8")
+    with pytest.raises(ValueError, match="Prediction scope differs"):
+        predict_new_data(tmp_path, future, tmp_path / "changed.csv")

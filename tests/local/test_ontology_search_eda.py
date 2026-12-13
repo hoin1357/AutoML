@@ -223,13 +223,38 @@ def test_bad_evidence_is_rejected_and_does_not_publish(inputs):
     assert not (output / "search_eda").exists()
 
 
+def test_search_can_finish_after_twelve_turns_without_an_explicit_limit(inputs):
+    package, contract, development, output, _ = inputs
+    model = RecordingTransport([turn("list_files")] * 11 + [
+        turn("read_file", path="search_data.csv", end_line=3), turn("finish")])
+    model.live = True
+    model.eda_turns_left = lambda remaining: remaining
+    result = explore_search(model, design_package=package, execution_contract=contract, development_path=development,
+                            output_dir=output, prompts_dir=PROMPTS)
+    assert result["attempts"] == 13 and "completion_reason" not in result
+
+
+def test_search_obeys_last_affordable_request_after_verifiable_inspection(inputs):
+    package, contract, development, output, _ = inputs
+    model = RecordingTransport([turn("read_file", path="search_data.csv", end_line=3),
+                                turn("list_files"), turn("finish")])
+    model.live = True
+    model.eda_turns_left = lambda remaining: 1
+    result = explore_search(model, design_package=package, execution_contract=contract, development_path=development,
+                            output_dir=output, prompts_dir=PROMPTS)
+    assert result["completion_reason"] == "studio_inspection_only"
+    assert result["attempts"] == len(model.contexts) == 2
+    assert json.loads(model.contexts[-1].messages[1][1])["must_finish_now"]
+    assert load_search_eda(output, package, contract, hashlib.sha256(development.read_bytes()).hexdigest())
+
+
 def test_studio_final_inspection_keeps_audited_tools_without_inventing_findings(inputs):
     package, contract, development, output, _ = inputs
     model = RecordingTransport([turn("list_files")] * 11 + [turn("read_file", path="search_data.csv", end_line=3)])
     model.live = True
     model.eda_turns_left = lambda remaining: remaining
     result = explore_search(model, design_package=package, execution_contract=contract, development_path=development,
-                            output_dir=output, prompts_dir=PROMPTS)
+                            output_dir=output, prompts_dir=PROMPTS, max_turns=12)
     receipt = json.loads(Path(result["receipt"]).read_bytes())
     assert result["attempts"] == len(model.contexts) == len(receipt["tools"]) == 12
     assert receipt["completion_reason"] == result["completion_reason"] == "studio_inspection_only"

@@ -15,7 +15,7 @@ ManifestSupportedOS all
 Name "${PRODUCT}"
 OutFile "${OUTPUT}"
 InstallDir "$LOCALAPPDATA\Programs\${PRODUCT}"
-VIProductVersion "4.0.0.4"
+VIProductVersion "4.0.0.5"
 VIAddVersionKey /LANG=1042 "ProductName" "${PRODUCT}"
 VIAddVersionKey /LANG=1042 "ProductVersion" "${VERSION}"
 VIAddVersionKey /LANG=1042 "FileVersion" "${VERSION}"

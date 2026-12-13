@@ -1,6 +1,6 @@
 # AutoML Studio 4.0 베타
 
-**[Windows 10·11 x64 설치 파일 다운로드 (베타 4)](https://github.com/hoin1357/AutoML/releases/download/v4.0.0-beta.4/AutoML-Studio-4.0.0-beta.4-windows-x64-setup.exe)** · [릴리스 정보와 SHA-256](https://github.com/hoin1357/AutoML/releases/tag/v4.0.0-beta.4)
+**[Windows 10·11 x64 설치 파일 다운로드 (베타 5)](https://github.com/hoin1357/AutoML/releases/download/v4.0.0-beta.5/AutoML-Studio-4.0.0-beta.5-windows-x64-setup.exe)** · [릴리스 정보와 SHA-256](https://github.com/hoin1357/AutoML/releases/tag/v4.0.0-beta.5)
 
 설치 후 시작 메뉴에서 **AutoML Studio 4**를 여세요. Python과 학습 라이브러리가 포함돼 있습니다. Microsoft Edge WebView2 런타임이 필요합니다. 창을 닫으면 트레이에서 계속 실행됩니다. 끝내려면 트레이 아이콘을 우클릭해 종료하세요. 학습을 중단하려면 작업실에서 먼저 중단 버튼을 누르세요. 프로젝트는 사용자 홈의 `.harness/studio/projects`에 저장됩니다.
 
@@ -35,7 +35,7 @@ PowerShell 7, Rust MSVC, Visual Studio 2022 C++ 빌드 도구 및 Windows SDK, N
 
 1. Windows 64비트에서 GitHub의 **Code → Download ZIP**을 선택하세요. 쓰기 가능한 폴더에 모두 풀고 [AutoML.cmd](AutoML.cmd)를 더블클릭하세요. 처음에는 Python 3.11과 필요한 패키지를 준비합니다. Python이 없다면 설치 안내를 따르세요. 브라우저가 열릴 때까지 기다리세요. Node.js는 필요 없습니다.
 2. **AI 연결**에서 본인의 OpenAI API 키를 입력하고 조회된 모델을 선택하세요. 모델 조회 권한과 실제 답변 생성 가능 여부는 다릅니다. 기본은 이번 실행에만 키를 사용합니다. 저장을 선택하면 Windows 자격 증명 관리자에 보관합니다. 이미 로그인된 Codex CLI도 선택할 수 있습니다.
-3. **주택 가격 예시로 시작**을 누르거나 CSV·XLSX 파일 또는 폴더를 첨부하고 “예약 취소가 많은데 내일 누구에게 먼저 전화해야 할까요?”처럼 적으세요. 예시는 [Ames Housing](benchmarks/README.md)의 다섯 가지 속성과 식별자, 달러로 환산한 거래가를 사용합니다. 엑셀은 첫 데이터 시트만 읽습니다. 수식은 값으로 바꿔 주세요.
+3. **예시 자료로 시작**을 누르거나 CSV·XLSX 파일 또는 폴더를 첨부하고 “예약 취소가 많은데 내일 누구에게 먼저 전화해야 할까요?”처럼 적으세요. 예시는 [Ames Housing](benchmarks/README.md)의 다섯 가지 속성과 식별자, 달러로 환산한 거래가를 사용합니다. 엑셀은 첫 데이터 시트만 읽습니다. 수식은 값으로 바꿔 주세요.
    - **폴더 첨부** 또는 끌어놓기로 하위 폴더까지 함께 읽습니다. 다른 폴더도 **폴더 추가**로 불러올 수 있습니다. 선택한 파일 합계와 결합한 CSV는 각각 70MB까지입니다. 병합본과 원본의 역할은 AI가 구분합니다.
    - 열 이름이 같으면 행을 이어 붙입니다. 서로 다른 표는 기준 파일과 공통 열이 하나이고 보조 표의 해당 값이 고유해야 합니다. 예를 들어 매출을 기준으로 매장 정보를 붙이려면 두 표에 매장 번호를 넣고 모든 매장이 매장 정보에 한 번씩 나오게 준비하세요.
 4. **빠른 연구**를 누르면 작업 시간을 고를 수 있습니다. 빠른 연구는 30분, 표준 연구는 3시간, 심층 연구는 24시간입니다. 토큰 한도는 기본으로 비어 있습니다. 화살표를 눌러 분석할 자료와 전송 범위를 확인하세요. 상담을 시작하면 AI가 검증 방법을 정하고 프로그램이 최종 평가 자료를 분리합니다.

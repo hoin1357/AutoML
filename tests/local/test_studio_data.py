@@ -26,6 +26,79 @@ def test_normalize_upload_without_returning_records(tmp_path, encoding):
     assert first == ["001", "A", "2026-01-02", "비공개,1"] and second[0] == "002"
 
 
+def test_anonymous_static_upload_keeps_original_seal_and_avoids_key_collisions(tmp_path):
+    import hashlib
+    from harness._pipeline_partition import index_observations
+
+    raw = tmp_path / "source.csv"
+    raw.write_text("Observation_ID,origin,amount\n" + "".join(
+        f"A,Seoul,{i}\n" for i in range(80)), encoding="utf8")
+    source = tmp_path / "input.csv"
+    assert prepare_data(raw, source)["dates"] == []
+    partition = partition_dataset(source, tmp_path / "run", split_mode="kfold", target="amount")
+    indexed = index_observations(partition)
+    assert indexed.metadata["observation_key"] == "auto_observation_id"
+    assert indexed.metadata["holdout_identity_sha256"] == hashlib.sha256(partition.holdout_path.read_bytes()).hexdigest()
+    assert indexed.holdout_sha256 == hashlib.sha256(indexed.holdout_path.read_bytes()).hexdigest()
+    for kind in ("development_path", "holdout_path"):
+        before = list(csv.reader(getattr(partition, kind).read_text(encoding="utf-8-sig").splitlines()))
+        after = list(csv.reader(getattr(indexed, kind).read_text(encoding="utf-8-sig").splitlines()))
+        assert [row[1:] for row in after] == before
+        assert len({row[0] for row in after[1:]}) == len(after) - 1
+
+
+@pytest.mark.parametrize("separator", [";", "\t", "|", ","])
+def test_alternate_delimiters_preserve_quotes_and_empty_fields(tmp_path, separator):
+    source, dest = tmp_path / "source.csv", tmp_path / "input.csv"
+    columns = ["id", "a, description", "count", "name" * 60]
+    rows = [["0001", "inside; quotes, yes", "", "A"], ["0002", "first\nsecond", "2", "B"]]
+    with source.open("w", encoding="utf-8-sig", newline="") as stream:
+        csv.writer(stream, delimiter=separator).writerows([[], columns, *rows])
+    assert prepare_data(source, dest)["columns"] == columns
+    with dest.open(encoding="utf-8-sig", newline="") as stream:
+        assert list(csv.reader(stream)) == [columns, *rows]
+
+
+def test_alternate_delimiter_never_hides_malformed_row(tmp_path):
+    source = tmp_path / "bad.csv"
+    source.write_text("key;amount\none;1\ntwo;2;3\n")
+    with pytest.raises(ValueError):
+        prepare_data(source, tmp_path / "out.csv")
+
+
+def test_month_labels_are_evaluated_at_period_end_and_keep_original_seal(tmp_path):
+    from harness._pipeline_partition import index_observations
+
+    raw, source = tmp_path / "source.csv", tmp_path / "input.csv"
+    raw.write_text("period,count\n" + "".join(f"2024-{month:02},1\n" for month in range(1, 11)))
+    assert prepare_data(raw, source)["dates"] == ["period"]
+    original = partition_dataset(source, tmp_path / "run", target_maturity_days=0)
+    assert original.holdout_start.startswith("2024-09-30")
+    indexed = index_observations(original)
+    assert "2024-02-29" in indexed.development_path.read_text()
+    assert "2024-09-30" in indexed.holdout_path.read_text()
+    assert "2024-09,1" in original.holdout_path.read_text(encoding="utf-8-sig")
+    assert indexed.metadata["holdout_identity_sha256"] == original.holdout_sha256
+
+
+def test_calendar_is_derived_from_registered_clock_not_future_outcome(tmp_path):
+    from harness._pipeline_partition import index_observations
+
+    source = tmp_path / "observations.csv"
+    source.write_text("logged,calendar_month,measurement\n" + "".join(
+        f"{date(2024, 1, 1) + timedelta(i)},0,{100 - i}\n" for i in range(45)))
+    original = partition_dataset(source, tmp_path / "run", time_column="logged", target_maturity_days=0)
+    indexed = index_observations(original)
+    assert indexed.metadata["calendar_inputs"] == {"auto_calendar_month": "month", "calendar_iso_weekday": "iso_weekday"}
+    assert indexed.metadata["holdout_identity_sha256"] == original.holdout_sha256
+    with indexed.development_path.open(encoding="utf8") as rows:
+        for row in csv.DictReader(rows):
+            day = date.fromisoformat(row["logged"])
+            assert int(row["auto_calendar_month"]) == day.month
+            assert int(row["calendar_iso_weekday"]) == day.isoweekday()
+            assert row["calendar_month"] == "0"
+
+
 def test_use_first_nonempty_sheet_with_excel_ids_and_sparse_rows(tmp_path):
     excel = pytest.importorskip("openpyxl")
     source, dest = tmp_path / "sample.xlsx", tmp_path / "input.csv"

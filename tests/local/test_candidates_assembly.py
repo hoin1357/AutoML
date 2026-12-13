@@ -599,6 +599,23 @@ def test_provider_contract_and_source_bindings():
         CandidateDesignTurn.model_validate({**decoded, 'source_code': MINIMAL})
 
 
+def test_compact_feature_can_use_numpy_in_saved_and_revised_experiment(contract, tmp_path):
+    feature = """def feature_transform(frame, context):
+    out = pd.DataFrame(index=frame.index)
+    out['ratio'] = np.divide(frame['x'], np.maximum(1., frame['x']))
+    return out
+"""
+    parent = assemble_candidate(turn(contract, action="screen_candidate", experiment={
+        "estimator_id": "linear_regularized", "feature_transform": feature,
+    }), contract)
+    save_bundle(parent, tmp_path)
+    child = assemble_candidate(turn(contract, action="submit_candidate", experiment={
+        "parent_bundle_id": parent.bundle_id, "feature_cols": ["x"],
+    }), contract, parent_bundle=load_bundle(tmp_path))
+    state, _ = run_and_reload(child)
+    assert state["feature_columns"] == ["x", "ratio"]
+
+
 def test_compact_experiment_retains_features_and_merges_parameters(contract, tmp_path):
     from harness.model_lab.orchestration.schema import candidate_design_schema, decode_candidate_turn
 

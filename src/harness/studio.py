@@ -55,6 +55,7 @@ class Start(BaseModel):
     output_price: float | None = Field(default=None, ge=0, le=100000)
     consent: bool
     public_research: bool = Field(default=False, strict=True)
+    search_only: bool = Field(default=False, strict=True)
 
 
 class Reply(BaseModel):
@@ -130,19 +131,6 @@ def _ingest(files: list[UploadFile], temp: Path, *, native=False, prediction=Fal
         raise HTTPException(400, str(exc)) from None
 
 
-def _houses(root, path):
-    # Use only physical attributes and convert the benchmark's log target back to dollars.
-    fields = ["Id", "OverallQual", "YearBuilt", "GrLivArea", "GarageCars", "TotalBsmtSF"]
-    with (
-        (root / "benchmarks/datasets/ames_housing_rmsle.csv").open(encoding="utf-8-sig") as f,
-        path.open("w", newline="", encoding="utf-8") as out,
-    ):
-        w = csv.writer(out)
-        w.writerow([*fields, "SalePrice"])
-        for row in csv.DictReader(f):
-            w.writerow([*(row[c] for c in fields), round(math.expm1(float(row["log_sale_price"])))])
-
-
 def _launch(folder, settings):
     # Credentials travel once by pipe. Never put them on the command line or in a project.
     env = {k: v for k, v in os.environ.items() if k.upper() != "OPENAI_API_KEY"}
@@ -211,7 +199,7 @@ def _registered_study(folder, prefix):
 
     partition = prefix["partition"]
     modeling = _get(folder / "run/05_splits/modeling_partition.json", partition)
-    recipe = registered_recipe({partition["holdout_sha256"], modeling["holdout_sha256"]},
+    recipe = registered_recipe({partition.get("holdout_identity_sha256"), partition["holdout_sha256"], modeling["holdout_sha256"]},
                                modeling["development_sha256"])
     if recipe is None:
         return None
@@ -280,8 +268,9 @@ def _consultation_checkpoint(folder, meta, state):
                     or any((design / name).exists() for name in (
                         "confirmation", "rule_evaluation", "ready_for_holdout.json", "design_result.json"))):
                 return None
-            if (not ended and summary["status"] == "running"
-                    and summary["stages"].get("design_run", {}).get("status") == "running"):
+            design_step = summary["stages"].get("design_run", {})
+            if ((not ended and summary["status"] == "running" and design_step.get("status") == "running")
+                    or design_step.get("error_type") == "MemoryError"):
                 from .model_lab import referee
                 from .model_lab.orchestration.journal import read_design_journal
 
@@ -358,19 +347,55 @@ def _consultation_checkpoint(folder, meta, state):
             or state["tokens"] != sum((a["input_tokens"] or 0) + (a["output_tokens"] or 0) for a in attempts)):
         return None
     progress = {k: state[k] for k in ("turn", "messages", "started", "tokens", "waited_seconds", "review",
-                                       "recoveries") if k in state}
+                                       "recoveries", "worker_recoveries") if k in state}
     progress["waited_seconds"] += max(0, time.time() - ended)
     if restarting:
         attempts = [dict(a, previous_run=True) for a in attempts]
     return dict(progress=progress, prefix=prefix, attempts=attempts, can_skip_comparisons=can_skip_comparisons)
 
 
-def _resume_project(folder, settings, *, skip_remaining_comparisons=False):
+def _recovery_event(folder, meta, state, prior):
+    """Only retry verified work before any private evaluation, once per advance."""
+    raw = read_json(folder / "state.json")
+    diagnostic = raw.get("diagnostic") or {}
+    memory = diagnostic.get("memory_exhausted") is True or diagnostic.get("kind") == "MemoryError"
+    if (state["status"] != "failed" or raw.get("llm_in_flight") or "agreement" not in prior["prefix"]
+            or not (memory or raw["status"] == "running") or (folder / "cancel").exists()):
+        return None
+    spent = time.time() - state["started"] - state["waited_seconds"]
+    if ((meta.get("max_seconds") is not None and spent >= meta["max_seconds"])
+            or (meta.get("max_tokens") is not None and state["tokens"] >= meta["max_tokens"])):
+        return None
+    run = folder / "run"
+    steps = read_json(run / "pipeline_summary.json")["stages"]
+    stage = next((name for name, step in steps.items() if step["status"] in {"running", "failed"}), None)
+    if stage not in {"intake", "build_package", "design_splits", "search_eda", "design_run"}:
+        return None
+    completed = 0
+    if (run / "07_design_run").exists():
+        if not prior["prefix"].get("resume_design"):
+            return None
+        journal = read_json(run / "07_design_run/orchestration_state.json")
+        completed = sum(entry["evaluation_status"] == "completed"
+                        for key in ("candidates", "screened_candidates") for entry in journal.get(key, []))
+    if any(e["stage"] == stage and e["completed"] >= completed for e in state.get("worker_recoveries", [])):
+        return None
+    return dict(reason="memory" if memory else "worker_exit", stage=stage, completed=completed)
+
+
+def _resume_project(folder, settings, *, skip_remaining_comparisons=False, automatic=False):
     meta, state = _status(folder)
     if _process(folder) or not (prior := _consultation_checkpoint(folder, meta, state)):
         raise ValueError("지금은 이 상담을 이어서 진행할 수 없어요.")
     if settings["provider"] != meta["provider"] or settings["model"] != meta["model"]:
         raise ValueError("기존 상담에서 사용한 AI 계정 종류와 모델을 선택해 주세요.")
+    if automatic:
+        event = _recovery_event(folder, meta, state, prior)
+        if not event:
+            raise ValueError("안전하게 자동 복구할 수 있는 지점이 없습니다.")
+        prior["progress"].update(waited_seconds=state["waited_seconds"],
+                                 recoveries=state.get("recoveries", 0) + 1,
+                                 worker_recoveries=[*state.get("worker_recoveries", []), event])
     if skip_remaining_comparisons:
         if not prior["can_skip_comparisons"]:
             raise ValueError("추가 비교 중 중단된 연구만 최종 평가로 이어갈 수 있어요.")
@@ -382,6 +407,7 @@ def _resume_project(folder, settings, *, skip_remaining_comparisons=False):
     archive = folder / ("interrupted-" + uuid.uuid4().hex)
     if run.resolve().parent != folder.resolve() or archive.resolve().parent != folder.resolve():
         raise ValueError("저장된 프로젝트 경로를 확인해 주세요.")
+    raw_state = read_json(folder / "state.json")
     run.rename(archive)
     try:
         if state["status"] == "cancelled":
@@ -395,7 +421,7 @@ def _resume_project(folder, settings, *, skip_remaining_comparisons=False):
         if (archive / "cancel").exists():
             (archive / "cancel").rename(folder / "cancel")
         archive.rename(run)
-        _save(folder / "state.json", state)
+        _save(folder / "state.json", raw_state)
         raise
     _save(folder / "worker.json", {"pid": process.pid, "born": psutil.Process(process.pid).create_time()})
     return process
@@ -456,7 +482,7 @@ def _details(folder):
         from .service_ontology.prediction_review import passed_decision
         pending = bool(passed_decision(summary))
     review = summary.get("prediction_review") if pending else None
-    reference = bool(review and review.get("mode") in ("new_rows", "next_day"))
+    reference = bool(review and review.get("mode") in ("new_rows", "next_period", "next_day"))
     can_predict = complete and report and (report_dir / "input_template.csv").is_file() and (
         meta.get("large") or snapshot.get("deployment_recommendation") in ("deploy_ml", "deploy_rule") or reference
     )
@@ -487,7 +513,7 @@ def _details(folder):
     return {**meta, **state, "progress": snapshot, "report": report, "can_predict": can_predict,
             "can_review_prediction": bool(pending and not review),
             "prediction_guidance": review.get("reason") if review else None,
-            "reference_only": reference, "can_forecast": bool(can_predict and review and review["mode"] == "next_day"),
+            "reference_only": reference, "can_forecast": bool(can_predict and review and review["mode"] in {"next_period", "next_day"}),
             "public_research_summary": research, "can_resume": can_resume,
             "resume_research": can_resume and (run / "02_consultation/design_agreement.json").is_file(),
             "resume_design": bool(checkpoint and checkpoint["prefix"].get("resume_design")),
@@ -673,9 +699,8 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None)
         with uploads.track(progress), tempfile.TemporaryDirectory(dir=drafts) as tmp:
             folder = Path(tmp)
             if demo:
-                _houses(root, folder / "houses.csv")
-                info = prepare_data(folder / "houses.csv", folder / "input.csv")
-                names = ["주택 거래 예시.csv"]
+                info = prepare_data(root / "benchmarks/studio_example.csv", folder / "input.csv")
+                names = ["예시 자료.csv"]
             elif file:
                 info = _ingest(file, folder, native=native)
                 names = [Path(item.filename.replace("\\", "/")).name[:150] for item in file]
@@ -706,6 +731,27 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None)
                               "status": state["status"]})
         return sorted(items, key=lambda r: r["created"], reverse=True)
 
+    def monitor(folder, process):
+        ident = folder.name
+        while process.wait() != 0:
+            with lock:
+                if children.get(ident) is not process or ident in in_use or (folder / "cancel").exists():
+                    return
+                try:
+                    if (_get(folder / "worker.json", {}).get("pid") != process.pid
+                            or any(p["id"] != ident and p["status"] == "running" for p in projects())):
+                        return
+                    process = _resume_project(folder, conn.settings(), automatic=True)
+                    children[ident] = process
+                except (OSError, psutil.Error, ArtifactIntegrityError, ValueError, KeyError, TypeError):
+                    # A failed integrity or authorization check leaves the interruption visible.
+                    return
+
+    def supervise(folder, process):
+        children[folder.name] = process
+        if callable(getattr(process, "wait", None)):
+            threading.Thread(target=monitor, args=(folder, process), daemon=True).start()
+
     @app.post("/api/projects")
     def start(body: Start):
         if not body.consent or not body.message.strip() or not body.name.strip():
@@ -732,7 +778,7 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None)
                     "message": body.message.strip(), "profile": profile, "config": cfg, "created": time.time(),
                     "research_mode": body.research_mode, "max_tokens": body.max_tokens, "max_seconds": body.max_seconds,
                     "input_price": body.input_price, "output_price": body.output_price,
-                    "public_research": body.public_research,
+                    "public_research": body.public_research, "search_only": body.search_only,
                     "model": settings["model"], "provider": settings["provider"], "effort": settings.get("effort", "")}
             if profile.get("tables"):
                 meta.update(source_profile=profile, desktop=native)
@@ -743,8 +789,8 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None)
             draft.rmdir()
             try:
                 process = _launch(folder, settings)
-                children[folder.name] = process
                 _save(folder / "worker.json", {"pid": process.pid, "born": psutil.Process(process.pid).create_time()})
+                supervise(folder, process)
             except (OSError, psutil.Error):
                 if not (folder / "state.json").is_file():
                     _save(folder / "state.json", {"status": "failed", "messages": [], "tokens": 0,
@@ -826,8 +872,8 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None)
             if ident in in_use or any(p["status"] == "running" for p in projects()):
                 raise HTTPException(409, "다른 작업을 처리하고 있어요. 잠시 뒤 다시 시도하세요.")
             try:
-                children[ident] = _resume_project(folder, conn.settings(),
-                                                  skip_remaining_comparisons=skip_remaining_comparisons)
+                process = _resume_project(folder, conn.settings(), skip_remaining_comparisons=skip_remaining_comparisons)
+                supervise(folder, process)
             except (OSError, psutil.Error, ArtifactIntegrityError, ValueError, KeyError, TypeError):
                 raise HTTPException(409, "기존 상담 기록과 해당 AI 모델의 연결 상태를 확인하세요.") from None
             return _details(folder)
@@ -922,16 +968,16 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None)
 
     @app.post("/api/projects/{ident}/predict-current")
     def predict_current(ident: str):
-        from .studio_prediction import forecast_next_day
+        from .studio_prediction import forecast_next_period
 
         with use_project(ident) as folder:
             detail = _details(folder)
             if not detail["can_forecast"]:
-                raise HTTPException(409, "현재 자료만으로 다음 날을 예측할 수 있는지 먼저 검토하세요.")
+                raise HTTPException(409, "현재 자료로 합의한 기간을 예측할 수 있는지 먼저 검토하세요.")
             with tempfile.TemporaryDirectory(dir=folder) as tmp:
                 result = Path(tmp) / "result.csv"
                 try:
-                    summary = forecast_next_day(folder / "run", folder / desktop.input_name(detail["profile"]), result)
+                    summary = forecast_next_period(folder / "run", folder / desktop.input_name(detail["profile"]), result)
                 except (OSError, ValueError, RuntimeError, ArtifactIntegrityError):
                     raise HTTPException(400, "최근 자료에서 날짜와 고정 속성을 확인하지 못했어요. 입력 양식에 예측할 값을 넣어 주세요.") from None
                 return publish_prediction(folder, result, summary)

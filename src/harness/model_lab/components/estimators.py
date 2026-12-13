@@ -143,6 +143,10 @@ def make_standard_estimator(estimator_id, *, task, objective=None, seed=42, para
         cls = LGBMRanker if task == 'ranking' else LGBMClassifier if classifier else LGBMRegressor
         aliases = {'min_data_in_leaf', 'feature_fraction', 'bagging_fraction', 'bagging_freq',
                    'lambda_l1', 'lambda_l2', 'num_iterations', 'max_bin', 'min_sum_hessian_in_leaf'}
+        # Generated designs can repeat the quiet default without changing
+        # the worker's logging policy. Other logging modes stay unsupported.
+        if type(options.get('verbosity')) is int and options['verbosity'] == -1:
+            options.pop('verbosity')
         unknown = options.keys() - cls().get_params().keys() - aliases
         if unknown:
             raise ValueError(f'Unsupported LightGBM parameters/aliases: {sorted(unknown)}.')

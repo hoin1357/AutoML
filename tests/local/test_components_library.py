@@ -276,6 +276,33 @@ def postprocess_hook(prediction, state, context):
     return prediction + context.get('offset', 0)
 
 
+def test_feature_hook_aligned_series_fit_and_replay_use_the_same_columns():
+    data = training()
+    data.index += 100
+
+    def mapped(row, context):
+        return {"square": row.x ** 2}
+
+    model = ModularPipeline("regression", ["x"], "linear_regularized", feature_hook=mapped)
+    state = model.fit(data, "target")
+    batch = data.iloc[[7, 2, 4]]
+    expected = predict_modular_pipeline(batch, state, feature_hook=feature_hook)
+    np.testing.assert_allclose(model.predict(batch, state), expected)
+
+
+@pytest.mark.parametrize("invalid", [
+    lambda row, _: {"square": row.x.reset_index(drop=True)},
+    lambda row, _: {"square": pd.Series([1., 2.])},
+    lambda row, _: {"x": row.x},
+])
+def test_feature_hook_rejects_misaligned_or_overwriting_series(invalid):
+    data = training()
+    data.index += 100
+    model = ModularPipeline("regression", ["x"], "linear_regularized", feature_hook=invalid)
+    with pytest.raises(ValueError, match="feature_hook"):
+        model.fit(data, "target")
+
+
 def test_custom_hooks_factory_and_inner_calibration():
     train = training()
     calls = []
@@ -955,13 +982,20 @@ def test_same_weekday_statistics_and_singleton_trend():
 
 @pytest.mark.parametrize('alias,value', [('min_data_in_leaf', 3), ('feature_fraction', .8), ('bagging_fraction', .8),
                                         ('bagging_freq', 1), ('lambda_l1', .1), ('lambda_l2', .1),
-                                        ('num_iterations', 3), ('max_bin', 63), ('min_sum_hessian_in_leaf', .01)])
+                                        ('num_iterations', 3), ('max_bin', 63), ('min_sum_hessian_in_leaf', .01),
+                                        ('verbosity', -1)])
 def test_lightgbm_safe_aliases_preserve_forced_determinism(alias, value):
     model = make_standard_estimator('lightgbm', task='regression', params={alias: value})
     params = model.get_params()
     assert params[alias] == value
     assert params['random_state'] == 42 and params['n_jobs'] == 1
     assert params['deterministic'] is True and params['force_col_wise'] is True and params['device_type'] == 'cpu'
+
+
+@pytest.mark.parametrize('value', [0, 1, '-1', False])
+def test_lightgbm_disallows_logging_overrides(value):
+    with pytest.raises(ValueError, match='Unsupported LightGBM'):
+        make_standard_estimator('lightgbm', task='binary', params={'verbosity': value})
 
 
 @pytest.mark.parametrize('family', ['lightgbm', 'xgboost', 'catboost'])

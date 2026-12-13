@@ -4,7 +4,13 @@ import numpy as np
 import pandas as pd
 
 
-_OPERATIONS = {"lag", "trailing_mean", "same_weekday_mean"}
+_LAG_UNITS = {"lag": "D", "month_lag": "M"}
+_OPERATIONS = {*_LAG_UNITS, "trailing_mean", "same_weekday_mean"}
+
+
+def _buckets(clock, operation):
+    """Calendar periods prevent month ends and leap days from drifting."""
+    return clock.tz_localize(None).to_period(_LAG_UNITS[operation])
 
 
 def parse_temporal_rules(value, *, chronological, task):
@@ -32,9 +38,10 @@ def _prediction(eligible, target_col, clock_col, origin_col, origin, rule, fallb
         return fallback
     periods = rule["periods"]
     operation = rule["operation"]
-    if operation == "lag":
-        requested = origin.normalize() - pd.Timedelta(days=periods)
-        values = eligible.loc[eligible[clock_col].dt.normalize().eq(requested), target_col]
+    if operation in _LAG_UNITS:
+        requested = _buckets(origin, operation) - periods
+        keys = _buckets(pd.DatetimeIndex(eligible[clock_col]), operation)
+        values = eligible.loc[keys == requested, target_col]
     elif operation == "same_weekday_mean":
         same_weekday = eligible[origin_col].dt.day_of_week.eq(origin.weekday())
         values = eligible.loc[same_weekday, target_col].tail(periods)
@@ -52,20 +59,24 @@ def _ordered_predictions(recipe, series, decisions, positions, output, strict):
         published = pd.DatetimeIndex(series[recipe.available_on_col])
         stop = np.minimum(stop, published.searchsorted(decisions, side="left" if strict else "right"))
     values = series[recipe.target_col].to_numpy(dtype=float)
-    days = settled.normalize()
-    daily = values
-    if days.has_duplicates:
-        # A decision may see only part of a day's records. Average just that prefix.
-        grouped = pd.Series(values).groupby(days, sort=False)
-        daily = (grouped.cumsum() / (grouped.cumcount() + 1)).to_numpy()
+    calendar = {}
+    for operation in {rule["operation"] for rule in recipe.temporal_rule_baselines.values()} & _LAG_UNITS.keys():
+        keys = _buckets(settled, operation)
+        means = values
+        if keys.has_duplicates:
+            # Average only the published prefix of each calendar period.
+            grouped = pd.Series(values).groupby(keys, sort=False)
+            means = (grouped.cumsum() / (grouped.cumcount() + 1)).to_numpy()
+        calendar[operation] = (keys, means, _buckets(decisions, operation))
     for name, rule in recipe.temporal_rule_baselines.items():
         prediction = output[f"temporal:{name}"]
         operation, periods = rule["operation"], rule["periods"]
-        if operation == "lag":
-            requested = decisions.normalize() - pd.Timedelta(days=periods)
-            last = np.minimum(stop, days.searchsorted(requested, side="right")) - 1
-            found = (last >= 0) & (days[last] == requested)
-            prediction[positions[found]] = daily[last[found]]
+        if operation in calendar:
+            keys, means, origins_in_periods = calendar[operation]
+            requested = origins_in_periods - periods
+            last = np.minimum(stop, keys.searchsorted(requested, side="right")) - 1
+            found = (last >= 0) & (keys[last] == requested)
+            prediction[positions[found]] = means[last[found]]
         elif operation == "trailing_mean":
             means = pd.Series(values).rolling(periods, min_periods=1).mean().to_numpy()
             found = stop > 0

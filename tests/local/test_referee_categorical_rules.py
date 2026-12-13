@@ -71,6 +71,19 @@ def test_regression_category_rules_fit_training_statistics_and_use_matching_fall
     assert predictions["category_median:category"] == pytest.approx([14, 4, 10, 3])
 
 
+def test_joint_statistics_use_training_tuples_only_including_unseen_and_missing_fallbacks():
+    train = pd.DataFrame({
+        "a": ["x|y", "x|y", "x|y", "x", "x", None], "b": ["z", "z", "z", "y|z", "z", "z"],
+        "target": [2, 4, 15, 10, 12, 17],
+    }, index=[12, 11, 10, 7, 6, 3])
+    evaluation = pd.DataFrame({"a": ["x|y", "x", "x", "q", None], "b": ["z", "y|z", "z", "z", "z"]})
+    states = fit_baselines("regression", train, "target", categorical_rule_baselines=["a", "b"])
+    result = predict_baselines(states, evaluation)
+    assert result["joint_median"] == pytest.approx([4, 10, 12, 11, 11])
+    assert result["joint_mean"] == pytest.approx([7, 10, 12, 10, 10])
+    assert "category_median:a" in result and "category_median:b" in result
+
+
 def test_regression_category_rules_use_global_fallback_for_unlearned_missing_bucket():
     train = pd.DataFrame({"category": ["a", "a", "b"], "target": [1, 2, 9]})
     rules = fit_baselines("regression", train, "target", categorical_rule_baselines=["category"])
