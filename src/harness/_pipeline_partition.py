@@ -11,7 +11,7 @@ import pandas as pd
 
 from ._artifact_io import read_artifact_bytes, require_plain, sha256
 from .model_lab._referee_data import (
-    _DERIVED_TARGET_ON, _target_maturity_days, _target_maturity_times, _timestamp, _timestamp_series,
+    _DERIVED_TARGET_ON, _names, _target_maturity_days, _target_maturity_times, _timestamp, _timestamp_series,
     check_ranking_query_partition, validate_static_ranking_split,
 )
 
@@ -136,6 +136,7 @@ def partition_dataset(
     run_dir: Path,
     *,
     target: str | None = None,
+    auxiliary_target_cols: list[str] | tuple[str, ...] = (),
     time_column: str | None = None,
     origin_column: str | None = None,
     group_column: str | None = None,
@@ -174,6 +175,10 @@ def partition_dataset(
         raise ValueError("The outcome cannot serve as a partition key or timestamp.")
     if target is not None and target not in header:
         raise ValueError(f"Partition input is missing registered column {target!r}.")
+    auxiliary = set(_names(auxiliary_target_cols, "auxiliary_target_cols"))
+    if auxiliary and (chronological or not auxiliary <= set(header)
+                      or auxiliary.intersection({target, group_column, row_id_column, origin_column, target_on_column})):
+        raise ValueError("auxiliary_target_cols must name separate outcomes in a static development table.")
 
     use_groups = split_mode == "group_kfold" or (split_mode is None and group_column is not None)
     strategy = "chronological" if chronological else "group_kfold" if use_groups else "kfold"
@@ -184,7 +189,7 @@ def partition_dataset(
         if (not isinstance(duplicate_group_columns, list) or not duplicate_group_columns
                 or not all(isinstance(name, str) and name in header for name in duplicate_group_columns)
                 or len(set(duplicate_group_columns)) != len(duplicate_group_columns)
-                or {target, row_id_column}.intersection(duplicate_group_columns)):
+                or {target, row_id_column, *auxiliary}.intersection(duplicate_group_columns)):
             raise ValueError("duplicate_group_columns must name unique input columns excluding target and row ID.")
     static_ranking = task == "ranking" and not chronological
     groups = None
@@ -218,7 +223,7 @@ def partition_dataset(
         if development == holdout:
             raise ValueError("Development input matches the held-out CSV.")
         held_header, held_records = _parse_csv(holdout)
-        if set(header) != set(held_header):
+        if set(header) - auxiliary != set(held_header) - auxiliary:
             raise ValueError("Development and held-out CSVs must have the same columns.")
         if row_ids is not None and set(row_ids).intersection(_keys(held_header, held_records, row_id_column, unique=True)):
             raise ValueError("Development and holdout share registered row IDs.")
@@ -236,9 +241,10 @@ def partition_dataset(
             elif set(groups).intersection(held_groups):
                 raise ValueError("Development and holdout share registered groups.")
         elif row_ids is None:
-            positions = [held_header.index(name) for name in header]
-            held_values = {tuple(row[index] for index in positions) for row in held_records}
-            if any(tuple(row) in held_values for row in records):
+            comparable = [name for name in header if name not in auxiliary]
+            held_values = set(_input_vectors(held_header, held_records, comparable))
+            rows = _input_vectors(header, records, comparable) if auxiliary else map(tuple, records)
+            if any(row in held_values for row in rows):
                 raise ValueError("Development and holdout share CSV rows. Register distinct row IDs for repeated observations.")
     else:
         held_header = header
@@ -294,7 +300,8 @@ def partition_dataset(
         "holdout_sha256": digest,
     }
     if not chronological and target is not None:
-        columns = duplicate_group_columns or [c for c in header if c not in {row_id_column, group_column, target}]
+        hidden = {row_id_column, group_column, target, *auxiliary}
+        columns = duplicate_group_columns or [c for c in header if c not in hidden]
         if columns:
             seen = set(_input_vectors(header, records, columns))
             overlap = sum(vector in seen for vector in _input_vectors(held_header, held_records, columns))

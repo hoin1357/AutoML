@@ -51,6 +51,10 @@ _SCHEMA_FEEDBACK = (
 )
 _MERGE_FEEDBACK = {
     "duplicate_observation_id": "Use unique observation_id values that are absent from existing_observation_ids.",
+    "invalid_hypothesis": (
+        "Use an observation_id from domain_hypotheses as hypothesis_id and provide its finding, "
+        "or set both fields to null for an independent observation."
+    ),
     "unknown_related_properties": "Choose related_properties only from known_ontology_properties.",
     "invalid_evidence_tool_ids": (
         "Cite only eligible_evidence_tool_ids in evidence_tool_ids. list_files cannot be cited. "
@@ -88,6 +92,8 @@ class SearchObservation(OntologyObservation):
     summary: str = Field(min_length=1, max_length=2_000)
     evidence: str = Field(min_length=1, max_length=2_000)
     kind: Literal["observed", "hypothesis", "quirk", "caveat"]
+    hypothesis_id: str | None = Field(default=None, min_length=1, max_length=200)
+    finding: Literal["consistent", "contradicted", "inconclusive"] | None = None
     related_properties: list[str] = Field(
         max_length=32, description="known_ontology_properties에 있는 속성 이름만 적습니다.",
     )
@@ -144,11 +150,13 @@ def _eligible_evidence_tool_ids(evidence) -> set[str]:
 
 def _numeric_evidence(item, refs, eligible):
     """Keep exact numeric references, even when a whole tool output exceeds the evidence budget."""
+    directional = item.finding in {"consistent", "contradicted"}
     outputs = {}
     for ref in refs:
         tool = eligible[ref]
         result = tool["result"]
-        if not result.get("aggregate_only"):
+        # Scripted runs also need a strict aggregate to make a directional claim.
+        if not result.get("aggregate_only") and not (directional and tool["action"] == "run_python"):
             continue
         if tool["action"] == "read_file":
             rows = json.loads(result["content"])["rows"]
@@ -165,7 +173,9 @@ def _numeric_evidence(item, refs, eligible):
         if ref not in outputs or key not in outputs[ref]:
             raise _MergeRejected("unknown_metric")
         selected[ref][key] = outputs[ref][key]
-    if item.kind in {"observed", "quirk"} and outputs:
+    if directional and not cited:
+        raise _MergeRejected("unknown_metric")
+    if directional or (item.kind in {"observed", "quirk"} and outputs):
         values = selected if cited else outputs
         if not any(eligible[ref]["action"] == "run_python" and metrics["n"] > 0
                    and any(key != "n" and value is not None for key, value in metrics.items())
@@ -190,11 +200,15 @@ def _numeric_evidence(item, refs, eligible):
 def _merge(ontology, observations, evidence, *, legacy=False):
     additions = []
     observation_ids = {item.observation_id for item in ontology.observations}
+    hypotheses = {item.observation_id for item in ontology.observations if item.kind == "hypothesis"}
     properties = _known_ontology_properties(ontology)
     eligible = {tool["tool_id"]: tool for tool in evidence if _inspected_search(tool)}
     for item in observations:
         if item.observation_id in observation_ids:
             raise _MergeRejected("duplicate_observation_id")
+        if ((item.hypothesis_id is None) != (item.finding is None)
+                or (item.hypothesis_id is not None and (legacy or item.hypothesis_id not in hypotheses))):
+            raise _MergeRejected("invalid_hypothesis")
         if not set(item.related_properties) <= properties:
             raise _MergeRejected("unknown_related_properties")
         refs = list(dict.fromkeys(item.evidence_tool_ids))
@@ -204,7 +218,7 @@ def _merge(ontology, observations, evidence, *, legacy=False):
         if item.kind in {"observed", "quirk"} and not calculations:
             raise _MergeRejected("calculation_required")
         observation_ids.add(item.observation_id)
-        draft = item.model_dump(exclude={"evidence_tool_ids"})
+        draft = item.model_dump(exclude={"evidence_tool_ids", "hypothesis_id", "finding"})
         # A successful read proves access, not the truth of free-form model claims.
         # Keep the submitted evidence in the receipt. Forward only numeric tool output.
         draft["kind"] = "caveat" if item.kind in {"caveat", "quirk"} else "hypothesis"
@@ -216,6 +230,8 @@ def _merge(ontology, observations, evidence, *, legacy=False):
         else:
             outputs = _numeric_evidence(item, refs, eligible)
             draft["evidence"] += f" 제출 유형 {item.kind}."
+            if item.hypothesis_id:
+                draft["evidence"] += f" hypothesis_id={item.hypothesis_id} finding={item.finding}."
         if outputs:
             draft["evidence"] += " 집계 코드 출력 " + outputs
         additions.append(OntologyObservation.model_validate(draft).model_dump(mode="json"))
@@ -279,9 +295,21 @@ def _record_tool(entry, turn, result):
 
 
 def _run_agent(transport, instruction, workspace, ontology, decision_summary, contract_id, max_turns, inventory):
-    schema = canonical_json(SearchEDATurn.model_json_schema())
+    # Existing receipts may omit links. Strict providers return explicit nulls.
+    schema = SearchEDATurn.model_json_schema()
+    definition = schema["$defs"]["SearchObservation"]
+    for field in ("hypothesis_id", "finding"):
+        definition["properties"][field].pop("default")
+        definition["required"].append(field)
+    schema = canonical_json(schema)
     known_properties = sorted(_known_ontology_properties(ontology))
     existing_ids = sorted(item.observation_id for item in ontology.observations)
+    hypotheses = _json_prefix([
+        {"observation_id": item.observation_id, "summary": item.summary[:400], "evidence": item.evidence[:240],
+         "related_properties": [name[:64] for name in item.related_properties[:6]]}
+        for item in ontology.observations if item.kind == "hypothesis" and len(item.observation_id) <= 200
+    ], 4096)
+    validate_output({"domain_hypotheses": hypotheses}, instruction)
     tools = []
     feedback = None
     transport_status = None
@@ -295,6 +323,7 @@ def _run_agent(transport, instruction, workspace, ontology, decision_summary, co
             "remaining_turns": remaining_turns,
             "known_ontology_properties": known_properties,
             "existing_observation_ids": existing_ids,
+            "domain_hypotheses": hypotheses,
             "eligible_evidence_tool_ids": sorted(_eligible_evidence_tool_ids(tools)),
             "finish_soon": remaining_turns <= 2,
             "must_finish_now": remaining_turns <= 1,

@@ -530,6 +530,26 @@ def test_matched_partition_supplies_sample_sizes_and_overlap_warning(tmp_path):
             assert "0.4" in output and "100.0% 감소" in output
 
 
+def test_agreed_population_uses_scored_count_instead_of_entire_partition(tmp_path):
+    run = tmp_path / "07_design_run"
+    splits = tmp_path / "05_splits"
+    run.mkdir()
+    splits.mkdir()
+    _write_json(run, "report.json", {"primary_metric": "mae"})
+    _write_json(run, "holdout.json", {
+        "status": "OFFICIAL_HOLDOUT_SCORED", "deployment_recommendation": "deploy_ml",
+        "seal": {"holdout_sha256": "a" * 64}, "strongest_baseline": "constant_mean",
+        "metrics": {"mae": 0.2}, "strongest_baseline_result": {"metrics": {"mae": 0.4}},
+        "primary_slice_id": "결승전", "scored_rows": 12,
+    })
+    _write_json(splits, "data_partition.json", {"holdout_sha256": "a" * 64, "holdout_rows": 50,
+                                                "development_rows": 350})
+    report = build_report_from_run(run)
+    assert report.evaluation_count == 12 and "결승전" in report.evaluation_window_summary
+    for output in (render_customer_report_markdown(report), render_customer_report_html(report)):
+        assert "결승전" in output and "12건" in output and "350건" in output
+
+
 def test_transport_failed_status_is_readable_in_customer_exports(tmp_path):
     _write_json(tmp_path, "state.json", {"status": "transport_failed"})
     report = build_report_from_run(tmp_path, service_name="방문 운영")

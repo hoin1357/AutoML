@@ -25,7 +25,7 @@ ROLE_STAGES = {
 ROLE_INPUTS = {
     "customer_simulator": {"customer_card", "transcript", "customer_report"},
     "consultation": {"transcript", "confirmed_claims", *DATA_KINDS},
-    "ontology": {"consultation_handoff", "data_profile", "approved_source_metadata"},
+    "ontology": {"consultation_handoff", "data_profile", "approved_source_metadata", "domain_literature"},
     "model_design": {"verified_ontology", "business_requirements", "data_profile", "core_registry", "validation_result"},
     "customer_assessment": {"customer_card", "transcript", "customer_report"},
     "evaluator": {"customer_report", "task_contract", "approved_evaluation_data", "evaluation_rubric"},
@@ -125,7 +125,7 @@ _VALIDATION_REASONS = {
         '필요한 열과 키는 이름을 중복 없이 쓰고, reference_id는 등록된 외부 참조를 가리키세요. '
         '다른 resolution에서는 운영자 자료 요청 필드를 비우세요.',
         "invalid_ontology_observation": "observations의 observation_id를 고유하게 정하세요. topic, summary, evidence를 채우고 "
-        "related_properties에 빈 이름을 넣지 마세요.",
+        "related_properties에 빈 이름을 넣지 마세요. 문헌은 제공된 [paper-번호]만 가설·주의 근거로 인용하세요.",
         "invalid_ontology_special_values": "special_values에는 자료 설명에 등록된 특수 코드와 그 뜻을 한 번씩 적으세요. "
         "확인된 특수 코드가 없으면 비워 두세요.",
         "invalid_ontology_entity_required": "propose_ontology의 entities에 제공된 자료에 근거한 엔터티를 한 개 이상 적으세요.",
@@ -376,7 +376,9 @@ class ContextBuilder:
             content = artifact.snapshot(scope, legacy=self.release.version == "2.3.0",
                                         opportunity_metadata=version in {"4", "5", "6", UNTRUSTED_DATA_CONTEXT_VERSION},
                                         column_profile_metadata=version == UNTRUSTED_DATA_CONTEXT_VERSION)
-            if isolate_data and scope.actor == "ontology" and artifact.kind in {"data_profile", "approved_source_metadata"}:
+            if isolate_data and scope.actor == "ontology" and artifact.kind in {
+                "data_profile", "approved_source_metadata", "domain_literature",
+            }:
                 _check_ontology_source_scope({"artifact_id": artifact.artifact_id, "content": content})
             entry = {
                 "artifact_id": artifact.artifact_id,

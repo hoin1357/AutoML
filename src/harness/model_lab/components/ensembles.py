@@ -1,18 +1,22 @@
 """Training-internal OOF ensembles with portable states and independent-row replay."""
 
+from copy import deepcopy
+
 import numpy as np
 import pandas as pd
 from scipy.optimize import minimize
 from threadpoolctl import threadpool_limits
 
 from ._calibration import EMPIRICAL_CALIBRATION, calibration_capacity, calibration_folds
+from ._prediction_view import prediction_views, primary_slice_mask
 from .contracts import validate_state
-from .objectives import _binary_threshold, validate_combination
+from .features import _history_at_origin
+from .objectives import _binary_threshold, _label_indices, _normalize_predictions, validate_combination
 from .pipeline import ModularPipeline, _fold_context, _split_config, predict_modular_pipeline
 from .postprocessing import apply_postprocessor, fit_postprocessor
 from .tuning import (
     _aggregate_selection, _selection_contract, _selection_costs, _selection_fold,
-    _selection_threshold_policy, inner_splits,
+    _selection_threshold_policy, _validation_mask, inner_splits,
 )
 
 
@@ -73,6 +77,14 @@ def _oof(frame, target_col, options, folds, context):
             for train, valid in folds]
 
 
+def _validation_folds(frame, folds, context):
+    eligible = _validation_mask(frame, context)
+    if eligible is None:
+        return folds
+    selected = [(train, valid[eligible[valid]]) for train, valid in folds]
+    return [(train, valid) for train, valid in selected if len(valid)]
+
+
 def _calibration_oof(train, target_col, specs, classes, context, *, seed, n_splits):
     group_col = context.get('group_col')
     clock_options = {
@@ -94,10 +106,11 @@ def _calibration_oof(train, target_col, specs, classes, context, *, seed, n_spli
         n_splits=context.get('n_splits', n_splits), seed=context.get('seed', seed),
         calibration_fraction=context.get('calibration_fraction', 0.3), **clock_options,
     )
-    if not folds:
+    positions = _validation_folds(train, [(fold.train.index, fold.evaluation.index) for fold in folds], context)
+    if not positions:
         return None
-    labels = np.concatenate([fold.evaluation[target_col].to_numpy() for fold in folds])
-    partitions = [(train.iloc[fold.train.index], train.iloc[fold.evaluation.index]) for fold in folds]
+    partitions = [(train.iloc[fit], train.iloc[held]) for fit, held in positions]
+    labels = np.concatenate([held[target_col].to_numpy() for _, held in partitions])
     predictions = [np.concatenate([_fit_predict(train, fit, held, target_col, spec, context)
                                    for fit, held in partitions]) for spec in specs]
     return labels, predictions, calibration_capacity(
@@ -180,6 +193,141 @@ def _simplex_weights(count, loss):
     return best / best.sum()
 
 
+class CandidateEnsemble:
+    """Blend independent fit/predict factories or calibrate one binary or regression candidate.
+
+    Each factory returns the two functions, never model data. Only fitted states
+    cross the worker boundary. Equal weights without calibration skip inner fits.
+    Learn weights from inner Brier (binary) or MAE (regression) as a surrogate;
+    the external judge always compares candidates on the registered objective.
+    """
+
+    def __init__(self, task, members, *, calibration='none', weighting='equal'):
+        choices = {'binary': ('none', 'sigmoid', 'isotonic', 'temperature'),
+                   'regression': ('none', 'linear_affine', 'residual_mean', 'residual_median')}
+        if task not in choices or calibration not in choices[task]:
+            raise ValueError('Unsupported candidate task or calibration method.')
+        if weighting not in ('equal', 'learned') or not 1 <= len(members) <= 3:
+            raise ValueError('Choose equal or learned weights for one to three candidates.')
+        if len(members) == 1 and (calibration == 'none' or weighting != 'equal'):
+            raise ValueError('A single candidate requires calibration without learned weights.')
+        self.members = tuple(members)
+        self.task = task
+        self.weighting = weighting
+        self.calibration = calibration
+
+    def _fit_members(self, frame, target_col, context):
+        return [factory()[0](frame.copy(), target_col, deepcopy(context)) for factory in self.members]
+
+    def _predictions(self, frame, models, context):
+        # A candidate may mutate its inputs. Do not share those effects between members.
+        return [_normalize_predictions(self.task, factory()[1](frame.copy(), state, deepcopy(context)),
+                                       len(frame), context.get('classes', ()))
+                for factory, state in zip(self.members, models, strict=True)]
+
+    @staticmethod
+    def _inner_context(context, target_col, cutoff, *, for_fit=False):
+        history = context.get('history_df')
+        if history is None:
+            return context
+        if cutoff is None or context.get('history_policy') != 'rolling_observed':
+            raise ValueError('Candidate history requires the rolling_observed policy.')
+        if context.get('history_enabled') is False:
+            return {**context, 'history_df': None}
+        # Match the judge: fitting receives the eligible history at the fold
+        # boundary. Prediction gets the bounded history at each actual origin.
+        past = _history_at_origin(
+            history, origin=cutoff, origin_col=context['origin_col'],
+            target_on_col=context.get('target_on_col') or context['origin_col'], target_col=target_col,
+            available_on_col=context.get('available_on_col'),
+            feature_available_on=context.get('feature_available_on'), strict=True,
+            history_max_origins=None if for_fit else context.get('history_max_origins'),
+        )
+        return {**context, 'history_cutoff': cutoff, 'history_df': past.reset_index(drop=True)}
+
+    def _out_of_fold(self, frame, target_col, context):
+        clocks = _split_config({}, context)
+        origin, group = clocks.get('origin_col'), clocks.get('group_col')
+        if origin and context.get('cohort_on_col') not in (None, origin):
+            raise ValueError('A separate cohort clock is unavailable for inner splits. Use equal weights only.')
+        n_folds = 3
+        if not origin:
+            if group:
+                n_folds = min(n_folds, frame[group].nunique(dropna=False))
+            elif self.task == 'binary':
+                n_folds = min(n_folds, int(frame[target_col].value_counts().min()))
+        folds = inner_splits(frame, target_col, task=self.task, seed=context.get('seed', 42),
+                             n_inner_folds=n_folds, **clocks)
+        features = context.get('feature_cols')
+        if features is not None:
+            features = [column for column in features if column in frame]
+        hidden = (context.get('row_id_col'), context.get('cohort_on_col'),
+                  *context.get('auxiliary_target_cols', ()))
+        labels, predictions = [], []
+        for train, valid in folds:
+            held = frame.iloc[valid]
+            if origin:
+                dates = pd.to_datetime(held[origin], utc=True, format='mixed')
+                batches = dates.groupby(dates, sort=True).indices
+            else:
+                batches = {None: np.arange(len(held))}
+            views = prediction_views(
+                held, batches=batches.values(), target_col=target_col, hidden_cols=hidden, feature_cols=features,
+                feature_available_on=context.get('feature_available_on'), **clocks,
+            )
+            models = None
+            for (cutoff, positions), visible in zip(batches.items(), views, strict=True):
+                if context.get('primary_slice'):
+                    selected = primary_slice_mask(visible, context['primary_slice'])
+                    visible, positions = visible.loc[selected], positions[selected]
+                    if not len(visible):
+                        continue
+                if models is None:
+                    inner = self._inner_context(context, target_col, next(iter(batches)), for_fit=True)
+                    models = self._fit_members(frame.iloc[train].reset_index(drop=True), target_col, inner)
+                batch = self._inner_context(context, target_col, cutoff)
+                predictions.append(self._predictions(visible.reset_index(drop=True), models, batch))
+                labels.append(held[target_col].iloc[positions].to_numpy())
+            del models
+        if not labels:
+            raise ValueError('No eligible inner validation rows for candidate calibration.')
+        truth = np.concatenate(labels)
+        if self.task == 'binary':
+            truth = _label_indices(truth, context['classes'])
+            if len(np.unique(truth)) < 2:
+                raise ValueError('Probability calibration needs both classes in inner validation.')
+        return truth, [np.concatenate(parts) for parts in zip(*predictions, strict=True)]
+
+    def fit(self, train_df, target_col, context):
+        context = _context(train_df, target_col, self.task, context)
+        count = len(self.members)
+        weights = np.full(count, 1 / count)
+        processor = {'mode': 'none'}
+        if self.weighting == 'learned' or self.calibration != 'none':
+            truth, predictions = self._out_of_fold(train_df, target_col, context)
+            if self.weighting == 'learned':
+                def loss(trial):
+                    error = _blend(predictions, trial) - truth
+                    return np.mean(error ** 2 if self.task == 'binary' else np.abs(error))
+
+                weights = _simplex_weights(count, loss)
+            values = _blend(predictions, weights)
+            if self.task == 'binary':
+                values = np.clip(values, 0, 1)
+            processor = fit_postprocessor(truth, values, mode=self.calibration)
+        state = {'models': self._fit_members(train_df, target_col, context), 'postprocessor': processor}
+        if count > 1:
+            state['blend_weights'] = weights.tolist()
+        return state
+
+    def predict(self, eval_df, state, context):
+        values = self._predictions(eval_df, state['models'], context)
+        prediction = _blend(values, state.get('blend_weights', [1.]))
+        if self.task == 'binary':
+            prediction = np.clip(prediction, 0, 1)
+        return apply_postprocessor(prediction, state['postprocessor'])
+
+
 class ConvexBlendEnsemble:
     """Fit 2..16 pipelines using aligned inner OOF predictions and simplex weights.
 
@@ -216,6 +364,9 @@ class ConvexBlendEnsemble:
         classes = context['classes'] if task in {'binary', 'multiclass'} else None
         threshold_policy = _selection_threshold_policy(task, objective, context)
         folds = _folds(train_df, target_col, task, config['seed'], self.specs[0], shared_split, context)
+        folds = _validation_folds(train_df, folds, context)
+        if not folds:
+            raise ValueError('No eligible inner validation rows for blending.')
         member_predictions = [_oof(train_df, target_col, spec, folds, context) for spec in self.specs]
         query_col = split.get('origin_col') if task in {'ranking', 'binary'} else None
         if task == 'ranking' and not query_col:
@@ -311,7 +462,7 @@ class TwoStageResidualPipeline:
             # Cross-fit the whole two-stage learner. Splitting already-created residuals
             # would let calibration labels influence the first-stage residual models.
             calibration_truth, calibration_pred = [], []
-            for train, valid in folds:
+            for train, valid in _validation_folds(train_df, folds, context):
                 inner_train = train_df.iloc[train]
                 inner_context = _fold_context(train_df, inner_train, self.stage1, context)
                 nested = TwoStageResidualPipeline(
@@ -320,6 +471,8 @@ class TwoStageResidualPipeline:
                 nested_state = nested.fit(inner_train, target_col, inner_context)
                 calibration_pred.append(nested.predict(train_df.iloc[valid].drop(columns=target_col), nested_state, inner_context))
                 calibration_truth.append(train_df.iloc[valid][target_col].to_numpy(dtype=float))
+            if not calibration_truth:
+                raise ValueError('No eligible inner validation rows for residual calibration.')
             postprocessor = fit_postprocessor(np.concatenate(calibration_truth), np.concatenate(calibration_pred),
                                               mode=config['postprocess'], **config['postprocess_params'])
         stage1 = ModularPipeline(**self.stage1).fit(train_df, target_col, context)

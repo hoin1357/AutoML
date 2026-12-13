@@ -70,7 +70,7 @@ COMPONENT_EXPORTS = {
     'tuning': ('inner_split', 'inner_splits', 'tune_estimator', 'fit_estimator', 'predict_estimator', 'tune_with_optuna'),
     'postprocessing': ('fit_postprocessor', 'apply_postprocessor'),
     'pipeline': ('ModularPipeline', 'fit_modular_pipeline', 'predict_modular_pipeline'),
-    'ensembles': ('ConvexBlendEnsemble', 'TwoStageResidualPipeline'),
+    'ensembles': ('ConvexBlendEnsemble', 'TwoStageResidualPipeline', 'CandidateEnsemble'),
 }
 
 # These helpers are loaded by the trusted worker and are absent from the candidate import allowlist.

@@ -92,6 +92,26 @@ def test_cli_builds_real_responses_transport_without_network(tmp_path, monkeypat
     assert spec["store"] is False
 
 
+def test_pipeline_research_options(tmp_path, monkeypatch):
+    from harness import pipeline
+    from harness.cli import _run_pipeline
+
+    received = {}
+    monkeypatch.setattr(cli, "_make_transport", lambda *args: object())
+    monkeypatch.setattr(pipeline, "run_pipeline", lambda **kwargs: received.update(kwargs))
+    parser = create_parser()
+    command = ["run-pipeline", "--data", "data.csv", "--agreement", "agreement.json",
+               "--model", "mock-model", "--output-dir", str(tmp_path)]
+    _run_pipeline(parser.parse_args(command), tmp_path)
+    assert received["design_budget"].research_mode == "guided"
+    assert received["ontology_options"] == {}
+    _run_pipeline(parser.parse_args(command + ["--research-mode", "team", "--max-tokens", "600000",
+                                               "--domain-topic", "hotel cancellation"]), tmp_path)
+    budget = received["design_budget"]
+    assert budget.research_mode == "team" and budget.max_tokens == 600000
+    assert received["ontology_options"] == {"domain_topic": "hotel cancellation"}
+
+
 def test_design_run_cli_passes_stateless_openai_transport(tmp_path, monkeypatch):
     from harness.broker.transport import OpenAIResponsesTransport
     from harness.model_lab import orchestration
@@ -113,7 +133,7 @@ def test_design_run_cli_passes_stateless_openai_transport(tmp_path, monkeypatch)
             assert spec["sdk_max_retries"] == 0
             assert prompts_dir == tmp_path / "prompts"
             assert budget == orchestration.DesignBudget(
-                max_turns=5, max_candidates=4, max_failed_attempts=2, max_tokens=12345,
+                research_mode="legacy", max_turns=5, max_candidates=4, max_failed_attempts=2, max_tokens=12345,
                 max_screen_attempts=8, max_runtime_seconds=120, allow_library_install=True,
             )
 
@@ -127,6 +147,7 @@ def test_design_run_cli_passes_stateless_openai_transport(tmp_path, monkeypatch)
         "model-lab", "design-run", "--provider", "openai", "--model", "test-model",
         "--reasoning-effort", "medium", "--design-package", str(package), "--contract", str(contract),
         "--development", str(development), "--output-dir", str(output),
+        "--research-mode", "legacy",
         "--max-turns", "5", "--max-candidates", "4", "--max-failed-attempts", "2", "--max-tokens", "12345",
         "--max-screen-attempts", "8", "--max-runtime-seconds", "120", "--allow-library-install", "--resume",
     ])

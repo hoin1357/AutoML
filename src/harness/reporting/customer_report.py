@@ -20,7 +20,7 @@ from tempfile import TemporaryDirectory
 from typing import Any, Literal
 
 import pandas as pd
-from pydantic import Field
+from pydantic import Field, model_serializer
 
 from harness.contracts.common import Contract, Text, canonical_sha256
 from harness.contracts.modeling import ObjectiveSpec
@@ -395,6 +395,7 @@ class CustomerFeedbackReport(Contract):
     lower_is_better: bool = True
     evaluation_window_summary: Text
     evaluation_count: int | None = None
+    primary_slice_id: Text | None = None
     binary_outcome: BinaryOutcome | None = None
     timestamp_tier: Text = "tier_2_csv_conservative_lag"
     timestamp_notice: Text
@@ -423,6 +424,13 @@ class CustomerFeedbackReport(Contract):
     customer_feedback_summary: str | None = None
     customer_satisfaction: str | None = None
     audit_receipts: list[AuditReceiptItem] = Field(default_factory=list)
+
+    @model_serializer(mode="wrap")
+    def serialize_report(self, handler):
+        document = handler(self)
+        if self.primary_slice_id is None:
+            document.pop("primary_slice_id", None)
+        return document
 
 
 def _consultation_summary(handoff: dict, terms: dict) -> dict[str, str]:
@@ -594,16 +602,14 @@ def _objective_overview(
 
 
 def _design_state(directory: Path) -> tuple[dict[str, Any], int]:
-    state = _optional_json(_first_artifact(directory / "orchestration_state.json", directory / "state.json"))
+    from harness.model_lab.orchestration.journal import read_design_journal
+
     journal = directory / "design_journal.jsonl"
-    events = _read_jsonl(journal) if journal.is_file() else []
-    if events and "state" in events[-1]:
-        if any(event.get("sequence") != number or event.get("sha256") != canonical_sha256(event.get("state"))
-               for number, event in enumerate(events, 1)):
-            raise ValueError("Design journal integrity check failed.")
-        # The controller writes the journal ahead of its state mirror.
-        state = events[-1]["state"]
-    return state, len(events)
+    # The controller commits the journal ahead of its state mirror.
+    state, count = read_design_journal(journal, allow_legacy=True) if journal.is_file() else (None, 0)
+    if state is None:
+        state = _optional_json(_first_artifact(directory / "orchestration_state.json", directory / "state.json"))
+    return state, count
 
 
 def _search_evidence(
@@ -972,11 +978,14 @@ def build_report_from_lifecycle(
         )
 
     win = latest_promo.get("window") or {}
+    count = win.get("scored_rows", win.get("rows"))
     window_summary = (
-        f"최종 {len(waves)}차 봉인 검증 구간 ({win.get('rows', '—')}건, "
+        f"최종 {len(waves)}차 봉인 검증 구간 ({count or '—'}건, "
         f"{str(win.get('start', ''))[:10]} ~ {str(win.get('end', ''))[:10]})"
         if win else f"총 {len(waves)}단계 지속 갱신 검증"
     )
+    if win.get("primary_slice_id"):
+        window_summary = f"‘{win['primary_slice_id']}’ 구간만 평가 · {window_summary}"
 
     ts_tier = str(latest_recipe.get("timestamp_trust") or "tier_2_csv_conservative_lag")
     ts_notice = str(latest_recipe.get("conservative_lag_assumption") or TIER_LABELS.get(ts_tier, ts_tier))
@@ -1042,7 +1051,7 @@ def build_report_from_lifecycle(
         validation_summary=_validation_summary(latest_recipe, active_report),
         design_summary=design_summary,
         feature_importance=_feature_importance(active_report, primary_key, target_unit),
-        evaluation_window_summary=window_summary, evaluation_count=win.get("rows"),
+        evaluation_window_summary=window_summary, evaluation_count=count, primary_slice_id=win.get("primary_slice_id"),
         timestamp_tier=ts_tier,
         timestamp_notice=" ".join(filter(None, (ts_notice, _settlement_notice(latest_recipe)))),
         executive_points=exec_points,
@@ -1334,6 +1343,7 @@ def build_report_from_run(
     slice_evidence = evaluation if holdout_scored else (report or chosen or rule)
     slice_stage = "공식 봉인 평가" if slice_evidence is evaluation else "개발 탐색"
     slices = _slice_comparisons(slice_evidence, slice_stage, primary, target_unit, meanings)
+    primary_slice_id = slice_evidence.get("primary_slice_id") or recipe.get("primary_slice_id")
     task = evaluation.get("task") or recipe.get("task") or ""
     count = None
     binary_outcome = None
@@ -1347,7 +1357,10 @@ def build_report_from_run(
                 count = partition.get("holdout_rows") or count
                 decision.development_count = partition.get("development_rows")
                 if overlap := partition.get("overlapping_holdout_rows"):
-                    limitations.insert(0, f"결과를 확인한 자료 중 {overlap:,}건은 예측을 만들 때 본 자료와 조건이 같아 실제보다 잘 맞아 보일 수 있습니다.")
+                    population = "전체 평가용 자료" if primary_slice_id else "결과를 확인한 자료"
+                    limitations.insert(0, f"{population} 중 {overlap:,}건은 예측을 만들 때 본 자료와 조건이 같아 실제보다 잘 맞아 보일 수 있습니다.")
+        if primary_slice_id:
+            count = evaluation.get("scored_rows")
         if task == "binary":
             actual, reference = _binary_counts(evaluation), _binary_counts(baseline_result)
             if actual and sum(actual):
@@ -1360,6 +1373,8 @@ def build_report_from_run(
                             label=label, model_value=actual[index], baseline_value=reference[index], unit="건",
                         ))
         window_summary = f"최종 평가 {count:,}건" if count else "별도 자료로 최종 평가"
+    if primary_slice_id:
+        window_summary = f"‘{primary_slice_id}’ 구간만 평가 · {window_summary}"
     headline = RECOMMENDATION_LABELS.get(rec_code, (rec_code, "slate"))[0]
     failed_gate = next((gate for gate in safety if not gate.passed), None)
     if holdout_scored and failed_gate:
@@ -1411,6 +1426,7 @@ def build_report_from_run(
         official_model_name=official_label, strongest_rule_name=rule_label,
         primary_metric_name=primary_label, primary_metric_unit=unit, lower_is_better=lower,
         evaluation_window_summary=window_summary, evaluation_count=count, binary_outcome=binary_outcome,
+        primary_slice_id=primary_slice_id,
         timestamp_tier=tier, target_unit=target_unit,
         timestamp_notice=" ".join(filter(None, (notice, _settlement_notice(recipe)))),
         consultation_summary=_consultation_summary(handoff, terms),
@@ -1930,6 +1946,10 @@ def _brief(report: CustomerFeedbackReport) -> _Brief:
                 facts.append(("평가 기준", error))
             elif (period := _short(decision.prediction_horizon, 45)) and period != title:
                 facts.append(("예측 범위", period))
+    if report.primary_slice_id:
+        label = _short(report.primary_slice_id, 32)
+        population = f"‘{label}’ 구간만 평가" if label else "미리 정한 대상만 평가"
+        scope = population + (f" · {scope}" if scope else "")
     reusable = bool(approved and code in {"deploy_ml", "deploy_rule"}
                     and report.prediction_template and report.prediction_command)
     return _Brief(title, status, approved, facts, headline, scope, values, unit, metric, errors, context,

@@ -27,6 +27,7 @@ from .model_lab.data_access import _read_source, build_asof_view
 from .model_lab.onboard import _ensure_key, inspect_sources
 from .service_ontology.bridge import CONVERSION_FAILED, OntologyConversionError, ontology_proposal_to_service_ontology
 from .service_ontology.catalog import ServiceOntology
+from .service_ontology.domain_research import lookup_literature, validate_domain_topic
 from .service_ontology.enrichment import ApprovedLocalTable, _verified_asof_sources, enrich_ontology
 from .service_ontology.linkml_store import save_linkml_ontology
 
@@ -467,6 +468,9 @@ def run_intake(*, source_paths, primary_table, output_dir, root, service_client,
     profile_dir.mkdir(exist_ok=True)
     consult_dir.mkdir(exist_ok=True)
     options = dict(ontology_options or {})
+    domain_topic = options.pop("domain_topic", None)
+    if domain_topic is not None:
+        domain_topic = validate_domain_topic(domain_topic)
     local_tables = _local_tables(options.pop("approved_local_tables", ()))
     for table in local_tables:
         path = Path(table.path)
@@ -539,6 +543,14 @@ def run_intake(*, source_paths, primary_table, output_dir, root, service_client,
     if approved_metadata:
         metadata = (RoleArtifact.freeze("approved-source-metadata", "approved_source_metadata", case_id, episode_id,
                                         frozenset({"ontology"}), approved_metadata),)
+    approved = decision.terms.get("approved_public_sources") or ()
+    literature = ()
+    if domain_topic:
+        report = lookup_literature(domain_topic, approved=approved, agreement=agreement, offline=offline, options=options)
+        _write_json(ontology_dir / "domain_literature.json", report)
+        if report["papers"]:
+            literature = (RoleArtifact.freeze("domain-literature", "domain_literature", case_id, episode_id,
+                                              frozenset({"ontology"}), {"papers": report["papers"]}),)
     service_attempts = ontology_dir / "service_attempts"
     broker = _broker(root, service_client, service_attempts, intake_max_attempts)
     ontology_scope = RoleScope(case_id, episode_id, "ontology", "ONTOLOGY_BUILDING")
@@ -559,7 +571,7 @@ def run_intake(*, source_paths, primary_table, output_dir, root, service_client,
             raise BrokerError("LLM_SEMANTIC_INVALID", reason=CONVERSION_FAILED) from None
 
     envelope, initial = _dispatch(
-        broker, ontology_scope, (handoff, profile_artifact, *metadata), audit_dir=service_attempts,
+        broker, ontology_scope, (handoff, profile_artifact, *metadata, *literature), audit_dir=service_attempts,
         max_attempts=intake_max_attempts, convert=convert,
     )
     _write_json(ontology_dir / "ontology_receipt.json", _call_record(envelope))
@@ -569,7 +581,7 @@ def run_intake(*, source_paths, primary_table, output_dir, root, service_client,
     _write_json(ontology_dir / "initial_ontology.json", initial.model_dump(mode="json"))
     ontology = enrich_ontology(
         initial, ontology_dir, design_agreement=agreement, offline=offline,
-        approved_public_sources=decision.terms.get("approved_public_sources") or (), **options,
+        approved_public_sources=approved, **options,
     )
     save_linkml_ontology(ontology, ontology_dir / "service_ontology.yaml")
     return IntakeResult(agreement, ontology, profile, primary_table, ontology_dir,

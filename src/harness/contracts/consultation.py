@@ -33,7 +33,7 @@ class DecisionTerms(Contract):
     outcome_columns: list[DecisionColumn]
     accepted_external_tables: list[str]
     approved_public_sources: list[Text] | None = Field(
-        default=None, description="첫 상담에서 조회를 허용한 public_holidays, weather_forecast, macro_indicator 또는 공개 CSV·JSON의 정확한 HTTPS 주소. 미합의 시 null.",
+        default=None, description="첫 상담에서 조회를 허용한 public_holidays, weather_forecast, macro_indicator, crossref(공개 주제 논문 검색) 또는 공개 CSV·JSON의 정확한 HTTPS 주소. 미합의 시 null.",
     )
     rejected_external_tables: list[str]
     capacity: int | None = None
@@ -221,7 +221,8 @@ def render_consultation_offer(payload: dict) -> str:
                        ("critical_slices", "중요한 구간")):
         if terms.get(key):
             lines.append(f"{label} — " + ", ".join(terms[key]))
-    sources = {"public_holidays": "공휴일", "weather_forecast": "날씨 예보", "macro_indicator": "경제 지표"}
+    sources = {"public_holidays": "공휴일", "weather_forecast": "날씨 예보", "macro_indicator": "경제 지표",
+               "crossref": "Crossref 공개 주제 논문 검색"}
     allowed = [sources.get(item, item) for item in terms.get("approved_public_sources") or ()]
     lines.append("공개 자료 조회 허용 — " + (", ".join(allowed) or "없음"))
     for key, label in (

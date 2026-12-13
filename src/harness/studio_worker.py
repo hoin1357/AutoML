@@ -66,7 +66,8 @@ class _Session:
 
     def design_budget(self):
         seconds, tokens = self.remaining()
-        return DesignBudget(max_tokens=tokens, max_runtime_seconds=seconds, allow_library_install=False)
+        return DesignBudget(research_mode=self.meta.get("research_mode", "guided"),
+                            max_tokens=tokens, max_runtime_seconds=seconds, allow_library_install=False)
 
     def send(self, context):
         seconds, tokens = self.remaining()

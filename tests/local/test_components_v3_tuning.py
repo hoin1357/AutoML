@@ -38,6 +38,24 @@ def test_tuning_defaults_to_primary_metric_and_preserves_explicit_mse():
     assert mse['score'] == pytest.approx(15.75)
 
 
+def test_tuning_and_postprocessing_predictions_use_the_visible_registered_population():
+    dates = pd.date_range('2025-01-01', periods=8, tz='UTC')
+    frame = pd.DataFrame({'feature': range(8)})
+    clocks = pd.DataFrame({'phase': [0, 1] * 4, 'origin': dates, 'ready': dates})
+    clocks.loc[5, 'ready'] = dates[6]
+    options = dict(candidates=[{'value': 0}, {'value': 9}], estimator_factory=_constant_factory,
+                   split=(np.arange(4), np.arange(4, 8)), split_frame=clocks,
+                   context={'origin_col': 'origin', 'feature_available_on': {'phase': 'ready'},
+                            'primary_slice': {'slice_id': 'finals', 'column': 'phase', 'op': 'eq', 'value': 1}})
+    result = tune_estimator(frame, [0, 0, 0, 9] * 2, **options)
+    assert result['best_params'] == {'value': 9}
+    assert result['validation_indices'].tolist() == [7]
+    assert result['validation_predictions_original'].tolist() == [9]
+    clocks.loc[7, 'phase'] = 0
+    with pytest.raises(ValueError, match='No eligible inner validation rows'):
+        tune_estimator(frame, [0, 0, 0, 9] * 2, **options)
+
+
 @pytest.mark.parametrize('task,expected_score', [('binary', .25), ('multiclass', np.log(2))])
 def test_tuning_defaults_use_registered_classification_metric(task, expected_score):
     class UniformClassifier:

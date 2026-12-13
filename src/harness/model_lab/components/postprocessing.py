@@ -1,6 +1,7 @@
 """Calibration primitives. Fit only on held-out predictions inside training data."""
 
 import numpy as np
+from scipy.optimize import minimize_scalar
 from sklearn.isotonic import IsotonicRegression
 from sklearn.linear_model import LogisticRegression
 from threadpoolctl import threadpool_limits
@@ -43,9 +44,20 @@ def fit_postprocessor(y_true, y_pred, *, mode, quantile=None, lower=None, upper=
         centered = prediction - prediction.mean()
         slope = float(np.sum(centered * (truth - truth.mean())) / (np.sum(centered * centered) + ridge))
         return {'mode': mode, 'slope': slope, 'intercept': float(truth.mean() - slope * prediction.mean())}
-    if mode in {'sigmoid', 'isotonic'}:
+    if mode in {'sigmoid', 'isotonic', 'temperature'}:
         if not np.isin(truth, [0, 1]).all() or np.any((prediction < 0) | (prediction > 1)):
             raise ValueError('Probability calibration requires 0/1 labels and probabilities.')
+        if mode == 'temperature':
+            if len(np.unique(truth)) < 2:
+                raise ValueError('Temperature scaling requires both classes.')
+            # Positive inverse temperature preserves ranking and fixes p=0.5.
+            # Bound the scale for fully separated calibration samples.
+            margin = (1 - 2 * truth) * _logits(prediction).ravel()
+            result = minimize_scalar(lambda scale: np.logaddexp(0., margin * scale).mean(),
+                                     method='bounded', bounds=(.01, 100.))
+            if not result.success or not np.isfinite(result.x):
+                raise ValueError('Temperature scaling failed to converge.')
+            return {'mode': mode, 'slope': float(result.x), 'intercept': 0.}
         if len(np.unique(truth)) < 2:
             return {'mode': mode, 'constant': float(truth[0])}
         with threadpool_limits(limits=1):
@@ -104,7 +116,7 @@ def apply_postprocessor(y_pred, state):
         return prediction
     if mode == 'linear_affine':
         return _finite(state['slope'] * prediction + state['intercept'])
-    if mode in {'sigmoid', 'isotonic'}:
+    if mode in {'sigmoid', 'isotonic', 'temperature'}:
         if 'constant' in state:
             return np.full_like(prediction, state['constant'])
         if mode == 'isotonic':

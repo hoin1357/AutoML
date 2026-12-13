@@ -46,6 +46,7 @@ class Start(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     message: str = Field(min_length=1, max_length=8000)
     options: dict
+    research_mode: str = Field(default="guided", pattern="^(guided|team|legacy)$")
     max_tokens: int = Field(ge=10000, le=10000000)
     max_seconds: int = Field(ge=60, le=604800)
     input_price: float | None = Field(default=None, ge=0, le=100000)
@@ -362,7 +363,7 @@ def create_app(storage: Path, origin: str, token: str, *, root=None):
             folder.mkdir()
             meta = {"id": folder.name, "name": body.name.strip(), "filename": profile["filename"],
                     "message": body.message.strip(), "profile": profile, "config": cfg, "created": time.time(),
-                    "max_tokens": body.max_tokens, "max_seconds": body.max_seconds,
+                    "research_mode": body.research_mode, "max_tokens": body.max_tokens, "max_seconds": body.max_seconds,
                     "input_price": body.input_price, "output_price": body.output_price,
                     "model": settings["model"], "provider": settings["provider"]}
             (draft / "input.csv").rename(folder / "input.csv")

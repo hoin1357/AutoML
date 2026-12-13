@@ -29,6 +29,8 @@ from .context import (PROMOTE_REVIEW_FIELDS, _best_screen, build_model_design_co
                       search_fold_ids, search_leader)
 from .journal import DesignJournal, atomic_json
 from .policy import DesignBudget, budget_signal, passed_probe, select_final_candidate
+from .research import (comparison_limit, comparison_plan, opening_proposal, opening_role,
+                       research_brief, research_state, reserve_comparisons, resolve_composition)
 from .schema import batch_candidate, candidate_design_schema, decode_candidate_turn
 from .workspace import SearchWorkspace
 
@@ -207,9 +209,11 @@ class IterativeDesignController:
         development_path, output_dir = Path(development_path).resolve(), Path(output_dir).resolve()
         instruction = autonomous_model_design_instruction(self.prompts_dir)
         # Hash bytes locally; neither the bytes nor their path enter an LLM request.
+        with development_path.open("rb") as data:
+            development_digest = hashlib.file_digest(data, "sha256").hexdigest()
         binding = {"package": canonical_sha256(package.model_dump(mode="json")),
                    "contract": canonical_sha256(contract.model_dump(mode="json")),
-                   "development": hashlib.sha256(development_path.read_bytes()).hexdigest(),
+                   "development": development_digest,
                    "instruction": hashlib.sha256(instruction.encode()).hexdigest(),
                    "budget": canonical_sha256(self.budget.model_dump(mode="json")),
                    "engine": referee._engine_digest()}
@@ -270,6 +274,9 @@ class IterativeDesignController:
                     rows = state["last_batch"]["results"]
                     if rows and rows[-1]["status"] == "reserved":
                         rows[-1].update(status="interrupted", code="evaluation_interrupted")
+                for trial in (*state["research"]["proposals"], *state["research"].get("comparisons", ())):
+                    if trial["status"] == "reserved":
+                        trial["status"] = "interrupted"
                 if state["confirmation"] is not None:
                     if state["confirmation"]["status"] == "completed" and state["status"] == "ready_for_holdout":
                         self._freeze(output_dir, state["selected_bundle_id"], contract)
@@ -298,8 +305,12 @@ class IterativeDesignController:
                          "elapsed_seconds": 0., "checkpoint_at": time.time(),
                          "extra_allowed_modules": [], "inspected_components": [],
                          "screened_candidates": [], "inspected_candidates": [],
-                         "feedback": [], "candidates": [], "confirmation": None, "selected_bundle_id": None}
+                         "feedback": [], "candidates": [], "confirmation": None, "selected_bundle_id": None,
+                         "research": research_state(self.budget)}
                 journal.record(state, "validated")
+            research = state["research"]
+            active_trial = None
+            researcher = None
             if not package_snapshot.exists():
                 atomic_json(package_snapshot, package.model_dump(mode="json"))
             recipe = execution_contract_to_referee_recipe(contract)
@@ -377,6 +388,10 @@ class IterativeDesignController:
                 item = {"action": action, "status": status, "code": code, **details}
                 if candidate:
                     item["bundle_id"] = candidate["bundle_id"]
+                if active_trial is not None:
+                    active_trial.update(status=status, code=code)
+                    if candidate:
+                        active_trial.update(comparison(candidate))
                 if "pending_experiments" in state:
                     row = state["last_batch"]["results"][-1]
                     row.update(status=status, code=code)
@@ -414,6 +429,9 @@ class IterativeDesignController:
 
             def evaluate_candidate(turn):
                 action = turn.action
+                spec = turn.experiment if turn.experiment and "members" in turn.experiment else None
+                if spec:
+                    turn = resolve_composition(spec, state["candidates"], saved_bundle, contract, action)
                 parent = None
                 if turn.patch:
                     try:
@@ -442,11 +460,17 @@ class IterativeDesignController:
                 entry = {**candidate_memory(bundle), "evaluation_status": "reserved",
                          "evaluation_turn": state["turns"],
                          "engine_generation": generation}
+                if researcher:
+                    entry["researcher"] = researcher
+                if spec:
+                    entry["composition"] = spec
                 if not screening:
                     prefix = f"search/engine-{generation}" if generation else "search"
                     entry["search_run"] = f"{prefix}/{bundle.bundle_id}"
                 validate_output(entry, instruction)
                 collection.append(entry)
+                if active_trial is not None:
+                    active_trial.update(status="reserved", bundle_id=bundle.bundle_id)
                 if "pending_experiments" in state:
                     state["last_batch"]["results"][-1]["bundle_id"] = bundle.bundle_id
                 checkpoint("SCREEN_EVALUATE" if screening else "SEARCH_EVALUATE",
@@ -463,6 +487,7 @@ class IterativeDesignController:
                         )
                         projected = project_quick_screen_feedback(report, recipe)
                     else:
+                        search_started = time.monotonic()
                         report = self.evaluator(
                             bundle_dir / "candidate_pipeline.py", recipe_path, development_path,
                             output_dir / entry["search_run"], evaluate_confirmation=False,
@@ -470,6 +495,7 @@ class IterativeDesignController:
                             candidate_id=bundle.bundle_id, family_id=bundle.family_id,
                         )
                         projected = project_search_feedback(report, recipe)
+                        entry["search_seconds"] = round(time.monotonic() - search_started, 3)
                         workspace.sync_candidate(bundle, projected, recipe, output_dir / entry["search_run"])
                     validate_output(projected, instruction)
                     entry["quick_screen" if screening else "search"] = projected
@@ -507,7 +533,8 @@ class IterativeDesignController:
 
             try:
                 stop_limits = ("runtime_seconds", "tokens", "turns", "candidates", "failed_attempts", "consecutive_failures")
-                while state["phase"] not in {"SELECT_FINAL", "CONFIRM_ONCE", "FREEZE"}:
+                while ("comparisons" not in research
+                       and state["phase"] not in {"SELECT_FINAL", "CONFIRM_ONCE", "FREEZE"}):
                     available = remaining()
                     pending = state.get("pending_experiments")
                     if pending:
@@ -528,9 +555,13 @@ class IterativeDesignController:
                     if exhausted:
                         state["stop_reason"] = exhausted
                         break
+                    if not pending and reserve_comparisons(research, available, state["candidates"], parsed_recipe):
+                        state["stop_reason"] = "comparison_reserve"
+                        break
                     if pending:
                         index = len(rows)
                         rows.append({"index": index + 1, "status": "reserved"})
+                        researcher = state.get("batch_researcher")
                         try:
                             evaluate_candidate(batch_candidate(pending, index))
                         except Exception as error:
@@ -538,35 +569,44 @@ class IterativeDesignController:
                                      **safe_error_fields(error))
                         continue
                     checkpoint("PREPARE_CONTEXT")
-                    last_feedback = state["feedback"][-1] if state["feedback"] else {}
+                    # The initial team proposals share the ontology, not each other's
+                    # sources, notes, scores, workspace paths or evaluation feedback.
+                    blind = opening_role(research)
+                    history = {} if blind else state
+                    last_feedback = history["feedback"][-1] if history.get("feedback") else {}
                     recent_inspection = (state["inspected_candidates"]
                                          if last_feedback.get("code") == "candidate_source_available" else ())
                     context = build_model_design_context(
                         package, contract, extra_allowed_modules=state["extra_allowed_modules"],
                         inspected_components=(state["inspected_components"]
                                               if last_feedback.get("code") == "component_source_available" else ()),
-                        candidates=state["candidates"],
-                        screened_candidates=state["screened_candidates"],
+                        candidates=history.get("candidates", ()),
+                        screened_candidates=history.get("screened_candidates", ()),
                         inspected_candidates=recent_inspection,
-                        remaining_budget=available, feedback=state["feedback"], system_instruction=instruction,
+                        remaining_budget=available, feedback=history.get("feedback", ()), system_instruction=instruction,
                         search_data_profile=search_data_profile,
-                        workspace_results=state["workspace_results"], workspace_files=workspace.list_files()["files"],
+                        workspace_results=history.get("workspace_results", ()),
+                        workspace_files=() if blind else workspace.list_files()["files"],
                         search_ontology=search_ontology, search_rule=search_rule,
                     )
                     runtime_left = remaining()["runtime_seconds"]
                     context["remaining_budget"]["runtime_seconds"] = runtime_left
+                    if research["mode"] != "legacy":
+                        context["research_plan"] = research_brief(research, context, state["turns"])
+                        validate_output(context["research_plan"], instruction)
+                        researcher = context["research_plan"]["researcher"]
                     view = compact_model_design_context(context)
-                    reviewed = state["inspected_candidates"]
+                    reviewed = history.get("inspected_candidates", ())
                     if last_feedback.get("code") == "screen_feedback_available" and state.get("reviewed_leader_id"):
                         # A later inspection of a challenger must not evict the reviewed leader.
                         reviewed = [row for row in state["candidates"] if row["bundle_id"] == state["reviewed_leader_id"]]
-                    memory = recent_research_memory(context, state["workspace_results"], reviewed)
+                    memory = recent_research_memory(context, history.get("workspace_results", ()), reviewed)
                     if memory:
                         validate_output(memory, instruction)
                         view["research_memory"] = memory
                     for key in ("research_note", "last_batch"):
-                        if key in state:
-                            view[key] = state[key]
+                        if key in history:
+                            view[key] = history[key]
                     tokens_left = available["tokens"]
                     reserve = encode_request(view)[1] if self.transport.live else 0
                     # Codex CLI has no hard output cap. Hold room for a reply at
@@ -583,6 +623,13 @@ class IterativeDesignController:
                     signal = budget_signal(context["remaining_budget"], turns=state["turns"],
                                            tokens_used=sum(usage.values()), elapsed_seconds=elapsed_seconds(),
                                            prompt_reserve=reserve + output_reserve)
+                    if blind and (signal["likely_last_turn"]
+                                  or (available["turns"] is not None
+                                      and available["turns"] < 4 - len(research["proposals"]))
+                                  or (tokens_left is not None and not research["proposals"]
+                                      and tokens_left < 2 * (reserve + output_reserve))):
+                        research.update(mode="guided", fallback="opening_budget")
+                        continue
                     if output_reserve:
                         signal["output_reserve_tokens"] = output_reserve
                     view["budget_signal"] = signal
@@ -595,7 +642,7 @@ class IterativeDesignController:
                             signal["reasons"].append("tokens")
                         summary = {key: view[key] for key in (
                             "decision_focus", "exploration_status", "consultation_agreement", "execution_contract",
-                            "research_note", "remaining_budget", "budget_signal") if key in view}
+                            "research_note", "remaining_budget", "budget_signal", "research_plan") if key in view}
                         best = _best_screen(context["screened_candidates"],
                                             context["decision_focus"]["objective"]["lower_is_better"])
                         if best:
@@ -690,6 +737,9 @@ class IterativeDesignController:
                             "request_library": ("library_requests", self.budget.max_library_requests),
                             "explore_workspace": ("explore_turns", self.budget.max_explore_turns),
                         }.get(action, (None, None))
+                        if blind and action != "submit_candidate":
+                            feedback(action, "denied", "independent_proposal_required", charge_failure=True)
+                            continue
                         if counter:
                             if _remaining(limit, state[counter]) == 0:
                                 feedback(action, "denied", "action_budget_exhausted")
@@ -711,8 +761,13 @@ class IterativeDesignController:
                                 reject_structure(action, code, error)
                                 continue
                             raise
-                        if turn.research_note is not None:
+                        if blind and not opening_proposal(turn):
+                            feedback(action, "denied", "independent_proposal_required", charge_failure=True)
+                            continue
+                        if not blind and turn.research_note is not None:
                             state["research_note"] = turn.research_note
+                        if not blind and research["mode"] == "team":
+                            research["reviewed"] = True
                         state.pop("last_batch", None)
                         action_budget = remaining()
                         runtime_left = action_budget["runtime_seconds"]
@@ -777,6 +832,10 @@ class IterativeDesignController:
                                     for stale in (*state["candidates"], *state["screened_candidates"]):
                                         if stale["evaluation_status"] == "completed":
                                             stale["evaluation_status"] = "engine_changed"
+                                    for proposal in research["proposals"]:
+                                        if proposal.get("evaluation_status") == "completed":
+                                            proposal.update(evaluation_status="engine_changed", eligible=False,
+                                                            primary_score=None, worst_score=None, baseline_gain=None)
                                     state["workspace_results"] = []
                                     state["inspected_candidates"] = []
                                     state.pop("reviewed_leader_id", None)
@@ -843,17 +902,55 @@ class IterativeDesignController:
                         elif action in {"submit_candidate", "screen_candidate"}:
                             if turn.experiment and "experiments" in turn.experiment:
                                 state["pending_experiments"] = turn.model_dump(mode="json", exclude_none=True)
+                                state["batch_researcher"] = researcher
                                 state["last_batch"] = {"action": action, "results": []}
                                 checkpoint("VALIDATE_CANDIDATE", "batch_received")
                             else:
+                                if blind:
+                                    proposal = {"researcher": blind, "hypothesis": (turn.hypothesis or "")[:500]}
+                                    research["proposals"].append(proposal)
+                                    active_trial = proposal
                                 evaluate_candidate(turn)
                     except Exception as error:
                         code = str(error) if isinstance(error, _LibraryDenied) else safe_error(error)
                         feedback(action, "denied" if action == "request_library" else "rejected", code,
                                  charge_failure=True, **safe_error_fields(error))
+                    finally:
+                        active_trial = None
+                # These fixed Search trials need no further LLM calls. Keep the
+                # plan durable so recovery never repeats an in-flight trial.
+                if research["mode"] != "legacy" and state["phase"] not in {"SELECT_FINAL", "CONFIRM_ONCE", "FREEZE"}:
+                    if "comparisons" not in research:
+                        plan = comparison_plan(state["candidates"], parsed_recipe)
+                        if plan and "pending_experiments" not in state:
+                            anchor = plan[0]["experiment"]["members"][0]
+                            research["primary_metric"] = referee._primary_metric(parsed_recipe)
+                            research["reference"] = comparison(next(
+                                row for row in state["candidates"] if row["bundle_id"] == anchor))
+                            research["comparisons"] = plan
+                            checkpoint("COMPARE", "comparison_plan")
+                        else:
+                            research["comparison_skipped"] = "pending_batch" if plan else "no_applicable_trial"
+                    researcher = "comparison"
+                    for trial in research.get("comparisons", ()):
+                        if trial["status"] != "pending":
+                            continue
+                        spec = trial["experiment"]
+                        limit = comparison_limit(remaining(), spec, state["candidates"])
+                        if limit:
+                            trial.update(status="skipped", code=limit)
+                            continue
+                        active_trial = trial
+                        try:
+                            evaluate_candidate(CandidateDesignTurn(action="submit_candidate", experiment=spec))
+                        except Exception as error:
+                            feedback("submit_candidate", "rejected", safe_error(error), charge_failure=True,
+                                     **safe_error_fields(error))
+                        finally:
+                            active_trial = None
                 checkpoint("SELECT_FINAL")
                 selected, state["selection_audit"] = select_final_candidate(
-                    state["candidates"], recipe, recommended_bundle_id=state.get("llm_recommended_bundle_id"),
+                    state["candidates"], parsed_recipe, recommended_bundle_id=state.get("llm_recommended_bundle_id"),
                     near_tie_tolerance_ratio=self.budget.near_tie_tolerance_ratio, return_audit=True)
                 # Recompute from the journaled evaluations: the loop can stop
                 # immediately after an official candidate was evaluated.
@@ -970,6 +1067,7 @@ class IterativeDesignController:
         limit = state["budget"]["max_tokens"]
         actual = state["token_usage"]["input_tokens"] + state["token_usage"]["output_tokens"]
         return {"status": state["status"], "phase": state["phase"],
+                "research": state["research"],
                 "selected_bundle_id": state["selected_bundle_id"],
                 "turns": state["turns"], "candidate_attempts": state["candidate_attempts"],
                 "failed_attempts": state.get("failed_attempts", 0), "screen_attempts": state.get("screen_attempts", 0),

@@ -4,14 +4,34 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
-import time
 
-from harness._artifact_io import write_atomic_bytes as _atomic_bytes
+from harness._artifact_io import write_atomic_bytes as _atomic_bytes, write_atomic_chunks
 from harness.contracts.common import canonical_sha256
 
 
 def atomic_json(path: Path, value) -> None:
     _atomic_bytes(path, (json.dumps(value, ensure_ascii=False, allow_nan=False, indent=2) + "\n").encode("utf-8"))
+
+
+def read_design_journal(path: Path, *, allow_legacy=False) -> tuple[dict | None, int]:
+    """Verify every snapshot but retain only the latest. Older reports have event-only logs."""
+    state = None
+    count = 0
+    with path.open(encoding="utf-8-sig" if allow_legacy else "utf-8") as stream:
+        for line in stream:
+            if allow_legacy and line.isspace():
+                continue
+            event = json.loads(line)
+            count += 1
+            if allow_legacy and state is None and isinstance(event, dict) and "state" not in event:
+                continue
+            if (not isinstance(event, dict) or (count > 1 and state is None)
+                    or type(event.get("sequence")) is not int or event["sequence"] != count
+                    or not isinstance(event.get("state"), dict)
+                    or event.get("sha256") != canonical_sha256(event["state"])):
+                raise ValueError("Design journal integrity check failed.")
+            state = event["state"]
+    return state, count
 
 
 class DesignJournal:
@@ -48,22 +68,31 @@ class DesignJournal:
     def restore(self) -> dict:
         if not self.journal_path.exists():
             raise ValueError("No design journal to resume.")
-        events = [json.loads(line) for line in self.journal_path.read_text(encoding="utf-8").splitlines()]
-        if not events:
+        state, _ = read_design_journal(self.journal_path)
+        if state is None:
             raise ValueError("Empty design journal.")
-        for index, event in enumerate(events, 1):
-            if event["sequence"] != index or event["sha256"] != canonical_sha256(event["state"]):
-                raise ValueError("Design journal integrity check failed.")
-        state = events[-1]["state"]
         # The journal is committed first. Repair a missing/stale state mirror.
         atomic_json(self.state_path, state)
         return state
 
-    def record(self, state: dict, event: str) -> None:
-        previous = self.journal_path.read_bytes() if self.journal_path.exists() else b""
-        sequence = len(previous.splitlines()) + 1
+    def _journal_chunks(self, state, event):
+        # Count while staging the old bytes. Close the reader before Windows
+        # replaces the journal, even when the journal is larger than memory.
+        sequence = 1
+        if self.journal_path.exists():
+            newline = True
+            with self.journal_path.open("rb") as stream:
+                while chunk := stream.read(1024 * 1024):
+                    sequence += chunk.count(b"\n")
+                    newline = chunk.endswith(b"\n")
+                    yield chunk
+            if not newline:
+                yield b"\n"
+                sequence += 1
         entry = {"sequence": sequence, "event": event, "sha256": canonical_sha256(state), "state": state}
-        encoded = (json.dumps(entry, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+        yield (json.dumps(entry, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+
+    def record(self, state: dict, event: str) -> None:
         # Replacing the complete JSONL avoids torn appends on Windows.
-        _atomic_bytes(self.journal_path, previous + encoded)
+        write_atomic_chunks(self.journal_path, self._journal_chunks(state, event))
         atomic_json(self.state_path, state)

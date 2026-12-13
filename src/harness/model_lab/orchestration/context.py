@@ -78,7 +78,7 @@ _CONTRACT_FIELDS = (
     "miss_cost", "false_alarm_cost", "capacity", "classes", "seed", "final_fit_scope",
     "timeout", "history_max_origins", "history_policy", "timestamp_trust", "temporal_rule_baselines",
     "regression_large_shortfall_threshold", "prediction_spec",
-    "objective_spec", "column_types", "feature_subsets", "slice_specs",
+    "objective_spec", "column_types", "feature_subsets", "slice_specs", "primary_slice_id", "auxiliary_target_cols",
 )
 
 
@@ -98,7 +98,7 @@ def runtime_column_visibility(recipe):
     """Show the full-feature worker inputs and any registered narrower input sets."""
     def visible_columns(features):
         columns = {
-            "fit_visible_columns": _view_columns(recipe, features),
+            "fit_visible_columns": [*_view_columns(recipe, features), *recipe.auxiliary_target_cols],
             "predict_visible_columns": candidate_prediction_columns(recipe, features),
         }
         if recipe.history_enabled:
@@ -819,6 +819,15 @@ def _decision_residuals(search):
     worst_fold = search.get("worst_fold")
     fold_diagnostics = diagnostics.get("by_fold", {}).get(worst_fold, diagnostics)
     fold_residuals = _pick(fold_diagnostics, fields)
+    calibration = fold_diagnostics.get("calibration", {})
+    if "expected_calibration_error" in calibration:
+        fold_residuals["expected_calibration_error"] = calibration["expected_calibration_error"]
+        bins = [b for b in calibration.get("bins", ()) if b.get("count", 0) >= 20
+                and "mean_probability" in b and "observed_rate" in b]
+        if bins:
+            gap = max(bins, key=lambda b: abs(b["mean_probability"] - b["observed_rate"]))
+            fold_residuals["largest_calibration_gap"] = _pick(
+                gap, ("count", "lower", "upper", "mean_probability", "observed_rate"))
     for name, limit in (("target_quantile_bias", 3), ("top_confusions", 3)):
         if fold_diagnostics.get(name):
             fold_residuals[name] = fold_diagnostics[name][:limit]
@@ -858,6 +867,7 @@ def _decision_focus(summary, metadata, recipe, candidates, search_rule):
         } if leader else None,
         "strongest_simple_rule": _decision_rule(search_rule, search, recipe, primary),
         "registered_slice_ids": [spec.slice_id for spec in recipe.slice_specs],
+        **({"primary_slice_id": recipe.primary_slice_id} if recipe.primary_slice_id else {}),
         "weakest_slices": weakest,
         "unscored_slices": [_pick(item, ("slice_id", "fold_id", "status", "row_count", "query_count"))
                             for item in slices if item["status"] != "scored"][:5],
@@ -1065,7 +1075,10 @@ def _compact_ontology(ontology, *, indexed=False, after_trial=False):
             for prop in entity["properties"]
         ]
         entities.append(item)
-    observations = [_pick(row, ("kind", "summary", "evidence")) for row in ontology["observations"]]
+    fields = ("kind", "summary", "evidence")
+    if any("hypothesis_id=" in str(row.get("evidence", "")) for row in ontology["observations"]):
+        fields += ("observation_id",)
+    observations = [_pick(row, fields) for row in ontology["observations"]]
     catalog = {
         "scope": ontology["scope"], "entities": entities, "relationships": ontology["relationships"],
         "observations": observations,
@@ -1076,7 +1089,11 @@ def _compact_ontology(ontology, *, indexed=False, after_trial=False):
         catalog["evidence_file"] = "observations.jsonl"
         for line, (row, original) in enumerate(zip(observations, ontology["observations"]), 1):
             row["line"] = line
-            row.pop("evidence", None)
+            evidence = row.pop("evidence", "") or ""
+            if evidence.startswith("Search EDA ("):
+                link = re.search(r" hypothesis_id=(.{1,200}?) finding=(consistent|contradicted|inconclusive)\.", evidence)
+                if link:
+                    row.update(hypothesis_id=link[1], finding=link[2])
             if after_trial and row.get("kind") in ("observed", "hypothesis") and original.get("topic"):
                 row["topic"] = original["topic"]
                 row.pop("summary", None)
@@ -1125,7 +1142,11 @@ def compact_model_design_context(context):
              if not item["path"].startswith("candidates/") or item["path"].split("/")[1] in shown]
     ontology = context["ontology"]
     paths = {item["path"] for item in files}
-    if "ontology.yaml" in paths:
+    if context.get("research_plan", {}).get("phase") == "independent":
+        # Keep the initial evidence in each isolated request. No workspace access yet.
+        ontology = _compact_ontology(ontology)
+        ontology.pop("full_catalog")
+    elif "ontology.yaml" in paths:
         # Provide all evidence while choosing the initial strategy, then use the index.
         tried = bool(screens or previous)
         indexed = "observations.jsonl" in paths and (tried or bool(context["workspace_results"]))

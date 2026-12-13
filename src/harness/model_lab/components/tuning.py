@@ -9,7 +9,7 @@ from sklearn.metrics import mean_pinball_loss, mean_squared_error
 from sklearn.model_selection import GroupKFold, KFold, StratifiedKFold, train_test_split
 
 from ._calibration import BAYES_COST, EMPIRICAL_CALIBRATION, calibration_capacity, calibration_folds
-from ._prediction_view import prediction_views
+from ._prediction_view import prediction_views, primary_slice_mask
 from .estimators import _estimator_thread_scope, _thread_limit, make_standard_estimator
 from .objectives import _aggregate_folds, _binary_threshold, _mean, _metric_definition, _score_fold, _validate_metric
 from .preprocessing import TabularPreprocessor
@@ -192,6 +192,25 @@ def _context_value(context, key, default=None):
     if isinstance(context, Mapping):
         return context.get(key, default)
     return getattr(context, key, default)
+
+
+def _validation_mask(frame, context, *, origin_col=None, available_on_col=None):
+    """Project the registered selector before choosing inner validation positions."""
+    spec = _context_value(context, 'primary_slice')
+    if spec is None:
+        return None
+    if spec['column'] not in frame:
+        raise ValueError('Primary slice requires a visible predictor.')
+    visible = next(prediction_views(
+        frame, feature_cols=(spec['column'],), target_col=_context_value(context, 'target_col'),
+        origin_col=origin_col or _context_value(context, 'origin_col'),
+        target_on_col=_context_value(context, 'target_on_col'),
+        available_on_col=available_on_col or _context_value(context, 'available_on_col'),
+        feature_available_on=_context_value(context, 'feature_available_on'),
+        hidden_cols=(_context_value(context, 'row_id_col'), _context_value(context, 'cohort_on_col'),
+                     *_context_value(context, 'auxiliary_target_cols', ())),
+    ))
+    return primary_slice_mask(visible, spec)
 
 
 _LEGACY_REGRESSION_METRICS = {'mse', 'huber', 'quantile'}
@@ -383,6 +402,10 @@ def tune_estimator(frame, y, *, estimator_id='hist_gbdt', task='regression', obj
         raise ValueError('Split metadata must match feature rows.')
     origin_col = origin_col or _context_value(context, 'origin_col')
     group_col = group_col or _context_value(context, 'group_col')
+    auxiliary = _context_value(context, 'auxiliary_target_cols', ())
+    labels = {_context_value(context, 'target_col'), *auxiliary} - {None}
+    if labels.intersection({group_col, origin_col}):
+        raise ValueError('A target cannot be an inner split key.')
     target_on_col = target_on_col or _context_value(context, 'target_on_col')
     available_on_col = available_on_col or _context_value(context, 'available_on_col')
     cohort_col = _context_value(context, 'cohort_on_col')
@@ -450,7 +473,8 @@ def tune_estimator(frame, y, *, estimator_id='hist_gbdt', task='regression', obj
         visible = next(prediction_views(
             frame, target_col=_context_value(context, 'target_col'), origin_col=origin_col, group_col=group_col,
             target_on_col=target_on_col, available_on_col=available_on_col,
-            feature_available_on=_context_value(context, 'feature_available_on'), hidden_cols=(cohort_col, row_id_col),
+            feature_available_on=_context_value(context, 'feature_available_on'),
+            hidden_cols=(cohort_col, row_id_col, *auxiliary),
         ))
 
     def prepare(train, valid):
@@ -464,6 +488,7 @@ def tune_estimator(frame, y, *, estimator_id='hist_gbdt', task='regression', obj
         return (processor.transform(train_frame), processor.transform(valid_frame),
                 np.asarray(yt), np.asarray(yv), invert, weight)
 
+    eligible = _validation_mask(split_source, context, origin_col=origin_col, available_on_col=available_on_col)
     prepared = []
     seen = set()
     for train, valid in splits:
@@ -477,6 +502,10 @@ def tune_estimator(frame, y, *, estimator_id='hist_gbdt', task='regression', obj
         if task == 'ranking' and set(groups[train]) & set(groups[valid]):
             raise ValueError('Ranking queries cannot cross inner training and validation.')
         seen.update(valid.tolist())
+        if eligible is not None:
+            valid = valid[eligible[valid]]
+            if not len(valid):
+                continue
         calibration, limits = [], {}
         if empirical:
             calibration_sets = calibration_folds(
@@ -489,9 +518,15 @@ def tune_estimator(frame, y, *, estimator_id='hist_gbdt', task='regression', obj
             limits = calibration_capacity(calibration_sets, capacity, geometry_options.get('origin_col'),
                                           'row_id' if row_ids is not None else None)
             for fold in calibration_sets:
-                calibration.append(prepare(fold.train.index.to_numpy(), fold.evaluation.index.to_numpy()))
+                held = fold.evaluation.index.to_numpy()
+                if eligible is not None:
+                    held = held[eligible[held]]
+                if len(held):
+                    calibration.append(prepare(fold.train.index.to_numpy(), held))
         prepared.append((train, valid, prepare(train, valid), calibration, limits))
     if not prepared:
+        if eligible is not None:
+            raise ValueError('No eligible inner validation rows for tuning.')
         raise ValueError('At least one inner split is required.')
     factory = estimator_factory or make_standard_estimator
     factory_options = {} if estimator_factory is not None else {'execution_profile': execution_profile}

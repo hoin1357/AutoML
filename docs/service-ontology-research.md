@@ -43,6 +43,12 @@
 4. 데이터가 사건을 기록한 시간, 담당자가 처음 볼 수 있었던 시간, 값이 확정되는 시간을 구분한다. 예측 원점에 쓸 수 있는 값만 모델에 준다. 원본을 보존하고, 분석용 중복 제거 규칙과 출처는 따로 남긴다.
 5. 결과를 어느 역할이 어떤 결정에 쓰는지 객체와 연결한다. 사람이 하는 확인, 필요한 자료, 자동화하면 생길 위험을 적는다.
 
+### 도메인 가설과 문헌 조회
+
+온톨로지 AI는 상담에서 정한 결정과 입력 시각을 바탕으로 현장 가설, 예상되는 관측 결과와 반례를 정리한다. Search 전용 분석에서 관측 근거를 가설 ID에 연결한다. 검증하지 못한 설명은 가설로 남긴다.
+
+문헌 조회는 선택 사항이다. CLI에서 운영자가 공개 주제만 `run-pipeline --domain-topic "basketball rating calibration"`처럼 지정하고, 고객이 `decision_terms.approved_public_sources`에 `crossref`를 허용해야 한다. 주제에 회사명, 개인 정보, 식별값을 넣지 않는다. 프로그램은 정해진 Crossref 주소에 해당 검색어를 보내고 최대 세 건의 DOI·제목·초록 일부를 1차 온톨로지에 제공한다. 처리 상태는 `03_ontology/domain_literature.json`에 저장한다. 조회 실패, 미승인, `--offline`, `--no-public-data`에서는 외부 문헌 없이 진행한다. Studio는 공개 자료 조회를 끈다.
+
 ### 공개 데이터 자동 연결
 
 통합 서비스에서는 첫 상담의 `decision_terms.approved_public_sources`에 허용한 공휴일(`public_holidays`), 예보(`weather_forecast`), 경제 지표(`macro_indicator`)만 조회한다. 일반 공개 표는 실제 요청할 HTTPS 주소가 목록에 있어야 한다. 카탈로그가 가리키는 파일도 각각 확인한다. 목록이 비어 있으면 추가 조회를 하지 않는다. `--no-public-data`와 `--offline`은 합의 내용보다 우선한다. 별도로 실행하는 `ontology enrich`는 운영자가 직접 지정한 자료를 처리한다.

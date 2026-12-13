@@ -55,6 +55,11 @@ def _history_rules(config, context):
                 'cohort_on_col', 'row_id_col'):
         if key in context:
             rules[key] = context[key]
+    if context.get('auxiliary_target_cols'):
+        # A custom fit may model an auxiliary label instead of the registered
+        # primary one. Neither is visible to hooks, including inner-fold history.
+        rules.update(target_col=context.get('target_col'), auxiliary_target_cols=list(context['auxiliary_target_cols']),
+                     history_enabled=False)
     if 'history_max_origins' in options:
         rules.setdefault('history_max_origins', options['history_max_origins'])
     rules['strict_history'] = (rules.get('history_policy') == 'rolling_observed'
@@ -82,7 +87,9 @@ def _visible_frame(frame, target_col, rules):
     return next(prediction_views(
         frame, target_col=target_col, origin_col=rules.get('origin_col'), group_col=rules.get('group_col'),
         target_on_col=rules.get('target_on_col'), available_on_col=rules.get('available_on_col'),
-        feature_available_on=rules['feature_available_on'], hidden_cols=(rules.get('cohort_on_col'), rules.get('row_id_col')),
+        feature_available_on=rules['feature_available_on'],
+        hidden_cols=(rules.get('cohort_on_col'), rules.get('row_id_col'), rules.get('target_col'),
+                     *rules.get('auxiliary_target_cols', ())),
     ))
 
 
@@ -223,14 +230,17 @@ class ModularPipeline:
     def fit(self, train_df, target_col, context=None):
         context = dict(context or {})
         config = self.config
-        if target_col in config['feature_cols'] or target_col == config['anchor_col']:
+        rules = _history_rules(config, context)
+        labels = {target_col, rules.get('target_col'), *rules.get('auxiliary_target_cols', ())} - {None}
+        if labels.intersection(config['feature_cols']) or config['anchor_col'] in labels:
             raise ValueError('The target cannot be a direct feature or anchor.')
+        if labels.intersection({rules.get('group_col'), rules.get('origin_col')}):
+            raise ValueError('A target cannot be an inner split key.')
         if not len(train_df) or not train_df.columns.is_unique:
             raise ValueError('Training data must be nonempty with unique columns.')
         history = context.get('history_df')
         if history is None:
             history = train_df
-        rules = _history_rules(config, context)
         feature_history = context.get('_feature_history_df')
         if rules.get('history_enabled') is False:
             history = history.iloc[:0]

@@ -32,7 +32,7 @@ from ._referee_data import (
 from ._referee_journal import append_search_journal
 from ._referee_evidence import (
     binary_capacity_masks, released_error_examples, score_search_slices, search_feature_importance, search_native_importance,
-    search_permutation_importance,
+    scoring_population, search_permutation_importance,
 )
 from ._referee_metrics import (
     PRIMARY_METRIC, REGRESSION_SHORTFALL_METRICS, SECONDARY_GATES, WORST_METRIC,
@@ -379,13 +379,23 @@ def _fit_rules(recipe, train):
 
 
 def _calibration_folds(train, recipe):
-    return calibration_folds(
+    folds = calibration_folds(
         train, target_col=recipe.target_col, classes=recipe.classes, group_col=recipe.group_col,
         origin_col=recipe.origin_col if recipe.chronological else None, target_on_col=recipe.target_on_col,
         available_on_col=recipe.available_on_col, cohort_on_col=recipe.cohort_on_col,
         n_splits=recipe.n_splits, seed=recipe.seed, calibration_fraction=recipe.calibration_fraction,
         threshold_policy=recipe.threshold_policy,
     )
+    if recipe.primary_slice_id is None:
+        return folds
+    # Preserve wide training. Learn the decision threshold only from eligible
+    # out-of-fold examples. With no such examples use the existing Bayes fallback.
+    selected = []
+    for fold in folds:
+        rows, _ = scoring_population(recipe, fold.evaluation, allow_empty=True)
+        if not rows.empty:
+            selected.append(replace(fold, evaluation=rows))
+    return selected
 
 
 def _evaluation_history(recipe, fixed, evaluation, *, rolling_source=None):
@@ -434,6 +444,7 @@ def _rule_thresholds(recipe, states, raw_train, features):
 
 
 def _score_rules(fold, recipe, features, history_source):
+    scored, mask = scoring_population(recipe, fold.evaluation)
     train = candidate_train(fold.train, recipe, features)
     evaluation = candidate_train(fold.evaluation, recipe, features)
     states = _fit_rules(recipe, train)
@@ -448,7 +459,7 @@ def _score_rules(fold, recipe, features, history_source):
     if collector is not None and recipe.slice_specs:
         collector["by_fold"][fold.fold_id] = (outputs, thresholds)
     return {
-        name: _score(recipe, fold.evaluation, predictions, thresholds.get(name))
+        name: _score(recipe, scored, predictions[mask], thresholds.get(name))
         for name, predictions in outputs.items()
     }
 
@@ -534,9 +545,12 @@ def _check(fold_id, name, delta, **extra):
 
 
 def _candidate_fit_inputs(raw_train, recipe, features, cutoff):
-    train = candidate_train(raw_train, recipe, features)
+    train = candidate_train(raw_train, recipe, features, for_fit=True)
     if recipe.history_policy != ROLLING_OBSERVED:
-        return train, candidate_context(recipe)
+        context = candidate_context(recipe)
+        if recipe.auxiliary_target_cols:
+            context["auxiliary_target_cols"] = list(recipe.auxiliary_target_cols)
+        return train, context
     available_col = recipe.available_on_col or recipe.origin_col
     eligible = (
         raw_train[recipe.origin_col].lt(cutoff)
@@ -737,10 +751,13 @@ def _candidate_fold(source, full, fold, recipe, features, baseline):
         source, fold.train, recipe, features, fold_id=fold.fold_id,
     )
     parity = max(_parity(fitted), repeat_parity, future_parity, calibration_parity)
-    scores = _score(recipe, fold.evaluation, original, threshold, baseline.get("avg_decision_cost"))
+    scored, mask = scoring_population(recipe, fold.evaluation)
+    scores = _score(recipe, scored, original[mask], threshold, baseline.get("avg_decision_cost"))
     scores.update(_shortfall_gains(recipe, scores, baseline))
     scores["baseline_gain"] = _gain(recipe, baseline, scores)
     result = {"fold_id": fold.fold_id, "metrics": scores}
+    if recipe.primary_slice_id is not None:
+        result.update(primary_slice_id=recipe.primary_slice_id, scored_rows=len(scored))
     from .components.contracts import _training_diagnostics
     diagnostics = _training_diagnostics(getattr(fitted, 'training_diagnostics', None))
     if diagnostics:
@@ -793,7 +810,7 @@ def _candidate_fold(source, full, fold, recipe, features, baseline):
                 )
                 for offset in range(0, len(predictions), len(official)):
                     predicted = _restore_order(predictions[offset:offset + len(official)], positions, recipe)
-                    yield _score(recipe, fold.evaluation, predicted, threshold)[primary]
+                    yield _score(recipe, scored, predicted[mask], threshold)[primary]
 
             try:
                 result["feature_importance"] = search_permutation_importance(
@@ -902,6 +919,8 @@ def _confirm_candidate(source, development, recipe, folds, features, rule_featur
     return {
         **result,
         "evaluated": True,
+        **({"primary_slice_id": recipe.primary_slice_id,
+            "scored_rows": sum(f["scored_rows"] for f in result["folds"])} if recipe.primary_slice_id else {}),
         "strongest_baseline": strongest,
         "strongest_baseline_metrics": baselines[strongest],
         **({"secondary_gate_results": _secondary_results(recipe, result["metrics"])} if recipe.secondary_gates else {}),
@@ -1052,6 +1071,7 @@ def _search_rule_recommendation(recipe, search, digest, features):
         "strongest_baseline": strongest, "strongest_baseline_score": baselines[strongest][primary],
         "strongest_baseline_metrics": baselines[strongest], "eligible_rule": eligible,
         "primary_metric": primary, "primary_score": baselines[eligible][primary] if eligible is not None else None,
+        **({"primary_slice_id": recipe.primary_slice_id} if recipe.primary_slice_id else {}),
         "metrics": baselines.get(eligible), "development_sha256": digest,
     }
 
@@ -1118,6 +1138,7 @@ def summarize_anchor_screens(recipe, screens):
     metrics = _aggregate(recipe, (fold["metrics"] for fold in folds))
     primary = _primary_metric(recipe)
     return {
+        **({"primary_slice_id": recipe.primary_slice_id} if recipe.primary_slice_id else {}),
         "primary_metric": primary, "primary_score": metrics[primary], "metrics": metrics,
         "worst_fold": _worst_fold(recipe, folds),
         "error_diagnostics": {"by_fold": {screen["fold_id"]: screen["error_diagnostics"] for screen in screens}},
@@ -1180,6 +1201,8 @@ def quick_screen_candidate(
                                               for report in fold_reports}},
         }
     result["elapsed_seconds"] = perf_counter() - start
+    if recipe.primary_slice_id is not None:
+        result.update(primary_slice_id=recipe.primary_slice_id, scored_rows=sum(item["scored_rows"] for item in fold_reports))
     if journal_dir is not None:
         append_search_journal(
             Path(journal_dir), candidate_id=candidate_id, parent_id=parent_id, hypothesis=hypothesis,
@@ -1204,7 +1227,9 @@ def _quick_screen_fold(
         threshold, _, calibration_targets, calibration_estimates = _candidate_calibration(
             source, fold.train, recipe, features, quick=True, fold_id=fold.fold_id,
         )
-    scores = _score(recipe, fold.evaluation, estimates, threshold, baseline.get("avg_decision_cost"))
+    scored, mask = scoring_population(recipe, fold.evaluation)
+    estimates = estimates[mask]
+    scores = _score(recipe, scored, estimates, threshold, baseline.get("avg_decision_cost"))
     scores.update(_shortfall_gains(recipe, scores, baseline))
     metrics = _aggregate(recipe, [scores])
     baseline = _aggregate(recipe, [baseline])
@@ -1218,6 +1243,8 @@ def _quick_screen_fold(
         "elapsed_seconds": perf_counter() - start, "metrics": metrics,
         "error_diagnostics": scores["error_diagnostics"],
     }
+    if recipe.primary_slice_id is not None:
+        result["scored_rows"] = len(scored)
     if recipe.task == "binary":
         result["threshold_policy"] = recipe.threshold_policy
         if recipe.threshold_policy == EMPIRICAL_CALIBRATION and calibration_targets is None:
@@ -1225,16 +1252,16 @@ def _quick_screen_fold(
     origin = recipe.origin_col or recipe.group_col
     if include_blend_inputs:
         result["_blend_inputs"] = {
-            "estimates": estimates.tolist(), "targets": fold.evaluation[recipe.target_col].tolist(),
-            "origins": fold.evaluation[origin].tolist() if origin else None,
-            "row_ids": fold.evaluation[recipe.row_id_col].tolist() if recipe.row_id_col else None,
+            "estimates": estimates.tolist(), "targets": scored[recipe.target_col].tolist(),
+            "origins": scored[origin].tolist() if origin else None,
+            "row_ids": scored[recipe.row_id_col].tolist() if recipe.row_id_col else None,
             "calibration_targets": calibration_targets.tolist() if calibration_targets is not None else None,
             "calibration_estimates": calibration_estimates.tolist() if calibration_estimates is not None else None,
         }
     if include_prediction_errors:
         result["prediction_errors"] = prediction_errors(
-            recipe.task, fold.evaluation[recipe.target_col], estimates, classes=recipe.classes,
-            origins=fold.evaluation[origin] if origin is not None else None,
+            recipe.task, scored[recipe.target_col], estimates, classes=recipe.classes,
+            origins=scored[origin] if origin is not None else None,
         ).tolist()
     return result, scores
 
@@ -1288,6 +1315,8 @@ def _full_search(source, search, recipe, subsets):
     if recipe.secondary_gates:
         report["secondary_gates"] = recipe.secondary_gates
         report["secondary_gate_results"] = _secondary_results(recipe, chosen["metrics"])
+    if recipe.primary_slice_id is not None:
+        report.update(primary_slice_id=recipe.primary_slice_id, scored_rows=sum(f["scored_rows"] for f in chosen["folds"]))
     if rule_outputs is not None:
         report["feature_importance"] = search_feature_importance(chosen["folds"])
         report["slices"] = [item for fold in chosen["folds"] for item in fold.get("slices", ())]
@@ -1687,9 +1716,10 @@ def freeze_and_evaluate_holdout(run_dir, holdout_path, *, approve_rule=False, _f
 
 def _score_holdout(recipe, development, policy, report, decision, source, model_bytes, held, seal, _forward_evidence):
     evaluation = prepare_frame(held, recipe, holdout=True)
-    if set(evaluation.columns) != set(development.columns):
+    columns = development.columns.difference(recipe.auxiliary_target_cols, sort=False)
+    if set(evaluation.columns) != set(columns):
         raise ValueError("The sealed holdout must have the development columns.")
-    evaluation = evaluation.loc[:, development.columns]
+    evaluation = evaluation.loc[:, columns]
     if recipe.static_ranking:
         check_ranking_query_partition(
             policy["development_query_digests"], _ranking_query_digests(static_ranking_query_keys(evaluation, recipe)),
@@ -1699,6 +1729,7 @@ def _score_holdout(recipe, development, policy, report, decision, source, model_
         raise ValueError("The sealed holdout and development must have disjoint groups for group_kfold.")
     if recipe.row_id_col and set(evaluation[recipe.row_id_col]) & set(development[recipe.row_id_col]):
         raise ValueError("The sealed holdout and development must have disjoint registered row identifiers.")
+    scored, mask = scoring_population(recipe, evaluation)
     subsets = all_feature_subsets(development, recipe)
     projected = candidate_train(evaluation, recipe, subsets["all_features"])
     search_best_rule = best_rule = report["strongest_baseline"]
@@ -1712,17 +1743,17 @@ def _score_holdout(recipe, development, policy, report, decision, source, model_
         rule_outputs.update({name: outputs[name] for name in policy["temporal_rules"]})
     baseline_scores = None
     if recipe.regression_large_shortfall_threshold is not None:
-        baseline_scores = {name: _score(recipe, evaluation, prediction) for name, prediction in rule_outputs.items()}
+        baseline_scores = {name: _score(recipe, scored, prediction[mask]) for name, prediction in rule_outputs.items()}
         best_rule = min(baseline_scores, key=lambda name: (
             _direction(recipe, baseline_scores[name][_primary_metric(recipe)]), name,
         ))
         rule = baseline_scores[best_rule]
     else:
-        rule = _score(recipe, evaluation, rule_outputs[best_rule], policy["rule_thresholds"].get(best_rule))
+        rule = _score(recipe, scored, rule_outputs[best_rule][mask], policy["rule_thresholds"].get(best_rule))
     if model_bytes is None:
         deployed = report["deployed_rule"]
         predictions = rule_outputs[deployed]
-        scores = _score(recipe, evaluation, predictions, policy["rule_thresholds"].get(deployed), rule.get("avg_decision_cost"))
+        threshold = policy["rule_thresholds"].get(deployed)
     else:
         batches, positions = candidate_batches(
             evaluation, history_source, recipe, subsets[report["selected_feature_subset"]],
@@ -1732,7 +1763,8 @@ def _score_holdout(recipe, development, policy, report, decision, source, model_
             parts = kitchen.predict_frozen_batches(source, model_bytes, batches, recipe.target_col,
                                                   timeout=recipe.timeout, **_module_kwargs())
         predictions = _restore_order(parts, positions, recipe)
-        scores = _score(recipe, evaluation, predictions, policy.get("ml_threshold"), rule.get("avg_decision_cost"))
+        threshold = policy.get("ml_threshold")
+    scores = _score(recipe, scored, predictions[mask], threshold, rule.get("avg_decision_cost"))
     scores.update(_shortfall_gains(recipe, scores, rule))
     official = _aggregate(recipe, [scores])
     official["baseline_gain"] = _gain(recipe, rule, scores)
@@ -1760,17 +1792,17 @@ def _score_holdout(recipe, development, policy, report, decision, source, model_
             "error_diagnostics": rule["error_diagnostics"],
         },
     }
+    if recipe.primary_slice_id is not None:
+        result.update(primary_slice_id=recipe.primary_slice_id, scored_rows=len(scored))
     if recipe.release_error_examples:
         result["error_diagnostics"]["largest_errors"] = released_error_examples(
-            recipe, evaluation, predictions, rule_outputs[best_rule],
+            recipe, scored, predictions[mask], rule_outputs[best_rule][mask],
         )
     if recipe.slice_specs:
-        deployed_threshold = (policy["rule_thresholds"].get(report["deployed_rule"])
-                              if model_bytes is None else policy.get("ml_threshold"))
         result["slices"] = {"by_fold": {"holdout": score_search_slices(
             recipe, Fold("holdout", development, evaluation), recipe.slice_specs,
             predictions, rule_outputs[search_best_rule], approved_features=subsets["all_features"],
-            model_threshold=deployed_threshold, rule_threshold=policy["rule_thresholds"].get(search_best_rule),
+            model_threshold=threshold, rule_threshold=policy["rule_thresholds"].get(search_best_rule),
             strongest_rule=search_best_rule, score=_score,
         )}}
     if recipe.task == "binary":
@@ -1784,7 +1816,7 @@ def _score_holdout(recipe, development, policy, report, decision, source, model_
         result["strongest_baseline_result"]["threshold"] = rule["threshold"]
         if recipe.cohort_on_col and model_bytes is not None:
             result["period_stability"] = _binary_period_stability(
-                recipe, evaluation, predictions, rule_outputs[best_rule], policy, best_rule,
+                recipe, scored, predictions[mask], rule_outputs[best_rule][mask], policy, best_rule,
             )
     if recipe.secondary_gates:
         result["secondary_gate_results"] = _secondary_results(recipe, official)
@@ -1803,9 +1835,11 @@ def _score_holdout(recipe, development, policy, report, decision, source, model_
         result["forward_evidence"] = _forward_evidence(evaluation, predictions, held)
     rows_content = None
     if recipe.release_regression_holdout_rows:
-        rows_content = _regression_holdout_rows(recipe, evaluation, predictions, rule_outputs[best_rule])
+        rows_content = _regression_holdout_rows(
+            recipe, scored.reset_index(drop=True), predictions[mask], rule_outputs[best_rule][mask],
+        )
         result["holdout_row_report"] = {
-            "file": "holdout_rows.csv", "sha256": _digest(rows_content), "row_count": len(evaluation),
+            "file": "holdout_rows.csv", "sha256": _digest(rows_content), "row_count": len(scored),
         }
     return result, rows_content
 
@@ -1814,7 +1848,8 @@ def build_referee_feedback(run_dir, *, search_only=False):
     """Build search feedback, preserving the legacy Python result for unlocked runs."""
     files, _ = _open_run(run_dir)
     development = json.loads(_snapshot(run_dir, files, "report.json"))
-    evidence = {key: development[key] for key in ("feature_importance", "slices") if key in development}
+    evidence = {key: development[key] for key in ("feature_importance", "slices", "primary_slice_id", "scored_rows")
+                if key in development}
     if search_only or "confirmation" in development or development.get("stage") == "search":
         feedback = {field: development[field] for field in ("metrics", "error_diagnostics")}
         feedback.update(evidence)

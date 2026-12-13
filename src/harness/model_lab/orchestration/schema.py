@@ -12,7 +12,8 @@ _ACTION_FIELD_DESCRIPTIONS = {
     "workspace": "Only explore_workspace: list_files, read_file (relative path, optional lines) or run_python (code).",
     "source_code": "Full Python module: fit(train_df, target_col, context), predict(eval_df, model_state, context).",
     "experiment": (
-        "JSON string. Use estimator_id or parent_bundle_id. Standard: params, param_grid, feature_cols, "
+        "JSON string. Use estimator_id, parent_bundle_id, or members (1–3 Search IDs with weighting and calibration). "
+        "Standard: params, param_grid, feature_cols, "
         "remove_features, preprocessing, target_transform, feature_transform(frame, context) returning new columns. "
         "Custom parent: edits=[[old,new],...] on original Python. Batch: {shared,experiments:[...]}."
     ),

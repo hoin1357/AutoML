@@ -107,3 +107,34 @@ def test_approved_rule_uses_frozen_threshold_capacity_and_receipt(tmp_path, monk
         (run / name).write_text(json.dumps(receipt))
     with pytest.raises(ValueError, match="official deployment receipt"):
         predict_new_data(tmp_path, future, output)
+
+
+def test_prediction_rejects_mixed_and_out_of_scope_rows_before_actions(tmp_path, monkeypatch):
+    monkeypatch.setenv("HARNESS_REFEREE_LEDGER", str(tmp_path / "ledger"))
+    development = tmp_path / "train.csv"
+    development.write_text("phase,risk,loss\n" + "".join(f"{i // 10 % 2},{i % 2},{i % 2}\n" for i in range(60)))
+    holdout = tmp_path / "sealed.csv"
+    holdout.write_text("phase,risk,loss\n1,1,1\n1,0,0\n0,1,0\n")
+    recipe = {
+        "task": "binary", "classes": [0, 1], "target_col": "loss", "split_mode": "stratified_kfold",
+        "feature_cols": ["phase", "risk"], "rule_baselines": ["risk"], "threshold_policy": "bayes_cost",
+        "primary_slice_id": "finals", "slice_specs": [{"slice_id": "finals", "column": "phase", "op": "eq", "value": 1}],
+        "holdout_sha256": sha256(holdout.read_bytes()).hexdigest(),
+    }
+    run = tmp_path / "07_design_run/rule_evaluation"
+    recommendation = referee.evaluate_search_rules(recipe, development)
+    referee.freeze_search_rule(recipe, development, run, expected_recommendation=recommendation)
+    receipt = referee.freeze_and_evaluate_holdout(run, holdout, approve_rule=True)
+    assert receipt["scored_rows"] == 2 and receipt["metrics"]["brier"] == 0
+    summary = {"status": "deploy_rule", "deployment_recommendation": "deploy_rule"}
+    (tmp_path / "pipeline_summary.json").write_text(json.dumps(summary))
+    future = tmp_path / "new.csv"
+    output = tmp_path / "result.csv"
+    for rows in ("0,0.9\n", "1,0.2\n0,0.9\n", ",0.9\n"):
+        future.write_text("phase,risk\n" + rows)
+        with pytest.raises(ValueError, match="primary evaluation slice"):
+            predict_new_data(tmp_path, future, output)
+        assert not output.exists()
+    future.write_text("phase,risk\n1,0.2\n1,0.9\n")
+    result = predict_new_data(tmp_path, future, output)
+    assert result["actions"] == 1 and result["rows"] == 2

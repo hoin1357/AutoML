@@ -2,6 +2,7 @@
 
 from argparse import BooleanOptionalAction
 from pathlib import Path
+from typing import get_args
 
 
 def _candidate_arguments(command):
@@ -24,8 +25,11 @@ def _transport_arguments(command):
 
 def _design_limits(command):
     from .orchestration import DesignBudget
+    from .orchestration.policy import ResearchMode
 
     defaults = DesignBudget()
+    command.add_argument("--research-mode", choices=get_args(ResearchMode), default=defaults.research_mode,
+                         help="Model research strategy within one shared budget (default %(default)s)")
     command.add_argument("--max-runtime-seconds", type=float, default=defaults.max_runtime_seconds,
                          help="Model design time budget in seconds (default %(default)s)")
     command.add_argument("--max-tokens", type=int, default=defaults.max_tokens,

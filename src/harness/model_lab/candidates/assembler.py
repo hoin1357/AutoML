@@ -31,7 +31,7 @@ def _default_slots(options):
     }
 
 
-def _boundary(contract):
+def _boundary(contract, *, custom=False):
     """Keep execution authority outside the freely editable slot functions."""
     fixed = {name: getattr(contract, name) for name in (
         "task", "target_col", "feature_cols", "origin_col", "available_on_col", "group_col",
@@ -43,6 +43,12 @@ def _boundary(contract):
     metadata = [name for name in (contract.origin_col, contract.settlement_column, contract.available_on_col,
                                   contract.group_col, contract.row_id_col, *contract.feature_available_on.values()) if name]
     input_cols = list(dict.fromkeys([*contract.feature_cols, *metadata]))
+    # Only authored fit functions can request an alternative training target.
+    # Keep ordinary pipelines (including row-wise feature hooks) free of labels.
+    labels = "[target_col]"
+    if custom and contract.auxiliary_target_cols:
+        fixed["auxiliary_target_cols"] = contract.auxiliary_target_cols
+        labels = "[target_col, *checked['auxiliary_target_cols']]"
     history_features = contract.history_feature_cols if contract.history_feature_cols is not None else contract.feature_cols
     history_cols = list(dict.fromkeys([*history_features, *metadata, contract.target_col]))
     return _BOUNDARY_START + f'''    checked = dict(context)
@@ -64,7 +70,7 @@ def fit(train_df, target_col, context):
         raise ValueError("Execution contract target_col mismatch.")
     checked = _checked_context(context)
     columns = [col for col in {input_cols!r} if col in train_df]
-    return _candidate_fit(train_df[columns + [target_col]].copy(), target_col, checked)
+    return _candidate_fit(train_df[columns + {labels}].copy(), target_col, checked)
 
 
 def predict(eval_df, model_state, context):
@@ -127,7 +133,7 @@ def _custom_source(source, contract):
            for node in ast.walk(tree)):
         raise ValueError("Custom source uses a reserved assembly helper name.")
     body = _rename_entrypoints(source, tree, {"fit": "_candidate_fit", "predict": "_candidate_predict"})
-    return body.rstrip() + "\n\n" + _boundary(contract)
+    return body.rstrip() + "\n\n" + _boundary(contract, custom=True)
 
 
 def editable_custom_source(source):

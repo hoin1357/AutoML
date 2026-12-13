@@ -24,7 +24,7 @@ from harness.contracts.consultation import _scope_keys
 from harness.contracts.modeling import ObjectiveSpec
 
 from . import _referee_data, referee
-from ._referee_evidence import _COMPARISONS, _slice_mask, parse_search_slice_specs
+from ._referee_evidence import _COMPARISONS, _slice_mask, parse_search_slice_specs, scoring_population
 from ._referee_metrics import METRIC_REGISTRY, validate_objective
 from .design_package import (
     ExecutionContract, RegressionCostConflict, ValidatedDesignPackage, build_execution_contract,
@@ -412,6 +412,13 @@ def validate_split_plan(
         raise _InvalidSplit("invalid_screen_fold_ids")
     terms = _decision_terms(package)
     merged = deepcopy(base_config)
+    if (merged.get("primary_slice_id") is not None or terms.get("primary_slice_id") is not None) and not (
+        merged.get("slice_specs") or terms.get("slice_specs")
+    ):
+        raise UnresolvedEvaluationCriteria(
+            "primary_slice_id requires a slice defined before split design.",
+            "주 평가 구간의 조건을 분할 설계 전에 지정해야 합니다.",
+        )
     if plan.slice_specs is None or "slice_specs" in merged or terms.get("slice_specs") is not None:
         updates.pop("slice_specs")
     for name in _BASELINE_FIELDS:
@@ -481,6 +488,21 @@ def validate_split_plan(
     if insufficient:
         raise _InvalidSplit("insufficient_fold_rows", insufficient)
     _check_critical_slices(terms, recipe, folds)
+    if recipe.primary_slice_id is not None:
+        # Never use Confirmation composition to adapt the chosen population or splits.
+        try:
+            for fold in folds:
+                if fold.fold_id in recipe.search_fold_ids:
+                    rows, _ = scoring_population(recipe, fold.evaluation)
+                    if len(rows) < min_val_rows or (
+                        referee._primary_metric(recipe) == "roc_auc" and rows[recipe.target_col].nunique() < 2
+                    ):
+                        raise ValueError()
+        except (ValueError, TypeError, KeyError):
+            raise UnresolvedEvaluationCriteria(
+                "The primary slice needs enough visible rows in every Search fold and both classes for ROC AUC.",
+                "주 평가 구간의 개발 검증 폴드별 표본 수를 확인하세요. ROC AUC는 두 클래스가 모두 필요합니다.",
+            ) from None
     if recipe.task in {"binary", "multiclass"}:
         if recipe.chronological:
             recipe = _resolve_classes(recipe, search)
@@ -528,10 +550,11 @@ def design_splits_with_llm(
         "origin_col", "target_on_col", "target_maturity_days", "available_on_col", "cohort_on_col",
         "cohort_max_lead_days", "group_col", "row_id_col",
         "split_mode", "holdout_start", "gate", "secondary_gates", "seed", "final_fit_scope",
-        "gate_metric", "capacity", "miss_cost", "false_alarm_cost", "slice_specs", *_BASELINE_FIELDS,
+        "gate_metric", "capacity", "miss_cost", "false_alarm_cost", "slice_specs", "primary_slice_id", *_BASELINE_FIELDS,
     ))
     summary.update({name: value for name, value in _project(
-        terms, ("gate_metric", "capacity", "miss_cost", "false_alarm_cost", "slice_specs", *_BASELINE_FIELDS),
+        terms, ("gate_metric", "capacity", "miss_cost", "false_alarm_cost", "slice_specs", "primary_slice_id",
+                *_BASELINE_FIELDS),
     ).items() if value is not None})
     task = base_config.get("task")
     # A split proposal cannot resolve a conflict between two immutable settings.

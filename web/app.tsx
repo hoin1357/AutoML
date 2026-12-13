@@ -2,7 +2,7 @@ import {useState,useEffect,useRef} from 'react'
 import {createRoot} from 'react-dom/client'
 import {Activity,ArrowDownToLine,ArrowUpRight,Check,ChevronRight,CircleHelp,FileCheck2,FileDown,
   House,KeyRound,LoaderCircle,MessageSquare,PanelLeft,Plus,Settings2,Square,TriangleAlert,X,ChartNoAxesCombined} from 'lucide-react'
-import {api,live,modes,nice,outcomes,sample,stageNames,upload,type Connection,type Options,type Profile,type Project,type Summary} from './api'
+import {api,live,modes,nice,outcomes,researchModes,sample,stageNames,upload,type Connection,type Options,type Profile,type Project,type ResearchMode,type Summary} from './api'
 import {Budget,Composer,FileInfo,FilePicker,Help,Intake,Modal,Settings} from './controls'
 
 function Mark(){
@@ -56,6 +56,7 @@ function Tracker({job,stop}:{job:Project,stop:()=>void}){
       <div>누적 사용량 <strong>{nice(job.tokens||0)} 토큰</strong></div>
       <progress max={job.max_tokens} value={job.tokens||0}/>
       {job.cost!=null&&<div>예상 비용 (할인 전) <span>{job.cost.toFixed(3)} USD</span></div>}
+      <div>연구 방식 <span>{researchModes[job.research_mode??'legacy'].name}</span></div>
       <div>전체 토큰 한도 <span>{nice(job.max_tokens)}</span></div>
       <div>작업 시간 한도 <span>{job.max_seconds/60}분</span></div>
       <div>경과 시간 <span>{Math.floor(sec/60)}분 {sec%60}초</span></div>
@@ -280,11 +281,11 @@ function App(){
     if(!conn?.ready){settings(true);return}
     open('intake')
   }
-  async function start(name:string,options:Options,prices:number[]){
+  async function start(name:string,options:Options,research_mode:ResearchMode,prices:number[]){
     if(!profile)return
     wait(true);fail('')
     try{
-      const project=await api<Project>('projects',{name,options,draft:profile.id,message,max_tokens:tokens,max_seconds:mins*60,consent:true,input_price:prices[0],output_price:prices[1]})
+      const project=await api<Project>('projects',{name,options,research_mode,draft:profile.id,message,max_tokens:tokens,max_seconds:mins*60,consent:true,input_price:prices[0],output_price:prices[1]})
       close();attach(undefined);write('');current.current=project.id;show(project)
     }catch(e){setError(e)}finally{wait(false)}
   }

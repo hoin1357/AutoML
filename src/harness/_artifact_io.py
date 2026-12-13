@@ -1,5 +1,6 @@
 """Bounded reads, canonical hashes, and staged publication for artifacts."""
 
+from collections.abc import Iterable
 import hashlib
 import json
 import os
@@ -25,11 +26,16 @@ class ArtifactIntegrityError(RuntimeError):
 
 def write_atomic_bytes(path: Path, content: bytes) -> None:
     """Flush a complete file before replacing its destination."""
+    write_atomic_chunks(path, (content,))
+
+
+def write_atomic_chunks(path: Path, chunks: Iterable[bytes]) -> None:
+    """Publish only after the input has been fully consumed and flushed."""
     temporary = None
     try:
         with NamedTemporaryFile(dir=path.parent, prefix=".artifact-", delete=False) as stream:
             temporary = Path(stream.name)
-            stream.write(content)
+            stream.writelines(chunks)
             stream.flush()
             os.fsync(stream.fileno())
         delay = 0.025

@@ -181,6 +181,17 @@ class DesignAction(CandidateDTO):
                         or not isinstance(self.experiment.get("shared", {}), dict)
                         or not isinstance(items, list) or not items):
                     raise ValueError("Use a nonempty experiments list with an optional shared object.")
+            elif "members" in self.experiment:
+                members = self.experiment["members"]
+                if (set(self.experiment) - {"members", "calibration", "weighting"}
+                        or not isinstance(members, list) or not 1 <= len(members) <= 3
+                        or not all(isinstance(item, str) and item.strip() for item in members)
+                        or len(set(members)) != len(members)
+                        or self.experiment.get("weighting", "equal") not in ("equal", "learned")
+                        or self.experiment.get("calibration", "none") not in (
+                            "none", "sigmoid", "isotonic", "temperature",
+                            "linear_affine", "residual_mean", "residual_median")):
+                    raise ValueError("Specify 1 to 3 distinct Search members and valid combination options.")
             elif "parent_bundle_id" in self.experiment:
                 parent_id = self.experiment["parent_bundle_id"]
                 if not isinstance(parent_id, str) or not parent_id.strip():

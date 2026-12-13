@@ -1,8 +1,8 @@
 {
   "schema_version": "3.0",
   "version": "3.0.0",
-  "revision": "v3.4-search-lab.4",
-  "change_reason": "동일한 회귀 평가 조건을 통일하고, 빠른 실험 뒤 확인한 선두 모델을 기억해 자유 설계 후보의 변경점만 보내 여러 실험을 비교한다.",
+  "revision": "v3.5-guided-research.1",
+  "change_reason": "온톨로지에서 도메인 가설과 반례를 조사하고, 독립 제안과 공동 검토를 거쳐 같은 평가 조건에서 단일 모델과 결합·보정 결과를 비교한다.",
   "common": "common_rules.md",
   "context_builder_version": "7",
   "roles": {

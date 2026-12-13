@@ -6,7 +6,9 @@ import pandas as pd
 import pytest
 
 from harness.model_lab._referee_data import Fold, make_confirmation_folds, make_folds, parse_recipe, prepare_frame
-from harness.model_lab._referee_evidence import score_search_slices, search_native_importance, search_permutation_importance
+from harness.model_lab._referee_evidence import (
+    score_search_slices, scoring_population, search_native_importance, search_permutation_importance,
+)
 from harness.model_lab._referee_metrics import score_fold
 from harness.model_lab.components._importance import native_feature_importance, sanitize_native_importance
 from harness.model_lab.components.pipeline import ModularPipeline
@@ -39,6 +41,25 @@ def _search(task="binary", **overrides):
     frame = pd.DataFrame({"row_id": [f"row-{i}" for i in values], "origin": dates, "y": labels, "x": values,
                           "target_on": dates, "released_on": dates, "feature_ready": dates})
     return parse_recipe(document), frame
+
+
+def test_primary_population_cannot_use_late_or_unapproved_values():
+    registered = {"slice_id": "high", "column": "x", "op": "ge", "value": 4}
+    settings = {"slice_specs": [registered], "primary_slice_id": "high"}
+    recipe, frame = _search(**settings)
+    frame.loc[4, "feature_ready"] = frame.loc[5, "origin"]
+    selected, mask = scoring_population(recipe, frame.iloc[3:6])
+    assert selected.x.tolist() == [5] and mask.tolist() == [False, False, True]
+    with pytest.raises(ValueError, match="no visible rows"):
+        scoring_population(recipe, frame.iloc[3:5])
+    with pytest.raises(ValueError, match="matching registered slice"):
+        _search(primary_slice_id="unknown", slice_specs=[registered])
+    with pytest.raises(ValueError, match="approved predictor"):
+        _search(primary_slice_id="high", slice_specs=[{**registered, "column": "origin"}])
+    with pytest.raises(ValueError, match="without capacity"):
+        _search(capacity=3, **settings)
+    with pytest.raises(ValueError, match="supports regression or binary"):
+        _search("multiclass", **settings)
 
 
 def test_search_oof_round_trip_returns_only_mature_external_train_rows():

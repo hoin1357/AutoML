@@ -530,6 +530,7 @@ class ExecutionContract(Contract):
     ontology_sha256: SHA256
     task: TaskType
     target_col: Text
+    auxiliary_target_cols: list[str] = Field(default_factory=list)
     target_source: DecisionColumn | None = None
     prediction_spec: PredictionSpec
     objective_spec: ObjectiveSpec | None = None
@@ -539,6 +540,7 @@ class ExecutionContract(Contract):
     column_types: dict[str, str] = Field(default_factory=dict)
     feature_subsets: dict[str, list[str]] | None = None
     slice_specs: list[dict] | None = None
+    primary_slice_id: Text | None = None
     history_feature_cols: list[str] | None = None
     feature_available_on: dict[str, str] = Field(default_factory=dict)
     split_mode: str
@@ -589,6 +591,10 @@ class ExecutionContract(Contract):
     @model_serializer(mode="wrap")
     def serialize_contract(self, handler):
         document = handler(self)
+        if self.primary_slice_id is None:
+            document.pop("primary_slice_id", None)
+        if not self.auxiliary_target_cols:
+            document.pop("auxiliary_target_cols", None)
         if self.target_source is None:
             document.pop("target_source", None)
         if self.target_maturity_days is None:
@@ -782,6 +788,27 @@ def build_execution_contract(package: ValidatedDesignPackage, config: dict) -> E
     ))
     column_types = _column_types(catalog, typed_columns)
     column_types[target] = _target_type(approved_bindings[source])
+    auxiliary = _names(values.get("auxiliary_target_cols", []), "auxiliary_target_cols")
+    if auxiliary:
+        # Preserve physical lineage for training-only outcomes as for the primary label.
+        from .contract import _is_numeric
+
+        observed = {
+            prop.name for entity in catalog.entities if entity.status == "materialized"
+            for prop in entity.properties if prop.availability == "after_outcome" and not prop.derived_from
+            and any(ref.table_id == source[0] and ref.column == prop.name for ref in prop.sources)
+        }
+        metadata = {name for entity in catalog.entities for name in (*entity.key, entity.available_at_column)}
+        for name in auxiliary:
+            binding = (source[0], name)
+            approved = outcome_bindings.get(name, {})
+            if (name == target or binding == source or binding not in approved or name not in observed
+                    or column_input_exclusion(name, {}, metadata_columns=metadata) == "key_or_clock"
+                    or not _is_numeric(_target_type(approved[binding]))):
+                raise ValueError("auxiliary_target_cols must be distinct, agreed numeric outcomes in the target table.")
+            column_types[name] = _target_type(approved[binding])
+    else:
+        values.pop("auxiliary_target_cols", None)
     if "column_types" in values and values["column_types"] != column_types:
         raise ValueError("config cannot override ontology column_types.")
     values["column_types"] = column_types
@@ -795,7 +822,8 @@ def build_execution_contract(package: ValidatedDesignPackage, config: dict) -> E
         raise ValueError("config cannot override package_sha256.")
     values["package_sha256"] = digest
     terms = terms if isinstance(terms, dict) else package.agreement
-    for name in ("capacity", "miss_cost", "false_alarm_cost", "gate_metric", "feature_subsets", "slice_specs"):
+    for name in ("capacity", "miss_cost", "false_alarm_cost", "gate_metric", "feature_subsets",
+                 "slice_specs", "primary_slice_id"):
         if terms.get(name) is not None:
             if name in values and values[name] != terms[name]:
                 raise ValueError(f"config cannot override agreed {name}.")

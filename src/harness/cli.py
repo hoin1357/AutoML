@@ -48,6 +48,8 @@ def create_parser():
     network = pipeline.add_mutually_exclusive_group()
     network.add_argument("--offline", action="store_true", help="Disallow live LLMs, library installs and public data HTTP")
     network.add_argument("--no-public-data", action="store_true", help="Skip public data HTTP and library installs, keep the selected LLM provider")
+    pipeline.add_argument("--domain-topic", help="Public research subject for approved Crossref lookup. "
+                         "Use general terms only. Omit customer names, private data and IDs.")
     pipeline.add_argument("--pdf", action="store_true", help="Also export a print-ready PDF")
     pipeline.add_argument("--country")
     pipeline.add_argument("--lat", type=float)
@@ -288,6 +290,10 @@ def _run_pipeline(args, root):
     from .model_lab.orchestration import DesignBudget
     from .pipeline import run_pipeline
 
+    topic = None
+    if args.domain_topic is not None:
+        from .service_ontology.domain_research import validate_domain_topic
+        topic = validate_domain_topic(args.domain_topic)
     customer = input if args.interactive else None
     if args.customer_card is not None:
         if args.customer_model is None:
@@ -298,6 +304,7 @@ def _run_pipeline(args, root):
         customer_args.reasoning_effort = args.customer_reasoning_effort
         customer = _make_transport(customer_args, root)
     options = {
+        "domain_topic": topic,
         "country": args.country, "latitude": args.lat, "longitude": args.lon,
         "timezone": args.timezone, "date_start": args.date_start, "date_end": args.date_end,
         "approved_local_tables": args.approved_local_tables,
@@ -315,7 +322,8 @@ def _run_pipeline(args, root):
         pdf=args.pdf, evaluate_holdout=not args.skip_holdout,
         ontology_options={name: value for name, value in options.items() if value is not None},
         design_budget=DesignBudget(max_turns=args.max_turns, max_runtime_seconds=args.max_runtime_seconds,
-                                   max_tokens=args.max_tokens), max_attempts=args.max_attempts,
+                                   max_tokens=args.max_tokens, research_mode=args.research_mode),
+        max_attempts=args.max_attempts,
         intake_max_attempts=args.intake_max_attempts, search_eda_max_turns=args.search_eda_max_turns, root=root,
     )
     if args.interactive and summary["status"] == "declined":

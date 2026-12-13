@@ -1,6 +1,6 @@
 import {useEffect, useRef, useState, type ReactNode} from 'react'
 import {ArrowUp, Check, ChevronDown, Eye, EyeOff, FileSpreadsheet, LoaderCircle, Paperclip, SlidersHorizontal, X} from 'lucide-react'
-import {api,modes,nice,type Connection,type Profile,type Options} from './api'
+import {api,modes,nice,researchModes,type Connection,type Profile,type Options,type ResearchMode} from './api'
 
 export function Modal({title,close,children}:{title:string,close:()=>void,children:ReactNode}){
   const ref=useRef<HTMLDialogElement>(null)
@@ -84,8 +84,9 @@ export function FileInfo({profile,remove}:{profile:Profile,remove?:()=>void}){
 }
 
 export function Intake({profile,settings,start,close,tokens,minutes,busy,error,message}:{profile:Profile,settings:Connection,
-  start:(name:string,opts:Options,prices:number[])=>void,close:()=>void,tokens:number,minutes:number,busy:boolean,error:string,message:string}){
+  start:(name:string,opts:Options,mode:ResearchMode,prices:number[])=>void,close:()=>void,tokens:number,minutes:number,busy:boolean,error:string,message:string}){
   const [name,rename]=useState(profile.filename.replace(/\.[^.]+$/,'').slice(0,80))
+  const [research,setResearch]=useState<ResearchMode>('guided')
   const [rates,price]=useState(['',''])
   const ready=rates.every(v=>v!=='')
   const costs=rates.map(rate=>Number(rate)*tokens/1e6)
@@ -96,7 +97,7 @@ export function Intake({profile,settings,start,close,tokens,minutes,busy,error,m
       onChange={e=>update({...opts,[field]:e.target.value,...(field==='settled'?{lag:null}:{})})}>
       <option value="">{empty}</option>{profile.columns.map(c=><option key={c}>{c}</option>)}</select></label>
   return <Modal title="상담 전 확인" close={()=>{if(!busy)close()}}>
-    <form onSubmit={e=>{e.preventDefault();start(name,opts,ready?rates.map(Number):[])}}>
+    <form onSubmit={e=>{e.preventDefault();start(name,opts,research,ready?rates.map(Number):[])}}>
       <FileInfo profile={profile}/>
       {profile.warnings.map(x=><small key={x}>{x}</small>)}
       <details><summary>열 이름 확인</summary><p>{profile.columns.join(', ')}</p></details>
@@ -110,6 +111,10 @@ export function Intake({profile,settings,start,close,tokens,minutes,busy,error,m
         {!opts.settled&&<label>결과가 확정되기까지 걸린 일수<input type="number" required min={0} max={36500} placeholder="당일이면 0" value={opts.lag??''} onChange={e=>update({...opts,lag:e.target.value===''?null:Number(e.target.value)})}/></label>}</>}
       {opts.mode==='group'&&select('group','같은 대상끼리 묶는 열','예: 고객번호')}
       {select('id','행마다 고유한 번호가 있는 열 (선택)','없음')}
+      <label>연구 방식<select value={research} onChange={e=>setResearch(e.target.value as ResearchMode)}>
+        {Object.entries(researchModes).map(([id,m])=><option key={id} value={id}>{m.name}</option>)}
+      </select></label>
+      <small>{researchModes[research].hint}</small>
       <p className="well">{settings.model} · 최대 {nice(tokens)} 토큰 · {minutes}분<br/>상담도 사용량에 포함됩니다. 마지막 요청은 한도를 넘길 수 있고, 요금은 내 계정의 단가에 따라 달라요.</p>
       {settings.provider==='openai'&&<details><summary>내 모델 단가로 예상 비용 계산 (선택)</summary>
         <div className="pair">{['입력','출력'].map((key,i)=><label key={key}>{key} 100만 토큰당 USD

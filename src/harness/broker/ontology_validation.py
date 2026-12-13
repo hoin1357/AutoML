@@ -14,6 +14,7 @@ from .column_eligibility import PREDECISION_BASIS, column_input_exclusion, sourc
 _AVAILABILITY = {"static", "known_in_advance", "at_event", "after_close", "after_outcome"}
 _DOCUMENTATION = {"documented", "defined", "reference_only", "candidate"}
 _SOURCE_HASH = re.compile(r"[0-9a-f]{64}\Z")
+_PAPER_CITATION = re.compile(r"\[(paper-[^\[\]]*)\]")
 _SPECIAL_VALUE_CODE = re.compile(
     r"([+-]?\d+(?:\.\d+)?|[A-Z][A-Z0-9_]*|[?*])(?:\s*[:=]\s*\S.*)?\Z"
 )
@@ -584,7 +585,7 @@ def _check_public_reference(reference, sources, bindings, external_sources):
 
 def validate_ontology(action, payload, inputs, *, extended=True):
     """Raise a semantic error without echoing untrusted proposal text."""
-    input_ids = {item["artifact_id"] for item in inputs}
+    input_ids = {item["artifact_id"] for item in inputs if item["kind"] != "domain_literature"}
     if extended:
         _unique(payload.entities, "name")
     else:
@@ -606,6 +607,14 @@ def validate_ontology(action, payload, inputs, *, extended=True):
         return
 
     validate_observations(payload.observations or [])
+    paper_ids = {paper["id"] for item in inputs if item["kind"] == "domain_literature"
+                 for paper in item["content"]["papers"]}
+    for observation in payload.observations or []:
+        cited = set(_PAPER_CITATION.findall(observation.evidence))
+        mentioned = set(_PAPER_CITATION.findall(f"{observation.topic} {observation.summary}"))
+        _require(mentioned <= cited and (not cited or (observation.kind in {"hypothesis", "caveat"}
+                                                       and cited <= paper_ids)),
+                 "Only supplied literature can inform hypotheses or caveats.", reason=_OBSERVATION)
     sources = OntologySources(inputs)
     bindings = {}
     for name, entity in entities.items():

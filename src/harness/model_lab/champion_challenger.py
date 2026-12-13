@@ -138,7 +138,7 @@ def _window(frame, recipe):
 
 
 def _compare_recipes(incumbent, challenger):
-    fields = ("task", "target_col", "classes", "miss_cost", "false_alarm_cost", "capacity")
+    fields = ("task", "target_col", "classes", "miss_cost", "false_alarm_cost", "capacity", "primary_slice")
 
     def scoring_semantics(recipe):
         objective = objective_for(recipe)
@@ -246,7 +246,8 @@ def _score_frozen(run, actuals, history_actuals, validation_score, warning_ratio
             temporal = {name: temporal[name] for name in policy.get("temporal_rules", ())}
         rules.update(temporal)
     thresholds = policy.get("monitoring_rule_thresholds", policy["rule_thresholds"])
-    rule_scores = {name: referee._score(recipe, evaluation, values, thresholds.get(name)) for name, values in rules.items()}
+    scored, mask = referee.scoring_population(recipe, evaluation)
+    rule_scores = {name: referee._score(recipe, scored, values[mask], thresholds.get(name)) for name, values in rules.items()}
     primary = referee._primary_metric(recipe)
     objective = objective_for(recipe)
     strongest = min(rule_scores, key=lambda name: (directed_score(objective, rule_scores[name][primary]), name))
@@ -254,7 +255,7 @@ def _score_frozen(run, actuals, history_actuals, validation_score, warning_ratio
     predictions, parity = _frozen_predictions(
         run, recipe, evaluation, history, subsets[run.report["selected_feature_subset"]], previous,
     )
-    current = referee._score(recipe, evaluation, predictions, policy.get("ml_threshold"), rule.get("avg_decision_cost"))
+    current = referee._score(recipe, scored, predictions[mask], policy.get("ml_threshold"), rule.get("avg_decision_cost"))
     metrics = referee._aggregate(recipe, [{**current, **referee._shortfall_gains(recipe, current, rule)}])
     metrics["baseline_gain"] = referee._gain(recipe, rule, current)
     registered_baselines = {
@@ -274,9 +275,15 @@ def _score_frozen(run, actuals, history_actuals, validation_score, warning_ratio
         safety_failures.append("joblib_reload_parity")
     if status == "degraded":
         safety_failures.append("degraded_drift_ratio")
+    # Keep overlap protection over the full sealed window, including rows
+    # outside the primary population that could contribute to rolling history.
+    window = _window(evaluation, recipe)
+    if recipe.primary_slice_id is not None:
+        window.update(primary_slice_id=recipe.primary_slice_id, scored_rows=len(scored),
+                      scored_population_sha256=_window(scored, recipe)["population_sha256"])
     return {
         "run_dir": str(run.path), "manifest_sha256": run.manifest_sha256,
-        "window": _window(evaluation, recipe), "task": recipe.task, "primary_metric": primary,
+        "window": window, "task": recipe.task, "primary_metric": primary,
         "metrics": metrics, "strongest_baseline": strongest, "strongest_baseline_metrics": registered_baselines[strongest],
         "registered_baseline_metrics": registered_baselines, "all_registered_rules_frozen": "monitoring_rules" in policy,
         "validation_score": validation_score, "validation_score_source": source, "drift_ratio": ratio,

@@ -77,6 +77,7 @@ def test_local_flow_through_approved_report_and_repeat_prediction(browser, prepa
     assert browser.post("/api/projects", json={**body, "options": {}}).status_code == 400
     assert launched == []
     project = browser.post("/api/projects", json=body).json()
+    assert project["research_mode"] == "guided"
     url = "/api/projects/" + project["id"]
     folder, settings = launched[0]
     assert settings["key"] == TEST_KEY and TEST_KEY not in (folder / "meta.json").read_text(encoding="utf-8")
@@ -120,6 +121,19 @@ def test_local_flow_through_approved_report_and_repeat_prediction(browser, prepa
     output = browser.get(url + "/files/" + result["id"])
     assert float(next(csv.DictReader(output.text.splitlines()))["prediction"]) == 10
     assert len(service.contexts) == 7
+
+
+@pytest.mark.parametrize("mode", ["team", "legacy"])
+def test_studio_persists_research_strategy_without_changing_budget(browser, prepared, mode):
+    body, launched = prepared
+    assert browser.post("/api/projects", json={**body, "research_mode": "unknown"}).status_code == 422
+    assert not launched
+    project = browser.post("/api/projects", json={**body, "research_mode": mode}).json()
+    folder, _ = launched[0]
+    meta = studio.read_json(folder / "meta.json")
+    assert project["research_mode"] == meta["research_mode"] == mode
+    assert "research_mode" not in meta["config"]
+    assert meta["max_tokens"] == body["max_tokens"] and meta["max_seconds"] == body["max_seconds"]
 
 
 def test_cancel_and_prepare_new_project(browser, prepared):

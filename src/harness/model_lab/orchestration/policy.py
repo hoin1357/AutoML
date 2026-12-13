@@ -1,16 +1,20 @@
 """Optional design budgets and fail-closed Search promotion rules."""
 
 import math
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from .. import referee
 from .._referee_metrics import directed_score, objective_for
 
+ResearchMode = Literal["guided", "team", "legacy"]
+
 
 class DesignBudget(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
 
+    research_mode: ResearchMode = "guided"
     max_turns: int | None = Field(default=None, ge=0)
     max_candidates: int | None = Field(default=None, ge=0)  # Completed full Search evaluations only.
     max_failed_attempts: int | None = Field(default=None, ge=0)
@@ -102,6 +106,13 @@ def select_final_candidate(candidates: list[dict], recipe, *, recommended_bundle
         return directed_score(objective, candidate["search"]["metrics"][primary])
 
     best = min(eligible, key=direction, default=None)
+    # The recommendation preceded the automatic comparisons. Require strict
+    # improvement to replace a model with a costlier automatic variant.
+    if best and best.get("researcher") == "comparison":
+        near_tie_tolerance_ratio = 0.
+        recommended_bundle_id = None
+    else:
+        eligible = [c for c in eligible if c.get("researcher") != "comparison"]
     best_score = best["search"]["metrics"][primary] if best else None
     margin = abs(best_score) * near_tie_tolerance_ratio if best else 0.0
     near_ties = [c for c in eligible if direction(c) - direction(best) <= margin or (

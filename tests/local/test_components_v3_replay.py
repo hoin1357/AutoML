@@ -125,6 +125,19 @@ def test_blend_uses_context_objective_and_preserves_member_seeds():
     assert [m['config']['seed'] for m in cost['models']] == [97, 12]
 
 
+def test_blend_weights_use_the_registered_population():
+    frame = pd.DataFrame({'x': [0.] * 40, 'y': [0., 0., 0., 10.] * 10, 'phase': [0, 0, 0, 1] * 10})
+    model = ConvexBlendEnsemble('regression', [
+        {'feature_cols': ['x'], 'estimator_id': 'linear_regularized', 'estimator_factory': _constant(value)}
+        for value in (0, 10)
+    ], split_options={'n_inner_folds': 3})
+    context = {'primary_slice': {'slice_id': 'finals', 'column': 'phase', 'op': 'eq', 'value': 1}}
+    result = model.fit(frame, 'y', context)
+    np.testing.assert_allclose(result['blend_weights'], [0., 1.], atol=1e-8)
+    with pytest.raises(ValueError, match='No eligible inner validation rows'):
+        model.fit(frame.assign(phase=0), 'y', context)
+
+
 def test_blend_weights_use_official_fold_mean_for_unequal_groups():
     frame = pd.DataFrame({'x': np.arange(12), 'y': [10.] * 8 + [0.] * 4,
                           'group': ['large'] * 8 + ['small-a'] * 2 + ['small-b'] * 2})

@@ -2,7 +2,6 @@
 
 from dataclasses import dataclass
 import math
-import operator
 
 import numpy as np
 import pandas as pd
@@ -10,12 +9,9 @@ import pandas as pd
 from ._referee_data import _view
 from ._referee_metrics import _class_order, _label_indices, _numeric_targets, lower_is_better, normalize_predictions, objective_for
 from .components.objectives import _binary_capacity_mask
+from .components._prediction_view import _COMPARISONS, slice_mask
 
 
-_COMPARISONS = {
-    "eq": operator.eq, "ne": operator.ne, "lt": operator.lt,
-    "le": operator.le, "gt": operator.gt, "ge": operator.ge,
-}
 _MAX_IMPORTANCE_FEATURES = 8
 _MAX_RELEASED_ERROR_EXAMPLES = 5
 
@@ -101,13 +97,19 @@ def parse_search_slice_specs(value) -> tuple[SearchSliceSpec, ...]:
 
 
 def _slice_mask(values, spec):
-    if spec.op == "is_missing":
-        return values.isna().to_numpy()
-    try:
-        matches = values.isin(spec.value) if spec.op == "in" else _COMPARISONS[spec.op](values, spec.value)
-    except TypeError as exc:
-        raise ValueError(f"Incompatible Search slice operands for {spec.slice_id!r}.") from exc
-    return (values.notna() & matches).fillna(False).to_numpy(dtype=bool)
+    return slice_mask(values, op=spec.op, value=spec.value, slice_id=spec.slice_id)
+
+
+def scoring_population(recipe, evaluation, *, allow_empty=False):
+    """Select on the prediction-time view, including publication masks, never on labels."""
+    spec = recipe.primary_slice
+    if spec is None:
+        return evaluation, slice(None)
+    visible = _view(evaluation, recipe, (spec.column,), include_target=False)
+    mask = _slice_mask(visible[spec.column], spec)
+    if not allow_empty and not mask.any():
+        raise ValueError("The primary evaluation slice has no visible rows.")
+    return evaluation.iloc[mask], mask
 
 
 def binary_capacity_masks(recipe, evaluation, model_predictions, rule_predictions):

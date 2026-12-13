@@ -57,6 +57,12 @@ jobs:
           tests/local/test_search_workspace.py
           tests/local/test_candidates_assembly.py
           tests/local/test_design_controller.py
+          tests/local/test_guided_research.py
+          tests/local/test_design_journal.py
+          tests/local/test_candidate_composite.py
+          tests/local/test_auxiliary_targets.py
+          tests/local/test_domain_research.py
+          tests/local/test_service_prediction.py
           tests/local/test_windows_runtime.py
           tests/local/test_kitchen_sandbox.py
           tests/local/test_kitchen_batch_replay.py

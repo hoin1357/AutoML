@@ -1,10 +1,17 @@
 export type Connection = {provider:string, model:string, effort:string, ready:boolean, saved:boolean, has_key:boolean, codex:boolean, note:string}
 export type Profile = {id:string,filename:string,rows:number,columns:string[],dates:string[],ids:string[],warnings:string[]}
 export type Options = {mode:string,id:string,group:string,origin:string,settled:string,lag:number|null}
+export const researchModes={
+  guided:{name:'단계별 연구',hint:'분야별 가설을 검토하고, 모델 결합이나 확률 보정이 도움이 되는지 살펴봐요.'},
+  team:{name:'세 관점 비교',hint:'도메인·통계·머신러닝 관점에서 따로 제안한 방법을 비교해요. 전체 예산을 함께 사용해요.'},
+  legacy:{name:'기존 자율 연구',hint:'한 연구자가 실험 순서와 검토할 방법을 스스로 정해요.'}
+}
+export type ResearchMode = keyof typeof researchModes
 export type Summary = {id:string, name:string, created:number, status:string}
 type Result = {primary_metric?:string, score?:number, baseline_score?:number}
 type Stage = {status:string, turns?:number, screen_attempts?:number, candidate_attempts?:number}
 export type Project = Summary & {
+  research_mode?:ResearchMode,
   cost?:number, experiments?:{number:number, family:string, metric:string, score:number,qualified:boolean,selected:boolean}[],
   profile:Profile, message:string, filename:string, model:string, provider:string, max_tokens:number, max_seconds:number,
   started?:number, ended?:number, tokens:number, error?:string, offer:boolean, turn:number,

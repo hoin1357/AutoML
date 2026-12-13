@@ -20,7 +20,7 @@ _LIBRARIES = {
     'targets': ('numpy',), 'objectives': ('numpy', 'pandas', 'scikit-learn'),
     'estimators': ('scikit-learn', 'threadpoolctl'),
     'tuning': ('numpy', 'pandas', 'scipy', 'scikit-learn', 'threadpoolctl'),
-    'postprocessing': ('numpy', 'scikit-learn', 'threadpoolctl'),
+    'postprocessing': ('numpy', 'scipy', 'scikit-learn', 'threadpoolctl'),
     'pipeline': ('numpy', 'pandas', 'scipy', 'scikit-learn', 'threadpoolctl'),
     'ensembles': ('numpy', 'pandas', 'scipy', 'scikit-learn', 'threadpoolctl'),
 }
@@ -53,6 +53,7 @@ _CALLS = {
     'make_standard_estimator': _EXAMPLES['estimators'],
     'inner_split': _EXAMPLES['tuning'],
     'inner_splits': "folds = inner_splits(train_df, 'target', origin_col='origin', target_on_col='target_on', n_inner_folds=3)",
+    'CandidateEnsemble': "def member():\n    return base_fit, base_predict\nmodel = CandidateEnsemble('binary', [member], calibration='sigmoid')\nstate = model.fit(frame, 'target', context)\npred = model.predict(eval_df, state, context)",
     'ConvexBlendEnsemble': "specs = [{'feature_cols': ['x'], 'estimator_id': 'linear_regularized', 'params': {'alpha': alpha}} for alpha in [0.01, 1., 10., 100.]]\nmodel = ConvexBlendEnsemble('regression', specs, split_options={'n_inner_folds': 3})\nstate = model.fit(train_df, 'target')\npred = model.predict(eval_df, state)",
     'TwoStageResidualPipeline': "model = TwoStageResidualPipeline(['x'], {'estimator_id': 'linear_regularized'}, {'estimator_id': 'hist_gbdt'}, split_options={'n_inner_folds': 3})\nstate = model.fit(train_df, 'target')\npred = model.predict(eval_df, state)",
     'tune_estimator': "tune_estimator(train_features, y, estimator_id='hist_gbdt', candidates=[{'max_leaf_nodes': 15}, {'max_leaf_nodes': 31}], split=(inner_train, inner_valid))",
@@ -103,7 +104,8 @@ def get_component(component_id):
         parameters[name] = entry
     return ComponentSpec(
         component_id=component_id, version='1.0.0', category=category,
-        supported_tasks=('regression',) if category == 'targets' or component_id == 'TwoStageResidualPipeline' else _TASKS,
+        supported_tasks=(('regression',) if category == 'targets' or component_id == 'TwoStageResidualPipeline'
+                         else ('regression', 'binary') if component_id == 'CandidateEnsemble' else _TASKS),
         summary=(inspect.getdoc(item) or module.__doc__).split('\n')[0],
         parameter_schema={'type': 'object', 'properties': parameters, 'required': required},
         required_libraries=(*_LIBRARIES[category], 'optuna') if component_id == 'tune_with_optuna' else _LIBRARIES[category],

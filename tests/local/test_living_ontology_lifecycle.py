@@ -225,6 +225,21 @@ def test_frozen_champion_monitors_exact_drift_without_fit(frozen_runs, monkeypat
     assert (run / "model.joblib").read_bytes() == original
 
 
+def test_frozen_population_scores_only_registered_rows_without_shrinking_wave_boundaries(frozen_runs):
+    run, _, _ = frozen_runs("incumbent", 20, bias=2, recipe_overrides={
+        "primary_slice_id": "selected",
+        "slice_specs": [{"slice_id": "selected", "column": "x", "op": "eq", "value": 10}],
+    })
+    future = _data().iloc[25:33].copy()
+    future.loc[future.x != 10, "y"] += 100
+    observed = monitor_champion_on_wave(run, future)
+    window = observed["window"]
+    assert window["primary_slice_id"] == "selected" and window["scored_rows"] == 1
+    assert window["rows"] == len(future) and window["end"] == future.origin.max().isoformat()
+    assert window["scored_population_sha256"] != window["population_sha256"]
+    assert observed["metrics"]["mae"] == 2
+
+
 @pytest.mark.parametrize("status, failures, days, warn, action, reasons", [
     ("healthy", [], None, True, "monitor_only", ["no_retrain_trigger"]),
     ("healthy", [], 0, True, "monitor_only", ["no_retrain_trigger"]),

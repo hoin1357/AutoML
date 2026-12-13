@@ -394,7 +394,7 @@
               "type": "null"
             }
           ],
-          "description": "첫 상담에서 조회를 허용한 public_holidays, weather_forecast, macro_indicator 또는 공개 CSV·JSON의 정확한 HTTPS 주소. 미합의 시 null."
+          "description": "첫 상담에서 조회를 허용한 public_holidays, weather_forecast, macro_indicator, crossref(공개 주제 논문 검색) 또는 공개 CSV·JSON의 정확한 HTTPS 주소. 미합의 시 null."
         },
         "rejected_external_tables": {
           "items": {

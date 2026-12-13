@@ -1,3 +1,5 @@
+from hashlib import sha256
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -68,6 +70,64 @@ def test_only_static_threshold_subfits_skip_reload(grouped_case, fit_calls):
     fit_calls.clear()
     referee._freeze_state("source", frame, recipe, {"all_features": ("x",)}, "all_features", "group_prior", None, "deploy_ml")
     assert fit_calls == [True, False, False, False]
+
+
+@pytest.mark.parametrize("task", ["binary", "regression"])
+def test_registered_population_preserves_wide_fit_but_scores_only_eligible_rows(
+    task, tmp_path, monkeypatch, refit_inputs, fit_calls,
+):
+    candidate, recipe, _ = refit_inputs
+    row = np.arange(96)
+    # x is perfect in the agreed population and always wrong elsewhere.
+    phase = row % 4 < 2
+    frame = pd.DataFrame({"x": row % 2, "y": np.where(phase, row % 2, 1 - row % 2),
+                          "group": row // 4, "phase": phase.astype(int)})
+    held = tmp_path / "test.csv"
+    frame.iloc[:16].assign(group=lambda data: data.group + 100).to_csv(held, index=False)
+    registered = {"slice_id": "playoffs", "column": "phase", "op": "eq", "value": 1}
+    recipe.update(
+        task=task, feature_cols=["x", "phase"], primary_slice_id="playoffs",
+        slice_specs=[registered, {**registered, "slice_id": "regular", "value": 0}],
+        holdout_sha256=sha256(held.read_bytes()).hexdigest(),
+        gate={"mean_max": 0.01, "worst_max": 0.01, "min_gain": 0},
+    )
+    if task == "regression":
+        for key in ("classes", "threshold_policy", "gate_metric", "miss_cost", "false_alarm_cost"):
+            recipe.pop(key)
+        recipe.update(release_regression_holdout_rows=True, secondary_gates={"rmse_max": 0.01})
+
+    run_batches = kitchen.run_candidate_batches
+
+    def fit(source, train, batches, target_col, context, **kwargs):
+        assert set(train.phase) == {0, 1}
+        assert context["primary_slice"] == registered
+        kwargs.pop("execution_profile", None)
+        kwargs.pop("collect_feature_importance", None)
+        return run_batches(source, train, batches, target_col, context, **kwargs)
+
+    monkeypatch.setattr(kitchen, "run_candidate_batches", fit)
+    data = frame.to_csv(index=False).encode()
+    screen = referee.quick_screen_candidate(candidate, recipe, data, include_blend_inputs=True, include_prediction_errors=True)
+    assert screen["primary_score"] == 0
+    assert screen["scored_rows"] == len(screen["prediction_errors"]) == len(screen["_blend_inputs"]["targets"]) == 12
+    if task == "binary":
+        inputs = screen["_blend_inputs"]
+        assert len(inputs["calibration_targets"]) == 24
+        assert inputs["calibration_targets"] == inputs["calibration_estimates"]
+    run = tmp_path / "run"
+    report = referee.run_development(candidate, recipe, data, run)
+    assert report["scored_rows"] == 36 and report["confirmation"]["scored_rows"] == 12
+    assert report["confirmation"]["passed"] and report["final_fit_rows"] == len(frame)
+    result = referee.freeze_and_evaluate_holdout(run, held)
+    assert result["deployment_recommendation"] == "deploy_ml"
+    assert result["primary_slice_id"] == "playoffs" and result["scored_rows"] == 8
+    eligible, other = result["slices"]["by_fold"]["holdout"]
+    metric = result["primary_metric"]
+    assert result["metrics"][metric] == eligible["model_score"] == 0 < other["model_score"]
+    assert result["strongest_baseline_result"]["metrics"][metric] == eligible["rule_score"]
+    if task == "regression":
+        rows = pd.read_csv(run / "holdout_rows.csv")
+        assert len(rows) == 8 and rows.actual.tolist() == [0, 1] * 4
 
 
 @pytest.mark.parametrize("confirmation_fraction,n_splits,expected_rows,expected_timeout", [

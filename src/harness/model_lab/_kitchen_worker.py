@@ -446,7 +446,8 @@ def execute(request, request_pipe):
         if request.get('collect_feature_importance') and request.get('execution_profile') != 'screen_fast':
             from harness.model_lab.components._importance import native_feature_importance
 
-            visible = request['train'].columns.drop(request['target_col'])
+            outcomes = [request['target_col'], *request['context'].get('auxiliary_target_cols', ())]
+            visible = request['train'].columns.drop(outcomes)
             metadata['feature_importance'] = native_feature_importance(state, visible)
         if isinstance(state, dict) and "blend_weights" in state:
             weights = numpy.asarray(state["blend_weights"], dtype=float)

@@ -80,6 +80,10 @@ def _inputs(data, recipe, features):
         if recipe.target_on_col in recipe.feature_available_on.values():
             # A predictor published with the outcome cannot yet be known.
             rows[recipe.target_on_col] = pd.NaT
+    if recipe.primary_slice_id is not None:
+        eligible, _ = referee.scoring_population(recipe, rows, allow_empty=True)
+        if len(eligible) != len(rows):
+            raise ValueError("All prediction rows must belong to the approved primary evaluation slice.")
     return rows
 
 

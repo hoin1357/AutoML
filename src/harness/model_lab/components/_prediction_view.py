@@ -1,6 +1,31 @@
 """Per-row input projection shared by official and inner predictions."""
 
+import operator
+
 import pandas as pd
+
+
+_COMPARISONS = {
+    "eq": operator.eq, "ne": operator.ne, "lt": operator.lt,
+    "le": operator.le, "gt": operator.gt, "ge": operator.ge,
+}
+
+
+def slice_mask(values, *, op, value, slice_id):
+    if op == "is_missing":
+        return values.isna().to_numpy()
+    try:
+        matches = values.isin(value) if op == "in" else _COMPARISONS[op](values, value)
+    except TypeError as exc:
+        raise ValueError(f"Incompatible Search slice operands for {slice_id!r}.") from exc
+    return (values.notna() & matches).fillna(False).to_numpy(dtype=bool)
+
+
+def primary_slice_mask(frame, spec):
+    """The supplied data frame must already have prediction-time visibility masks."""
+    if spec["column"] not in frame:
+        raise ValueError("Primary slice requires a visible predictor.")
+    return slice_mask(frame[spec["column"]], op=spec["op"], value=spec.get("value"), slice_id=spec["slice_id"])
 
 
 def prediction_columns(*, feature_cols=None, frame_columns=(), target_col=None, origin_col=None, group_col=None,

@@ -687,6 +687,37 @@ def test_split_cannot_override_registered_slice_specs(package, frame, lock_sourc
     assert validate_split_plan(plan, frame, package, settings).slice_specs == locked
 
 
+def test_primary_population_is_agreed_before_design_and_checked_on_search_only(package, frame):
+    settings = {**chronological_config(), "primary_slice_id": "finals"}
+    registered = [{"slice_id": "finals", "column": "x", "op": "eq", "value": 1}]
+    plan = chronological_plan()
+    plan.slice_specs = registered
+    with pytest.raises(UnresolvedEvaluationCriteria, match="before split design"):
+        validate_split_plan(plan, frame, package, settings)
+    package = build_design_package(ontology=ontology(), design_agreement={
+        **agreement(), "decision_terms": {"primary_slice_id": "finals", "slice_specs": registered},
+    })
+    plan.slice_specs = None
+    frame.loc[frame.origin >= "2024-01-01", "x"] = 0
+    contract = validate_split_plan(plan, frame, package, chronological_config())
+    assert execution_contract_to_referee_recipe(contract)["primary_slice_id"] == "finals"
+    frame.loc[frame.origin >= "2023-10-01", "x"] = 0
+    with pytest.raises(UnresolvedEvaluationCriteria, match="primary slice"):
+        validate_split_plan(plan, frame, package, settings)
+
+
+def test_primary_slice_requires_both_classes_for_roc_auc(package):
+    frame = pd.DataFrame({"x": [0, 1] * 200, "outcome": ["no", "yes"] * 200})
+    settings = dict(config("binary"), feature_cols=["x"], primary_slice_id="finals",
+                    slice_specs=[{"slice_id": "finals", "column": "x", "op": "eq", "value": 1}],
+                    objective_spec={"metric_id": "roc_auc", "params": {}},
+                    gate={"mean_min": .5, "worst_min": .3, "min_gain": 0.})
+    plan = SplitPlanProposal(split_mode="stratified_kfold", n_splits=3, confirmation_fraction=.2,
+                             screen_fold_ids=["fold-1"], rule_baselines=[], rationale="Stratified rows.")
+    with pytest.raises(UnresolvedEvaluationCriteria, match="both classes"):
+        validate_split_plan(plan, frame, package, settings)
+
+
 def test_retry_is_safe_and_second_attempt_succeeds(package, frame, tmp_path):
     bad = chronological_plan()
     bad.folds[0].train_end = "private-target-value-not-a-date"

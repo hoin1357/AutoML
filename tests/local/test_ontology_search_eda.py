@@ -264,6 +264,41 @@ emit(len(test), **metrics, maximum_x=test.x.max())
     assert caveat.evidence.count(f'"n":{search_rows}') == 2
 
 
+@pytest.mark.parametrize("live", [True, False])
+def test_search_tests_initial_hypotheses_against_named_numeric_evidence(inputs, live):
+    package, contract, development, output, search_rows = inputs
+    linked = observation(hypothesis_id="initial-note", finding="contradicted", kind="hypothesis",
+                         evidence="tool-01.mean_x", evidence_tool_ids=["tool-01"])
+    model = RecordingTransport([
+        turn("run_python", code="import pandas as pd\ndf = pd.read_csv('search_data.csv')\n"
+                                "emit(len(df), mean_x=df.x.mean())"),
+        turn("finish", observations=[{**linked, "hypothesis_id": "invented"}]),
+        turn("finish", observations=[{**linked, "finding": None}]),
+        turn("finish", observations=[{**linked, "evidence": "A guess"}]),
+        turn("finish", observations=[{**linked, "evidence": "tool-01.n"}]),
+        turn("finish", observations=[linked]),
+    ])
+    model.live = live
+    result = explore_search(model, design_package=package, execution_contract=contract, development_path=development,
+                            output_dir=output, prompts_dir=PROMPTS, max_turns=6)
+    definition = json.loads(model.contexts[0].schema_json)["$defs"]["SearchObservation"]
+    assert set(definition["required"]) == definition["properties"].keys()
+    contexts = [json.loads(context.messages[1][1]) for context in model.contexts]
+    assert all(context["domain_hypotheses"] == [{
+        "observation_id": "initial-note", "summary": "Search closes with a range of predictor values.",
+        "related_properties": ["rows.x"], "evidence": "Initial ledger inventory.",
+    }] for context in contexts)
+    assert "hypothesis_id" in contexts[2]["feedback"] == contexts[3]["feedback"]
+    assert "metric_name" in contexts[4]["feedback"] and "metric beyond n" in contexts[5]["feedback"]
+    receipt = json.loads(Path(result["receipt"]).read_bytes())
+    assert receipt["observations"][0]["finding"] == "contradicted"
+    catalog = load_search_eda(output, package, contract, hashlib.sha256(development.read_bytes()).hexdigest())
+    item = catalog.observations[-1]
+    assert item.kind == "hypothesis" and "hypothesis_id=initial-note finding=contradicted" in item.evidence
+    assert f'"n":{search_rows}' in item.evidence and '"mean_x":' in item.evidence
+    assert "918273645" not in item.evidence
+
+
 def test_live_workspace_omits_csv_rows_notes_and_unstructured_worker_output(tmp_path):
     workspace = SearchWorkspace(tmp_path, aggregate_only=True)
     for name in ("search_data.csv", "candidates/example/search_predictions.csv"):

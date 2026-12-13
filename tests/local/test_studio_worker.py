@@ -79,15 +79,20 @@ def test_studio_conversation_confirm_then_report(tmp_path, monkeypatch):
     assert receipt["handoff_accepted"] and receipt["customer_source"] == "human"
 
 
-def test_studio_budget_accounts_for_retries_and_limits_design(tmp_path):
+@pytest.mark.parametrize("mode", [None, "team", "legacy"])
+def test_studio_budget_accounts_for_retries_and_limits_design(tmp_path, mode):
     service = RecordingTransport([
         TransportResult("incomplete", input_tokens=90, output_tokens=15),
         TransportResult("completed", "{}", input_tokens=400, output_tokens=4),
     ])
     context = RoleContext((), "consultation", "ConsultationStep", "{}")
-    session = worker._Session(tmp_path, _project(tmp_path), service, {"tokens": 0})
+    meta = _project(tmp_path)
+    if mode:
+        meta["research_mode"] = mode
+    session = worker._Session(tmp_path, meta, service, {"tokens": 0})
     session.send(context)
     budget = session.design_budget()
+    assert budget.research_mode == (mode or "guided")
     assert budget.max_tokens == 395 and 0 < budget.max_runtime_seconds <= 100
     assert not budget.allow_library_install
     session.send(context)

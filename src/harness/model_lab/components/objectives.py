@@ -25,7 +25,7 @@ OBJECTIVES = {
 # Brier is a validation score, not a native training loss in these factories.
 DEFAULT_OBJECTIVES = {'regression': 'mse', 'binary': 'logloss', 'multiclass': 'logloss', 'ranking': 'ranking'}
 POSTPROCESSORS = ('none', 'residual_mean', 'residual_median', 'cost_quantile', 'clip_bounds',
-                  'binary_threshold', 'linear_affine', 'sigmoid', 'isotonic')
+                  'binary_threshold', 'linear_affine', 'sigmoid', 'isotonic', 'temperature')
 
 
 def validate_objective(task, estimator_id, objective_id, **params):
@@ -59,8 +59,8 @@ def validate_combination(task, estimator_id, objective_id=None, postprocessor_id
     mode = postprocessor_id or 'none'
     if mode not in POSTPROCESSORS:
         raise ValueError(f'Unsupported postprocessor: {mode}.')
-    allowed = {'regression': set(POSTPROCESSORS) - {'binary_threshold', 'sigmoid', 'isotonic'},
-               'binary': {'none', 'binary_threshold', 'clip_bounds', 'sigmoid', 'isotonic'},
+    allowed = {'regression': set(POSTPROCESSORS) - {'binary_threshold', 'sigmoid', 'isotonic', 'temperature'},
+               'binary': {'none', 'binary_threshold', 'clip_bounds', 'sigmoid', 'isotonic', 'temperature'},
                'multiclass': {'none'}, 'ranking': {'none', 'clip_bounds'}}
     if mode not in allowed[task]:
         raise ValueError(f'Unsupported postprocessor {mode} for {task}.')

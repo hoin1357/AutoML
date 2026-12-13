@@ -273,19 +273,21 @@ def validate_candidate(source: str, *, extra_allowed_modules: Iterable[str] = ()
                                    reason_code="missing_entrypoints")
 
 
-def _frame(data, *, target_col=None):
+def _frame(data, *, target_col=None, auxiliary_target_cols=()):
     if not isinstance(data, pd.DataFrame) or not len(data) or not data.columns.is_unique:
         raise ValueError("The kitchen needs a nonempty DataFrame with unique columns.")
     safe = pd.DataFrame(data).reset_index(drop=True)
     if target_col is not None:
-        safe = safe.drop(columns=[target_col], errors="ignore")
+        safe = safe.drop(columns=[target_col, *auxiliary_target_cols], errors="ignore")
     return safe
 
 
-def _batches(batches, target_col):
+def _batches(batches, target_col, auxiliary_target_cols=()):
     prepared = []
     for frame, context in batches:
-        evaluation = _frame(frame, target_col=target_col)
+        metadata = context.metadata if isinstance(context, _HistoryContext) else context
+        hidden = auxiliary_target_cols or metadata.get("auxiliary_target_cols", ())
+        evaluation = _frame(frame, target_col=target_col, auxiliary_target_cols=hidden)
         if isinstance(context, _HistoryContext):
             # A single pickle memo keeps the shared history table once per request.
             prepared.append((evaluation, context.metadata, context.history))
@@ -415,7 +417,8 @@ def _request(payload, timeout):
         if payload.get('collect_feature_importance') and metadata.get('feature_importance') is not None:
             from .components._importance import sanitize_native_importance
 
-            visible = payload['train'].columns.drop(payload['target_col'])
+            outcomes = [payload['target_col'], *payload['context'].get('auxiliary_target_cols', ())]
+            visible = payload['train'].columns.drop(outcomes)
             importance = sanitize_native_importance(metadata['feature_importance'], visible)
         semantic_state_sha256 = metadata.get("semantic_state_sha256")
         if semantic_state_sha256 is not None and (
@@ -455,7 +458,7 @@ def run_candidate_batches(source, train_df, batches, target_col, context, *,
     train = _frame(train_df)
     if target_col not in train:
         raise ValueError("The training target is missing from the kitchen input.")
-    prepared = _batches(batches, target_col)
+    prepared = _batches(batches, target_col, context.get("auxiliary_target_cols", ()))
     payload = {"source": source, "batches": prepared, "target_col": target_col}
     request = {
         **payload, "mode": "fit", "train": train, "context": dict(context), "execution_profile": execution_profile,

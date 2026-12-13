@@ -78,6 +78,10 @@ def _execution_config(config, package, partition, development_path):
     config = dict(config)
     outcome_sources = partition.metadata["outcome_sources"]
     approved_outcomes = outcome_sources.keys() & columns
+    auxiliary = set(config.get("auxiliary_target_cols", []))
+    if auxiliary - approved_outcomes:
+        raise ValueError("Auxiliary targets must be agreed outcomes materialized in the modeling CSV.")
+    approved_outcomes -= auxiliary
     if "target_col" not in config:
         if len(approved_outcomes) != 1:
             raise ValueError("Specify one agreed, materialized outcome in config.target_col.")
@@ -109,7 +113,7 @@ def _execution_config(config, package, partition, development_path):
     elif partition.metadata["strategy"] == "group_kfold":
         config["split_mode"] = "group_kfold"
     validate_static_ranking_split(config["task"], partition.metadata["strategy"], config.get("group_col"))
-    reserved = {target, *(config.get(key) for key in ("origin_col", "target_on_col", "available_on_col",
+    reserved = {target, *auxiliary, *(config.get(key) for key in ("origin_col", "target_on_col", "available_on_col",
                 "cohort_on_col", "group_col", "row_id_col")), *package.feature_available_on.values()}
     if "feature_cols" not in config:
         config["feature_cols"] = [name for name in package.approved_inputs if name in columns and name not in reserved]
@@ -310,6 +314,7 @@ def run_pipeline(
             origin_column=config.get("origin_col"), target_maturity_days=config.get("target_maturity_days"),
             target_on_column=config.get("target_on_col"), group_column=config.get("group_col"),
             row_id_column=config.get("row_id_col"),
+            auxiliary_target_cols=config.get("auxiliary_target_cols", []),
             duplicate_group_columns=config.pop("duplicate_group_columns", None),
             holdout_start=holdout_start or config.get("holdout_start"), holdout_path=holdout,
             holdout_sha256=holdout_sha256 or config.get("holdout_sha256"), split_mode=config.get("split_mode"),
@@ -396,6 +401,8 @@ def run_pipeline(
                     stop_reason=design.get("stop_reason"), elapsed_seconds=design.get("elapsed_seconds"),
                     tokens_used=design.get("tokens_used"), token_usage=design.get("token_usage"),
                     result="07_design_run/design_result.json")
+        if design.get("research"):
+            step["research"] = {key: value for key, value in design["research"].items() if key != "proposals"}
         if design.get("transport_status") not in {None, "completed"}:
             step["transport_status"] = design["transport_status"]
 
