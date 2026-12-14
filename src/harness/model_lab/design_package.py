@@ -26,6 +26,14 @@ _SCOPE_FIELDS = {*_REVIEW_FIELDS, "decision_terms", "rejected_external_tables"}
 _INPUT_ROLES = {"input", "feature", "predictor"}
 
 
+class OntologyProposalConflict(ValueError):
+    """A proposal can fix this mismatch without revising the customer's agreement."""
+
+    def __init__(self, message, *, reason):
+        self.reason = reason
+        super().__init__(message)
+
+
 class ValidatedDesignPackage(Contract):
     schema_version: Literal["validated-design-package.v1"] = "validated-design-package.v1"
     service_id: str
@@ -264,7 +272,8 @@ def _compile_package_fields(catalog, agreement, *, include_verified_public=False
     if not outcomes and not receipt_bound:
         outcomes = declared_outcomes
     elif declared_outcomes and not outcomes <= declared_outcomes:
-        raise ValueError("outcome_columns conflict with ontology outcome roles.")
+        raise OntologyProposalConflict("outcome_columns conflict with ontology outcome roles.",
+                                       reason="ontology_outcome_role_conflict")
     if not outcomes or any(not lineage[key] for key in outcomes):
         raise ValueError("outcome_columns require ontology properties with source lineage.")
     outcome_refs = set().union(*(lineage[key] for key in outcomes))
@@ -451,7 +460,8 @@ def _compile_package_fields(catalog, agreement, *, include_verified_public=False
             for ref in refs:
                 for clock in source_clocks.get(ref, ()):
                     if publications.setdefault(name, clock) != clock:
-                        raise ValueError("An input has conflicting ontology or agreed publication clocks.")
+                        raise OntologyProposalConflict("An input has conflicting ontology or agreed publication clocks.",
+                                                       reason="ontology_publication_clock_conflict")
             if refs & public_refs:
                 public_inputs.add(name)
         else:

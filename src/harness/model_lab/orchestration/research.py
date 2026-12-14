@@ -163,7 +163,7 @@ def reserve_comparisons(research, remaining, candidates, recipe):
     return (slots is not None and slots <= count) or (seconds is not None and seconds <= estimate + longest)
 
 
-def comparison_limit(remaining, spec, candidates):
+def comparison_limit(remaining, spec, candidates, finalization_seconds=0.):
     for key in ("candidates", "failed_attempts", "consecutive_failures", "runtime_seconds"):
         if remaining[key] == 0:
             return key
@@ -171,6 +171,6 @@ def comparison_limit(remaining, spec, candidates):
     if left is not None:
         # Leave time for the single private confirmation, including final fit.
         durations = {c["bundle_id"]: c.get("search_seconds", 0.) for c in candidates}
-        if left < _estimated_seconds(spec, durations) + max(durations.values(), default=0.):
+        if left < _estimated_seconds(spec, durations) + max(finalization_seconds, max(durations.values(), default=0.)):
             return "confirmation_reserve"
     return None

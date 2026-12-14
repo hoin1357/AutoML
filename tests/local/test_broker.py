@@ -25,7 +25,7 @@ from harness.broker import (
 )
 from harness.broker.context import _validation_feedback
 from harness.broker.dto import ConsultationStep
-from harness.broker.release import autonomous_model_design_instruction, split_design_instruction
+from harness.broker.release import autonomous_model_design_instruction, customer_report_instruction, split_design_instruction
 from harness.contracts.common import canonical_sha256
 from harness.model_lab.design_agreement import bind_customer_decision
 from test_consultation_design_consent import SCOPE, broker_for, dispatch, exchange, handoff, offer, ref, revision_broker
@@ -212,6 +212,37 @@ def test_live_transport_builds_strict_independent_calls_and_never_retries():
     }}
 
 
+@pytest.mark.parametrize("configured,request_limit,expected", [
+    (None, None, None), (None, 24000, 24000), (800, None, 800), (800, 500, 500), (800, 900, 800),
+])
+def test_openai_uses_only_explicit_output_limits(configured, request_limit, expected):
+    calls = []
+
+    def create(**kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(status="incomplete")
+
+    transport = OpenAIResponsesTransport(
+        "fixture-model", max_output_tokens=configured,
+        client_factory=lambda **_: SimpleNamespace(responses=SimpleNamespace(create=create)),
+    )
+    scope, _, transcript = consultation_inputs()
+    context = ContextBuilder(PromptRelease.load(PROMPTS)).build(scope, (transcript,))
+    assert transport.send(replace(context, max_output_tokens=request_limit)).status == "incomplete"
+    assert transport.run_spec()["max_output_tokens"] == configured
+    assert len(calls) == 1
+    if expected is None:
+        assert "max_output_tokens" not in calls[0]
+    else:
+        assert calls[0]["max_output_tokens"] == expected
+
+
+@pytest.mark.parametrize("limit", [0, -1, True, 1.5])
+def test_openai_rejects_invalid_explicit_output_limits(limit):
+    with pytest.raises(ValueError):
+        OpenAIResponsesTransport("fixture-model", max_output_tokens=limit)
+
+
 @pytest.mark.parametrize(
     ("response", "expected"),
     [
@@ -298,6 +329,7 @@ def test_ontology_provider_schema_documents_public_connector_join_keys():
 @pytest.mark.parametrize(("name", "loader"), [
     ("split_designer", split_design_instruction),
     ("autonomous_model_design", autonomous_model_design_instruction),
+    ("customer_report", customer_report_instruction),
 ])
 def test_active_design_workflows_share_the_release_manifest(tmp_path, name, loader):
     prompts = tmp_path / "prompts"
@@ -510,6 +542,97 @@ def house_price_revision():
     )
     revised["payload"]["decision_terms"]["signal_columns"] = [ref(column, "t") for column in _HOUSE_PRICE_INPUTS]
     return opening, first, revised, sources
+
+
+@pytest.mark.parametrize("text", [
+    "학교 방학에는 매출 예측을 어떤 결정에 활용하시나요?",
+    "날씨를 반영한 매출 예상치를 며칠 전에 알면 좋을까요?",
+])
+def test_interactive_consultation_guides_questions_without_blocking_business_vocabulary(text):
+    scope, state, transcript = consultation_inputs()
+    state.update(awaiting_offer=True, public_research=True)
+    broker = broker_for(question(questions=[text]))
+    request = broker.prepare(scope, state, (transcript,))
+    instruction = request.context.messages[0][1]
+    assert all(key in instruction for key in ("목적", "시점", "활용", "우선순위", "온톨로지", "허용"))
+    assert "감당할 수 있는 비용 차이를 확인한다" not in instruction
+    assert "시점 또는 의미가 맞지 않아 뺀 입력" not in instruction
+    fields = json.loads(request.context.schema_json)["$defs"]
+    assert "온톨로지" in fields["ConsultationPayload"]["properties"]["excluded_inputs"]["description"]
+    assert "고객 지정" in fields["DecisionTerms"]["properties"]["signal_columns"]["description"]
+    receipt = broker.accept(request, broker.send(request), current_state=state)
+    assert receipt.envelope["payload"]["questions"] == [text]
+
+
+def test_studio_normalizes_empty_question_fields_and_only_identical_references():
+    scope, state, transcript = consultation_inputs()
+    state.update(awaiting_offer=True, public_research=False)
+    response = question(source_turn_ids=["u0", "u0"], excluded_inputs=[], infeasible_requests=[],
+                        enrichment_suggestions=[], data_evidence_ids=[])
+    receipt = broker_for(response).dispatch(scope, state, (transcript,))
+    assert receipt.envelope["payload"] == {"source_turn_ids": ["u0"], "questions": ["어느 상품을 보시나요?"],
+                                           "open_questions": []}
+    for changes, reason in [({"source_turn_ids": ["unknown", "unknown"]}, "invalid_source_turn_ids"),
+                            ({"excluded_inputs": ["Sales"]}, "question_contains_scope")]:
+        with pytest.raises(BrokerError) as exc:
+            broker_for(question(**changes)).dispatch(scope, state, (transcript,))
+        assert exc.value.reason == reason
+
+
+def _interactive_offer(proposal, opening, profile, *, public_research=False):
+    state = dict(case_id=SCOPE.case_id, episode_id=SCOPE.episode_id, workflow_state=SCOPE.stage,
+                 awaiting_offer=True, public_research=public_research)
+    inputs = tuple(RoleArtifact.freeze(name, kind, SCOPE.case_id, SCOPE.episode_id,
+                                       frozenset({"consultation"}), data) for name, kind, data in (
+        ("dialogue", "transcript", {"turns": [opening]}), ("meta", "data_profile", profile),
+    ))
+    return broker_for(proposal).dispatch(SCOPE, state, inputs).envelope["payload"]
+
+
+@pytest.mark.parametrize("field", ["excluded_inputs", "open_hypotheses", "rejected_terms"])
+def test_interactive_scope_keeps_unselected_columns_open(house_price_revision, field):
+    opening, first, _, sources = house_price_revision
+    first["payload"]["excluded_inputs"] = ["t.log_sale_price", "t.Id"]
+    first["payload"].setdefault(field, []).append("t.MoSold")
+    draft = _interactive_offer(first, opening, sources["meta"])
+    assert "t.MoSold" not in (draft.get(field) or [])
+    assert "임대 가격 예측" in draft["rejected_terms"]
+    opening["text"] += " 거래 월은 제외해 주세요."
+    assert "t.MoSold" in _interactive_offer(first, opening, sources["meta"])[field]
+
+
+@pytest.mark.parametrize("public_research", [True, False])
+def test_sales_offer_defers_unrequested_inputs_and_respects_customer_vetoes(public_research):
+    goal = "내일 매장별 매출을 예측해 주세요."
+    turn = {"turn_id": "u1", "role": "customer", "text": goal + " Promo는 제외해 주세요."}
+    profile = {"tables": [{"table_id": "ledger", "status": "profiled", "columns": [
+        "Store", {"name": "Date", "data_type": "date"}, "Sales", "Customers", "SchoolHoliday", "Promo",
+    ]}]}
+    proposal = offer()
+    proposal["payload"].update(
+        recommended_track="predictive_modeling", proposed_direction="매장별 매출을 예상해 과잉 준비를 줄입니다.",
+        questions=["이대로 진행할까요?"], excluded_inputs=["Customers", "ledger.Promo"],
+        rejected_external_tables=["weather_forecast"], open_hypotheses=["휴일에 매출 변화가 있는지 확인"],
+    )
+    proposal["payload"]["decision_terms"].update(
+        original_option=goal, action="매장별 준비량 결정", decision_time="전날", comparison="지난주 같은 요일",
+        grain_columns=[ref("Store"), ref("Date")], outcome_columns=[ref("Sales")],
+        signal_columns=[ref("SchoolHoliday")], approved_public_sources=["https://example.org/raw.csv"],
+    )
+    draft = _interactive_offer(proposal, turn, profile, public_research=public_research)
+    terms = draft["decision_terms"]
+    assert terms["signal_columns"] == []
+    assert terms["grain_columns"] == [ref("Store"), ref("Date")]
+    assert terms["outcome_columns"] == [ref("Sales")]
+    assert draft["excluded_inputs"] == ["ledger.Promo"]
+    assert draft["open_hypotheses"] == ["휴일에 매출 변화가 있는지 확인"]
+    assert draft["rejected_external_tables"] == ["weather_forecast"]
+    allowed = set(terms.get("approved_public_sources") or [])
+    assert allowed == ({"public_holidays", "macro_indicator", "crossref"} if public_research else set())
+    turn["text"] += " SchoolHoliday를 입력에 포함해 주세요."
+    requested = _interactive_offer(proposal, turn, profile, public_research=public_research)
+    assert requested["decision_terms"]["signal_columns"] == [ref("SchoolHoliday")]
+    assert requested["excluded_inputs"] == ["ledger.Promo"]
 
 
 def test_customer_revision_restores_adviser_excluded_inputs_to_an_accepted_handoff(house_price_revision):

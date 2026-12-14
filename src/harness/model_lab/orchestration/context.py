@@ -1,5 +1,6 @@
 """Explicit Search projections and bounded results from the isolated workspace."""
 
+import ast
 from functools import lru_cache
 import hashlib
 import json
@@ -123,6 +124,7 @@ _SEARCH_ERROR_PHASES = frozenset({
     "threshold_split", "threshold_calibration", "threshold_selection",
     "batch_mutation", "future_mutation", "repeatability_baseline", "training_boundary_mutation",
 })
+_PROBE_TIMEOUTS = ("kitchen_timeout", "kitchen_timeout_or_resource_limit")
 _FEEDBACK_FIELDS = (
     "action", "status", "code", "error_type", "phase", "fold_id", "candidate_error_type",
     "worker_mode", "candidate_error_message", "candidate_traceback", "traceback", "contract_field",
@@ -200,7 +202,7 @@ def safe_error_fields(error, source=None, *, fold_ids=None):
                         if message is not None:
                             result['candidate_error_message'] = message
                             safe_trace = f'{safe_trace}: {message}'
-                    result.update(candidate_traceback=safe_trace, traceback=safe_trace)
+                    result.update(candidate_traceback=safe_trace, traceback=safe_trace, line=frames[-1][0])
     if isinstance(error, ValidationError):
         result['error_type'] = 'ValidationError'
         fields = set(CandidateDesignTurn.model_fields) | set(PipelineSpec.model_fields) | set(_CONTRACT_FIELDS)
@@ -323,6 +325,86 @@ def safe_error(error: Exception) -> str:
     return "invalid_request_or_execution_failed"
 
 
+def repair_request(feedback, history):
+    """Give the same designer a concrete next action, without forwarding exception text."""
+    if not feedback:
+        return None
+    last = feedback[-1]
+    action = last.get("action")
+    if action == "explore_workspace" and last.get("code") in {
+        "workspace_execution_failed", "workspace_summary_too_large", "invalid_request_or_execution_failed",
+    }:
+        if last["code"] == "workspace_summary_too_large":
+            return {"action": action, "stage": "workspace",
+                    "hint": "The CSV summary was too large. Use run_python and emit only the aggregates needed."}
+        return {"action": action, "stage": "workspace",
+                "hint": "Use the last tool diagnostic to correct the operation or try a smaller aggregate."}
+    if action not in {"screen_candidate", "submit_candidate"}:
+        return None
+    duplicate = last.get("code") == "candidate_already_reserved_or_evaluated"
+    if duplicate:
+        # A duplicate failed candidate cannot be evaluated again. Recover its actual diagnosis.
+        failed_id = last.get("bundle_id")
+        last = next((item for item in reversed(feedback[:-1]) if item.get("action") == action
+                     and item.get("bundle_id") == failed_id and item.get("status") == "rejected"), {})
+    if last.get("status") != "rejected" or last.get("code") in {"output_policy_blocked", "security_policy_denied"}:
+        return None
+    stage = "quick_screen" if action == "screen_candidate" else "search"
+    if not last.get("bundle_id"):
+        stage = "assembly"
+    kind = last.get("candidate_error_type") or last.get("error_type")
+    if last.get("code") == "search_safety_check_failed" and last.get("reason_code") in _PROBE_TIMEOUTS:
+        hint = ("A safety probe exceeded its time or resource limit. That probe is inconclusive. "
+                "Reduce repeated work and memory use in fit or predict. Submit a revised candidate "
+                "for all checks. Do not retry unchanged code.")
+    elif duplicate or (len(feedback) > 1 and feedback[-2].get("status") == "rejected"
+                     and feedback[-2].get("action") == action and feedback[-2].get("code") == last.get("code")):
+        hint = "Do not retry unchanged code. Switch to a simpler implementation or a different estimator."
+    elif last.get("code") == "search_safety_check_failed":
+        hint = "Fit transformations on training rows only and make prediction deterministic for each row."
+    elif stage == "assembly":
+        hint = "Correct the candidate specification using the active contract and only the approved inputs."
+    elif kind in {"MemoryError", "TimeoutError"} or last.get("reason_code") in {
+        "kitchen_timeout", "kitchen_timeout_or_resource_limit", "kitchen_response_too_large",
+    }:
+        hint = "Reduce feature expansion, model complexity or the number of fits before resubmitting."
+    elif kind in {"KeyError", "IndexError"}:
+        hint = "Check the visible columns for fit and predict separately. Handle empty subsets and unseen levels."
+    elif kind in {"TypeError", "AttributeError", "NameError", "ImportError", "ModuleNotFoundError"}:
+        hint = "Check installed libraries and call signatures. Replace unsupported calls in the failing step."
+    else:
+        hint = "Check input types, missing values and prediction shape. Submit a corrected candidate or a simpler one."
+    result = {"action": action, "stage": stage, "hint": hint,
+              **_pick(last, ("bundle_id", "error_type", "phase", "line"))}
+    if stage != "assembly" and last.get("line"):
+        # Source in the journal may be truncated. Never tokenize a partial or stale snapshot.
+        entries = history["screened_candidates" if action == "screen_candidate" else "candidates"]
+        entry = next((item for item in reversed(entries) if item["bundle_id"] == last["bundle_id"]), {})
+        source = entry.get("source_code", "")
+        if (entry.get("evaluation_status") == "failed"
+                and hashlib.sha256(source.encode()).hexdigest() == entry.get("source_sha256")):
+            if entry.get("implementation_kind") == "custom":
+                source = editable_custom_source(source)
+            result.update(repair_excerpt(source, last["line"]))
+    return result
+
+
+def repair_excerpt(source, line):
+    """Return a small structural excerpt of submitted code, never a worker's traceback text."""
+    if type(line) is not int or line < 1:
+        return {}
+    try:
+        ast.parse(source)
+    except (SyntaxError, ValueError, RecursionError):
+        # An unterminated literal could otherwise be tokenized as unquoted text.
+        return {}
+    lines = kitchen._safe_source_lines(source.replace("\r\n", "\n").replace("\r", "\n"))
+    if line > len(lines):
+        return {}
+    start = max(0, line - 4)
+    return {"start_line": start + 1, "redacted_code": "\n".join(text[:160] for text in lines[start:line + 2])}
+
+
 def project_search_feedback(report, recipe, *, detailed=True):
     """Project Search aggregates only; private stages are rejected outright."""
     if isinstance(recipe, dict):
@@ -358,6 +440,16 @@ def project_search_feedback(report, recipe, *, detailed=True):
             continue
         safe = {key: check[key] for key, allowed in (('check', check_names), ('fold_id', fold_ids),
                                                     ('feature_subset', subset_names)) if check.get(key) in allowed}
+        # Older reports carry the host's fixed error text. Expose only known
+        # codes and phases, including when re-projecting a sanitized report.
+        failure = check.get("failure_context", check)
+        if ("fold_id" in safe and isinstance(failure, dict) and type(failure.get("phase")) is str
+                and failure.get("phase") in _SEARCH_ERROR_PHASES
+                and failure.get("fold_id", safe["fold_id"]) == safe["fold_id"]):
+            for code in _PROBE_TIMEOUTS:
+                if failure.get("reason_code") == code or failure.get("error") == SANDBOX_ERROR_MESSAGES[code]:
+                    safe.update(reason_code=code, phase=failure["phase"])
+                    break
         if type(check.get('model_state_equal')) is bool:
             safe['model_state_equal'] = check['model_state_equal']
         if 'check' in safe:
@@ -450,6 +542,12 @@ def _baseline_names(recipe):
 
 def project_quick_screen_feedback(report, recipe, *, detailed=True):
     """Allow only Search screening aggregates, never promotion claims or row arrays."""
+    def sample_counts(item):
+        used, available = item.get("train_rows"), item.get("available_train_rows")
+        if type(used) is int and type(available) is int and 0 < used < available:
+            return {"train_rows": used, "available_train_rows": available}
+        return {}
+
     if isinstance(recipe, dict):
         recipe = referee.parse_recipe(recipe)
     if report.get("stage") != "quick_screen":
@@ -461,6 +559,7 @@ def project_quick_screen_feedback(report, recipe, *, detailed=True):
         "strongest_baseline": (report.get("strongest_baseline")
                                if report.get("strongest_baseline") in _baseline_names(recipe) else None),
         "metrics": _metrics(report.get("metrics", {})),
+        **sample_counts(report),
     }
     if not detailed:
         return summary
@@ -470,6 +569,7 @@ def project_quick_screen_feedback(report, recipe, *, detailed=True):
         **summary,
         "error_diagnostics": _diagnostics(report.get("error_diagnostics", {}), fold_ids, recipe.classes or ()),
         "folds": [{"fold_id": fold["fold_id"],
+                   **sample_counts(fold),
                    **{name: _number(fold.get(name)) for name in ("primary_score", "gain", "elapsed_seconds")},
                    "metrics": _metrics(fold.get("metrics", {})),
                    "error_diagnostics": _diagnostics(fold.get("error_diagnostics", {}), fold_ids, recipe.classes or ())}
@@ -1048,9 +1148,13 @@ def _compact_experiments(entries, report_key, leader, inspected_ids, *, promoted
             report = entry[report_key]
             summary = _pick(report, ("metrics", "primary_score", "gain", "baseline_score", "strongest_baseline",
                                      "worst_fold", "search_qualified", "gates", "gate_shortfalls"))
-            if report_key == "quick_screen" and index == len(entries) - 1 and "full_search_id" not in item:
-                summary["folds"] = [_pick(fold, ("fold_id", "primary_score")) for fold in report.get("folds", [])]
-                summary["error_diagnostics"] = _decision_residuals(report)
+            if report_key == "quick_screen":
+                counts = ("train_rows", "available_train_rows")
+                summary.update(_pick(report, counts))
+                if index == len(entries) - 1 and "full_search_id" not in item:
+                    summary["folds"] = [_pick(fold, ("fold_id", "primary_score", *counts))
+                                        for fold in report.get("folds", [])]
+                    summary["error_diagnostics"] = _decision_residuals(report)
             if report_key == "search" and just_evaluated and entry["bundle_id"] == just_evaluated:
                 # Answer the common fold comparison without an inspect turn or the candidate source.
                 primary = report["primary_metric"]

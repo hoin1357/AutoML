@@ -68,9 +68,13 @@ def _settlement_times(header, records, origin_column, target_on_column, maturity
     if _DERIVED_TARGET_ON in header:
         raise ValueError(f"Input data cannot contain the reserved outcome clock {_DERIVED_TARGET_ON!r}.")
     origins = _times(header, records, origin_column)
+    settlements = _times(header, records, target_on_column) if maturity_days is None else None
+    return _settlements(origins, settlements, maturity_days)
+
+
+def _settlements(origins, settlements, maturity_days):
     if maturity_days is not None:
         return _target_maturity_times(origins, maturity_days)
-    settlements = _times(header, records, target_on_column)
     if settlements.lt(origins).any():
         raise ValueError("Outcome times must occur on or after their origin.")
     return settlements
@@ -110,14 +114,17 @@ def _duplicate_units(header, records, columns, keys):
     return [representative[vector] for vector in _input_vectors(header, records, columns)]
 
 
-def _write_partitions(run_dir: Path, development: bytes, holdout: bytes) -> tuple[Path, Path]:
+def _partition_paths(run_dir: Path) -> tuple[Path, Path]:
     split_dir = run_dir / "05_splits"
     private_dir = run_dir / "private"
     for directory in (run_dir, split_dir, private_dir):
         directory.mkdir(parents=True, exist_ok=True)
         require_plain(directory)
-    development_path = split_dir / "development.csv"
-    holdout_path = private_dir / "holdout.csv"
+    return split_dir / "development.csv", private_dir / "holdout.csv"
+
+
+def _write_partitions(run_dir: Path, development: bytes, holdout: bytes) -> tuple[Path, Path]:
+    development_path, holdout_path = _partition_paths(run_dir)
     created = []
     try:
         for path, data in ((holdout_path, holdout), (development_path, development)):
@@ -150,9 +157,18 @@ def partition_dataset(
     split_mode: str | None = None,
     task: str | None = None,
 ) -> ReservedDataset:
-    """Snapshot a full CSV or verify and copy an existing pair into a new run."""
-    development = read_artifact_bytes(Path(dataset_path))
-    header, records = _parse_csv(development)
+    """Reserve rows in a CSV or a staged Studio Parquet table before intake."""
+    dataset_path = Path(dataset_path)
+    parquet = dataset_path.suffix.casefold() == ".parquet"
+    if parquet:
+        from ._parquet_partition import parquet_header, partition_parquet
+
+        if holdout_path is not None:
+            raise ValueError("A supplied holdout requires a CSV development input.")
+        header = parquet_header(dataset_path)
+    else:
+        development = read_artifact_bytes(dataset_path)
+        header, records = _parse_csv(development)
     if split_mode not in {None, "chronological", *_STATIC_MODES}:
         raise ValueError("Unsupported partition split mode.")
     if split_mode in _STATIC_MODES and (time_column is not None or holdout_start is not None):
@@ -192,17 +208,10 @@ def partition_dataset(
                 or {target, row_id_column, *auxiliary}.intersection(duplicate_group_columns)):
             raise ValueError("duplicate_group_columns must name unique input columns excluding target and row ID.")
     static_ranking = task == "ranking" and not chronological
-    groups = None
-    if group_column is not None:
-        groups = _keys(header, records, group_column)
-    row_ids = None
-    if row_id_column is not None:
-        row_ids = _keys(header, records, row_id_column, unique=True)
     holdout_supplied = holdout_path is not None
     cutoff = None if holdout_start is None else _timestamp(holdout_start, "holdout_start")
     maturity_days = _target_maturity_days(target_maturity_days)
     if chronological:
-        times = _times(header, records, time_column)
         if maturity_days is None and target_on_column is None:
             target_on_column = next((name for name in ("target_on", "target_date")
                                      if name in header and name not in {target, time_column, origin_column}), None)
@@ -212,9 +221,23 @@ def partition_dataset(
             raise ValueError("Provide either target_on_column or target_maturity_days.")
         if target_on_column is not None and target_on_column in {time_column, origin_column}:
             raise ValueError("The settlement timestamp must be separate from the decision and split clocks.")
-        settlements = _settlement_times(header, records, origin_column, target_on_column, maturity_days)
     elif target_on_column is not None or maturity_days is not None:
         raise ValueError("An outcome settlement timestamp or maturity lag requires chronological partitioning.")
+
+    if parquet:
+        return partition_parquet(
+            dataset_path, Path(run_dir), header, strategy=strategy, time_column=time_column,
+            origin_column=origin_column, target_on_column=target_on_column, maturity_days=maturity_days,
+            row_id_column=row_id_column, group_column=group_column, target=target, auxiliary=auxiliary,
+            duplicate_group_columns=duplicate_group_columns, cutoff=cutoff, holdout_start=holdout_start,
+            holdout_sha256=holdout_sha256,
+        )
+
+    groups = _keys(header, records, group_column) if group_column is not None else None
+    row_ids = _keys(header, records, row_id_column, unique=True) if row_id_column is not None else None
+    if chronological:
+        times = _times(header, records, time_column)
+        settlements = _settlement_times(header, records, origin_column, target_on_column, maturity_days)
 
     if holdout_supplied:
         holdout = read_artifact_bytes(Path(holdout_path))

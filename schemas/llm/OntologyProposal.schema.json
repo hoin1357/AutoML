@@ -365,6 +365,18 @@
           "title": "Required Source",
           "type": "string"
         },
+        "deployment_only": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "과거 검증은 가능하나 실제 업무 적용 전에 필수 확인이 남으면 true, blocks_decisions는 []입니다.",
+          "title": "Deployment Only"
+        },
         "resolution": {
           "anyOf": [
             {
@@ -464,6 +476,7 @@
         "affected_entities",
         "blocks_decisions",
         "required_source",
+        "deployment_only",
         "resolution",
         "data_category",
         "join_keys",

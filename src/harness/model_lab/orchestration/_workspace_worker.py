@@ -15,6 +15,7 @@ import os
 from pathlib import Path, PureWindowsPath
 import re
 import sys
+import time
 import types
 
 
@@ -254,6 +255,8 @@ def _type_error_cause(error):
     message = error.args[0]
     if message == _INVALID_METRIC_TYPE:
         return "invalid_metric_type"
+    if message == "boolean value of NA is ambiguous":
+        return "nullable_value"
     if (re.fullmatch(r"(?:'[<>]=?' not supported between instances of |unsupported operand type\(s\) for [^:]+: )"
                      r"(?:'str' and '(?:int|float)'|'(?:int|float)' and 'str')", message)
             or message in ('can only concatenate str (not "int") to str', 'can only concatenate str (not "float") to str')
@@ -489,6 +492,10 @@ def main(payload):
 
     def approved_import(name, globals=None, locals=None, fromlist=(), level=0):
         nonlocal sql_api
+        # CPython's datetime.strftime (also used by pandas Timestamp) asks the
+        # calling frame for time with an empty list. Keep source imports blocked.
+        if name == "time" and not level and fromlist == []:
+            return types.SimpleNamespace(strftime=time.strftime)
         # DuckDB's native query execution looks up sys through the frame's
         # import hook. Source imports of sys still fail AST validation.
         if sql_api is not None and not level and name == "sys":

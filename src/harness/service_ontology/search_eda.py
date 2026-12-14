@@ -27,7 +27,7 @@ from harness.model_lab.design_package import (
 )
 from harness.model_lab.orchestration.context import project_decision_summary
 from harness.model_lab.orchestration.journal import DesignJournal, atomic_json
-from harness.model_lab.orchestration.workspace import SearchWorkspace, _aggregate_stdout
+from harness.model_lab.orchestration.workspace import SearchWorkspace, SummaryTooLarge, _aggregate_stdout
 
 from .catalog import OntologyObservation, ServiceOntology
 
@@ -40,7 +40,7 @@ _ONTOLOGY = "ontology.json"
 _SCHEMA_VERSION = "ontology-search-eda.v3"
 _PRIOR_SCHEMA = "ontology-search-eda.v2"
 _MAX_RECEIPT_BYTES = 3_999_999
-# Leave room for 23 tool records and a finish response of up to 256 KiB.
+# Leave room for 24 tool records or 23 tools and a finish response of up to 256 KiB.
 _TOOL_TEXT_BYTES = 30_000
 _TOOL_CODE_BYTES = 40_000
 _FILE_READ_BYTES = 16_000
@@ -250,6 +250,17 @@ def _run_tool(workspace, turn):
     return workspace.run_python(turn.code, track_search_reads=True)
 
 
+def _tool_repair(action, error):
+    """Do not return paths, data values or the host exception text to a model."""
+    if isinstance(error, (MemoryError, TimeoutError)):
+        return ("The tool ran out of memory or time. Use run_python with fewer columns and "
+                "read_csv(chunksize=10000). Emit only the final aggregate metrics.")
+    if isinstance(error, SummaryTooLarge):
+        return ("The CSV summary is too large. Changing the line range will not help. "
+                "Use run_python on search_data.csv and emit a small number of aggregate metrics.")
+    return _TOOL_REJECTION_REASONS[action]
+
+
 def _inspected_search(tool):
     if tool["status"] != "completed" or tool["action"] not in {"read_file", "run_python"}:
         return False
@@ -259,6 +270,22 @@ def _inspected_search(tool):
     if tool["action"] == "read_file":
         return result["path"] == "search_data.csv" and bool(result["content"].strip())
     return result["exit_code"] == 0 and bool(result["stdout"].strip())
+
+
+def _inspection_tail(tools, attempts):
+    """Bind a discarded final response to the last actual tool, without fabricating a tool call."""
+    last = tools[-1]
+    if type(attempts) is not int or not 2 <= attempts <= 24 or last["tool_id"] > f"tool-{attempts:02}":
+        raise ValueError("Invalid final Search EDA attempt.")
+    if last["tool_id"] != f"tool-{attempts:02}":
+        reason = "invalid_response"
+    elif last["status"] == "completed":
+        return None
+    elif last.get("recoverable") is True and last["status"] in {"failed", "rejected"}:
+        reason = "tool_error"
+    else:
+        raise ValueError("Unrecoverable final Search EDA tool.")
+    return {"attempt": attempts, "last_tool_id": last["tool_id"], "reason": reason}
 
 
 def _json_prefix(value, limit):
@@ -314,8 +341,14 @@ def _run_agent(transport, instruction, workspace, ontology, decision_summary, co
     feedback = None
     transport_status = None
     transport_failures = 0
+    limit_turns = getattr(transport, "eda_turns_left", None)
     for attempt in range(1, max_turns + 1):
         remaining_turns = max_turns - attempt + 1
+        if limit_turns is not None:
+            # A rejected tool is not evidence. Request a repair before asking
+            # for a final response, even when the soft exploration budget is low.
+            minimum = 1 if any(_inspected_search(tool) for tool in tools) else 2
+            remaining_turns = min(remaining_turns, max(minimum, limit_turns(remaining_turns)))
         context = {
             "consultation_agreement": decision_summary,
             "execution_contract_id": contract_id,
@@ -343,6 +376,7 @@ def _run_agent(transport, instruction, workspace, ontology, decision_summary, co
         request = RoleContext(
             messages=(("system", instruction), ("user", canonical_json(context))),
             role="ontology_search_eda", schema_name="SearchEDATurn", schema_json=schema,
+            is_recovery=feedback is not None or transport_status is not None,
         )
         result = send_attempt(transport, request)
         if result.status != "completed":
@@ -358,6 +392,8 @@ def _run_agent(transport, instruction, workspace, ontology, decision_summary, co
         transport_status = None
         transport_failures = 0
         feedback = None
+        studio_final = limit_turns is not None and attempt == max_turns
+        invalid_response = False
         try:
             if len(result.output.encode("utf-8")) > 256 * 1024:
                 feedback = "Response exceeds the 256 KiB limit. Shorten the response."
@@ -371,6 +407,7 @@ def _run_agent(transport, instruction, workspace, ontology, decision_summary, co
                 return _merge(ontology, turn.observations, tools), tools, turn.observations, attempt
         except _MergeRejected as error:
             feedback = _MERGE_FEEDBACK[error.reason]
+            invalid_response = True
             continue
         except ValidationError as error:
             errors = error.errors(include_context=False, include_input=False, include_url=False)
@@ -380,6 +417,7 @@ def _run_agent(transport, instruction, workspace, ontology, decision_summary, co
                 feedback = "A field exceeds its schema size limit. Shorten text or use fewer list items."
             else:
                 feedback = _SCHEMA_FEEDBACK
+            invalid_response = True
             continue
         except InjectionBlocked:
             feedback = "Response rejected by the Search safety checks. Use only Search workspace data and paths."
@@ -394,10 +432,26 @@ def _run_agent(transport, instruction, workspace, ontology, decision_summary, co
             validate_output(tool_result, instruction)
         except InjectionBlocked:
             tools.append({**entry, "status": "rejected", "reason": "Tool output rejected by the Search safety checks."})
-        except (OSError, ValueError):
-            tools.append({**entry, "status": "rejected", "reason": _TOOL_REJECTION_REASONS[turn.action]})
+        except (OSError, ValueError, MemoryError, LookupError, ArithmeticError, TypeError) as error:
+            tools.append({**entry, "status": "rejected", "reason": _tool_repair(turn.action, error)})
+            if studio_final and isinstance(error, (MemoryError, TimeoutError, SummaryTooLarge)):
+                tools[-1]["recoverable"] = True
         else:
             tools.append(_record_tool(entry, turn, tool_result))
+            if (studio_final and tool_result.get("exit_code") in {1, 124}
+                    and tool_result.get("reason_code") != "PermissionError"):
+                tools[-1]["recoverable"] = True
+        if tools[-1]["status"] != "completed":
+            feedback = tools[-1].get("reason") or (
+                "The last tool failed. Correct its code using the diagnostic in recent_tool_results. "
+                "If it fails again, try a simpler calculation. Do not cite failed tools."
+            )
+    if limit_turns is not None and any(_inspected_search(t) for t in tools):
+        # Only a real inspection allows Studio to discard an invalid final draft.
+        # A transport failure, safety rejection or unapproved path is not a draft.
+        if invalid_response or (tools[-1]["tool_id"] == f"tool-{max_turns:02}" and
+                                (tools[-1]["status"] == "completed" or tools[-1].get("recoverable"))):
+            return ontology, tools, None, max_turns
     raise ValueError("Search EDA exhausted its turns without an accepted finish action.")
 
 
@@ -449,10 +503,16 @@ def explore_search(
             merged, tools, observations, attempts = _run_agent(
                 transport, instruction, workspace, ontology, decision_summary, contract.contract_id, max_turns, inventory,
             )
+            completion = {}
+            if observations is None:
+                completion["completion_reason"] = "studio_inspection_only"
+                if tail := _inspection_tail(tools, attempts):
+                    completion["discarded_attempt"] = tail
+                observations = []
             workspace.write_ontology(merged)
             atomic_json(staging / _ONTOLOGY, merged.model_dump(mode="json"))
             receipt = {
-                "schema_version": _SCHEMA_VERSION, "status": "completed",
+                "schema_version": _SCHEMA_VERSION, "status": "completed", **completion,
                 "binding": _binding(package, contract, source_sha256),
                 "prompt_sha256": hashlib.sha256(instruction.encode("utf-8")).hexdigest(),
                 "ontology_sha256": merged.digest(), "search_rows": search_rows,
@@ -465,7 +525,7 @@ def explore_search(
                 raise ValueError("Search EDA receipt exceeds its byte limit.")
             write_atomic_bytes(staging / _RECEIPT, encoded)
             publish_staged_directory(staging, destination)
-    return {"status": "completed", "attempts": attempts, "search_rows": search_rows,
+    return {"status": "completed", **completion, "attempts": attempts, "search_rows": search_rows,
             "observations_added": len(observations), "confirmation_rows_exposed": 0, "holdout_rows_exposed": 0,
             "receipt": str(destination / _RECEIPT), "ontology": str(destination / _ONTOLOGY),
             "workspace": str(destination / "search_workspace")}
@@ -487,6 +547,9 @@ def load_search_eda(output_dir, package, contract, development_sha256, *, search
         tools = receipt["tools"]
         if canonical_sha256(tools) != receipt.get("tools_sha256") or not any(_inspected_search(tool) for tool in tools):
             raise ValueError("No audited Search inspection in the EDA evidence.")
+        if receipt.get("completion_reason") == "studio_inspection_only" and (
+                drafts or receipt.get("discarded_attempt") != _inspection_tail(tools, receipt["attempts"])):
+            raise ValueError("Invalid inspection-only Search EDA receipt.")
         merged = _merge(ServiceOntology.model_validate(package.ontology), drafts, tools,
                         legacy=receipt["schema_version"] == _PRIOR_SCHEMA)
         document = read_artifact_bytes(directory / _ONTOLOGY)

@@ -8,6 +8,7 @@ from pathlib import Path
 from zipfile import ZipFile
 
 from ._artifact_io import read_artifact_bytes, write_atomic_bytes
+from .studio_progress import current_upload, watch_rows
 
 
 _MAX_BYTES = 70_000_000  # Also enforced by the artifact reader used for partitioning.
@@ -35,7 +36,8 @@ def _csv_rows(data, warnings):
     except UnicodeDecodeError:
         text = data.decode("cp949")
         warnings.append("한글 Windows 형식의 CSV를 UTF-8로 변환했습니다.")
-    return csv.reader(io.StringIO(text, newline=""), strict=True)
+    stream = io.StringIO(text, newline="")
+    return watch_rows(csv.reader(stream, strict=True), stream, len(text))
 
 
 def _cell_text(cell):
@@ -54,6 +56,8 @@ def _cell_text(cell):
 def _excel_rows(archive, warnings, *, streaming=False):
     from openpyxl import load_workbook
 
+    progress = current_upload.get()
+    sheet_ranges = []
     with ZipFile(archive) as packed:
         entries = packed.infolist()
         # Read-only worksheets stream row by row. Shared strings and workbook
@@ -68,6 +72,8 @@ def _excel_rows(archive, warnings, *, streaming=False):
         for entry in entries:
             if entry.filename.lower().endswith((".xml", ".rels")):
                 with packed.open(entry) as stream:
+                    if progress and entry.filename.startswith("xl/worksheets/"):
+                        sheet_ranges.append((archive.tell(), entry.compress_size))
                     tail = b""
                     for chunk in iter(lambda: stream.read(65536), b""):
                         chunk = tail + chunk.replace(b"\x00", b"")
@@ -80,7 +86,17 @@ def _excel_rows(archive, warnings, *, streaming=False):
             # Formatting in distant empty cells can greatly inflate worksheet dimensions.
             sheet.reset_dimensions()
             width = 0
-            for cells in sheet.iter_rows(max_row=1_048_576):
+            bounds = None
+            for index, cells in enumerate(sheet.iter_rows(max_row=1_048_576), 1):
+                if progress and index % 256 == 0:
+                    # The read-only reader streams the active ZIP member. Its byte
+                    # position works even when Excel omits or inflates the row count.
+                    position = archive.tell()
+                    if bounds is None:
+                        bounds = next(((start, size) for start, size in sheet_ranges
+                                       if start < position <= start + size), None)
+                    if bounds:
+                        progress.update((position - bounds[0]) / bounds[1])
                 row = [_cell_text(cell) for cell in cells]
                 while row and not row[-1].strip():
                     row.pop()

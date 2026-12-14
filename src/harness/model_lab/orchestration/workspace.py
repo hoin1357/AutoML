@@ -37,7 +37,8 @@ _RUNTIME_HINTS = {
     "NameError": "Define variables and imports in this call. Python state is not shared.",
     "TypeError": "Check operand types and function arguments on the indicated line.",
     "ValueError": "Check shapes, numeric conversions and missing values.",
-    "IndexError": "Check array bounds and empty subsets.",
+    "IndexError": "Check array bounds and the count of non-missing rows after each filter. "
+                  "Skip indexing and quantiles for empty groups. Report their count and a null metric.",
     "AttributeError": "Check object type and attribute names.",
     "SyntaxError": "Correct Python syntax on the indicated line.",
     "IndentationError": "Correct indentation on the indicated line.",
@@ -47,6 +48,9 @@ _RUNTIME_HINTS = {
     "MemoryError": "Reduce input columns or intermediate arrays.",
 }
 _TYPE_ERROR_HINTS = {
+    "nullable_value": "A missing value cannot be used as a boolean. Check isna() and define missing "
+                      "cases for masks. For numeric arrays use to_numpy(dtype=float, na_value=np.nan) "
+                      "and check the valid count before summarizing. Do not silently replace missing values with zero.",
     "text_numeric_mismatch": "Text used in a numeric operation. For measurements, import pandas as pd and use "
                              "x = pd.to_numeric(series, errors='coerce') before the operation. "
                              "Check x.isna().sum(). Compare IDs as text.",
@@ -125,10 +129,15 @@ class _PipeCapture:
                     self.tail = (self.tail + chunk)[-self.tail_size:]
 
 
+class SummaryTooLarge(ValueError):
+    """A live CSV summary exceeds the response budget, regardless of the line range."""
+
+
 class SearchWorkspace:
     def __init__(self, workspace_dir, development_path=None, package=None, contract=None, *,
                  ontology=None, aggregate_only=False):
         self.aggregate_only = aggregate_only
+        self.utc_columns = []
         self._last_static_denial = None
         self.workspace_dir = Path(workspace_dir).resolve()
         self.workspace_dir.mkdir(parents=True, exist_ok=True)
@@ -201,7 +210,11 @@ class SearchWorkspace:
             search = projected_search
         except (ValueError, KeyError, TypeError, OSError):
             pass  # No raw-data fallback, including single-row mock fixtures.
-        self._resolve("search_data.csv").write_text(search.to_csv(index=False), encoding="utf-8", newline="")
+        # Describe the exported time representation, which may differ from the
+        # uploaded file. Only share schema metadata, never sample timestamps.
+        self.utc_columns = [name for name, dtype in search.dtypes.items()
+                            if isinstance(dtype, pd.DatetimeTZDtype) and str(dtype.tz) == "UTC"]
+        search.to_csv(self._resolve("search_data.csv"), index=False, encoding="utf-8")
         self.write_ontology(ontology if ontology is not None else ServiceOntology.model_validate(package.ontology))
         raw = contract.model_dump(mode="json")
         public = {key: raw[key] for key in (*_CONTRACT_FIELDS, "folds", "gate", "secondary_gates", "screen_fold_ids")
@@ -247,7 +260,10 @@ class SearchWorkspace:
                 try:
                     checked = self._resolve(relative)
                     if checked.is_file():
-                        files.append({"path": relative, "size_bytes": checked.stat().st_size})
+                        item = {"path": relative, "size_bytes": checked.stat().st_size}
+                        if relative == "search_data.csv" and self.utc_columns:
+                            item["utc_timestamp_columns"] = self.utc_columns
+                        files.append(item)
                 except (ValueError, OSError):
                     continue
         return {"files": sorted(files, key=lambda f: f["path"])[:200]}
@@ -276,7 +292,7 @@ class SearchWorkspace:
                                 missing[name] += not value
                 summary = json.dumps({"rows": count, "missing_by_column": missing}, ensure_ascii=False)
                 if len(summary.encode("utf-8")) > max_bytes:
-                    raise ValueError("CSV summary too large. Select aggregate metrics using run_python.")
+                    raise SummaryTooLarge("CSV summary too large. Select aggregate metrics using run_python.")
                 result = {"path": relative.as_posix(), "content": summary, "aggregate_only": True}
                 if track_search_reads:
                     result["search_rows_consumed"] = count > 0 and resolved == self.workspace_dir / "search_data.csv"
@@ -411,6 +427,9 @@ class SearchWorkspace:
             if (type(reason_code) is str and reason_code in STATIC_DENIAL_FIELDS
                     and type(line) is int and 1 <= line <= len(code.splitlines())):
                 extra.update(reason_code=reason_code, line=line, allowed_modules=sorted(ALLOWED))
+                if reason_code == "unsafe_attribute_access":
+                    extra["hint"] = ("Only access published columns by label, e.g. df['column_name']. "
+                                     "Do not access private attributes or set object attributes.")
                 tokens = static_denial_tokens(reason_code, diagnostics)
                 try:
                     validate_output(tokens, "")
@@ -445,6 +464,9 @@ class SearchWorkspace:
                     kind = diagnostic[1].decode("ascii")
                     if kind in _RUNTIME_HINTS:
                         extra.update(reason_code=kind, hint=_RUNTIME_HINTS[kind])
+                        if self.utc_columns and kind == "IndexError":
+                            extra["hint"] += (" For timestamp filters use pd.to_datetime(series, utc=True, "
+                                              "errors='coerce'), check missing counts, and compare to UTC bounds.")
                     cause = diagnostic[3].decode("ascii")
                     if kind == "TypeError" and cause in _TYPE_ERROR_HINTS:
                         extra.update(cause=cause, hint=_TYPE_ERROR_HINTS[cause])

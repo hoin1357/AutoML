@@ -133,6 +133,36 @@ def test_approved_rule_uses_frozen_threshold_capacity_and_receipt(tmp_path, monk
         predict_new_data(tmp_path, future, output)
 
 
+def test_prediction_review_cannot_invent_future_inputs_or_pass_a_failed_gate(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from harness.model_lab import prediction
+    from harness.service_ontology.prediction_review import review_prediction
+
+    recipe = SimpleNamespace(chronological=False, target_col="loss", origin_col=None, group_col=None, task="binary")
+    run = SimpleNamespace(recipe=recipe, manifest_sha256="abc")
+    monkeypatch.setattr(prediction, "_approved_run", lambda *_: run)
+    monkeypatch.setattr(prediction, "prediction_columns", lambda *_: ["risk"])
+    report = SimpleNamespace(recommendation_code="pending_operations", pre_holdout_recommendation="deploy_rule",
+                             deployment_conditions=["입력 확정 시각을 확인하세요."], holdout_scored=True,
+                             decision_overview=None, prediction_template=None)
+    summary = dict(deployment_conditions=report.deployment_conditions, pre_holdout_recommendation="deploy_rule",
+                   holdout=dict(status="OFFICIAL_HOLDOUT_SCORED", deployment_recommendation="deploy_rule",
+                                official_gate_results={"primary_metric_available": False}),
+                   llm_usage={"total": {"unknown_usage_calls": 0}})
+    service = pipeline.RecordingTransport([{"mode": mode, "reason": "시점에 맞는 입력이 필요합니다."}
+                                           for mode in ("next_day", "needs_data", "new_rows")])
+    service.live = True
+    args = service, tmp_path, summary, report, tmp_path
+    assert review_prediction(*args) == "not_eligible" and not service.contexts
+    summary["holdout"]["official_gate_results"]["primary_metric_available"] = True
+    assert review_prediction(*args) == "invalid" and "prediction_review" not in summary
+    assert review_prediction(*args) == "completed" and summary["prediction_review"]["mode"] == "needs_data"
+    assert not (tmp_path / "input_template.csv").exists() and report.prediction_template is None
+    summary.pop("prediction_review")
+    assert review_prediction(*args) == "completed" and summary["prediction_review"]["mode"] == "new_rows"
+    assert (tmp_path / "input_template.csv").read_text(encoding="utf-8-sig").strip() == "risk"
+
+
 def test_disk_ranking_keeps_queries_and_restores_source_order(tmp_path, monkeypatch):
     monkeypatch.setenv("HARNESS_REFEREE_LEDGER", str(tmp_path / "ledger"))
     monkeypatch.setattr(studio_prediction, "_BATCH_ROWS", 2)

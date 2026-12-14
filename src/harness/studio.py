@@ -18,25 +18,27 @@ import threading
 import time
 import uuid
 import webbrowser
-from contextlib import suppress
+from contextlib import contextmanager, suppress
+from functools import lru_cache
 
 import psutil
 from fastapi import FastAPI, HTTPException, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
-from pydantic import BaseModel, Field, SecretStr
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from . import _dashboard, studio_desktop as desktop
-from ._artifact_io import read_json, write_atomic_bytes
+from ._artifact_io import ArtifactIntegrityError, read_artifact_bytes, read_json, require_plain, write_atomic_bytes
 from .paths import project_root
 from .studio_connection import Connection
 from .studio_data import build_config, prepare_data
+from .studio_progress import Uploads
 
 
 class Settings(BaseModel):
     provider: str = Field(pattern="^(openai|codex-cli)$")
-    model: str = Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$")
-    effort: str = Field(default="", pattern="^(|low|medium|high|xhigh)$")
+    model: str = Field(default="", pattern=r"^(?:[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127})?$")
+    effort: str = Field(default="", pattern="^[a-z]{0,24}$")
     key: SecretStr = Field(default=SecretStr(""), max_length=1024)
     save: bool = False
 
@@ -44,19 +46,21 @@ class Settings(BaseModel):
 class Start(BaseModel):
     draft: str
     name: str = Field(min_length=1, max_length=80)
-    message: str = Field(min_length=1, max_length=8000)
-    options: dict
+    message: str = Field(min_length=1)
+    options: dict | None = None
     research_mode: str = Field(default="guided", pattern="^(guided|team|legacy)$")
-    max_tokens: int = Field(ge=10000, le=10000000)
-    max_seconds: int = Field(ge=60, le=604800)
+    max_tokens: int | None = Field(default=None, ge=10000, le=2**53 - 1)
+    max_seconds: int | None = Field(default=None, ge=60, le=2**53 - 1)
     input_price: float | None = Field(default=None, ge=0, le=100000)
     output_price: float | None = Field(default=None, ge=0, le=100000)
     consent: bool
+    public_research: bool = Field(default=False, strict=True)
 
 
 class Reply(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     turn: int = Field(ge=1)
-    text: str = Field(min_length=1, max_length=8000)
+    text: str = Field(min_length=1)
 
 
 def _save(path, value):
@@ -73,9 +77,34 @@ def _get(path, default):
 def _checked(base, name):
     if not re.fullmatch("[a-f0-9]{32}", name) or not (base / name).is_dir() or (
         base / name
-    ).resolve().parent != base.resolve():
+    ).resolve() != base.resolve() / name:
         raise HTTPException(404, "프로젝트를 찾지 못했습니다.")
     return base / name
+
+
+def _draft_data(profile):
+    return "sources" if profile.get("tables") else desktop.input_name(profile)
+
+
+def _input_files(folder, profile):
+    data = folder / _draft_data(profile)
+    require_plain(data)
+    if not profile.get("tables"):
+        return [data]
+    files = [data / desktop.source_name(i, table) for i, table in enumerate(profile["tables"])]
+    for path in files:
+        require_plain(path)
+    return files
+
+
+def _discard_draft(draft):
+    profile = read_json(draft / "profile.json")
+    for path in _input_files(draft, profile):
+        path.unlink()
+    if profile.get("tables"):
+        (draft / "sources").rmdir()
+    (draft / "profile.json").unlink()
+    draft.rmdir()
 
 
 def _ingest(files: list[UploadFile], temp: Path, *, native=False, prediction=False):
@@ -94,7 +123,9 @@ def _ingest(files: list[UploadFile], temp: Path, *, native=False, prediction=Fal
             shutil.copyfileobj(file.file, target)
         sources.append(source)
     try:
-        return desktop.prepare_selected(sources, temp, desktop=native or prediction)
+        if prediction:
+            return desktop.prepare_selected(sources, temp)
+        return desktop.prepare_upload(sources, temp, desktop=native)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from None
 
@@ -141,9 +172,11 @@ def _process(folder):
 
 def _stop(folder):
     # Let the worker end between requests. A cancelled training job must not keep spending.
-    time.sleep(2)
     proc = _process(folder)
-    if not proc:
+    if not proc or not (folder / "cancel").exists():
+        return
+    time.sleep(2)
+    if not proc.is_running():
         return
     with suppress(psutil.Error):
         if not any("harness.studio_worker" in p.cmdline() for p in [proc, *proc.children()]):
@@ -171,6 +204,203 @@ def _status(folder):
     return meta, state
 
 
+def _registered_study(folder, prefix):
+    """Bind a restart to this project's first registered design, even after a failed retry."""
+    from .model_lab.design_agreement import _checked_envelope
+    from .model_lab.referee import registered_recipe
+
+    partition = prefix["partition"]
+    modeling = _get(folder / "run/05_splits/modeling_partition.json", partition)
+    recipe = registered_recipe({partition["holdout_sha256"], modeling["holdout_sha256"]},
+                               modeling["development_sha256"])
+    if recipe is None:
+        return None
+    for run in (folder / "run", *folder.glob("interrupted-*")):
+        if run.name != "run" and not re.fullmatch("interrupted-[0-9a-f]{32}", run.name):
+            continue
+        require_plain(run)
+        splits = run / "05_splits"
+        if not splits.exists():
+            continue
+        require_plain(splits)
+        if _get(splits / "recipe.json", None) != recipe:
+            continue
+        for directory in ("02_consultation", "03_ontology"):
+            require_plain(run / directory)
+        if (read_json(splits / "data_partition.json") != partition
+                or read_json(run / "02_consultation/design_agreement.json") != prefix["agreement"]):
+            continue
+        ontology = run / "03_ontology"
+        before = ontology / "before_review.json"
+        original = _checked_envelope(read_json(before), "ontology") if before.exists() else None
+        if prefix.get("prior_ontology") != original:
+            continue
+        proposal = _checked_envelope(read_json(ontology / "ontology_receipt.json"), "ontology")
+        if proposal["action"] != "propose_ontology":
+            continue
+        return {"ontology": proposal, "plan": read_json(splits / "split_plan.json"),
+                "contract": read_json(splits / "execution_contract.json"), "recipe": recipe}
+    raise ValueError("Missing matching registered research in this project.")
+
+
+def _consultation_checkpoint(folder, meta, state):
+    """Resume a verified interview or restart accepted research before confirmation."""
+    cancelled = state["status"] == "cancelled"
+    if (state["status"] not in {"failed", "completed", "cancelled"} or cancelled != (folder / "cancel").exists()
+            or meta.get("id") != folder.name or (folder / f"reply-{state['turn'] + 1}.json").exists()):
+        return None
+    from .contracts.common import canonical_sha256
+    from .model_lab.design_agreement import _checked_envelope
+
+    run = folder / "run"
+    consult = run / "02_consultation"
+    ontology = run / "03_ontology"
+    blocked = state["status"] == "completed"
+    restarting = not blocked and (consult / "design_agreement.json").exists()
+    reviewing = blocked or restarting
+    for directory in (folder, run, consult, run / "01_profile", run / "05_splits"):
+        require_plain(directory)
+    summary = read_json(run / "pipeline_summary.json")
+    step = summary["stages"].get("intake", {})
+    design = run / "07_design_run"
+    resume_design = False
+    can_skip_comparisons = False
+    if "holdout" in summary["stages"] or (design.exists() and not restarting):
+        return None
+    ended = state.get("ended")
+    if restarting:
+        if (summary["status"] not in {"running", "failed"}
+                or (summary.get("holdout") or {}).get("status") not in (None, "skipped")):
+            return None
+        if design.exists():
+            require_plain(design)
+            journal = read_json(design / "orchestration_state.json")
+            if (journal["confirmation"] is not None or journal["selected_bundle_id"] is not None
+                    or journal["phase"] in {"CONFIRM_ONCE", "FREEZE"}
+                    or any((design / name).exists() for name in (
+                        "confirmation", "rule_evaluation", "ready_for_holdout.json", "design_result.json"))):
+                return None
+            if (not ended and summary["status"] == "running"
+                    and summary["stages"].get("design_run", {}).get("status") == "running"):
+                from .model_lab import referee
+                from .model_lab.orchestration.journal import read_design_journal
+
+                events = design / "design_journal.jsonl"
+                require_plain(events)
+                saved, _ = read_design_journal(events)
+                if (not saved or saved.get("confirmation") is not None or saved.get("selected_bundle_id")
+                        or saved["phase"] in {"CONFIRM_ONCE", "FREEZE", "FAILED", "DONE", "STOPPED"}):
+                    return None
+                resume_design = saved["binding"]["engine"] == referee._engine_digest()
+        if not ended:
+            ended = require_plain(folder / ("cancel" if cancelled else "state.json")).st_mtime
+    elif not ended or cancelled:
+        return None
+    elif blocked:
+        if (summary["status"] != "blocked_needs_data" or step.get("status") != "completed"
+                or summary.get("holdout") != {"status": "skipped", "reason": "blocked_needs_data"}
+                or (ontology / "before_review.json").exists() or (run / "04_package").exists()):
+            return None
+        require_plain(ontology)
+    elif (summary["status"] != "failed" or step.get("status") != "failed"
+          or step.get("error_type") not in {"BrokerError", "TransportFailure"}
+          or (consult / "design_agreement.json").exists() or ontology.exists()):
+        return None
+    receipt = read_json(consult / "consultation_receipt.json")
+    turns = read_json(consult / "transcript.json")
+    calls = receipt["calls"]
+    if (receipt.get("handoff_accepted") is not reviewing or receipt.get("customer_source") != "human"
+            or receipt["transcript_prefix_sha256"] != canonical_sha256(turns)
+            or receipt["customer_turn_hashes"] != [canonical_sha256(t) for t in turns[::2]]):
+        return None
+    profile = read_json(run / "01_profile/source_profile.json")
+    prefix = dict(partition=read_json(run / "05_splits/data_partition.json"), profile_sha256=canonical_sha256(profile))
+    if reviewing:
+        from ._pipeline_intake import _prepared_agreement
+
+        agreement = _prepared_agreement(read_json(consult / "design_agreement.json"))
+        if (agreement["transcript"] != turns or agreement["consultation_receipt"] != receipt
+                or agreement["source_profile"] != profile or not turns
+                or (turns[-1].get("scope_response") or {}).get("choice") != "accept"
+                or agreement["handoff"]["recommended_track"] not in {"predictive_modeling", "reframed_prediction"}):
+            return None
+        # Recompute all research decisions. Only the original concerns, if any,
+        # may be passed back to the ontology agent.
+        first = ontology / ("before_review.json" if restarting else "ontology_receipt.json")
+        prior = None
+        if blocked or first.exists():
+            require_plain(ontology)
+            prior = _checked_envelope(read_json(first), "ontology")
+            if prior["action"] not in {"request_clarification", "propose_ontology"}:
+                return None
+        prefix.update(agreement=agreement, prior_ontology=prior)
+        if restarting and (registration := _registered_study(folder, prefix)):
+            prefix["registration"] = registration
+            if resume_design and read_json(run / "05_splits/recipe.json") == registration["recipe"]:
+                prefix["resume_design"] = canonical_sha256(saved)
+                can_skip_comparisons = any(trial["status"] == "pending"
+                                           for trial in saved["research"].get("comparisons", ()))
+    else:
+        if (len(turns) != 2 * len(calls) + 1 or len(calls) > state["turn"]
+                or any(t["role"] != "customer" or t.get("scope_response") for t in turns[::2])):
+            return None
+        for turn, call in zip(turns[1::2], calls, strict=True):
+            envelope = _checked_envelope(call, "consultation")
+            if (envelope["action"] != "ask_questions" or turn["role"] != "consultation"
+                    or turn["turn_id"] != call["consultation_turn_id"]
+                    or turn["text"] != "\n".join(envelope["payload"]["questions"])):
+                return None
+        prefix.update(turns=turns, calls=calls)
+    attempts = [json.loads(line) for line in read_artifact_bytes(run / "llm_attempts.jsonl").splitlines()]
+    allowed = {"intake", "design_splits", "search_eda", "design_run"} if restarting else {"intake"}
+    if ((not restarting and len(attempts) != step["llm_usage"]["calls"]) or state.get("usage_missing")
+            or any(a["stage"] not in allowed or a["call"] != i for i, a in enumerate(attempts, 1))
+            or state["tokens"] != sum((a["input_tokens"] or 0) + (a["output_tokens"] or 0) for a in attempts)):
+        return None
+    progress = {k: state[k] for k in ("turn", "messages", "started", "tokens", "waited_seconds", "review",
+                                       "recoveries") if k in state}
+    progress["waited_seconds"] += max(0, time.time() - ended)
+    if restarting:
+        attempts = [dict(a, previous_run=True) for a in attempts]
+    return dict(progress=progress, prefix=prefix, attempts=attempts, can_skip_comparisons=can_skip_comparisons)
+
+
+def _resume_project(folder, settings, *, skip_remaining_comparisons=False):
+    meta, state = _status(folder)
+    if _process(folder) or not (prior := _consultation_checkpoint(folder, meta, state)):
+        raise ValueError("지금은 이 상담을 이어서 진행할 수 없어요.")
+    if settings["provider"] != meta["provider"] or settings["model"] != meta["model"]:
+        raise ValueError("기존 상담에서 사용한 AI 계정 종류와 모델을 선택해 주세요.")
+    if skip_remaining_comparisons:
+        if not prior["can_skip_comparisons"]:
+            raise ValueError("추가 비교 중 중단된 연구만 최종 평가로 이어갈 수 있어요.")
+        prior["prefix"]["skip_remaining_comparisons"] = True
+    require_plain(folder / desktop.input_name(meta["profile"]))
+    # The pipeline only writes to a fresh directory. Retain the failed run and
+    # its original usage and evidence alongside the new one for diagnosis.
+    run = folder / "run"
+    archive = folder / ("interrupted-" + uuid.uuid4().hex)
+    if run.resolve().parent != folder.resolve() or archive.resolve().parent != folder.resolve():
+        raise ValueError("저장된 프로젝트 경로를 확인해 주세요.")
+    run.rename(archive)
+    try:
+        if state["status"] == "cancelled":
+            (folder / "cancel").rename(archive / "cancel")
+        if prior["prefix"].get("resume_design"):
+            prior["prefix"]["design_archive"] = archive.name
+        _save(archive / "studio_state.json", state)
+        _save(folder / "state.json", dict(prior["progress"], status="running", offer=False, error="", ended=None))
+        process = _launch(folder, {**settings, "effort": meta.get("effort", ""), "prior_intake": prior})
+    except Exception:
+        if (archive / "cancel").exists():
+            (archive / "cancel").rename(folder / "cancel")
+        archive.rename(run)
+        _save(folder / "state.json", state)
+        raise
+    _save(folder / "worker.json", {"pid": process.pid, "born": psutil.Process(process.pid).create_time()})
+    return process
+
+
 def _experiments(run, snapshot):
     """Expose comparable Search scores, never generated code or evaluation rows."""
     if "design_run" not in snapshot.get("stages", {}):
@@ -186,20 +416,49 @@ def _experiments(run, snapshot):
         trials.append({"number": index, "family": row.get("family_id") or "custom",
                        "metric": name, "score": value, "qualified": search.get("search_qualified") is True,
                        "selected": row.get("bundle_id") == state.get("selected_bundle_id")})
+        failures = (search.get("leakage_check") or {}).get("failed_checks", [])
+        if any(item.get("reason_code") in ("kitchen_timeout", "kitchen_timeout_or_resource_limit")
+               for item in failures):
+            trials[-1]["incomplete_check"] = True
     return trials
+
+
+@lru_cache(maxsize=16)
+def _column_coverage(path, modified_ns):
+    """Cache the small display summary across event polls, keyed by the profile revision."""
+    table, = read_json(path)["tables"]
+    rows, columns = table["rows"], table["columns"]
+    if table["table_id"] != "input" or type(rows) is not int or rows <= 0 or not columns:
+        return None
+    missing = []
+    for column in columns:
+        name, rate = column["name"], column["missing_rate"]
+        if not isinstance(name, str) or type(rate) not in (float, int) or not 0 <= rate <= 1:
+            return None
+        if rate:
+            missing.append({"name": name, "rate": rate})
+    missing.sort(key=lambda item: item["rate"], reverse=True)
+    return {"rows": rows, "columns": len(columns), "missing": missing}
 
 
 def _details(folder):
     meta, state = _status(folder)
     run = folder / "run"
     summary = _get(run / "pipeline_summary.json", None)
-    snapshot = _dashboard._snapshot(summary, run, state["status"] == "failed") if summary else {}
+    interrupted = state["status"] == "failed" and (summary or {}).get("status") == "running"
+    snapshot = _dashboard._snapshot(summary, run, interrupted) if summary else {}
     report_dir = run / "08_report"
     complete = state["status"] == "completed"
     rendered = snapshot.get("stages", {}).get("customer_report", {}).get("status") == "completed"
     report = (complete or rendered) and (report_dir / "customer_report.html").is_file()
+    pending = complete and report and snapshot.get("status") == "pending_operations"
+    if pending:
+        from .service_ontology.prediction_review import passed_decision
+        pending = bool(passed_decision(summary))
+    review = summary.get("prediction_review") if pending else None
+    reference = bool(review and review.get("mode") in ("new_rows", "next_day"))
     can_predict = complete and report and (report_dir / "input_template.csv").is_file() and (
-        meta.get("large") or snapshot.get("deployment_recommendation") in ("deploy_ml", "deploy_rule")
+        meta.get("large") or snapshot.get("deployment_recommendation") in ("deploy_ml", "deploy_rule") or reference
     )
     results = []
     for path in sorted((folder / "predictions").glob("*.csv"), key=lambda p: p.stat().st_mtime, reverse=True):
@@ -207,12 +466,33 @@ def _details(folder):
             results.append({"id": path.stem, "created": path.stat().st_mtime})
     if snapshot.get("stages", {}).get("intake", {}).get("status") == "running":
         snapshot["researching"] = (run / "02_consultation/design_agreement.json").is_file()
+        snapshot["rechecking"] = (run / "03_ontology/development_checks.json").is_file()
     usage = (summary or {}).get("llm_usage", {}).get("total", {})
     cost = None
     if (meta.get("input_price") is not None and meta.get("output_price") is not None
             and usage.get("unknown_usage_calls") == 0 and usage.get("known_tokens") == state.get("tokens")):
         cost = (usage["input_tokens"] * meta["input_price"] + usage["output_tokens"] * meta["output_price"]) / 1e6
+    coverage = None
+    # Only the development profile is eligible. Older projects may not have one.
+    profile = run / "01_profile" / "source_profile.json"
+    with suppress(OSError, ArtifactIntegrityError, KeyError, TypeError, ValueError):
+        coverage = _column_coverage(profile, require_plain(profile).st_mtime_ns)
+    research = (_get(run / "03_ontology/public_research_summary.json", None)
+                if meta.get("public_research") is True else None)
+    checkpoint = None
+    if state["status"] in ("failed", "cancelled") or snapshot.get("status") == "blocked_needs_data":
+        with suppress(OSError, ArtifactIntegrityError, ValueError, KeyError, TypeError):
+            checkpoint = _consultation_checkpoint(folder, meta, state)
+    can_resume = checkpoint is not None
     return {**meta, **state, "progress": snapshot, "report": report, "can_predict": can_predict,
+            "can_review_prediction": bool(pending and not review),
+            "prediction_guidance": review.get("reason") if review else None,
+            "reference_only": reference, "can_forecast": bool(can_predict and review and review["mode"] == "next_day"),
+            "public_research_summary": research, "can_resume": can_resume,
+            "resume_research": can_resume and (run / "02_consultation/design_agreement.json").is_file(),
+            "resume_design": bool(checkpoint and checkpoint["prefix"].get("resume_design")),
+            "can_skip_comparisons": bool(checkpoint and checkpoint["can_skip_comparisons"]),
+            "coverage": coverage,
             "experiments": _experiments(run, snapshot), "cost": cost, "predictions": results}
 
 
@@ -223,24 +503,40 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None)
     session = secrets.token_urlsafe(32)
     drafts = storage / ".drafts"
     drafts.mkdir(exist_ok=True)
+    require_plain(drafts)
     # Expire abandoned uploads without touching saved projects.
-    for path in drafts.glob("*/input.*"):
-        if path.suffix not in (".csv", ".parquet"):
-            continue
-        if path.stat().st_mtime < time.time() - 86400 and re.fullmatch("[a-f0-9]{32}", path.parent.name):
-            path.unlink(missing_ok=True)
-            (path.parent / "profile.json").unlink(missing_ok=True)
-            with suppress(OSError):
-                path.parent.rmdir()
+    for draft in drafts.iterdir():
+        if re.fullmatch("[a-f0-9]{32}", draft.name):
+            with suppress(OSError, ValueError, ArtifactIntegrityError):
+                require_plain(draft)
+                if require_plain(draft / "profile.json").st_mtime < time.time() - 86400:
+                    _discard_draft(draft)
     native = os.getenv("AUTOML_DESKTOP") == "1"
     picker = desktop.Picker(drops) if native else None
+    uploads = Uploads()
     conn = Connection(root)
     if native and conn.provider == "codex-cli" and conn.public()["codex"]:
-        conn.connect("codex-cli", conn.model, effort=conn.effort)
+        conn.connect("codex-cli")
     lock = threading.Lock()
+    pdf_lock = threading.Lock()
     children = {}
+    in_use = set()
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     cookie = "studio_" + origin.rsplit(":", 1)[-1]
+
+    @contextmanager
+    def use_project(ident):
+        # Keep the project in place while copying sources or writing new outputs.
+        with lock:
+            folder = _checked(storage, ident)
+            if ident in in_use:
+                raise HTTPException(409, "이 프로젝트에서 파일을 처리하고 있어요. 잠시 뒤 다시 시도하세요.")
+            in_use.add(ident)
+        try:
+            yield folder
+        finally:
+            with lock:
+                in_use.remove(ident)
 
     @app.middleware("http")
     async def guard(request: Request, call_next):
@@ -300,6 +596,13 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None)
     def settings():
         return conn.public()
 
+    @app.post("/api/models")
+    def models(options: Settings):
+        try:
+            return conn.models(options.provider, options.key.get_secret_value())
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+
     @app.post("/api/settings")
     def configure(options: Settings):
         try:
@@ -320,11 +623,11 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None)
     def save_draft(folder, info, names):
         filename = names[0]
         if len(names) > 1:
-            filename = f"{Path(filename).stem[:130]} 외 {len(names) - 1}개.csv"
+            filename = f"{Path(filename).stem[:130]} 외 {len(names) - 1}개"
             info["files"] = names
         draft = drafts / uuid.uuid4().hex
-        profile = {"id": draft.name, "filename": filename, **info}
-        data = "input.parquet" if info.get("large") else "input.csv"
+        profile = {**info, "id": draft.name, "filename": filename}
+        data = _draft_data(info)
         _save(folder / "profile.json", profile)
         draft.mkdir()
         (folder / data).rename(draft / data)
@@ -341,29 +644,33 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None)
             raise HTTPException(403, "설치형 앱에서만 사용할 수 있습니다.")
         return picker.pick(request.mode, request.ticket, request.drop_id)
 
-    def import_selection(request, folder):
+    def import_selection(request, folder, *, prediction=False):
         if not picker:
             raise HTTPException(403, "설치형 앱에서만 사용할 수 있습니다.")
         sources = picker.resolve(request)
         try:
             paths = desktop.unpack_selected(sources, folder)
-            info = desktop.prepare_selected(paths, folder, request.large)
+            info = desktop.prepare_selected(paths, folder) if prediction else desktop.prepare_upload(paths, folder)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from None
         except OSError:
             raise HTTPException(400, "선택 파일과 사용 가능한 디스크 공간을 확인하세요.") from None
         return info, [s.name[:150] for s in sources]
 
+    @app.get("/api/progress/{key}")
+    def upload_progress(key: str):
+        return {"percent": uploads.percent(key)}
+
     @app.post("/api/desktop/import")
-    def native_upload(request: desktop.Selection):
-        with tempfile.TemporaryDirectory(dir=drafts) as tmp:
+    def native_upload(request: desktop.Selection, progress: str | None = None):
+        with uploads.track(progress), tempfile.TemporaryDirectory(dir=drafts) as tmp:
             folder = Path(tmp)
             info, names = import_selection(request, folder)
             return save_draft(folder, info, names)
 
     @app.post("/api/upload")
-    def upload(file: list[UploadFile] | None = None, demo: bool = False):
-        with tempfile.TemporaryDirectory(dir=drafts) as tmp:
+    def upload(file: list[UploadFile] | None = None, demo: bool = False, progress: str | None = None):
+        with uploads.track(progress), tempfile.TemporaryDirectory(dir=drafts) as tmp:
             folder = Path(tmp)
             if demo:
                 _houses(root, folder / "houses.csv")
@@ -380,10 +687,10 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None)
     def discard(ident: str):
         with lock:
             draft = _checked(drafts, ident)
-            (draft / "input.csv").unlink(missing_ok=True)
-            (draft / "input.parquet").unlink(missing_ok=True)
-            (draft / "profile.json").unlink(missing_ok=True)
-            draft.rmdir()
+            try:
+                _discard_draft(draft)
+            except (OSError, ArtifactIntegrityError, ValueError):
+                raise HTTPException(400, "첨부 자료의 저장 상태를 확인하세요.") from None
         return {"ok": True}
 
 
@@ -406,31 +713,30 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None)
         with lock:
             draft = _checked(drafts, body.draft)
             profile = read_json(draft / "profile.json")
-            large = bool(profile.get("large"))
             try:
-                if large:
-                    from .studio_large import large_config
-                    cfg = large_config(profile, body.options)
-                    settings = conn.settings() if cfg["advice"] else {"provider": "local", "model": "XGBoost"}
-                else:
-                    cfg = build_config(profile, body.options)
-                    settings = conn.settings()
+                cfg = {} if body.options is None or profile.get("tables") else build_config(profile, body.options)
+                settings = conn.settings()
+                _input_files(draft, profile)
+            except (OSError, ArtifactIntegrityError):
+                raise HTTPException(400, "첨부한 파일을 확인할 수 없어요. 다시 첨부하세요.") from None
             except ValueError as exc:
                 raise HTTPException(400, str(exc)) from None
             for k in list(children):
                 if children[k].poll() is not None:
                     del children[k]
-            if any(p["status"] in ("running", "waiting") for p in projects()):
-                raise HTTPException(409, "진행 중인 상담이나 연구를 완료하거나 중단한 뒤 시작하세요.")
+            if any(p["status"] == "running" for p in projects()):
+                raise HTTPException(409, "다른 프로젝트가 처리 중이에요. 답변 대기 상태가 되거나 작업이 끝나면 시작할 수 있어요.")
             folder = storage / body.draft
             folder.mkdir()
             meta = {"id": folder.name, "name": body.name.strip(), "filename": profile["filename"],
                     "message": body.message.strip(), "profile": profile, "config": cfg, "created": time.time(),
                     "research_mode": body.research_mode, "max_tokens": body.max_tokens, "max_seconds": body.max_seconds,
                     "input_price": body.input_price, "output_price": body.output_price,
-                    "model": settings["model"], "provider": settings["provider"]}
-            meta["large"] = large
-            data = "input.parquet" if large else "input.csv"
+                    "public_research": body.public_research,
+                    "model": settings["model"], "provider": settings["provider"], "effort": settings.get("effort", "")}
+            if profile.get("tables"):
+                meta.update(source_profile=profile, desktop=native)
+            data = _draft_data(profile)
             (draft / data).rename(folder / data)
             _save(folder / "meta.json", meta)
             (draft / "profile.json").unlink()
@@ -471,9 +777,12 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None)
         folder = _checked(storage, ident)
         with lock:
             _, state = _status(folder)
-            if state["status"] != "waiting" or body.turn != state["turn"] or not body.text.strip():
+            answer = {"text": body.text.strip()}
+            if state["status"] != "waiting" or body.turn != state["turn"] or not answer["text"]:
                 raise HTTPException(409, "이미 답한 질문이거나 빈 답변입니다. 최신 질문을 확인하세요.")
-            _save(folder / f"reply-{body.turn}.json", {"text": body.text.strip()})
+            if any(p["id"] != ident and p["status"] == "running" for p in projects()):
+                raise HTTPException(409, "다른 프로젝트가 처리 중이에요. 답변 대기 상태가 되거나 작업이 끝나면 보내세요.")
+            _save(folder / f"reply-{body.turn}.json", answer)
         return {"ok": True}
 
     @app.post("/api/projects/{ident}/cancel")
@@ -485,59 +794,170 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None)
                 threading.Thread(target=_stop, args=(folder,), daemon=True).start()
         return _details(folder)
 
+    @app.post("/api/projects/{ident}/delete")
+    def delete_project(ident: str):
+        with lock:
+            folder = _checked(storage, ident)
+            try:
+                require_plain(folder)
+                meta, state = _status(folder)
+                if meta.get("id") != ident:
+                    raise HTTPException(404, "프로젝트를 찾지 못했습니다.")
+                if state["status"] not in {"completed", "failed", "cancelled"}:
+                    raise HTTPException(409, "상담이나 연구를 마치거나 중단한 뒤 삭제하세요.")
+                if ident in in_use or _process(folder) or (ident in children and children[ident].poll() is None):
+                    raise HTTPException(409, "작업을 정리하고 있어요. 잠시 뒤 다시 삭제하세요.")
+                # Never traverse a linked directory or a Windows junction into an original data location.
+                for directory, subdirs, _ in os.walk(folder):
+                    for child in subdirs:
+                        require_plain(Path(directory) / child)
+                shutil.rmtree(folder)
+                children.pop(ident, None)
+            except (OSError, ArtifactIntegrityError, ValueError, KeyError):
+                raise HTTPException(409, "프로젝트 폴더와 사용 중인 파일을 확인한 뒤 다시 삭제하세요.") from None
+        return {"ok": True}
+
+    @app.post("/api/projects/{ident}/resume")
+    def resume(ident: str, skip_remaining_comparisons: bool = False):
+        with lock:
+            folder = _checked(storage, ident)
+            if (folder / "cancel").exists() and _process(folder):
+                raise HTTPException(409, "이전 연구를 중단하고 있어요. 잠시 후 다시 시도하세요.")
+            if ident in in_use or any(p["status"] == "running" for p in projects()):
+                raise HTTPException(409, "다른 작업을 처리하고 있어요. 잠시 뒤 다시 시도하세요.")
+            try:
+                children[ident] = _resume_project(folder, conn.settings(),
+                                                  skip_remaining_comparisons=skip_remaining_comparisons)
+            except (OSError, psutil.Error, ArtifactIntegrityError, ValueError, KeyError, TypeError):
+                raise HTTPException(409, "기존 상담 기록과 해당 AI 모델의 연결 상태를 확인하세요.") from None
+            return _details(folder)
+
     @app.post("/api/projects/{ident}/retry")
-    def copy_for_retry(ident: str):
-        folder = _checked(storage, ident)
+    def retry(ident: str):
+        with use_project(ident) as folder:
+            return copy_for_retry(folder)
+
+    def copy_for_retry(folder):
         meta, state = _status(folder)
         if state["status"] not in ("failed", "cancelled"):
             raise HTTPException(409, "중단된 의뢰만 다시 준비할 수 있습니다.")
-        draft = drafts / uuid.uuid4().hex
-        draft.mkdir()
-        data = "input.parquet" if meta.get("large") else "input.csv"
-        shutil.copyfile(folder / data, draft / data)
-        profile = {**meta["profile"], "id": draft.name, "filename": meta["filename"]}
-        _save(draft / "profile.json", profile)
-        return profile
+        profile = meta.get("source_profile", meta["profile"]).copy()
+        if meta.get("large"):
+            # Retrying an older local-only project now starts a regular consultation.
+            profile.pop("large", None)
+            profile["storage"] = "parquet"
+        try:
+            files = _input_files(folder, profile)
+            with tempfile.TemporaryDirectory(dir=drafts) as tmp:
+                staged = Path(tmp)
+                if profile.get("tables"):
+                    (staged / "sources").mkdir()
+                for path in files:
+                    shutil.copyfile(path, staged / path.relative_to(folder))
+                return save_draft(staged, profile, [profile.get("filename", meta["filename"])])
+        except (OSError, ArtifactIntegrityError):
+            raise HTTPException(400, "프로젝트의 원본 자료와 디스크 공간을 확인하세요.") from None
 
-    @app.get("/api/projects/{ident}/files/{kind}")
-    def download(ident: str, kind: str, inline: bool = False):
+    def report_files(ident):
         folder = _checked(storage, ident)
         detail = _details(folder)
         if not detail["report"]:
             raise HTTPException(404, "보고서가 아직 준비되지 않았습니다.")
         directory = folder / "run/08_report"
+        if directory.resolve() != folder.resolve() / "run/08_report":
+            raise HTTPException(404, "보고서 경로를 확인하세요.")
+        return folder, detail, directory
+
+    @app.post("/api/projects/{ident}/pdf")
+    def prepare_pdf(ident: str):
+        # Only a Studio action may launch a browser. Keep downloads same-origin for WebView2.
+        from .reporting.customer_report import export_customer_report_pdf
+
+        _, _, directory = report_files(ident)
+        source = directory / "customer_report.html"
+        target = directory / "customer_report.pdf"
+        with pdf_lock, use_project(ident):
+            if source.is_symlink() or target.is_symlink():
+                raise HTTPException(404, "보고서 경로를 확인하세요.")
+            try:
+                if not target.is_file() or target.stat().st_mtime_ns < source.stat().st_mtime_ns:
+                    export_customer_report_pdf(source, target)
+            except (OSError, RuntimeError):
+                raise HTTPException(503, "PDF를 만들지 못했어요. HTML을 받아 Chrome이나 Edge에서 인쇄 후 PDF로 저장하세요.") from None
+        return {"ok": True}
+
+    @app.get("/api/projects/{ident}/files/{kind}")
+    def download(ident: str, kind: str, inline: bool = False):
+        folder, detail, directory = report_files(ident)
         if kind == "report":
             return FileResponse(directory / "customer_report.html", media_type="text/html",
                                 filename=None if inline else "분석보고서.html")
+        if kind == "pdf":
+            target = directory / "customer_report.pdf"
+            if not target.is_file() or target.is_symlink():
+                raise HTTPException(404, "PDF가 아직 준비되지 않았습니다.")
+            return FileResponse(target, media_type="application/pdf", filename="분석보고서.pdf")
         if kind == "markdown":
             return FileResponse(directory / "customer_report.md", filename="분석보고서.md")
-        if kind == "template" and detail["can_predict"]:
+        if kind in ("template", "input_template.csv") and detail["can_predict"]:
             return FileResponse(directory / "input_template.csv", filename="입력양식.csv")
         if kind in (item["id"] for item in detail["predictions"]) and detail["can_predict"]:
             return FileResponse(folder / "predictions" / f"{kind}.csv", filename="예측결과.csv")
         raise HTTPException(404, "파일을 찾지 못했습니다.")
 
+    @app.post("/api/projects/{ident}/review-prediction")
+    def review_prediction(ident: str):
+        from .studio_worker import _Stopped, review_completed_prediction
+
+        with use_project(ident) as folder:
+            if not _details(folder)["can_review_prediction"]:
+                raise HTTPException(409, "독립 평가를 통과하고 예측 범위를 아직 검토하지 않은 연구만 가능해요.")
+            try:
+                review_completed_prediction(folder, conn.settings())
+            except _Stopped as error:
+                raise HTTPException(409, str(error)) from None
+            except (OSError, ValueError, ArtifactIntegrityError):
+                raise HTTPException(409, "기존 AI 모델의 연결과 평가 기록을 확인하세요. 원래 평가 결과는 유지됩니다.") from None
+            return _details(folder)
+
+    @app.post("/api/projects/{ident}/predict-current")
+    def predict_current(ident: str):
+        from .studio_prediction import forecast_next_day
+
+        with use_project(ident) as folder:
+            detail = _details(folder)
+            if not detail["can_forecast"]:
+                raise HTTPException(409, "현재 자료만으로 다음 날을 예측할 수 있는지 먼저 검토하세요.")
+            with tempfile.TemporaryDirectory(dir=folder) as tmp:
+                result = Path(tmp) / "result.csv"
+                try:
+                    summary = forecast_next_day(folder / "run", folder / desktop.input_name(detail["profile"]), result)
+                except (OSError, ValueError, RuntimeError, ArtifactIntegrityError):
+                    raise HTTPException(400, "최근 자료에서 날짜와 고정 속성을 확인하지 못했어요. 입력 양식에 예측할 값을 넣어 주세요.") from None
+                return publish_prediction(folder, result, summary)
+
     @app.post("/api/projects/{ident}/predict")
     def predict(ident: str, file: UploadFile):
-        return run_prediction(ident, file=file)
+        with use_project(ident) as folder:
+            return run_prediction(folder, file=file)
 
     @app.post("/api/projects/{ident}/desktop-predict")
     def desktop_predict(ident: str, request: desktop.Selection):
         if not picker:
             raise HTTPException(403, "설치형 앱에서만 사용할 수 있습니다.")
-        return run_prediction(ident, selection=request)
+        with use_project(ident) as folder:
+            return run_prediction(folder, selection=request)
 
-    def run_prediction(ident, *, file=None, selection=None):
-        folder = _checked(storage, ident)
+    def run_prediction(folder, *, file=None, selection=None):
         if not _details(folder)["can_predict"]:
             raise HTTPException(409, "독립 평가에서 사용이 승인된 프로젝트가 필요합니다.")
         with tempfile.TemporaryDirectory(dir=folder) as tmp:
             temp = Path(tmp)
             if selection is not None:
-                profile, _ = import_selection(selection, temp)
+                profile, _ = import_selection(selection, temp, prediction=True)
             else:
                 profile = _ingest([file], temp, prediction=True)
-            data = temp / ("input.parquet" if profile.get("large") else "input.csv")
+            data = temp / desktop.input_name(profile)
             with (folder / "run/08_report/input_template.csv").open(encoding="utf-8-sig", newline="") as f:
                 expected = set(next(csv.reader(f)))
             columns = set(profile["columns"])
@@ -547,21 +967,28 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None)
                 raise HTTPException(400, f"입력 양식과 열이 다릅니다. 빠진 열은 {missing or '없음'}, 추가된 열은 {extra or '없음'}입니다.")
             result = temp / "result.csv"
             try:
-                if read_json(folder / "meta.json").get("large"):
+                meta = read_json(folder / "meta.json")
+                if meta.get("large"):
                     from .studio_large_model import predict_large
                     summary = {"rows": predict_large(folder / "run/model", data, result)}
                 else:
                     from .studio_prediction import predict_new_data
-                    summary = predict_new_data(folder / "run", data, result)
+                    summary = predict_new_data(folder / "run", data, result,
+                                               observed_source=folder / desktop.input_name(meta["profile"]))
                 if summary["rows"] != profile["rows"]:
                     raise ValueError("Prediction row count mismatch.")
             except Exception:
                 raise HTTPException(400, "값의 형식과 날짜, 중복 ID를 확인하세요. 연구 당시 설치 환경과 승인 기록도 필요합니다.") from None
-            name = uuid.uuid4().hex
-            out = folder / "predictions"
-            out.mkdir(exist_ok=True)
-            result.rename(out / f"{name}.csv")
-            return {"id": name, "rows": summary["rows"], "actions": summary.get("actions")}
+            return publish_prediction(folder, result, summary)
+
+    def publish_prediction(folder, result, summary):
+        name = uuid.uuid4().hex
+        out = folder / "predictions"
+        out.mkdir(exist_ok=True)
+        require_plain(out)
+        result.rename(out / f"{name}.csv")
+        return {"id": name, "rows": summary["rows"], "actions": summary.get("actions"),
+                **({"date": summary["date"]} if "date" in summary else {})}
 
     return app
 

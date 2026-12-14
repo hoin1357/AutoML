@@ -409,6 +409,81 @@ def test_budget_signal_allows_last_decision_without_convergence_challenge(inputs
     assert result["stop_reason"] == "stop_and_promote" and result["confirmation_attempts"] == 1
 
 
+def test_studio_time_only_continues_after_large_usage_and_confirms(inputs):
+    first = TransportResult("completed", json.dumps(turn(inputs[1])), input_tokens=1_000_000, output_tokens=100)
+    result, transport, evaluator = run(inputs, [first, turn(inputs[1], "stop_and_promote")],
+                                       budget=DesignBudget(max_tokens=None, reserve_finalization=True))
+    assert len(transport.contexts) == 2 and transport.contexts[1]["remaining_budget"]["tokens"] is None
+    assert "tokens" not in transport.contexts[1]["budget_signal"]["reasons"]
+    assert result["status"] == "ready_for_holdout" and result["stop_reason"] == "stop_and_promote"
+    assert [call["evaluate_confirmation"] for call in evaluator.calls] == [False, True]
+
+
+def test_studio_finishes_before_another_token_heavy_request(inputs):
+    first = TransportResult("completed", json.dumps(turn(inputs[1])), input_tokens=9, output_tokens=1)
+    result, transport, evaluator = run(inputs, [first], budget=DesignBudget(max_tokens=25, reserve_finalization=True))
+    assert result["status"] == "ready_for_holdout" and result["stop_reason"] == "tokens"
+    assert result["tokens_used"] == 10 and len(transport.contexts) == 1
+    assert [call["evaluate_confirmation"] for call in evaluator.calls] == [False, True]
+
+
+@pytest.mark.parametrize("passed", [True, False])
+def test_studio_spends_last_local_fit_on_screen_without_granting_eligibility(inputs, passed):
+    class Search(Evaluator):
+        def __call__(self, *args, **kwargs):
+            report = super().__call__(*args, **kwargs)
+            if not kwargs["evaluate_confirmation"]:
+                report["reproducibility"]["passed"] = passed
+            return report
+
+    first = TransportResult("completed", json.dumps(turn(inputs[1], "screen_candidate")),
+                            input_tokens=9, output_tokens=1)
+    result, transport, evaluator = run(inputs, [first], evaluator=Search(), screener=lambda *a, **k: screen_report(),
+                                       budget=DesignBudget(max_tokens=10, reserve_finalization=True))
+    state = DesignJournal(inputs[3]).restore()
+    assert len(transport.contexts) == result["screen_attempts"] == result["candidate_attempts"] == 1
+    assert state["candidates"][0]["source_sha256"] == state["screened_candidates"][0]["source_sha256"]
+    assert state["candidates"][0]["parent_bundle_id"] == state["screened_candidates"][0]["bundle_id"]
+    assert [call["evaluate_confirmation"] for call in evaluator.calls] == ([False, True] if passed else [False])
+    assert result["status"] == ("ready_for_holdout" if passed else "token_budget_exhausted")
+    assert (inputs[3] / "ready_for_holdout.json").exists() == passed
+
+
+def test_studio_closes_pending_batch_before_it_consumes_confirmation_time(inputs, monkeypatch):
+    from harness.model_lab.orchestration import controller
+    clock = [0.]
+    monkeypatch.setattr(controller.time, "monotonic", lambda: clock[0])
+
+    class Timed(Evaluator):
+        def __call__(self, *args, **kwargs):
+            clock[0] += 10.
+            return super().__call__(*args, **kwargs)
+
+    batch = turn(inputs[1], experiment={"experiments": [
+        {"estimator_id": "hist_gbdt"}, {"estimator_id": "linear_regularized"}]})
+    result, transport, evaluator = run(inputs, [batch], evaluator=Timed(),
+                                       budget=DesignBudget(max_runtime_seconds=35, reserve_finalization=True))
+    state = DesignJournal(inputs[3]).restore()
+    assert state["last_batch"]["not_run"] == 1 and "pending_experiments" not in state
+    assert result["status"] == "ready_for_holdout" and result["stop_reason"] == "finalization_reserve"
+    assert result["elapsed_seconds"] == 20. and len(transport.contexts) == 1
+    assert [call["evaluate_confirmation"] for call in evaluator.calls] == [False, True]
+
+
+@pytest.mark.parametrize("reason", ["token_budget_exhausted", "runtime_exhausted"])
+def test_studio_host_admission_denial_is_not_charged_or_retried(inputs, reason):
+    rejected = RuntimeError("host exhausted")
+    rejected.budget_status = reason
+    first = TransportResult("completed", json.dumps(turn(inputs[1])), input_tokens=10, output_tokens=2)
+    result, transport, evaluator = run(inputs, [first, rejected], budget=DesignBudget(reserve_finalization=True))
+    assert result["turns"] == 1 and result["tokens_used"] == 12 and result["failed_attempts"] == 0
+    assert len(transport.contexts) == 2
+    if reason == "token_budget_exhausted":
+        assert result["status"] == "ready_for_holdout" and len(evaluator.calls) == 2
+    else:
+        assert result["status"] == "runtime_exhausted" and len(evaluator.calls) == 1
+
+
 def test_batch_checks_runtime_before_every_candidate(inputs, monkeypatch):
     from harness.model_lab.orchestration import controller
     clock = [0.]
@@ -1294,6 +1369,127 @@ def test_candidate_failure_diagnostics_reach_next_turn(inputs, action, phase, st
     assert "raw_row_secret" not in json.dumps(feedback) and "private" not in json.dumps(feedback)
 
 
+def test_designer_can_edit_failed_code_without_a_separate_inspection(inputs):
+    from harness.model_lab.kitchen import KitchenExecutionError
+
+    source = """def fit(train_df, target_col, context):
+    values = train_df['feature']
+    return values.mean()
+
+def predict(eval_df, model_state, context):
+    return [model_state] * len(eval_df)
+"""
+    failure = KitchenExecutionError(
+        "raw_row_secret C:/private/file", candidate_error_type="KeyError", worker_mode="fit",
+        diagnostic_stage="search", candidate_traceback='  File "candidate_pipeline.py", line 2, in fit',
+    )
+    evaluator = Evaluator(errors=[failure])
+
+    class Designer(Transport):
+        def send(self, request):
+            view = json.loads(request.messages[1][1])
+            self.contexts.append(view)
+            if len(self.contexts) == 1:
+                assert not request.is_recovery
+                reply = turn(inputs[1], source_code=source)
+            elif len(self.contexts) == 2:
+                assert request.is_recovery
+                repair = view["repair"]
+                assert repair["stage"] == "search" and repair["error_type"] == "KeyError"
+                assert "visible columns" in repair["hint"]
+                assert "values = train_df" in repair["redacted_code"] and "'feature'" not in repair["redacted_code"]
+                assert "private" not in json.dumps(repair) and "raw_row_secret" not in json.dumps(view)
+                reply = turn(inputs[1], experiment={"parent_bundle_id": repair["bundle_id"],
+                                                    "edits": [["train_df['feature']", "train_df['x']"]]})
+            else:
+                assert not request.is_recovery and "repair" not in view
+                assert len(self.contexts) == 3
+                reply = turn(inputs[1], "stop_and_promote")
+            return TransportResult("completed", json.dumps(reply))
+
+    designer = Designer([])
+    controller = IterativeDesignController(designer, prompts_dir=PROMPTS, evaluator=evaluator,
+                                           budget=DesignBudget(max_turns=3, research_mode="legacy"))
+    result = controller.run(*inputs)
+    assert result["status"] == "ready_for_holdout"
+    assert result["failed_attempts"] == 1 and result["candidate_attempts"] == 1
+    assert [item["evaluate_confirmation"] for item in evaluator.calls] == [False, False, True]
+    assert "train_df['x']" in evaluator.calls[1]["candidate"].read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("reason", ["kitchen_timeout", "kitchen_timeout_or_resource_limit"])
+def test_safety_probe_timeout_stays_ineligible_and_reports_safe_repair(inputs, reason):
+    from harness.model_lab.runtime.common import SANDBOX_ERROR_MESSAGES
+
+    diagnostic = ({"error": SANDBOX_ERROR_MESSAGES[reason]} if reason == "kitchen_timeout"
+                  else {"reason_code": reason, "error": "private_error"})
+    report = search_report()
+    report["leakage_check"].update(passed=False, checks=[{
+        "passed": False, "check": "batch_and_other_row_mutation", "fold_id": "fold-1",
+        "failure_context": {"phase": "batch_mutation", "fold_id": "fold-1", **diagnostic,
+                            "worker_mode": "private_worker", "traceback": "private_trace"},
+    }])
+    projected = project_search_feedback(report, config())
+    assert not projected["search_qualified"]
+    assert project_search_feedback(projected, config()) == projected
+    result, transport, _ = run(inputs, [turn(inputs[1]), *stop_and_confirm(inputs[1])],
+                               evaluator=lambda *a, **kw: report)
+    context = transport.contexts[1]
+    feedback = context["feedback"][-1]
+    assert feedback["code"] == "search_safety_check_failed" and feedback["reason_code"] == reason
+    assert feedback["phase"] == "batch_mutation" and feedback["fold_id"] == "fold-1"
+    assert "inconclusive" in context["repair"]["hint"] and "private_" not in json.dumps(context)
+    assert result["confirmation_attempts"] == 0
+
+
+def test_unexpected_evaluation_failure_and_duplicate_request_prompt_a_new_approach(inputs):
+    class PrivateCategoryError(Exception):
+        pass
+
+    first = turn(inputs[1])
+    different = turn(inputs[1], experiment={"estimator_id": "hist_gbdt"})
+    result, transport, evaluator = run(
+        inputs, [first, first, different, *stop_and_confirm(inputs[1])],
+        Evaluator(errors=[PrivateCategoryError("raw_row_secret 987654321")]),
+    )
+    assert result["status"] == "ready_for_holdout" and result["failed_attempts"] == 1
+    assert "PrivateCategoryError" not in json.dumps(transport.contexts)
+    assert "raw_row_secret" not in json.dumps(transport.contexts)
+    assert transport.contexts[1]["repair"]["stage"] == "search"
+    assert "different estimator" in transport.contexts[2]["repair"]["hint"]
+    assert len(evaluator.calls) == 3
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_integrity_failure_never_requests_designer_repair(inputs, cancelled):
+    from harness._artifact_io import ArtifactIntegrityError
+    class HostStop(RuntimeError):
+        host_stop = True
+    failure = HostStop("cancelled") if cancelled else ArtifactIntegrityError("private path")
+    result, transport, evaluator = run(inputs, [turn(inputs[1])], Evaluator(errors=[failure]))
+    assert result["status"] == "failed" and len(transport.contexts) == len(evaluator.calls) == 1
+    assert "private path" not in json.dumps(DesignJournal(inputs[3]).restore())
+
+
+def test_workspace_repair_includes_only_redacted_valid_source(inputs, monkeypatch):
+    from harness.model_lab.orchestration.context import repair_excerpt
+    from harness.model_lab.orchestration.workspace import SearchWorkspace
+    assert not repair_excerpt("name = 'raw_row_secret", 1)
+
+    def tool(self, code, timeout_seconds):
+        return dict(aggregate_only=True, exit_code=1, reason_code="TypeError", line=2,
+                    hint="Check operand types.", stdout="", stderr="")
+    monkeypatch.setattr(SearchWorkspace, "run_python", tool)
+    request = turn(inputs[1], "explore_workspace", workspace={
+        "operation": "run_python", "code": "value = 'raw_row_secret'\nprint(value + 987654321)"})
+    result, transport, _ = run(inputs, [request, turn(inputs[1]), *stop_and_confirm(inputs[1])])
+    view = transport.contexts[1]
+    assert view["repair"]["stage"] == "workspace"
+    assert "print(value" in view["workspace_results"][-1]["result"]["redacted_code"]
+    assert "raw_row_secret" not in json.dumps(view) and "987654321" not in json.dumps(view)
+    assert result["status"] == "ready_for_holdout"
+
+
 def test_schema_error_contract_field_excludes_input():
     from pydantic import ValidationError
     with pytest.raises(ValidationError) as caught:
@@ -1473,6 +1669,13 @@ def test_provider_wire_schema_is_closed_and_decodes_parameter_maps(inputs):
             for child in node:
                 check(child)
     check(schema)
+    action = schema["properties"]["action"]
+    for branch in CandidateDesignTurn.model_json_schema()["oneOf"]:
+        name = branch["properties"]["action"]["const"]
+        signature = next(line for line in action["description"].splitlines() if line.startswith(f"{name}("))
+        assert all(field in signature for field in branch["required"] if field != "action")
+        assert all(field not in signature for field, rule in branch["properties"].items()
+                   if rule.get("type") == "null" and name not in {"submit_candidate", "screen_candidate"})
     wire = turn(inputs[1], implementation_kind="compose", compose={
         "estimator_id": "linear_regularized", "params": '{"alpha": 0.5}',
         "param_grid": ['{"alpha": 0.5}', '{"alpha": 1.0}'],
@@ -1797,6 +2000,14 @@ def test_transport_retry_sleep_is_clamped_to_runtime_budget(inputs, monkeypatch)
     ({"action": "inspect_component", "component_ids": "private_value"}, "invalid_response_shape"),
     ({"action": "inspect_component", "reason": "private_value"},
      "invalid_action_payload_fields_set_unused_to_null"),
+    ({"action": "inspect_candidate", "component_ids": ["private_value"]},
+     "invalid_action_payload_fields_set_unused_to_null"),
+    ({"action": "explore_workspace", "workspace": {"operation": "run_python", "path": "private_value"}},
+     "invalid_response_shape"),
+    ({"action": "request_library", "package_name": "private_value"},
+     "invalid_action_payload_fields_set_unused_to_null"),
+    ({"action": "submit_candidate", "reason": "private_value"},
+     "invalid_action_payload_fields_set_unused_to_null"),
     ({"action": "deploy_rule", "execution_contract_id": "private_value"}, "execution_contract_id_mismatch"),
 ])
 def test_design_structural_retry_uses_host_reason_without_provider_values(inputs, reply, code):
@@ -1804,6 +2015,15 @@ def test_design_structural_retry_uses_host_reason_without_provider_values(inputs
     feedback = transport.contexts[1]["feedback"][-1]
     assert feedback["code"] == code
     assert feedback["message"]
+    if code != "execution_contract_id_mismatch":
+        expected = {
+            "inspect_component": ["component_ids"],
+            "inspect_candidate": ["bundle_ids"],
+            "explore_workspace": ["workspace", "run_python(code)"],
+            "request_library": ["package_name", "import_name", "expected_gain", "reason"],
+            "submit_candidate": ["source_code", "OR", "experiment", "optional"],
+        }
+        assert all(field in feedback["message"] for field in [*expected[reply["action"]], "null"])
     assert "private_value" not in json.dumps(feedback)
     assert result["transport_status"] == "refusal"
     assert result["failed_attempts"] == result["consecutive_failures"] == 1

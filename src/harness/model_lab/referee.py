@@ -12,6 +12,7 @@ import math
 import os
 import pickle
 from pathlib import Path
+import re
 from tempfile import TemporaryDirectory
 from time import perf_counter
 
@@ -19,7 +20,7 @@ import numpy as np
 import pandas as pd
 
 from harness._append_ledger import ledger_lock
-from harness._artifact_io import publish_staged_directory, write_atomic_bytes
+from harness._artifact_io import publish_staged_directory, read_artifact_bytes, write_atomic_bytes
 
 from . import kitchen
 from ._referee_data import (
@@ -51,6 +52,7 @@ TOLERANCE = kitchen.PARITY_TOLERANCE
 _EXTRA_MODULES = ContextVar("referee_extra_allowed_modules", default=())
 _SEARCH_PREDICTIONS = ContextVar("referee_search_predictions", default=None)
 _SEARCH_RULE_OUTPUTS = ContextVar("referee_search_rule_outputs", default=None)
+_SCREEN_TRAINING_LIMIT = ContextVar("referee_screen_training_limit", default=None)
 
 
 def _module_scope(function):
@@ -179,6 +181,42 @@ def _register_recipe(recipe, document, development_sha256):
                                 allow_identical=True)
     except FileExistsError:
         raise ValueError("This holdout already has a different preregistered referee recipe or development data.") from None
+
+
+def registered_recipe(holdout_digests, development_sha256):
+    """Read an unused Search registration without claiming or opening any evaluation data."""
+    digests = set(holdout_digests) - {None}
+    if not digests or any(not isinstance(d, str) or not re.fullmatch(r"[0-9a-f]{64}", d) for d in digests):
+        raise ValueError("Invalid holdout digest for recipe lookup.")
+    paths = _holdout_ledger_paths("preregistrations", digests)
+    existing = next((path for path in paths if path.exists()), None)
+    document = None
+    if existing is not None:
+        record = json.loads(read_artifact_bytes(existing))
+        if not isinstance(record, dict) or not isinstance(record.get("recipe"), dict):
+            raise ValueError("Invalid preregistered referee recipe.")
+        document = record["recipe"]
+        # The original and the materialized holdout are aliases. Verify both,
+        # even when the caller only knows the original partition's digest.
+        bound = set(parse_recipe(document).holdout_digests)
+        expected = _json_bytes({"recipe": document, "development_sha256": development_sha256})
+        if not digests <= bound or any(
+            not path.exists() or read_artifact_bytes(path) != expected
+            for path in _holdout_ledger_paths("preregistrations", bound)
+        ):
+            raise ValueError("This holdout already has a different preregistered referee recipe or development data.")
+        digests = bound
+    for stage in ("confirmations", "holdouts"):
+        if any(path.exists() for path in _holdout_ledger_paths(stage, digests)):
+            raise ValueError("This holdout has already been claimed for confirmation or official evaluation.")
+    return document
+
+
+def check_registered_recipe(holdout_digests, development_sha256, document):
+    """Catch conflicting splits before Search begins. The eventual write stays exclusive."""
+    registered = registered_recipe(holdout_digests, development_sha256)
+    if registered is not None and _json_bytes(registered) != _json_bytes(document):
+        raise ValueError("This holdout already has a different preregistered referee recipe or development data.")
 
 
 def _confirmation_is_claimed(recipe):
@@ -1145,6 +1183,49 @@ def summarize_anchor_screens(recipe, screens):
     }
 
 
+@contextmanager
+def screen_training_limit(rows: int):
+    """Opt a Studio session into bounded training for exploratory screens only."""
+    if type(rows) is not int or rows < 1:
+        raise ValueError("Screen training limit must be a positive integer.")
+    token = _SCREEN_TRAINING_LIMIT.set(rows)
+    try:
+        yield
+    finally:
+        _SCREEN_TRAINING_LIMIT.reset(token)
+
+
+def _screen_training(train, recipe, source):
+    """Sample within the already isolated training fold, preserving its row order."""
+    limit = _SCREEN_TRAINING_LIMIT.get()
+    if limit is None or len(train) <= limit:
+        return train
+    # Retain enough support for inner CV and training-only threshold calibration.
+    minimum = max(10, recipe.n_splits)
+    if (limit < minimum * max(1, len(recipe.classes)) or recipe.split_mode not in {"kfold", "stratified_kfold"}
+            or recipe.task == "ranking" or recipe.query_col or (recipe.task == "binary" and recipe.capacity is not None)
+            or recipe.slice_specs or recipe.auxiliary_target_cols or "sample_weight" in source
+            or recipe.regression_large_shortfall_threshold is not None):
+        return train
+    rng = np.random.default_rng(recipe.seed)
+    if recipe.task == "regression":
+        positions = rng.choice(len(train), limit, replace=False)
+    else:
+        groups = train.groupby(recipe.target_col, sort=False, observed=True).indices
+        if set(groups) != set(recipe.classes):
+            return train
+        # Largest remainders preserve the exact budget without building the unused split.
+        counts = np.asarray([len(rows) for rows in groups.values()], dtype=np.int64)
+        sizes, remainder = np.divmod(counts * limit, len(train))
+        if sizes.min() < minimum:
+            return train
+        sizes[np.argsort(-remainder, kind="stable")[:limit - sizes.sum()]] += 1
+        positions = np.concatenate([rng.choice(rows, size, replace=False)
+                                    for rows, size in zip(groups.values(), sizes, strict=True)])
+    positions.sort()
+    return train.iloc[positions]
+
+
 @_module_scope
 def quick_screen_candidate(
     candidate_path, recipe, development, *, fold_id=None, fold_index=None, fold_ids=None, journal_dir=None,
@@ -1200,6 +1281,11 @@ def quick_screen_candidate(
             "error_diagnostics": {"by_fold": {report["fold_id"]: report["error_diagnostics"]
                                               for report in fold_reports}},
         }
+        if any("train_rows" in report for report in fold_reports):
+            # Fold totals count each fit separately, including any unsampled folds.
+            result["train_rows"] = sum(report.get("train_rows", len(fold.train))
+                                       for report, fold in zip(fold_reports, folds, strict=True))
+            result["available_train_rows"] = sum(len(fold.train) for fold in folds)
     result["elapsed_seconds"] = perf_counter() - start
     if recipe.primary_slice_id is not None:
         result.update(primary_slice_id=recipe.primary_slice_id, scored_rows=sum(item["scored_rows"] for item in fold_reports))
@@ -1217,7 +1303,8 @@ def _quick_screen_fold(
     source, search, fold, recipe, features, strongest, baseline, *, include_prediction_errors, include_blend_inputs,
 ):
     start = perf_counter()
-    inputs = _candidate_fit_inputs(fold.train, recipe, features, fold.train_end)
+    train = _screen_training(fold.train, recipe, source)
+    inputs = _candidate_fit_inputs(train, recipe, features, fold.train_end)
     history = _evaluation_history(recipe, fold.train, fold.evaluation, rolling_source=search)
     batches, positions = candidate_batches(fold.evaluation, history, recipe, features)
     with kitchen._exception_diagnostics("quick_screen"):
@@ -1225,7 +1312,7 @@ def _quick_screen_fold(
             fitted = _fit_candidate(source, inputs, batches, recipe, verify_parity=False, execution_profile="screen_fast")
             estimates = _restore_order(fitted.predictions, positions, recipe)
         threshold, _, calibration_targets, calibration_estimates = _candidate_calibration(
-            source, fold.train, recipe, features, quick=True, fold_id=fold.fold_id,
+            source, train, recipe, features, quick=True, fold_id=fold.fold_id,
         )
     scored, mask = scoring_population(recipe, fold.evaluation)
     estimates = estimates[mask]
@@ -1243,6 +1330,8 @@ def _quick_screen_fold(
         "elapsed_seconds": perf_counter() - start, "metrics": metrics,
         "error_diagnostics": scores["error_diagnostics"],
     }
+    if train is not fold.train:
+        result.update(train_rows=len(train), available_train_rows=len(fold.train))
     if recipe.primary_slice_id is not None:
         result["scored_rows"] = len(scored)
     if recipe.task == "binary":

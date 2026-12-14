@@ -13,6 +13,7 @@ UNTRUSTED_DATA_CONTEXT_VERSION = "7"
 _REVISION_ARCHIVES = {("2.4.0", "prompt-compression.1"): "2.4.0-prompt-compression.1"}
 _ACTIVE_MANIFEST_SCHEMA = "3.0"
 _WORKFLOW_TOOLS = {
+    "customer_report": [],
     "ontology_search_eda": ["list_files", "read_file", "run_python"],
     "split_designer": [],
     "autonomous_model_design": ["explore_workspace", "inspect_component", "inspect_candidate", "request_library"],
@@ -54,6 +55,10 @@ def autonomous_model_design_instruction(prompts_dir: Path) -> str:
 
 def split_design_instruction(prompts_dir: Path) -> str:
     return _workflow_instruction(prompts_dir, "split_designer")
+
+
+def customer_report_instruction(prompts_dir: Path) -> str:
+    return _workflow_instruction(prompts_dir, "customer_report")
 
 
 def _read_workflow_prompt(root: Path, manifest: dict, name: str) -> bytes:

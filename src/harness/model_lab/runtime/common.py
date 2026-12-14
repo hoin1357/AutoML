@@ -1,5 +1,7 @@
 """Shared runtime contract and safe component allowlist."""
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import os
 
 
@@ -26,6 +28,20 @@ DEFAULT_WORKER_TIMEOUT_SECONDS = 120.0
 DEFAULT_WORKER_THREADS = 8
 OFFICIAL_REPRODUCIBLE = "official_reproducible"
 SCREEN_FAST = "screen_fast"
+_THREAD_BUDGET = ContextVar("model_lab_worker_thread_budget", default=None)
+
+
+@contextmanager
+def worker_thread_budget(limit: int):
+    """Cap this project's workers without changing other runs or the process environment."""
+    if type(limit) is not int or limit < 1:
+        raise ValueError("The worker thread budget must be a positive integer.")
+    previous = _THREAD_BUDGET.get()
+    token = _THREAD_BUDGET.set(limit if previous is None else min(limit, previous))
+    try:
+        yield
+    finally:
+        _THREAD_BUDGET.reset(token)
 
 
 def worker_cpu_offset():
@@ -50,7 +66,7 @@ def worker_thread_environment(execution_profile=OFFICIAL_REPRODUCIBLE):
         requested = int(os.environ.get("HARNESS_WORKER_THREADS", default))
     except ValueError:
         requested = default
-    threads = max(1, min(requested, cpu_count))
+    threads = max(1, min(requested, cpu_count, _THREAD_BUDGET.get() or cpu_count))
     return dict.fromkeys((
         "MODEL_LAB_NUM_THREADS", "OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "OMP_THREAD_LIMIT",
         "MKL_NUM_THREADS", "BLIS_NUM_THREADS", "NUMEXPR_NUM_THREADS", "NUMEXPR_MAX_THREADS",

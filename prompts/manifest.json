@@ -1,8 +1,8 @@
 {
   "schema_version": "3.0",
   "version": "3.0.0",
-  "revision": "v3.5-guided-research.1",
-  "change_reason": "온톨로지에서 도메인 가설과 반례를 조사하고, 독립 제안과 공동 검토를 거쳐 같은 평가 조건에서 단일 모델과 결합·보정 결과를 비교한다.",
+  "revision": "v3.5-research-recovery.2",
+  "change_reason": "탐색 자료의 시간대와 열 접근법, 결측·빈 구간 처리 방식을 알리고 모델 설계 도구의 입력 오류 복구를 개선한다.",
   "common": "common_rules.md",
   "context_builder_version": "7",
   "roles": {
@@ -34,6 +34,10 @@
     }
   },
   "workflows": {
+    "customer_report": {
+      "prompt": "customer_report.md",
+      "tools": []
+    },
     "ontology_search_eda": {
       "prompt": "ontology_search_eda.md",
       "tools": ["list_files", "read_file", "run_python"]

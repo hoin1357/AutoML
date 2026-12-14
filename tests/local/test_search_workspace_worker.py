@@ -91,6 +91,19 @@ emit(len(test), total=test.b.sum(), mean=test.b.mean())
     assert json.loads(result["stdout"]) == {"n": 2, "total": 30, "mean": 15}
 
 
+def test_search_date_bounds_support_timestamp_and_date_strftime(workspace):
+    workspace.aggregate_only = True
+    (workspace.workspace_dir / "search_data.csv").write_text(
+        "Date\n2014-09-30\n2013-01-01\n", encoding="utf-8")
+    result = workspace.run_python("""import pandas as pd
+dates = pd.to_datetime(pd.read_csv('search_data.csv').Date)
+emit(len(dates), first=int(dates.min().strftime('%Y%m%d')),
+     last=int(dates.max().date().strftime('%Y%m%d')))
+""", track_search_reads=True)
+    assert result["exit_code"] == 0 and result["search_rows_consumed"], result
+    assert json.loads(result["stdout"]) == {"n": 2, "first": 20130101, "last": 20140930}
+
+
 def test_duckdb_result_labels_without_pandas_import(workspace):
     result = workspace.run_python("""import duckdb
 df = duckdb.sql('SELECT 1 AS value').df()
@@ -101,6 +114,8 @@ print(df.metric.sum())
 
 
 @pytest.mark.parametrize("source", [
+    "import time",
+    "from time import strftime",
     "import pandas as test",
     "from numpy import test",
     "import pandas as pd\npd.test()",
@@ -157,6 +172,8 @@ def test_live_aggregate_recovery_and_nonidentifying_feedback(workspace, code, is
 
 
 @pytest.mark.parametrize(("code", "cause", "hint"), [
+    ("series = pd.Series([1, pd.NA, 3], dtype='Int64')\nimport numpy as np\n"
+     "np.median(series.to_numpy(dtype=object))", "nullable_value", "na_value=np.nan"),
     ("series = pd.Series(['private', '7'])\nseries.mean()", "text_numeric_mismatch", "pd.to_numeric"),
     ("series = pd.Series(['private', '7'])\nseries - 1.5", "text_numeric_mismatch", "pd.to_numeric"),
     ("series = pd.Series(['private', '7'])\nemit(2, values=series)", "invalid_metric_type", "numeric scalars"),
@@ -169,6 +186,18 @@ def test_type_errors_return_only_known_causes_and_fixes(workspace, code, cause, 
     assert result.get("cause") == cause and hint in result["hint"]
     assert not result["search_rows_consumed"] and not result["stdout"] and not result["stderr"]
     assert "private" not in str(result)
+
+
+def test_workspace_recovers_column_access_and_nullable_numbers(workspace):
+    workspace.aggregate_only = True
+    setup = ("import pandas as pd\nimport numpy as np\n"
+             "df = pd.DataFrame({'_field':pd.array([1, pd.NA, 5], dtype='Int64')})\n")
+    denied = workspace.run_python(setup + "print(df._field)")
+    assert denied["reason_code"] == "unsafe_attribute_access" and "df[" in denied["hint"]
+    assert not denied["stdout"] and not denied["stderr"]
+    repaired = workspace.run_python(setup + "x = df['_field'].to_numpy(dtype=float, na_value=np.nan)\n"
+                                    "emit(len(x), valid=np.isfinite(x).sum(), middle=np.nanmedian(x))")
+    assert json.loads(repaired["stdout"]) == {"n": 3, "valid": 2, "middle": 3.0}
 
 
 def test_residuals_restore_numeric_features_without_unmasking_or_changing_keys(workspace):

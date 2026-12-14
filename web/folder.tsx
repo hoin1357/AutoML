@@ -1,10 +1,44 @@
 import {useEffect,useRef,useState} from 'react'
 import {ChevronDown,FolderOpen,LoaderCircle} from 'lucide-react'
 import {Modal} from './controls'
-import {api,nice,type Selection} from './api'
+import {api,nice,type Profile,type Selection} from './api'
 
 export type TableFile={file:File|{name:string,size:number,index:number},folder:string}
-export type NativeSelection={ticket:string,indices:number[],large:boolean}
+export type NativeSelection={ticket:string,indices:number[]}
+
+export async function importProfile(path:'desktop/import'|'upload'|'upload?demo=true',data:unknown,progress:(percent?:number)=>void){
+  const id=crypto.randomUUID().replace(/-/g,'')
+  let pending=true
+  async function poll(){
+    try{
+      const {percent}=await api<{percent:number}>('progress/'+id)
+      if(pending&&percent>0)progress(Math.min(99,Math.floor(percent)))
+    }catch{/* The import request reports any errors. */}
+    if(pending)timer=window.setTimeout(poll,250)
+  }
+  progress(0)
+  let timer=window.setTimeout(poll,150)
+  try{
+    const result=await api<Profile>(path+(path.includes('?')?'&':'?')+'progress='+id,data)
+    progress(100)
+    return result
+  }catch(e){progress(undefined);throw e}
+  finally{pending=false;window.clearTimeout(timer)}
+}
+
+export function UploadProgress({percent}:{percent:number}){
+  return <div className="upload-progress">
+    <div className="row"><span role="status">{percent===100?'자료를 모두 읽었어요':'자료를 읽고 있어요'}</span><strong>{percent}%</strong></div>
+    <progress aria-label="자료 읽기 진행률" max={100} value={percent}/>
+  </div>
+}
+
+function indices(files:TableFile[]){
+  return files.map(({file})=>{
+    if(!('index' in file))throw Error('파일을 다시 선택하세요.')
+    return file.index
+  })
+}
 
 // Only the desktop host can put paths on the private pipe. The UI handles ids and display names.
 export function useNativePicker(enabled:boolean,fail:(error:string)=>void,submit:(choice:NativeSelection)=>Promise<void>,prediction=false){
@@ -18,15 +52,19 @@ export function useNativePicker(enabled:boolean,fail:(error:string)=>void,submit
     if(!enabled||busy)return
     wait(true);fail('');setError('')
     try{
-      const result=await api<Selection>('desktop/pick',{mode,ticket,drop_id})
-      if(result.ticket){
-        const existing=new Map<number,TableFile>()
-        for(const item of items)if('index' in item.file)existing.set(item.file.index,item)
-        const next=tables(result.entries.map(({folder,name,size},index)=>existing.get(index)??{file:{name,size,index},folder}))
-        if(!next.length)throw Error('폴더나 ZIP에 읽을 수 있는 표 파일이 없어요.')
-        authorize(result.ticket);review(next)
-      }
+      const previous=mode==='files'?'':ticket
+      const result=await api<Selection>('desktop/pick',{mode,ticket:previous,drop_id})
+      if(!result.ticket){authorize('');return}
+      if(result.ticket===previous)return
+      const existing=new Map<number,TableFile>()
+      for(const item of items)if('index' in item.file)existing.set(item.file.index,item)
+      const next=tables(result.entries.map(({folder,name,size},index)=>existing.get(index)??{file:{name,size,index},folder}))
+      if(!next.length)throw Error('폴더나 ZIP에 읽을 수 있는 표 파일이 없어요.')
+      if(prediction)review(next)
+      else await submit({ticket:result.ticket,indices:indices(next)})
+      authorize(result.ticket)
     }catch(e){
+      if(!prediction)authorize('')
       if(items.length)setError((e as Error).message)
       else fail((e as Error).message)
     }finally{wait(false)}
@@ -39,20 +77,16 @@ export function useNativePicker(enabled:boolean,fail:(error:string)=>void,submit
     window.addEventListener('studio-drop',drop)
     return ()=>{window.removeEventListener('studio-drag',over);window.removeEventListener('studio-drop',drop)}
   })
-  async function apply(files:TableFile[],large:boolean){
+  async function apply(files:TableFile[]){
     if(busy)return
     wait(true);setError('')
     try{
-      const indices=files.map(({file})=>{
-        if(!('index' in file))throw Error('파일을 다시 선택하세요.')
-        return file.index
-      })
-      await submit({ticket,indices,large});close()
+      await submit({ticket,indices:indices(files)});close()
     }catch(e){setError((e as Error).message)}finally{wait(false)}
   }
-  const dialog=!!items.length&&<TableSelection items={items} busy={busy} error={error} apply={apply}
-    reset={()=>setError('')} close={close} addFolder={()=>pick('folder')} prediction={prediction}/>
-  return {pick,dialog,drag,busy}
+  const dialog=prediction&&!!items.length&&<PredictionSelection items={items} busy={busy} error={error} apply={apply}
+    reset={()=>setError('')} close={close} addFolder={()=>pick('folder')}/>
+  return {pick,dialog,drag,busy,clear:close,canAdd:!!ticket}
 }
 
 export function picked(files:File[]){
@@ -92,9 +126,9 @@ export async function dropped(data:DataTransfer){
   return result
 }
 
-export function FolderPicker({select,add=false,disabled=false}:{select:(files:File[])=>void,add?:boolean,disabled?:boolean}){
+export function FolderPicker({select,add=false}:{select:(files:File[])=>void,add?:boolean}){
   const ref=useRef<HTMLInputElement>(null)
-  return <><button className="soft" disabled={disabled} onClick={()=>ref.current?.click()}><FolderOpen/>{add?'폴더 추가':'폴더 첨부'}</button>
+  return <><button className="soft" onClick={()=>ref.current?.click()}><FolderOpen/>{add?'폴더 추가':'폴더 첨부'}</button>
     <input type="file" hidden multiple ref={ref} aria-label="폴더 선택" {...{webkitdirectory:''}}
       onChange={e=>{select(Array.from(e.target.files||[]));e.target.value=''}}/></>
 }
@@ -112,23 +146,18 @@ function suggested(items:TableFile[]){
   return trainingFirst(items.filter(x=>!/^(test|sample[ _-]?submission|submission)([_. -]|$)/i.test(x.file.name)))
 }
 
-export function TableSelection({items,busy,error,apply,close,reset,addFolder,prediction=false}:{items:TableFile[],busy:boolean,error:string,prediction?:boolean,
-  apply:(files:TableFile[],large:boolean)=>void,close:()=>void,reset:()=>void,addFolder:(files:File[])=>void}){
-  const native='index' in items[0].file
-  const [large,preferLarge]=useState(false)
+function PredictionSelection({items,busy,error,apply,close,reset,addFolder}:{items:TableFile[],busy:boolean,error:string,
+  apply:(files:TableFile[])=>void,close:()=>void,reset:()=>void,addFolder:()=>void}){
   const groups=new Map<string,TableFile[]>()
   for(const item of items){
     if(!groups.has(item.folder))groups.set(item.folder,[])
     groups.get(item.folder)!.push(item)
   }
   const multiple=groups.size>1
-  const [selected,setSelected]=useState<TableFile[]>(()=>multiple?[]:prediction&&items.length===1?items:suggested(items))
+  const [selected,setSelected]=useState<TableFile[]>(()=>multiple?[]:items.length===1?items:suggested(items))
   const [folded,fold]=useState(()=>new Set(groups.size>2?groups.keys():[]))
   const chosen=new Set(selected)
   const total=selected.reduce((sum,x)=>sum+x.file.size,0)
-  const automatic=total>70_000_000
-  const limit=native?'':automatic?'합계가 70MB를 넘어요. 데스크톱 앱에서 파일 첨부나 폴더 첨부 버튼을 이용하세요.':
-    selected.length>1000?'한 번에 1,000개까지 선택할 수 있어요.':''
   function select(next:TableFile[]){reset();setSelected(next)}
   function expand(folder:string,open:boolean){
     const next=new Set(folded)
@@ -143,12 +172,11 @@ export function TableSelection({items,busy,error,apply,close,reset,addFolder,pre
   }
   const all=multiple?[...groups.values()].flatMap(suggested):trainingFirst(items)
   const clear=selected.length>0&&all.every(x=>chosen.has(x))
-  return <Modal title={prediction?'예측할 파일 선택':'분석할 파일 선택'} close={()=>{if(!busy)close()}}>
+  return <Modal title="예측할 파일 선택" close={()=>{if(!busy)close()}}>
     <div className="folderintro">
       <p>{multiple?'한 프로젝트에 함께 쓸 폴더를 체크하세요. 폴더를 펼치면 파일을 따로 고를 수 있어요.':
         '같은 열을 가진 표는 행을 이어 붙여요. 다른 표는 공통 열 하나로 연결해요.'}</p>
-      {native?<button className="soft" disabled={busy} onClick={()=>addFolder([])}><FolderOpen/>폴더 추가</button>:
-        <FolderPicker select={addFolder} add disabled={busy}/>}
+      <button className="soft" disabled={busy} onClick={addFolder}><FolderOpen/>폴더 추가</button>
     </div>
     {!multiple&&items[0].folder&&<div className="foldername"><FolderOpen/>{items[0].folder}</div>}
     <div className="filetotal"><strong aria-live="polite">{selected.length} / {items.length}개 선택 · {size(total)}</strong>
@@ -188,16 +216,12 @@ export function TableSelection({items,busy,error,apply,close,reset,addFolder,pre
         </div>
       })}
     </div>
-    {prediction?<small>입력 양식에 맞는 열만 선택하세요. 큰 자료는 나눠 읽고 결과는 CSV 하나로 저장해요.</small>:
-    native?<><label className="check"><input type="checkbox" checked={large||automatic} disabled={busy||automatic}
-      onChange={e=>{preferLarge(e.target.checked);reset()}}/>대용량 모드로 학습하기{automatic&&' · 자동 적용'}</label>
-      <small>70MB 또는 50만 행을 넘으면 자동으로 전환해요. 이 PC에서 XGBoost로 수치나 0·1을 예측해요.</small></>:
-      <small>선택한 파일 합계와 합친 표는 각각 70MB까지예요.</small>}
-    {(limit||error)&&<p role="alert">{limit||error}</p>}
+    <small>입력 양식에 맞는 열만 선택하세요. 큰 자료는 나눠 읽고 결과는 CSV 하나로 저장해요.</small>
+    {error&&<p role="alert">{error}</p>}
     <div className="buttons">
       <button className="plain" disabled={busy} onClick={close}>취소</button>
-      <button className="primary" disabled={busy||!selected.length||!!limit} onClick={()=>apply(selected,native&&(large||automatic))}>
-        {busy?<><LoaderCircle className="spin"/>{prediction?'예측 준비 및 실행 중':'파일 읽는 중'}</>:selected.length+(prediction?'개 파일로 예측':'개 첨부')}</button>
+      <button className="primary" disabled={busy||!selected.length} onClick={()=>apply(selected)}>
+        {busy?<><LoaderCircle className="spin"/>예측 준비 및 실행 중</>:selected.length+'개 파일로 예측'}</button>
     </div>
   </Modal>
 }

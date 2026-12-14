@@ -25,6 +25,7 @@ from pydantic import Field, model_serializer
 from harness.contracts.common import Contract, Text, canonical_sha256
 from harness.contracts.modeling import ObjectiveSpec
 from harness.model_lab.components.objectives import METRIC_REGISTRY, PRIMARY_METRIC
+from ._narrative import ReportNarrative
 
 TEMPLATE_VERSION = "customer-feedback.v1"
 
@@ -39,6 +40,7 @@ RECOMMENDATION_LABELS: dict[str, tuple[str, str]] = {
     "failed": ("모델 설계 실행 실패", "amber"),
     "deploy_ml": ("AI 모델 시범 사용 권고", "emerald"),
     "deploy_rule": ("단순 규칙 시범 사용 권고", "blue"),
+    "pending_operations": ("독립 평가 통과 · 업무 적용 전 확인 필요", "amber"),
     "ready_for_holdout": ("공식 평가 대기", "blue"),
     "promote_challenger": ("신규 AI 모델 승격", "emerald"),
     "retain_champion": ("기존 AI 모델 유지", "blue"),
@@ -403,6 +405,7 @@ class CustomerFeedbackReport(Contract):
     consultation_summary: dict[str, Text] = Field(default_factory=dict)
     prediction_command: Text | None = None
     prediction_template: Text | None = None
+    prediction_guidance: Text | None = None
     decision_overview: DecisionOverview | None = None
     validation_summary: str | None = None
     design_summary: DesignJournalSummary | None = None
@@ -417,12 +420,14 @@ class CustomerFeedbackReport(Contract):
     search_diagnostics: list[SearchDiagnosticItem] = Field(default_factory=list)
     waves: list[WaveSummaryItem] = Field(default_factory=list)
     limitations: list[Text] = Field(default_factory=list)
+    deployment_conditions: list[Text] = Field(default_factory=list)
     large_error_cases: list[LargeErrorCase] = Field(default_factory=list)
     operator_requests: list[OperatorRequestItem] = Field(default_factory=list)
     operator_interim_behavior: str | None = None
     action_checklist: list[Text] = Field(default_factory=list)
     customer_feedback_summary: str | None = None
     customer_satisfaction: str | None = None
+    narrative: ReportNarrative | None = None
     audit_receipts: list[AuditReceiptItem] = Field(default_factory=list)
 
     @model_serializer(mode="wrap")
@@ -430,6 +435,12 @@ class CustomerFeedbackReport(Contract):
         document = handler(self)
         if self.primary_slice_id is None:
             document.pop("primary_slice_id", None)
+        if self.narrative is None:
+            document.pop("narrative", None)
+        if self.prediction_guidance is None:
+            document.pop("prediction_guidance", None)
+        if not self.deployment_conditions:
+            document.pop("deployment_conditions", None)
         return document
 
 
@@ -456,8 +467,10 @@ def build_consultation_report(service_name, status, handoff, unresolved=()) -> C
         "blocked_needs_data": "필요한 자료를 먼저 확보하고, 판단 시점에 그 정보를 알 수 있었는지 확인하세요.",
         "evaluation_criteria_unresolved": "합의한 평가 조건을 자료에 적용할 수 있을 때까지 기존 절차를 유지하세요.",
     }[status]
-    missing = [*(handoff.get("required_additional_data") or ()), *(handoff.get("data_limitations") or ()),
-               *handoff["open_questions"], *unresolved]
+    # After acceptance the outstanding questions come from the research stage.
+    questions = () if status == "blocked_needs_data" and handoff.get("ready_for_ontology") else handoff["open_questions"]
+    missing = [*unresolved, *(handoff.get("required_additional_data") or ()),
+               *(handoff.get("data_limitations") or ()), *questions]
     return CustomerFeedbackReport(
         report_title=f"{service_name} · 상담 결과", service_name=service_name,
         recommendation_code=status, recommendation_headline=RECOMMENDATION_LABELS[status][0],
@@ -1134,6 +1147,8 @@ def build_report_from_run(
 
     roots = list(dict.fromkeys(path for path in (root, design_dir, root.parent, design_dir.parent if design_dir else None)
                               if path is not None))
+    pipeline = _optional_json(_first_artifact(*(directory / "pipeline_summary.json" for directory in roots)))
+    deployment_conditions = pipeline.get("deployment_conditions") or []
     package_file = (Path(design_package_path) if design_package_path else _first_artifact(
         *(directory / "design_package.json" for directory in roots),
         root.parent / "04_package" / "design_package.json" if root.name == "07_design_run" else None,
@@ -1194,6 +1209,8 @@ def build_report_from_run(
                      and (score < baseline if lower else score > baseline)}
         if any(passed is False for passed in gates.values()):
             rec_code = "hold_needs_data_or_enrichment"
+        elif deployment_conditions and rec_code in {"deploy_ml", "deploy_rule"}:
+            rec_code = "pending_operations"
     elif status in {"ready_for_holdout", "deploy_rule"} or (not status and pre_holdout in {"deploy_ml", "deploy_rule"}):
         rec_code = "ready_for_holdout"
     elif status in {"token_budget_exhausted", "runtime_exhausted"}:
@@ -1315,6 +1332,7 @@ def build_report_from_run(
     tier = disclosure.get("availability_tier") or recipe.get("availability_tier") or recipe.get("timestamp_trust") or "미기록"
     notice = disclosure.get("notice") or recipe.get("conservative_lag_assumption") or TIER_LABELS.get(tier, "데이터 제공 시점의 검증 등급이 기록되지 않았습니다.")
     limitations = list(dict.fromkeys([
+        *deployment_conditions,
         *(handoff.get("data_limitations") or []),
         *(agreement.get("data_limitations") or []),
         *(package.get("data_limitations") or []),
@@ -1422,7 +1440,8 @@ def build_report_from_run(
     customer_report = CustomerFeedbackReport(
         report_title=resolved_title, service_name=resolved_service,
         recommendation_code=rec_code, recommendation_headline=f"{headline} · {official_label}" if approved else headline,
-        pre_holdout_recommendation=pre_holdout, deployment_recommendation=rec_code if holdout_scored else None,
+        pre_holdout_recommendation=pre_holdout, deployment_conditions=deployment_conditions,
+        deployment_recommendation=rec_code if holdout_scored and rec_code != "pending_operations" else None,
         official_model_name=official_label, strongest_rule_name=rule_label,
         primary_metric_name=primary_label, primary_metric_unit=unit, lower_is_better=lower,
         evaluation_window_summary=window_summary, evaluation_count=count, binary_outcome=binary_outcome,
@@ -1790,6 +1809,11 @@ def _brief(report: CustomerFeedbackReport) -> _Brief:
         warning = limit or "과거 자료로 확인한 결과입니다. 실제 업무에서의 효과는 따로 확인하세요."
         if last and last.monitoring_status in {"drift_warning", "degraded"}:
             warning = "최근 예측의 정확도가 떨어졌습니다. 새 자료로 다시 확인하세요."
+    elif code == "pending_operations":
+        status, headline = "업무 적용 보류", "과거 자료로 진행한 독립 평가를 통과했습니다"
+        action = report.prediction_guidance or "예측에 필요한 정보를 확인하고 기존 업무 절차를 유지하세요."
+        if report.prediction_guidance and report.prediction_template:
+            status = "참고용 예측 가능"
     elif condition and condition.failure_stage == "finalization":
         headline = "최종 예측을 준비하지 못했습니다"
         action = "기존 절차를 유지하고 담당자에게 재실행을 요청하세요."
@@ -1811,11 +1835,18 @@ def _brief(report: CustomerFeedbackReport) -> _Brief:
             "transport_failed": "연결 문제로 분석을 마치지 못했습니다",
             "research_budget_exhausted": "정해진 한도 안에 평가를 마치지 못했습니다",
         }.get(code, "분석이 중단되어 결과를 확인할 수 없습니다")
-        action = "기존 절차를 유지하고 담당자에게 재실행을 요청하세요."
+        if code == "research_budget_exhausted":
+            action = "기존 절차를 유지하세요. 다시 시도하려면 연구 예산을 늘리거나 분석 범위를 좁혀 주세요."
+        else:
+            action = "기존 절차를 유지하고 중단 원인을 확인한 뒤 다시 시도하세요."
     elif missing or not scored:
         headline = "추가 자료가 필요합니다" if missing else "최종 결과를 확인하지 못했습니다"
         if needs:
             action = f"다음 자료를 준비해 주세요. {needs}"
+
+    if report.deployment_conditions:
+        prior_warning = [warning] if warning and warning not in report.deployment_conditions else []
+        warning = " · ".join([*prior_warning, *report.deployment_conditions])
 
     primary = next((row for row in report.comparisons if row.is_primary), None) if scored else None
     # A measured difference in customer units is easier to use than a weighted score.
@@ -1876,7 +1907,7 @@ def _brief(report: CustomerFeedbackReport) -> _Brief:
         if comparison and "성능 하락" not in context:
             context = comparison
     question, purpose = "", ""
-    facts = []
+    facts = list(report.consultation_summary.items()) if code in {"failed", "research_budget_exhausted"} else []
     if decision:
         when = _short(decision.decision_time) or _short(re.split(r"(?<=\.)\s+", decision.decision_time)[0])
         phone = reservation and ("전화" in decision.action or "전화" in decision.decision_time)
@@ -1950,8 +1981,9 @@ def _brief(report: CustomerFeedbackReport) -> _Brief:
         label = _short(report.primary_slice_id, 32)
         population = f"‘{label}’ 구간만 평가" if label else "미리 정한 대상만 평가"
         scope = population + (f" · {scope}" if scope else "")
-    reusable = bool(approved and code in {"deploy_ml", "deploy_rule"}
-                    and report.prediction_template and report.prediction_command)
+    reusable = bool(report.prediction_template and (
+        approved and code in {"deploy_ml", "deploy_rule"} and report.prediction_command
+        or code == "pending_operations" and scored and report.prediction_guidance))
     return _Brief(title, status, approved, facts, headline, scope, values, unit, metric, errors, context,
                   warning, action, reusable, question, purpose, findings)
 
@@ -2031,53 +2063,65 @@ def _icon(label: str) -> str:
             f'<path d="{path}"/></svg>')
 
 
+_GUIDE_ART = """<svg class="art" viewBox="0 0 220 180" aria-hidden="true">
+    <circle cx="110" cy="94" r="79" fill="#d6e4f6"/>
+    <path d="M172 19v16m-8-8h16m-149 84v14m-7-7h14" fill="none" stroke="#486795" stroke-width="2.8" stroke-linecap="round"/>
+    <rect x="49" y="23" width="115" height="141" rx="11" fill="#76a9d4" stroke="#163f60" stroke-width="2.6"/>
+    <rect x="59" y="32" width="95" height="122" rx="5" fill="#fff" stroke="#163f60" stroke-width="2.2"/>
+    <rect x="82" y="15" width="49" height="24" rx="6" fill="#ffcb66" stroke="#163f60" stroke-width="2.5"/>
+    <path d="M99 27h15" stroke="#163f60" stroke-width="3" stroke-linecap="round"/>
+    <path d="M74 63l5 5 9-12m-14 34 5 5 9-12m-14 34 5 5 9-12" stroke="#087a6b" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+    <path d="M101 63h39m-39 27h32m-32 27h24" stroke="#436999" stroke-width="5" stroke-linecap="round"/>
+    <circle cx="160" cy="127" r="33" fill="#08796b" stroke="#12474c" stroke-width="2.6"/>
+    <path d="M145 127l10 10 20-22" fill="none" stroke="#fff" stroke-width="6" stroke-linejoin="round" stroke-linecap="round"/>
+  </svg>"""
+
+
 _CSS = """
-:root{--ink:#142e35;--sub:#496068;--teal:#007568;--wash:#e4f6f1;--line:#dce6e5;--warn:#9c4b10}
+:root{--ink:#123239;--text:#355059;--muted:#546b72;--teal:#007568;--mint:#e3f6ef;--line:#dbe6e6;--blue:#3a5d9d}
 *{box-sizing:border-box}
-body{margin:0;background:#f1f5f5;color:var(--ink);font-size:16px;line-height:1.6;
-    font-family:"Pretendard Variable",Pretendard,"Noto Sans KR","Apple SD Gothic Neo","Malgun Gothic",sans-serif;
-    font-variant-numeric:tabular-nums;letter-spacing:-.026em;word-break:keep-all;overflow-wrap:anywhere}
-main{width:min(880px,100%);margin:32px auto;padding:32px 52px 44px;background:white;border:1px solid #dde7e6;
-    box-shadow:0 10px 40px #15383c09;border-radius:22px}
-h1,h2,p,figure,dl,dd{margin:0}
-.mast,.row,dt,.section-title,.download,.status{display:flex;align-items:center}
-.mast{justify-content:space-between;margin-bottom:22px;font-size:16px}
-.mast .brand{display:flex;align-items:center;gap:10px;font-weight:800}
-.date,.scope{font-size:14px;font-weight:500;color:var(--sub)}
-header{display:flex;align-items:center;justify-content:space-between;gap:12px;border-radius:18px;background:var(--wash);padding:20px 22px 20px 32px}
-.art{width:31%;min-width:150px;flex-shrink:0}
-.status{gap:7px;color:#006457;font-size:14px;font-weight:700;margin-bottom:9px}
-.status:before{content:'';height:8px;width:8px;background:#008578;border-radius:50%}
-.hold .status{color:#914615}
-.hold .status:before{background:#d4761e}
-h1{font-size:clamp(25px,3.5vw,32px);font-weight:800;line-height:1.36;letter-spacing:-.055em;text-wrap:balance}
-.purpose{margin-top:10px;line-height:1.6;color:#254b4e;text-wrap:pretty}
-.conditions{margin:24px 4px 0;padding-top:20px;border-top:1px solid var(--line);display:grid;gap:12px}
-.row{gap:12px;align-items:flex-start}
-dt{gap:10px;font-weight:700;flex:0 0 134px}
-dt svg{color:var(--teal);flex:none;margin-top:1px}
-dd{color:#334e56}
-section{margin-top:26px;padding:0 4px 4px}
-.section-title{justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:9px}
-.section-title b{font-size:15px;color:var(--teal)}
-h2{font-size:clamp(22px,3vw,28px);font-weight:800;line-height:1.4;letter-spacing:-.05em}
+body{margin:0;background:#e9eff0;color:var(--ink);font:16px/1.62 "Noto Sans KR","Apple SD Gothic Neo","Malgun Gothic",sans-serif;letter-spacing:-.033em;font-variant-numeric:tabular-nums;word-break:keep-all}
+h1,h2,h3,dl,dd,p,ol{margin:0;padding:0}
+article{width:210mm;min-height:296.6mm;background:white;margin:30px auto;box-shadow:0 10px 40px #1a424a12;padding:44px 56px 34px;display:flex;flex-direction:column}
+.mast,header,footer,.brand,.blocktitle,.keyvalue,.tag,.step,.rule{display:flex;align-items:center}
+.mast,footer,.blocktitle,.keyvalue,header{justify-content:space-between}
+.mast{font-size:15px;color:var(--muted);padding-bottom:27px}
+.brand{gap:10px;font-size:17px;font-weight:750;color:var(--ink)}
+.mast b{font-weight:650}
+.mast span{color:#91a3a6;margin:0 10px}
+header{padding:28px 30px 30px 32px;min-height:240px;background:var(--mint);border-radius:19px;gap:5px}
+.art{flex:0 0 32%;width:32%;max-height:165px}
+.tag{gap:8px;color:#00665c;font-weight:700;font-size:15px;margin-bottom:11px}
+.tag::before{content:'';border-radius:50%;height:8px;width:8px;background:#008172}
+h1{font-size:36px;font-weight:790;letter-spacing:-.058em;line-height:1.27}
+header p{font-size:17px;line-height:1.58;margin-top:12px;color:#284f51}
+section{margin:34px 2px 0}
+h2{font-size:25px;line-height:1.38;letter-spacing:-.05em;font-weight:740}
+.blocktitle{align-items:baseline;flex-wrap:wrap;gap:5px}
+.blocktitle span{font-size:14px;color:var(--muted)}
+.intro{margin:9px 0 14px;color:var(--text);font-size:16px}
+h1{text-wrap:balance}
+article,dd,header p,h1,h2,.step p{overflow-wrap:anywhere}
 em{font-style:normal;color:var(--teal)}
-.findings{display:grid;grid-template-columns:1fr 1fr;gap:18px;margin-top:18px}
-.finding{background:#f2f7f7;border-radius:15px;padding:20px 23px;line-height:1.5}
-.finding p{font-size:15px;color:#38545a;font-weight:600}
-.finding strong{display:block;font-size:18px;letter-spacing:-.04em}
-.finding em{font-size:30px;letter-spacing:-.06em;white-space:nowrap}
+.hold .tag,.hold em{color:#984813}
+.hold .tag::before{background:#d4761e}
+.hold header{background:#fff4e2}
+.findings{margin-top:18px;display:grid;grid-template-columns:repeat(auto-fit,minmax(245px,1fr));gap:16px}
+.finding{background:#f1f8f6;border-radius:15px;padding:18px 21px;line-height:1.5}
+.finding p{font-size:16px;color:var(--text);font-weight:570}
+.finding strong{display:block;font-size:16px;letter-spacing:-.04em}
+.finding em{font-size:30px;letter-spacing:-.052em;white-space:nowrap}
 .finding svg,.marks{margin-top:14px;width:100%;display:block}
-.marks{display:grid;grid-template-columns:repeat(20,1fr);gap:3px}
-.marks i{aspect-ratio:1;border-radius:25%;background:#cfdcde}
+.marks{display:grid;grid-template-columns:repeat(20,1fr);gap:3.5px}
+.marks i{aspect-ratio:1;border-radius:25%;background:#ccdedd}
 .marks i.hit{background:var(--teal)}
-.finding:last-child{background:#f2f5fc}
-.finding:last-child em{color:#385a99}
-.finding:last-child i.hit{background:#4467a8}
-.hold em,.hold .section-title b,.hold .bar:last-child strong{color:var(--ink)}
+.finding:nth-child(2){background:#f2f5fc}
+.finding:nth-child(2) em{color:var(--blue)}
+.finding:nth-child(2) i.hit{background:#4467a8}
+.finding small{display:block;font-size:14.5px;color:var(--muted);margin-top:13px}
 figure{margin-top:21px;display:grid;gap:17px}
 .bar{display:grid;grid-template-columns:minmax(102px,26%) minmax(0,1fr) minmax(115px,auto);align-items:center;gap:18px}
-.bar span{color:var(--sub);line-height:1.4;font-size:15px;font-weight:600;text-wrap:balance}
+.bar span{color:var(--muted);line-height:1.4;font-size:15px;font-weight:600;text-wrap:balance}
 .bar strong{font-size:19px;line-height:1.3;text-align:right}
 .bar:last-child strong{color:var(--teal)}
 .track,.track i{height:14px;border-radius:4px;background:#edf2f2}
@@ -2085,93 +2129,96 @@ figure{margin-top:21px;display:grid;gap:17px}
 .bar:nth-child(2) i{background:#637f91}
 .bar:last-child i{background:#008576}
 .hold .bar:last-child i{background:#526f7b}
-.context{margin-top:18px;color:var(--sub);font-size:14px;line-height:1.6}
+.context{margin-top:18px;color:var(--muted);font-size:16px;line-height:1.6}
 table{border-collapse:collapse;width:100%;margin:16px 0 0;table-layout:fixed}
 th,td{padding:10px 6px;text-align:right}
 th:first-child{text-align:left}
-thead{font-size:14px;color:var(--sub)}
+thead{font-size:14px;color:var(--muted)}
 thead th{font-weight:600}
 tbody tr{border-top:1px solid var(--line)}
 td{font-weight:600}
 .less{color:#007064}
 .more{color:#a3470d}
-footer{margin-top:23px;border-radius:14px;background:#f4f8f8;padding:20px 22px}
-footer dl{display:grid;gap:12px}
-footer dt{flex-basis:116px}
-footer .caution svg{color:#b36a21}
-footer .next dd{font-weight:700;color:var(--ink)}
-.reuse{display:flex;align-items:center;flex-wrap:wrap;gap:12px;margin-top:20px;font-size:14px;color:var(--sub)}
+.keyvalue{min-height:61px;border-top:1px solid var(--line);font-weight:550;padding:0 2px;font-size:17px;gap:8px}
+.keyvalue:last-child{border-bottom:1px solid var(--line)}
+.keyvalue dd{font-weight:760;font-size:21px;letter-spacing:-.04em}
+.takeaway{margin-top:27px;background:#f1f7f6;padding:18px 19px;font-weight:570;font-size:16.5px;border-radius:12px;color:#224b4b}
+.example{color:#365e98;font-size:14px;font-weight:700;letter-spacing:-.02em;margin-right:10px;padding:4px 10px;background:#edf3fa;border-radius:6px;vertical-align:3px}
+footer{margin-top:auto;padding-top:24px;font-size:13px;color:var(--muted);letter-spacing:-.01em}
+footer b{font-size:14px;color:var(--teal);margin-right:5px}
+footer span:last-child{letter-spacing:.03em}
+.guide header{background:#edf3fa}
+.guide .tag{color:#385e95}
+.guide .tag:before{background:#4c70ab}
+.guide header p{color:#304961}
+.guide .art{flex-basis:29%;width:29%}
+.guide h1{font-size:33px}
+.guide section{margin-top:34px}
+ol{list-style:none;margin-top:18px}
+.step{align-items:flex-start;gap:18px;position:relative;padding-bottom:24px}
+.step:last-child{padding-bottom:0}
+.step:not(:last-child):before{content:'';position:absolute;top:37px;bottom:3px;left:17px;border-left:1.5px dashed #a8cec6}
+.num{background:#e0f3ee;border-radius:50%;width:35px;line-height:35px;flex-shrink:0;text-align:center;color:#00685e;font-weight:750;font-size:17px}
+h3{font-weight:700;font-size:19px;letter-spacing:-.039em;line-height:1.55}
+.step p,.rule p{color:var(--text);margin-top:4px;font-size:16.5px;line-height:1.6}
+.rule{padding:21px 24px;gap:16px;align-items:flex-start;background:#fff6e8;border-radius:14px}
+.rule svg{color:#995016;flex:none;margin-top:3px}
+.rule h3{color:#814415}
+.rule p{color:#684729}
+.keyvalue dd{white-space:nowrap}
+.conditions{margin:25px 2px 0;display:grid;gap:10px;padding-top:19px;border-top:1px solid var(--line)}
+.row,dt,.download{display:flex;align-items:center;gap:10px}
+.row{align-items:flex-start;gap:14px}
+dt{min-width:124px;font-weight:650}
+dt svg{color:var(--teal);flex:none}
+.row dd{color:var(--text)}
+.print-summary{display:none}
+.rule{margin-top:26px}
+.reuse{display:flex;align-items:center;flex-wrap:wrap;gap:12px;margin-top:20px;font-size:14px;color:var(--muted)}
 .download{justify-content:center;gap:8px;padding:10px 17px;margin-left:auto;width:max-content;border-radius:8px;font-weight:700;
     text-decoration:none;color:white;background:var(--teal);font-size:15px}
 .download:hover,.download:focus-visible{background:#00594e}
-@media screen and (max-width:720px){
-    body{background:white;font-size:15px}
-    main{margin:0;padding:20px;border:0;box-shadow:none;border-radius:0}
-    header{padding:22px 18px}
-    .art{min-width:90px;width:28%}
-    .finding{padding:15px}
-    .finding strong{font-size:16px}
-    .finding em{font-size:24px}
-    dt{flex-basis:112px;gap:6px}
-    .scope,.context{font-size:13px}
-    .bar{grid-template-columns:1fr auto;gap:7px}
-    .track{grid-column:1/-1;grid-row:2}
-    .bar strong{font-size:17px}
-    .track,.track i{height:11px}
-    th,td{padding:9px 2px;font-size:13px}
-    th:first-child{width:22%}
-    footer{padding:16px}
-}
-@media screen and (max-width:610px){
-    .findings{grid-template-columns:1fr;gap:10px;margin-top:14px}
-    .finding{display:grid;align-items:center;grid-template-columns:minmax(0,1fr) 26%;column-gap:6px}
-    .finding svg,.marks{grid-column:2;grid-row:1/3;margin:0;max-width:88px;justify-self:end}
-    .marks{grid-template-columns:repeat(10,1fr);gap:2px}
-    .finding p{font-size:14px}
-    .finding strong{font-size:15px}
-    .finding em{font-size:22px}
-    header{display:grid;grid-template-columns:1fr 26%}
-    header>div{display:contents}
-    header .art{grid-column:2;grid-row:1/3;width:100%;min-width:0}
-    .purpose{grid-column:1/-1;font-size:15px;margin-top:6px}
-    .status{margin-bottom:0}
-}
-@media screen and (max-width:500px){
-    .mast{font-size:14px;margin-bottom:16px}
-    .date{font-size:12px}
-    header{padding:18px 16px;gap:4px}
-    h1{font-size:22px}
-    .status{font-size:13px}
-    .conditions{gap:12px;margin:18px 0 0;padding-top:16px}
-    .row{display:block}
-    dd{margin:3px 0 0 26px}
-    .section-title{display:block}
-    .scope{display:block}
-    section{padding:0;margin-top:20px}
-    .download{width:100%}
-}
-@page{size:A4;margin:16mm}
+@page{size:A4;margin:0}
 @media print{
-    *{-webkit-print-color-adjust:exact;print-color-adjust:exact}
-    body{background:white;font-size:12pt}
-    main{border:0;width:100%;margin:0;padding:0;box-shadow:none}
-    h1{font-size:22pt}h2{font-size:19pt}
-    header,section,footer,.row{break-inside:avoid}
-    .reuse{display:none}
-    header{padding:24px 25px}
-    .mast{margin-bottom:28px}
-    .conditions{gap:12px;margin-top:24px}
-    section{margin-top:27px}
-    .finding{padding:14px 16px}
-    .finding strong{font-size:16px}
-    .finding em{font-size:26px}
-    figure{gap:23px;margin-top:25px}
-    footer{margin-top:32px;padding:24px}
-    footer dl{gap:18px}
-    .context,.bar span,thead,.scope{font-size:11pt}
-    .context{margin-top:26px}
-    th,td{padding-block:14px}
-    .bar{grid-template-columns:26% 1fr 18%}
+ *{-webkit-print-color-adjust:exact;print-color-adjust:exact}
+ body{background:white}
+ article{margin:0;box-shadow:none;break-after:page}
+ article:last-child{break-after:auto}
+ .reuse,.full-text{display:none}
+ .print-summary{display:inline}
+ .compact{font-size:15px;padding:34px 50px 25px}
+ .compact header{min-height:180px;padding:20px 26px}
+ .compact header p,.compact .step p,.compact .rule p,.compact .context{font-size:15px;line-height:1.5}
+ .compact h1{font-size:27px}
+ .compact h2{font-size:22px}
+ .compact .art{max-height:128px}
+ .compact .conditions{gap:6px;margin-top:16px;padding-top:14px}
+ .compact section,.compact .rule,.compact .takeaway{margin-top:18px}
+ .compact .step{padding-bottom:15px}
+ .compact .step:last-child{padding-bottom:0}
+ .compact .keyvalue{min-height:48px}
+}
+@media screen and (max-width:800px){
+ article{width:100%;padding:30px 5vw;min-height:0;margin:0 auto 15px}
+ header{min-height:0;padding:25px 5vw}
+ .finding{padding:15px}
+ h1,.guide h1{font-size:clamp(25px,4vw,33px)}
+ .mast{font-size:13px}.brand{font-size:15px}
+}
+@media screen and (max-width:640px){
+ .mast span,.mast b,.art{display:none}
+ h2{font-size:22px}
+ section,.guide section{margin-top:25px}
+ .keyvalue{font-size:15px}
+ .keyvalue dd{font-size:17px}
+ .step{gap:12px}
+ .rule{gap:10px;padding:17px}
+ .step p,.rule p,.intro{font-size:16px}
+ .row{display:block}dt{margin-bottom:4px}
+ .bar{grid-template-columns:1fr auto;gap:7px}
+ .track{grid-column:1/-1;grid-row:2}
+ th,td{padding:9px 3px;font-size:13px}
+ .download{width:100%}
 }
 """
 
@@ -2210,8 +2257,14 @@ def _chart(brief: _Brief) -> str:
                 color = "#4467a8" if item is brief.findings[-1] else "#007568"
                 graphic = (f'<svg viewBox="0 0 100 6" aria-hidden="true"><rect width="100" height="6" rx="2" fill="#d0dbdf"/>'
                            f'<rect width="{item.ratio * 100:.4f}" height="6" rx="2" fill="{color}"/></svg>')
+            detail = ""
+            if item.per_hundred:
+                other = "놓쳤습니다" if "찾아냈" in item.outcome else (
+                    "취소되지 않았습니다" if "취소" in item.outcome else "실제로 일어나지 않았습니다"
+                )
+                detail = f"<small>나머지 약 {100 - count}건은 {other}.</small>"
             panels.append(f'<div class="finding"><p>{escape(item.group)}</p>'
-                          f'<strong><em>{escape(item.amount)}</em>{escape(item.outcome)}</strong>{graphic}</div>')
+                          f'<strong><em>{escape(item.amount)}</em>{escape(item.outcome)}</strong>{graphic}{detail}</div>')
         return '<div class="findings">' + "".join(panels) + '</div>'
     if brief.errors:
         headings, *rows = _error_rows(brief)
@@ -2233,30 +2286,126 @@ def _chart(brief: _Brief) -> str:
     return '<figure aria-label="평가 결과">' + "".join(bars) + "</figure>"
 
 
+def _comparison_html(brief: _Brief) -> str:
+    """Only show a change in counts when both methods scored the same population."""
+    context = f'<p class="context">{escape(brief.context)}</p>' if brief.context else ""
+    if not brief.findings or not brief.errors or "성능 하락" in brief.context:
+        return context
+    cancellation = "예약" in brief.findings[0].group
+    reference = brief.values[0][0]
+    if cancellation:
+        reference = reference.replace("유형별 과거 비율", "종류별 취소율")
+    missed, extra = brief.errors
+    changes = (
+        ("실제로 취소된 예약을 찾아낸 건수" if cancellation else "실제로 일어난 사례를 찾아낸 건수",
+         int(missed.baseline_value - missed.model_value)),
+        ("취소되지 않았는데 확인 대상으로 고른 건수" if cancellation else "잘못 고른 건수",
+         int(extra.model_value - extra.baseline_value)),
+    )
+    rows = []
+    for index, (label, delta) in enumerate(changes):
+        tone = "less" if (delta > 0) == (index == 0) else "more"
+        amount = f"{abs(delta):,}건 {'더 많음' if delta > 0 else '더 적음'}" if delta else "같음"
+        rows.append(f'<div class="keyvalue"><dt>{label}</dt><dd class="{tone if delta else ""}">{amount}</dd></div>')
+    return (f'<section><h2>비교 기준과 얼마나 달랐나요?</h2>'
+            f'<p class="intro">같은 자료에 {escape(reference)}만 적용했을 때와 비교했습니다.</p>'
+            f'<dl>{"".join(rows)}</dl></section>')
+
+
+def _guide(report: CustomerFeedbackReport, brief: _Brief) -> tuple[str, str, list[tuple[str, str]]]:
+    """Compose the same interpretation and three steps for print, screen and text."""
+    if not brief.approved:
+        if report.recommendation_code == "pending_operations":
+            if brief.reuse:
+                return "", "예측값을 참고하는 방법", [
+                    ("예측을 확인하세요.", "앱에서 예측한 값을 기존 방식의 결과와 나란히 살펴보세요."),
+                    ("실제 결과와 비교하세요.", "평소대로 업무를 진행하고 실제 결과와 예측의 차이를 기록하세요."),
+                    ("업무에 반영하기 전에", "확인할 점을 검토한 뒤 적용 범위를 정하세요."),
+                ]
+            return "", "업무에 적용하기 전에", [
+                ("결과의 범위를 확인하세요.", "점수는 과거 자료에서 계산한 예측 성능입니다."),
+                ("실제 업무 조건을 확인하세요.", "예측할 때 필요한 정보가 그 시점에 준비되는지 점검하세요."),
+                ("적용 여부를 다시 검토하세요.", "확인한 조건에 맞춰 다시 검증한 뒤 업무에 쓸지 결정하세요."),
+            ]
+        if report.recommendation_code in _CONSULTATION:
+            return "", "상담 후 준비할 일", [
+                ("상담에서 정한 범위를 확인하세요.", "원하는 업무와 지금 가진 자료로 확인할 수 있는 범위를 구분하세요."),
+                ("필요한 자료를 점검하세요.", "판단할 때 알 수 있는 정보와 나중에 확정되는 결과를 나누어 기록하세요."),
+                ("결과를 확인할 방법을 정하세요.", "평소 방식과 비교할 기준을 정하고 실제 결과를 모아 주세요."),
+            ]
+        return "", "다시 시작하기 전에", [
+            ("기존 업무 절차를 유지하세요.", "검증을 마치고 사용 조건을 확인할 때까지 이번 결과로 결정을 바꾸지 마세요."),
+            ("준비 상태를 점검하세요.", "확인할 점에 적힌 문제가 해결됐는지 살펴보세요."),
+            ("같은 기준으로 다시 확인하세요.", "처음에 정한 평가 기준을 통과했는지 새 보고서에서 확인하세요."),
+        ]
+    narrative = report.narrative
+    if narrative:
+        takeaway = narrative.takeaway
+        steps = [narrative.prepare, narrative.record, narrative.compare]
+    elif "확인 전화" in brief.question:
+        takeaway = "확인 전화를 걸 대상을 고를 때는 취소를 놓친 경우와 불필요한 연락을 함께 살펴보세요."
+        steps = [
+            "체크인 전에 알 수 있는 예약 정보만 준비하세요.",
+            "전화는 평소대로 걸고 취소 가능성이 높은 예약을 같은 건수만큼 따로 표시하세요.",
+            "결과가 확정되면 두 목록에 실제로 취소된 예약이 각각 몇 건인지 비교하세요.",
+        ]
+    else:
+        takeaway = "과거 자료에서 얻은 결과가 새 자료에서도 이어지는지 확인하세요."
+        steps = [
+            "업무를 결정하는 시점에 알 수 있는 정보만 준비하세요.",
+            "평소대로 업무를 진행하며 같은 대상에 대한 기존 판단과 이번 결과를 따로 적어 두세요.",
+            "실제 결과가 확정되면 어떤 방식에서 중요한 실수가 더 적었는지 비교하세요.",
+        ]
+    labels = ("입력 자료 준비", "평소 방식과 함께 기록", "실제 결과와 비교")
+    return takeaway, "새 자료로 확인하는 방법", list(zip(labels, steps))
+
+
 def render_customer_report_html(report: CustomerFeedbackReport, *, template_available: bool = False) -> str:
-    """One self-contained Korean report for screen and A4 print."""
+    """Render two self-contained A4 sheets with no scripts or external assets."""
     report = CustomerFeedbackReport.model_validate(report.model_dump(mode="json"))
     brief = _brief(report)
+    takeaway, guide_title, steps = _guide(report, brief)
     try:
         day = datetime.strptime(report.generated_at, "%Y-%m-%d %H:%M UTC").replace(tzinfo=UTC).astimezone()
-        issued = f"{day.year}년 {day.month}월 {day.day}일"
+        issued = f"　·　{day.year}년 {day.month}월 {day.day}일"
     except ValueError:
         issued = ""
     category = "상담 결과" if report.recommendation_code in _CONSULTATION else "예측 결과 보고서"
     title = escape(brief.title)
-    question = escape(brief.question) if brief.question else title
-    purpose = f'<p class="purpose">{escape(brief.purpose)}</p>' if brief.purpose else ""
+    question = escape(brief.question or brief.title)
+    purpose = f'<p>{escape(brief.purpose)}</p>' if brief.purpose else ""
 
-    def row(label: str, text: str, css: str = "") -> str:
-        return (f'<div class="row {css}"><dt>{_icon(label)}{escape(label)}</dt>'
-                f'<dd>{escape(text)}</dd></div>') if text else ""
+    def mast(label: str) -> str:
+        topic = f"{title}<span>／</span>" if len(brief.title) <= 25 else ""
+        return f"""<div class="mast"><div class="brand">
+<svg width="25" height="25" viewBox="0 0 26 26" aria-hidden="true"><rect width="26" height="26" rx="7" fill="#007568"/>
+<path d="M7 18v-3m6 3V8m6 10v-6" fill="none" stroke="white" stroke-width="3" stroke-linecap="round"/></svg>
+{category}</div><div>{topic}<b>{label}</b></div></div>"""
 
-    facts = "".join(row(label, text) for label, text in brief.facts)
+    def footer(page: int) -> str:
+        return f'<footer><span>AutoML Studio{issued}</span><span><b>0{page}</b> / 02</span></footer>'
+
+    def consultation_text(text: str) -> str:
+        # Consultation notes may span many paragraphs. Keep them in the HTML and
+        # print only complete statements so a qualification is never cut in half.
+        if len(text) <= 180 or (report.recommendation_code not in _CONSULTATION and not report.deployment_conditions):
+            return escape(text)
+        sentences = re.split(r"(?<=[.!?])\s+|\s+·\s+", text)
+        summary = ""
+        for sentence in sentences:
+            if len(summary) + len(sentence) > 138:
+                break
+            summary += sentence + " "
+        return (f'<span class="full-text">{escape(text)}</span>'
+                f'<span class="print-summary">{escape(summary)}전체 내용은 HTML 보고서에서 확인하세요.</span>')
+
+    facts = "".join(f'<div class="row"><dt>{_icon(label)}{escape(label)}</dt><dd>{consultation_text(text)}</dd></div>'
+                    for label, text in brief.facts if text)
     conditions = f'<dl class="conditions">{facts}</dl>' if facts else ""
-    context = f'<p class="context">{escape(brief.context)}</p>' if brief.context else ""
+    interpretation = f'<p class="takeaway">{escape(takeaway)}</p>' if takeaway else ""
     download = ""
     if brief.reuse and template_available and report.prediction_template == "08_report/input_template.csv":
-        download = ('<div class="reuse">양식을 채운 뒤 시작 화면에서 2번을 선택하세요.'
+        download = ('<div class="reuse">입력 양식에 새 자료를 채워 예측할 수 있습니다.'
                     '<a class="download" href="input_template.csv" download>'
                     f'{_icon("입력 양식")}새 자료 입력 양식 받기</a></div>')
     headline = escape(brief.headline)
@@ -2265,6 +2414,25 @@ def render_customer_report_html(report: CustomerFeedbackReport, *, template_avai
         headline = headline.replace(result, f"<em>{result}</em>", 1)
     elif brief.approved and brief.headline.endswith(("줄었습니다", "늘었습니다")):
         headline = re.sub(r"[\d,.]+(?:분 \d+초|[가-힣/%]+)?(?= (?:줄|늘)었습니다)", r"<em>\g<0></em>", headline)
+    caption = "" if brief.findings else f'<div class="tag">{escape(_caption(brief))}</div>'
+    scope = f'<span>{escape(brief.scope)}</span>' if brief.scope else ""
+    caution = "새 자료로 먼저 확인하세요" if brief.approved else "사용을 보류해 주세요"
+    if not brief.approved and brief.reuse:
+        caution = "업무에 적용하기 전 확인할 점"
+    if brief.status == "새 예약으로 시험 필요":
+        caution = "새 예약으로 먼저 확인하세요"
+    elif report.recommendation_code in _CONSULTATION:
+        caution = "상담에서 확인한 범위"
+    warning = brief.warning or ("현장에서의 효과는 따로 확인해야 합니다." if brief.approved else brief.headline)
+    guide = "".join(
+        f'<li class="step"><span class="num">{index}</span><div><h3>{escape(label)}</h3><p>{escape(text)}</p></div></li>'
+        for index, (label, text) in enumerate(steps, 1)
+    )
+    # Leave room for the charts by putting their supporting conditions on the second sheet.
+    later = bool(brief.findings)
+    fact_size = sum(len(value) for _, value in brief.facts)
+    compact_first = len(brief.title) > 36 or len(brief.context) > 100 or (not later and fact_size > 120)
+    compact_second = (later and (len(brief.facts) > 3 or fact_size > 112)) or len(warning) > 85
     return f"""<!doctype html>
 <html lang="ko">
 <head>
@@ -2276,22 +2444,30 @@ def render_customer_report_html(report: CustomerFeedbackReport, *, template_avai
 <style>{_CSS}</style>
 </head>
 <body><main class="{'ready' if brief.approved else 'hold'}">
-<div class="mast"><div class="brand">
-<svg width="25" height="25" viewBox="0 0 26 26" aria-hidden="true"><rect width="26" height="26" rx="7" fill="#007568"/>
-<path d="M7 18v-3m6 3V8m6 10v-6" fill="none" stroke="white" stroke-width="3" stroke-linecap="round"/></svg>
-{category}</div><span class="date">{issued}</span></div>
-<header><div><p class="status">{brief.status}</p><h1>{question}</h1>{purpose}</div>{_illustration(brief.title)}</header>
-<section><div class="section-title"><b>{escape(_caption(brief))}</b><span class="scope">{escape(brief.scope)}</span></div>
-<h2>{headline}</h2>{_chart(brief)}{context}</section>
-{conditions}
-<footer><dl>{row("확인할 점", brief.warning, "caution")}{row("다음 단계", brief.action, "next")}</dl>{download}</footer>
+<article class="summary{' compact' if compact_first else ''}">
+{mast("결과 요약")}
+<header><div><div class="tag">{escape(brief.status)}</div><h1>{question}</h1>{purpose}</div>{_illustration(brief.title)}</header>
+<section>{caption}<div class="blocktitle"><h2>{headline}</h2>{scope}</div>{_chart(brief)}</section>
+{_comparison_html(brief)}{'' if later else conditions}{interpretation}
+{footer(1)}
+</article>
+<article class="guide{' compact' if compact_second else ''}">
+{mast("활용 안내" if brief.approved else "확인 안내")}
+<header><div><div class="tag">확인할 점</div><h1>{caution}</h1><p>{consultation_text(warning)}</p></div>{_GUIDE_ART}</header>
+<section><h2><span class="example">{'활용 예시' if brief.approved else '준비 사항'}</span>{guide_title}</h2><ol>{guide}</ol></section>
+{conditions if later else ''}
+<div class="rule">{_icon("확인할 점")}<div><h3>다음 단계</h3><p>{escape(brief.action)}</p></div></div>
+{download}{footer(2)}
+</article>
 </main></body></html>
 """
 
 
 def render_customer_report_markdown(report: CustomerFeedbackReport) -> str:
     """Use the same customer text and measurements as the illustrated report."""
-    brief = _brief(CustomerFeedbackReport.model_validate(report.model_dump(mode="json")))
+    report = CustomerFeedbackReport.model_validate(report.model_dump(mode="json"))
+    brief = _brief(report)
+    takeaway, guide_title, steps = _guide(report, brief)
     lines = [f"# {_markdown_text(brief.question or brief.title)}", "", f"**{brief.status}**", ""]
     if brief.purpose:
         lines.extend([_markdown_text(brief.purpose), ""])
@@ -2315,11 +2491,17 @@ def render_customer_report_markdown(report: CustomerFeedbackReport) -> str:
         lines.append("")
     if brief.context:
         lines.extend([_markdown_text(brief.context), ""])
+    if takeaway:
+        lines.extend([_markdown_text(takeaway), ""])
+    lines.extend(["---", "", f"**{guide_title}**", ""])
+    if brief.warning:
+        lines.extend([f"**확인할 점** · {_markdown_text(brief.warning)}", ""])
+    for index, (label, text) in enumerate(steps, 1):
+        lines.append(f"{index}. **{_markdown_text(label)}** · {_markdown_text(text)}")
+    lines.append("")
     if brief.facts:
         lines.extend(f"- **{_markdown_text(label)}** · {_markdown_text(value)}" for label, value in brief.facts)
         lines.append("")
-    if brief.warning:
-        lines.extend([f"**확인할 점** · {_markdown_text(brief.warning)}", ""])
     lines.append(f"**다음 단계** · {_markdown_text(brief.action)}")
     return "\n".join(lines) + "\n"
 

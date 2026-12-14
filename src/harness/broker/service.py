@@ -223,7 +223,9 @@ class AutoMessageBroker:
             raise ValueError("Unknown broker artifact scope")
         context = self._builder.build(scope, artifacts)
         if retry_error := state.get("previous_validation_error"):
-            context = context.with_previous_validation_error(retry_error)
+            context = context.with_previous_validation_error(
+                retry_error, repeated=state.get("repeated_validation_error", False),
+            )
         if self.transport.live:
             if artifact_scope != "service":
                 raise BrokerError("LLM_LIVE_FIXTURE_DENIED")
@@ -255,7 +257,13 @@ class AutoMessageBroker:
             if scope.actor == "consultation" and state.get("awaiting_offer"):
                 turns = _consultation_turns(json.loads(context.messages[1][1])["artifacts"])
                 reply = pending.latest_revision_reply(turns) if pending else None
-                context = context.for_consultation(revision=bool(reply and reply[1] in {"revise", "keep_original"}))
+                context = context.for_consultation(
+                    revision=bool(reply and reply[1] in {"revise", "keep_original"}),
+                    visuals=json.loads(self.release.model_config_json).get("consultation_visuals", False),
+                    public_research=state.get("public_research"),
+                )
+            if scope.actor == "ontology" and "public_research" in state:
+                context = context.for_research(state["public_research"])
             request = BrokerRequest(
                 request_id=request_id,
                 logical_request_id=logical_request_id or request_id,
@@ -407,6 +415,9 @@ class AutoMessageBroker:
                     raise ValueError("A change requires a pending consultation offer.")
                 previous = json.loads(self._receipts[pending.request_id][1])["payload"]
                 data = _merge_revision(data, previous, pending, request)
+            if (actor == "consultation" and "public_research" in current_state and isinstance(data, dict)
+                    and data.get("action") == "propose_scope_adjustment" and isinstance(data.get("payload"), dict)):
+                _bind_public_permission(data["payload"], current_state["public_research"])
             # A simulator may attach a selection to an ordinary reply. Keep its words,
             # but never record a decision when the program displayed no offer.
             if (actor == "customer_simulator" and "proposal_turn_id" in current_state
@@ -430,6 +441,22 @@ class AutoMessageBroker:
                 raise ValueError("Missing fields in the pinned consultation contract.")
         except (ValueError, TypeError):
             raise BrokerError("LLM_SCHEMA_INVALID", reason="invalid_pinned_contract") from None
+        if (actor == "consultation" and current_state.get("awaiting_offer")
+                and proposal.action == "submit_consultation_handoff"):
+            raise BrokerError("LLM_SEMANTIC_INVALID", reason="handoff_not_accepted")
+        if actor == "consultation" and "public_research" in current_state and current_state.get("awaiting_offer"):
+            payload = proposal.payload
+            # Repeating a reference or returning [] for an unused question field
+            # adds no information. Unknown IDs and substantive values still need validation.
+            for field in ("source_turn_ids", "data_evidence_ids", "enrichment_suggestions"):
+                if values := getattr(payload, field):
+                    setattr(payload, field, list(dict.fromkeys(values)))
+            if proposal.action == "ask_questions":
+                for field in _SCOPE_FIELDS:
+                    if getattr(payload, field) == []:
+                        setattr(payload, field, None)
+            elif proposal.action == "propose_scope_adjustment":
+                _defer_input_selection(payload, request.validation_context)
         _validate_meaning(
             proposal, request.validation_context, self._pending_directions.get(request.scope),
             require_terms=self._require_decision_terms and "decision_terms" in allowed_payload_fields,
@@ -443,9 +470,6 @@ class AutoMessageBroker:
             response = proposal.payload.scope_response
             if response is None or response.proposal_turn_id != current_state["proposal_turn_id"]:
                 raise BrokerError("LLM_SEMANTIC_INVALID", reason="invalid_customer_scope_response")
-        if (actor == "consultation" and current_state.get("awaiting_offer")
-                and proposal.action == "submit_consultation_handoff"):
-            raise BrokerError("LLM_SEMANTIC_INVALID", reason="handoff_not_accepted")
         return {
             "schema_version": "2.2",
             "artifact_scope": request.artifact_scope,
@@ -529,6 +553,90 @@ def _question_parts(text):
 
 def _normalize(text):
     return " ".join(unicodedata.normalize("NFKC", text).casefold().split())
+
+
+_PUBLIC_SOURCES = {
+    "public_holidays": {"공휴일", "휴일", "holidays"},
+    "weather_forecast": {"날씨", "기상", "기상예보", "날씨 예보", "weather"},
+    "macro_indicator": {"경제 지표", "환율", "ecb"},
+    "crossref": {"문헌", "논문", "논문 검색", "문헌 검색"},
+}
+
+
+def _bind_public_permission(payload, allowed):
+    """Bind the host choice before validation, display and receipt hashing, including revisions."""
+    terms = payload.get("decision_terms")
+    if not isinstance(terms, dict):
+        return
+    denied = {_normalize(name) for group in (
+        terms.get("rejected_external_tables"), payload.get("rejected_external_tables"),
+        payload.get("rejected_terms"), payload.get("open_hypotheses"),
+    ) if isinstance(group, list) for name in group if isinstance(name, str)}
+    allow_lookup = allowed is True and not denied.intersection({"추가 조사", "외부 자료", "공개 자료", "외부 조회"})
+    authorized = [
+        key for key, aliases in _PUBLIC_SOURCES.items() if allow_lookup and key not in denied and not aliases & denied
+    ]
+    if authorized:
+        terms["approved_public_sources"] = authorized
+    else:
+        # Preserve the canonical shape of a scope with no public permission.
+        terms.pop("approved_public_sources", None)
+
+
+def _defer_input_selection(payload, context):
+    """Before the first human offer, leave internal feature selection to ontology."""
+    terms = payload.decision_terms
+    if terms is None or payload.recommended_track not in {"predictive_modeling", "reframed_prediction"}:
+        return
+    if not terms.grain_columns or not terms.outcome_columns:
+        raise BrokerError("LLM_SEMANTIC_INVALID", reason="missing_decision_columns")
+    inputs = json.loads(context.messages[1][1])["artifacts"]
+    turns = _consultation_turns(inputs)
+    # An explicit revision edits a previously displayed contract. Never rewrite it here.
+    if any(turn.get("scope_response") for turn in turns):
+        return
+    clauses = [clause for turn in turns if turn["role"] == "customer"
+               for clause in _input_clauses(turn["text"])]
+    internal = {(table["table_id"], column["name"]): column
+                for item in inputs if item["kind"] in DATA_KINDS for table in item["content"]["tables"]
+                if table["source_status"] == "profiled" and table["table_id"] not in terms.accepted_external_tables
+                for column in table["columns"]}
+
+    def requested(ref):
+        if (ref.table_id, ref.column) not in internal:
+            return True
+        label = _input_mentions(_input_labels(f"{ref.table_id}.{ref.column}"))
+        return any(re.search(label, clause) and _requests_named_input(label, clause) for clause in clauses)
+
+    payload.decision_terms = terms.model_copy(update={"signal_columns": [r for r in terms.signal_columns if requested(r)]})
+    fields = ("excluded_inputs", "rejected_terms", "open_hypotheses")
+    closed = {_normalize(item) for field in fields for item in getattr(payload, field) or ()}
+    if not closed:
+        return
+    # An unmapped business-language veto must remain binding even if its wording
+    # differs from the physical column. Defer only unrequested, known fields.
+    unmatched = {clause for clause in clauses if _INPUT_EXCLUSION_PREFIX.search(clause)
+                 or re.search(_INPUT_EXCLUSION_SUFFIX, clause) or _INPUT_NEGATION.search(clause) or "금지" in clause}
+    fixed = {(ref.table_id, ref.column) for ref in (*terms.grain_columns, *terms.outcome_columns)}
+    deferred = set()
+    for (table, name), column in internal.items():
+        full = f"{table}.{name}"
+        keys = closed.intersection((_normalize(name), _normalize(full)))
+        if not keys:
+            continue
+        label = _input_mentions(_input_labels(full))
+        vetoes = {clause for clause in clauses if _customer_excluded_input(label, [clause])}
+        unmatched.difference_update(vetoes)
+        if not vetoes and (table, name) not in fixed and not column_input_exclusion(name, column):
+            deferred.update(keys)
+    if deferred and not unmatched:
+        cautions = [name for name in payload.excluded_inputs or () if _normalize(name) in deferred]
+        if cautions:
+            payload.data_limitations = [*(payload.data_limitations or []),
+                                        "결정 시점의 가용성을 연구에서 확인할 항목 — " + ", ".join(cautions)]
+        for field in fields:
+            if values := getattr(payload, field):
+                setattr(payload, field, [v for v in values if _normalize(v) not in deferred])
 
 
 def _explicit_decline(text):
@@ -685,7 +793,7 @@ _REQUEST_FILLER = frozenset("""
 def _request_words(value):
     words = set(re.findall(r"\d+", value))
     for word in re.findall(r"[^\W_]+", _normalize(value)):
-        if re.fullmatch(r"[가-힣]+", word):
+        if re.search(r"[가-힣]$", word):
             word = re.sub(r"(?:으로만|로만|에서|으로|만|을|를|은|는|에|로)$", "", word) or word
         if word not in _REQUEST_FILLER and (word.isdigit() or len(word) > 1):
             words.add(word)
@@ -1042,6 +1150,13 @@ def _recorded_revision(payload, pending, turns, old, restored_inputs):
     if not changed or direction == _normalize(pending.direction):
         return False
     change_words = _request_words(canonical_json(changed))
+    # The customer names the public sources in everyday language. The signed
+    # offer stores provider IDs. Only match a permission actually withdrawn.
+    withdrawn = set(old["decision_terms"].get("approved_public_sources") or ()) - set(terms.get("approved_public_sources") or ())
+    for source in withdrawn:
+        change_words.update(_request_words(" ".join(_PUBLIC_SOURCES.get(source, ()))))
+    if withdrawn and not terms.get("approved_public_sources"):
+        change_words.update(_request_words("공개 자료 외부 자료 추가 조사 외부 조회"))
     offer_words = _request_words(direction)
     numeric_scope = [terms.get(key) for key in (
         "action", "decision_time", "comparison", "capacity", "miss_cost", "false_alarm_cost", "under_cost", "over_cost",
@@ -1183,8 +1298,7 @@ def _validate_scope_terms(payload, inputs, turns, pending, action, revision_vers
                 or payload.recommended_track in {"reframed_prediction", "blocked_needs_data"})
             or reason == "added_value" and (
                 not terms.keep_original or gaps or payload.recommended_track == "blocked_needs_data"
-                or not terms.grain_columns or not (terms.signal_columns or terms.outcome_columns)
-                or extended_consultation and len(payload.enrichment_suggestions or []) > 1)
+                or not terms.grain_columns or not (terms.signal_columns or terms.outcome_columns))
             or reason == "feasibility_limit" and (not gaps or not (missing or payload.required_additional_data))
             or _claims_missing_observed_column([*gaps, *(payload.data_limitations or [])], visible)):
         raise BrokerError("LLM_SEMANTIC_INVALID", reason="inconsistent_scope_reason")
@@ -1281,6 +1395,9 @@ def _validate_consultation(action, payload, inputs, pending, require_terms, revi
         if (not 1 <= len(questions) <= 2 or any(not _question_parts(q) for q in questions)
                 or not 1 <= len(parts) <= 2):
             raise BrokerError("LLM_SEMANTIC_INVALID", reason="invalid_questions")
+        if action == "propose_scope_adjustment" and pending and payload.adjustment_reason == "customer_revision":
+            # A revised, validated offer still needs acceptance, often in the very same words.
+            previous.difference_update(part for question in pending.questions for part in _question_parts(question))
         if len(set(parts)) != len(parts) or previous.intersection(parts):
             raise BrokerError("LLM_SEMANTIC_INVALID", reason="repeated_questions")
         if any(value is not None for value in (payload.customer_brief, payload.ready_for_ontology, payload.ready_for_training)):

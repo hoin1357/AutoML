@@ -3,7 +3,7 @@
 import math
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_serializer
 
 from .. import referee
 from .._referee_metrics import directed_score, objective_for
@@ -26,6 +26,7 @@ class DesignBudget(BaseModel):
     max_library_requests: int = Field(default=10, ge=0)
     max_runtime_seconds: float | None = Field(default=86_400, gt=0)
     max_tokens: int | None = Field(default=1_000_000, ge=0)
+    reserve_finalization: bool = False  # Studio budgets also cover the work after model design.
     challenge_early_promote: bool = False
     allow_library_install: bool = True
     approved_installable_packages: tuple[str, ...] = (
@@ -33,6 +34,14 @@ class DesignBudget(BaseModel):
         "pygam", "ngboost", "scikit-optimize", "boruta", "tsfresh", "pyod",
         "optuna", "statsforecast", "shap", "mapie", "category-encoders",
     )
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        # Existing CLI runs retain their original budget and resume digest.
+        value = handler(self)
+        if not self.reserve_finalization:
+            value.pop("reserve_finalization", None)
+        return value
 
 
 def budget_signal(remaining, *, turns, tokens_used, elapsed_seconds, prompt_reserve):

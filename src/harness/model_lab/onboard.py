@@ -209,16 +209,26 @@ def _classify(values):
         return "text"
 
 
-def _load_sources(sources, *, data_by_table=None):
+def _check_sources(sources):
     if not isinstance(sources, dict) or not 1 <= len(sources) <= 12 or _MODEL_ENTITY in sources:
         raise ValueError("Provide one to twelve named local CSV sources.")
+    if any(not isinstance(name, str) or not rows.ROW_ID.fullmatch(name) for name in sources):
+        raise ValueError("Invalid source table identifier.")
+
+
+def _check_header(header, table_id):
+    if (not 1 <= len(header) <= 256 or len({name.casefold() for name in header}) != len(header)
+            or any(not name.strip() or len(name) > 200 or not name.isprintable() for name in header)):
+        raise ValueError(f"Source {table_id} has invalid or duplicate headers.")
+
+
+def _load_sources(sources, *, data_by_table=None):
+    _check_sources(sources)
     snapshots = data_by_table or {}
     if not snapshots.keys() <= sources.keys():
         raise ValueError("Supplied source snapshots must match declared local sources.")
     tables = {}
     for table_id, path in sources.items():
-        if not isinstance(table_id, str) or not rows.ROW_ID.fullmatch(table_id):
-            raise ValueError("Invalid source table identifier.")
         path = Path(path)
         data = snapshots[table_id] if table_id in snapshots else read_artifact_bytes(path, limit=rows.MAX_BYTES)
         if not isinstance(data, bytes) or not 0 < len(data) <= rows.MAX_BYTES:
@@ -226,9 +236,7 @@ def _load_sources(sources, *, data_by_table=None):
         try:
             reader = csv.reader(io.StringIO(data.decode("utf-8-sig"), newline=""), strict=True)
             header = next(reader, [])
-            if (not 1 <= len(header) <= 256 or len({name.casefold() for name in header}) != len(header)
-                    or any(not name.strip() or len(name) > 200 or not name.isprintable() for name in header)):
-                raise ValueError(f"Source {table_id} has invalid or duplicate headers.")
+            _check_header(header, table_id)
             records = []
             for line in reader:
                 if len(line) != len(header) or len(records) >= rows.MAX_ROWS:
@@ -273,17 +281,25 @@ def _structural_statistics(values, data_type):
     return result
 
 
-def inspect_sources(sources: dict[str, Path], *, include_missing_rates: bool = False) -> dict:
-    """Return physical schema and optional development-only statistics without source values."""
-    if include_missing_rates:
+def inspect_sources(sources: dict[str, Path], *, include_missing_rates: bool = False, stream: bool = False) -> dict:
+    """Return no source values. Streaming is opt-in for the pipeline's development snapshots."""
+    if include_missing_rates or stream:
         from harness.broker.capabilities import reserved_identifier
 
+        _check_sources(sources)
         for table_id, path in sources.items():
             source = Path(path)
-            reserved_parent = any(part.lower() in {"holdout", "hold-out", "eval", "evaluation", "reserved", "test"}
+            reserved_parent = any(part.lower() in {"holdout", "hold-out", "hold_out", "sealed", "eval",
+                                                    "evaluation", "reserved", "test"}
                                   for part in source.parts[:-1])
             if reserved_parent or reserved_identifier(source.name) or reserved_identifier(table_id):
                 raise ValueError("Only development sources may supply consultation missing rates.")
+    if stream:
+        from ._source_profile import profile_csv
+
+        return {"schema_version": "model-lab-source-profile.v1", "tables": [
+            profile_csv(table_id, Path(path), include_missing_rates) for table_id, path in sources.items()
+        ]}
     tables = []
     for table_id, table in _load_sources(sources).items():
         columns = []

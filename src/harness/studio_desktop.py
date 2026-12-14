@@ -26,6 +26,8 @@ from pydantic import BaseModel, Field, StrictInt
 
 from . import studio_data
 from ._artifact_io import ArtifactIntegrityError, require_plain
+from ._resources import plan_resources
+from .studio_progress import current_upload, watch_rows
 
 
 SUPPORTED_TABLES = (".csv", ".xlsx", ".tsv", ".csv.gz", ".parquet", ".json", ".jsonl")
@@ -40,7 +42,6 @@ class Pick(BaseModel):
 class Selection(BaseModel):
     ticket: str = Field(min_length=1, max_length=64)
     indices: list[StrictInt] = Field(min_length=1)
-    large: bool = False
 
 
 def _command(args, timeout=8):
@@ -65,8 +66,6 @@ def configure_desktop():
             pass
     if shutil.which(os.getenv("CODEX_APP_RUNTIME_CLI_PATH") or "codex"):
         os.environ.setdefault("AUTOML_PROVIDER", "codex-cli")
-        if os.environ["AUTOML_PROVIDER"] == "codex-cli":
-            os.environ.setdefault("AUTOML_MODEL", "codex-default")
 
 
 def watch_parent(server):
@@ -92,7 +91,7 @@ def hardware(enabled):
                 ram_gb=round(psutil.virtual_memory().total / 1024**3, 1), gpu=gpu)
 
 
-def _windows_folders(owner):
+def _windows_folders():
     """Tk supports only one folder. Use the Windows IFileOpenDialog directly."""
     from ctypes import (HRESULT, POINTER, WINFUNCTYPE, byref, c_uint, c_void_p, c_wchar_p,
                         oledll, windll)
@@ -114,7 +113,8 @@ def _windows_folders(owner):
         flags = options.value | 0x20 | 0x40 | 0x200 | 0x2000000
         WINFUNCTYPE(HRESULT, c_uint)(9, "SetOptions")(dialog, flags)
         WINFUNCTYPE(HRESULT, c_wchar_p)(17, "SetTitle")(dialog, "분석할 폴더 선택 (Ctrl 또는 Shift로 여러 개 선택)")
-        result = WINFUNCTYPE(c_uint, c_void_p)(3, "Show")(dialog, owner)
+        # A hidden Tk owner hides the picker from the taskbar and accessibility tools.
+        result = WINFUNCTYPE(c_uint, c_void_p)(3, "Show")(dialog, None)
         if result == 0x800704C7:  # HRESULT_FROM_WIN32(ERROR_CANCELLED)
             return []
         if result:
@@ -139,6 +139,8 @@ def _windows_folders(owner):
 
 
 def _dialog(mode):
+    if mode == "folder" and sys.platform == "win32":
+        return _windows_folders()
     # Tk owns its process's main thread, never a FastAPI worker thread.
     import tkinter as tk
     from tkinter import filedialog
@@ -148,8 +150,6 @@ def _dialog(mode):
     root.attributes("-topmost", True)
     try:
         if mode == "folder":
-            if sys.platform == "win32":
-                return _windows_folders(root.winfo_id())
             folder = filedialog.askdirectory(parent=root, title="분석할 폴더 선택", mustexist=True)
             return [folder] if folder else []
         patterns = " ".join("*" + ext for ext in (*SUPPORTED_TABLES, ".zip"))
@@ -295,11 +295,22 @@ def _zip_tables(path, folder):
         raise HTTPException(400, "ZIP 파일을 읽을 수 없어요. 압축 파일을 확인해 주세요.") from None
 
 
+def _read_work(name, size):
+    # Additional formats are staged as CSV. JSON also scans for late column names.
+    suffix = Path(name).suffix.lower()
+    passes = 1 if suffix in {".csv", ".xlsx"} else 3 if suffix in {".json", ".jsonl"} else 2
+    return size * passes
+
+
 def unpack_selected(sources, folder):
     """Extract only approved members, in selection order, under generated names."""
     required = sum(s.info.file_size for s in sources if isinstance(s, _Packed))
     if required and required > shutil.disk_usage(folder).free:
         raise ValueError("선택한 ZIP 자료를 풀 디스크 공간이 부족해요.")
+    progress = current_upload.get()
+    if progress and required:
+        progress.total = required + sum(_read_work(s.name, s.info.file_size if isinstance(s, _Packed)
+                                                  else s.stat().st_size) for s in sources)
     paths, archives = [], {}
     with ExitStack() as stack:
         for index, source in enumerate(sources):
@@ -312,9 +323,16 @@ def unpack_selected(sources, folder):
                 if source.archive not in archives:
                     archives[source.archive] = stack.enter_context(ZipFile(source.archive))
                 with archives[source.archive].open(source.info) as stream, dest.open("xb") as out:
-                    shutil.copyfileobj(stream, out, length=1024 * 1024)
+                    if progress:
+                        progress.size = source.info.file_size
+                    while chunk := stream.read(1024 * 1024):
+                        out.write(chunk)
+                        if progress and progress.size:
+                            progress.update(out.tell() / progress.size)
                 if dest.stat().st_size != source.info.file_size:
                     raise BadZipFile
+                if progress:
+                    progress.advance()
             except (BadZipFile, ValueError, RuntimeError, EOFError, LZMAError, zlib.error):
                 raise ValueError("선택한 ZIP 자료를 풀 수 없어요. 압축 형식과 파일 상태를 확인하세요.") from None
             paths.append(dest)
@@ -395,26 +413,32 @@ def _stage_table(path, dest):
         return path
     if not name.endswith(SUPPORTED_TABLES) or path.anchor.startswith(("\\\\", "//")):
         raise ValueError("지원하는 형식의 로컬 표 파일을 선택하세요.")
+    progress = current_upload.get()
     try:
         require_plain(path)
         if not path.is_file():
             raise ValueError("일반 파일을 선택하세요.")
         if name.endswith(".csv.gz"):
-            with gzip.open(path, "rb") as source, dest.open("xb") as output:
+            with path.open("rb") as raw, gzip.GzipFile(fileobj=raw, mode="rb") as source, dest.open("xb") as output:
                 remaining = shutil.disk_usage(dest.parent).free
                 while chunk := source.read(1024 * 1024):
                     remaining -= len(chunk)
                     if remaining < 0:
                         raise ValueError("CSV 압축을 풀 디스크 공간이 부족해요.")
                     output.write(chunk)
+                    if progress:
+                        progress.update(raw.tell() / progress.size)
         elif name.endswith(".tsv"):
             with path.open(encoding="utf-8-sig", newline="") as source, dest.open(
                 "x", encoding="utf-8", newline=""
             ) as output:
-                csv.writer(output).writerows(csv.reader(source, delimiter="\t", strict=True))
+                rows = csv.reader(source, delimiter="\t", strict=True)
+                csv.writer(output).writerows(watch_rows(rows, source.buffer))
         else:
             from .studio_columnar import stage_columnar
             stage_columnar(path, dest)
+        if progress:
+            progress.advance()
     except (EOFError, gzip.BadGzipFile, zlib.error):
         raise ValueError("CSV.GZ 압축을 풀지 못했어요. 파일이 손상되지 않았는지 확인하세요.") from None
     except (csv.Error, UnicodeError):
@@ -424,34 +448,74 @@ def _stage_table(path, dest):
     return dest
 
 
-def prepare_selected(paths, folder, large=False, desktop=True):
-    """Use both the original size and the converted size for automatic mode selection."""
-    if not desktop:
-        return studio_data.prepare_tables(paths, folder / "input.csv")
-    large = large or sum(path.stat().st_size for path in paths) > studio_data._MAX_BYTES
+def input_name(profile):
+    # Pre-upgrade drafts used "large" to signal Parquet. Never use it to pick a model.
+    return "input.parquet" if profile.get("storage") == "parquet" or profile.get("large") else "input.csv"
+
+
+def source_name(index, table):
+    return f"{index}{Path(input_name(table)).suffix}"
+
+
+def prepare_upload(paths, folder, *, desktop=True):
+    """Preserve each table independently until the consultation establishes its role."""
+    if not paths:
+        raise ValueError("자료를 첨부하세요.")
+    progress = current_upload.get()
+    if progress:
+        sizes = [path.stat().st_size for path in paths]
+        work = sum(_read_work(path.name, size) for path, size in zip(paths, sizes))
+        progress.total = max(1, progress.completed + work)
+    sources = folder / "sources"
+    if len(paths) > 1:
+        sources.mkdir()
+    tables = []
+    for index, path in enumerate(paths):
+        if progress:
+            progress.size = sizes[index]
+        table = prepare_selected([path], folder, desktop=desktop)
+        if progress:
+            progress.advance()
+        if len(paths) == 1:
+            return table
+        (folder / input_name(table)).rename(sources / source_name(index, table))
+        tables.append(table)
+    return dict(tables=tables, rows=sum(t["rows"] for t in tables), columns=[], dates=[], ids=[], warnings=[])
+
+
+def prepare_selected(paths, folder, *, desktop=True):
+    """Choose a storage format only. Both formats go through the same research pipeline."""
+    if not desktop and all(path.suffix.lower() in {".csv", ".xlsx"} for path in paths):
+        return _prepare_tables(paths, folder, desktop=False)
     with tempfile.TemporaryDirectory(dir=folder) as tmp:
+        # Studio may already have normalized a web upload to disk-backed Parquet.
+        # An automatic combination still has to meet the web size boundaries.
         sources = [_stage_table(path, Path(tmp) / f"source-{i}.csv") for i, path in enumerate(paths)]
-        return _prepare_desktop(sources, folder, large)
+        return _prepare_tables(sources, folder, desktop=desktop)
 
 
-def _prepare_desktop(paths, folder, large):
+def _prepare_tables(paths, folder, *, desktop):
     normalized = folder / "input.csv"
-    warnings = []
-    if not large and sum(path.stat().st_size for path in paths) <= studio_data._MAX_BYTES:
+    converted = None
+    size = sum(path.stat().st_size for path in paths)
+    if not desktop or (size <= studio_data._MAX_BYTES and not plan_resources(0, 0, size_bytes=size).use_disk):
         try:
-            profile = studio_data.prepare_tables(paths, normalized)
+            converted = studio_data.prepare_tables(paths, normalized)
         except studio_data._SizeLimit:
-            pass
+            if not desktop:
+                raise
         else:
-            if profile["rows"] <= 500_000:
-                return profile
+            plan = plan_resources(converted["rows"], len(converted["columns"]), size_bytes=normalized.stat().st_size)
+            if not plan.use_disk:
+                return converted
             # Reuse the checked table instead of decoding and combining the files twice.
             paths = [normalized]
-            warnings = profile["warnings"]
     from .studio_parquet import prepare_parquet
     profile = prepare_parquet(paths, folder / "input.parquet")
-    profile["warnings"][:0] = warnings
-    return dict(profile, large=True)
+    if converted is not None:
+        profile["warnings"][:0] = converted["warnings"]
+        normalized.unlink()
+    return dict(profile, storage="parquet")
 
 
 if __name__ == "__main__":

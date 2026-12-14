@@ -6,8 +6,10 @@ from types import SimpleNamespace
 import pandas as pd
 import pytest
 
+from harness.broker import TransportResult
 from harness.cli import main as cli_main
 from harness.model_lab._referee_evidence import released_error_examples
+from harness.reporting._narrative import request_narrative
 from harness.reporting.customer_report import (
     AuditReceiptItem,
     CustomerFeedbackReport,
@@ -18,6 +20,7 @@ from harness.reporting.customer_report import (
     SafetyGateItem,
     SearchDiagnosticItem,
     WaveSummaryItem,
+    _brief,
     build_consultation_report,
     build_report_from_lifecycle,
     build_report_from_run,
@@ -134,6 +137,68 @@ def test_html_renders_korean_structure_svg_and_escapes_html():
     assert "<script>alert" not in html
 
 
+def test_report_writer_sees_only_customer_summary_and_reuses_validated_text():
+    report = _sample_report(living=False)
+    report.customer_feedback_summary = "고객에게만 보이는 원문"
+    reply = {
+        "takeaway": "행사일에는 방문객 수를 적게 예상할 수 있습니다.",
+        "prepare": "매장을 열기 전에 확인할 수 있는 정보만 준비하세요.",
+        "record": "평소의 방문 예상치와 이번 예측을 따로 적어 두세요.",
+        "compare": "영업 후 실제 방문객 수와 각각 얼마나 차이가 났는지 비교하세요.",
+    }
+    calls = []
+
+    def send(context):
+        calls.append(context)
+        return TransportResult("completed", json.dumps(reply))
+
+    prompts = Path(__file__).resolve().parents[2] / "prompts"
+    report.narrative, status = request_narrative(SimpleNamespace(send=send), prompts, _brief(report))
+    assert status == "accepted"
+    payload = calls[0].messages[-1][1]
+    assert "130.0" in payload and "200.0" in payload
+    assert not any(key in payload for key in ("고객에게만 보이는 원문", "2025-10-12", "convex_blend", "published_at", "900.0"))
+    saved = CustomerFeedbackReport.model_validate_json(report.model_dump_json())
+    html = render_customer_report_html(saved)
+    first, second = html.split('<article class="guide')
+    assert html.count("<article ") == 2 and reply["takeaway"] in first and reply["prepare"] in second
+    for output in (html, render_customer_report_markdown(saved)):
+        assert all(output.count(value) == 1 for value in reply.values())
+        assert "특수 행사 일정이 없어" in output and "기존 방식과 나란히" in output
+    saved.holdout_scored = False
+    assert request_narrative(SimpleNamespace(send=send), prompts, _brief(saved)) == (None, "not_approved")
+    assert reply["takeaway"] not in render_customer_report_html(saved)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("outcome", ["timeout", "budget", "wrong_numbers", "technical", "malformed", "approval"])
+def test_report_writer_falls_back_without_changing_measurements_or_calling_again(outcome):
+    report = _sample_report(living=False)
+    calls = []
+
+    def send(context):
+        calls.append(context)
+        if outcome == "budget":
+            from harness.studio_worker import _BudgetExhausted
+            raise _BudgetExhausted("token_budget_exhausted")
+        if outcome == "timeout":
+            return TransportResult("timeout")
+        if outcome == "malformed":
+            return TransportResult("completed", "{")
+        bad = {"technical": "가설을 검증한 뒤 최종 모델을 선택했습니다.",
+               "wrong_numbers": "방문객 수는 평균 777명 차이가 납니다.",
+               "approval": "업무에 즉시 적용하세요."}[outcome]
+        return TransportResult("completed", json.dumps(dict.fromkeys(("takeaway", "prepare", "record", "compare"), bad)))
+
+    prompts = Path(__file__).resolve().parents[2] / "prompts"
+    report.narrative, status = request_narrative(SimpleNamespace(send=send), prompts, _brief(report))
+    assert report.narrative is None and len(calls) == 1
+    assert status == {"budget": "token_budget_exhausted", "timeout": "timeout"}.get(outcome, "invalid")
+    assert "narrative" not in report.model_dump()
+    html = render_customer_report_html(report)
+    assert html.count("<article ") == 2 and "130건/일" in html and "새 자료로 확인하는 방법" in html
+
+
 def test_export_html_pdf_and_cli_roundtrip(tmp_path):
     report = _sample_report(living=True)
     payload_path = tmp_path / "input.json"
@@ -186,6 +251,44 @@ def test_consultation_only_explains_scope_without_promising_predictions(status, 
         assert all(item in rendered for item in ("&lt;매장&gt; 방문 수", "일별 방문 수", "현재 자료로 확인할 수 있는 범위",
                                                 "시간별 방문 수", "입장 시각", advice, "독립 평가를 진행하지 않았습니다"))
         assert "harness predict" not in rendered and "성적표" not in rendered
+
+
+def test_blocked_research_only_lists_current_questions_after_acceptance():
+    report = build_consultation_report("매출 예측", "blocked_needs_data", {
+        "decision_terms": {"action": "인력 배치", "decision_time": "전날 마감 후"},
+        "ready_for_ontology": True, "open_questions": ["매장별 다음 날 매출 예측에 동의하시나요?"],
+        "data_limitations": ["매장 일정의 확정 시점이 불분명합니다."],
+    }, unresolved=["예측할 매출 기록이 비어 있습니다."])
+    assert report.limitations == ["예측할 매출 기록이 비어 있습니다.", "매장 일정의 확정 시점이 불분명합니다."]
+    assert "동의하시나요" not in render_customer_report_html(report)
+
+
+@pytest.mark.parametrize("verdict", ["deploy_ml", "deploy_rule"])
+def test_verified_score_does_not_clear_operational_conditions(tmp_path, verdict):
+    run = tmp_path / "07_design_run"
+    run.mkdir()
+    conditions = ["영업일 확정 시점을 확인하세요.", "전날 매출의 정정 이력을 점검하세요."]
+    _write_json(tmp_path, "pipeline_summary.json", {"status": "running", "deployment_conditions": conditions})
+    _write_json(run, "report.json", {"deployment_recommendation": verdict})
+    evidence = {
+        "status": "OFFICIAL_HOLDOUT_SCORED", "deployment_recommendation": verdict,
+        "primary_metric": "mae", "strongest_baseline": "constant_mean", "metrics": {"mae": 2.0},
+        "strongest_baseline_result": {"metrics": {"mae": 3.0 if verdict == "deploy_ml" else 2.0}},
+        "official_gate_results": {"mean_max": True},
+    }
+    _write_json(run, "holdout.json", evidence)
+    report = CustomerFeedbackReport.model_validate_json(build_report_from_run(run).model_dump_json())
+    assert report.holdout_scored and report.comparisons[0].model_value == 2.0
+    assert report.deployment_recommendation is None and report.recommendation_code == "pending_operations"
+    assert report.prediction_command is None and report.prediction_template is None
+    assert report.deployment_conditions == conditions
+    for rendered in (render_customer_report_html(report), render_customer_report_markdown(report)):
+        assert all(text in rendered for text in ("독립 평가를 통과", "업무 적용 보류", *conditions))
+        assert "사용 권고" not in rendered and "input_template.csv" not in rendered
+    _write_json(run, "holdout.json", {**evidence, "official_gate_results": {"mean_max": False}})
+    failed = build_report_from_run(run)
+    assert failed.recommendation_code == "hold_needs_data_or_enrichment"
+    assert all(text in render_customer_report_markdown(failed) for text in ("기준 미달", *conditions))
 
 
 @pytest.mark.parametrize("verdict, subject", [("deploy_ml", "시범 사용 권고"), ("deploy_rule", "규칙 사용 권고")])
@@ -827,7 +930,8 @@ def test_released_holdout_error_examples_are_ranked_and_anonymous(task, targets,
     assert "id-" not in json.dumps(cases)
 
 
-def test_design_report_prints_on_one_page(tmp_path):
+@pytest.mark.parametrize("example", ["demand", "consultation", "cancellation"])
+def test_design_report_prints_on_two_pages(tmp_path, example):
     browser = find_pdf_browser()
     if browser is None:
         pytest.skip("A local Chromium browser is required for PDF export")
@@ -836,7 +940,28 @@ def test_design_report_prints_on_one_page(tmp_path):
         target="다음 날 방문객 수", action="추가 안내 인력 검토", error_importance="안내 인력 일정을 준비하는 데 씁니다.",
         error_asymmetry="과소 예측 부담이 더 큽니다.", critical_slices=["행사일"], objective_explanation="평균 절대 오차",
     )
+    if example == "consultation":
+        long_note = "예약 조건과 입장 시각 기록을 확인해 주세요. " * 60
+        report = build_consultation_report("입장 관리", "blocked_needs_data", {
+            "decision_terms": {"original_option": long_note, "action": "입장 관리", "decision_time": "개장 전"},
+            "proposed_direction": long_note, "required_additional_data": [long_note], "open_questions": [],
+        })
+        assert long_note in render_customer_report_html(report)
+    elif example == "cancellation":
+        _write_json(tmp_path, "design_package.json", {"decision_terms": {
+            "prediction_target": "호텔 예약 취소 여부", "action": "확인 전화", "decision_time": "체크인 전",
+        }})
+        _write_json(tmp_path, "report.json", {"task": "binary"})
+        _write_json(tmp_path, "holdout.json", {
+            "task": "binary", "status": "OFFICIAL_HOLDOUT_SCORED", "deployment_recommendation": "deploy_ml",
+            "primary_metric": "avg_decision_cost", "metrics": {"avg_decision_cost": 0.164587},
+            "strongest_baseline_result": {"metrics": {"avg_decision_cost": 0.251570},
+                                          "error_diagnostics": {"confusion_matrix": [[14966, 15], [5977, 2920]]}},
+            "error_diagnostics": {"confusion_matrix": [[14486, 495], [2940, 5957]]},
+        })
+        report = build_report_from_run(tmp_path)
+        assert "3,037건 더 많음" in render_customer_report_html(report)
     html_out = tmp_path / "single.html"
     pdf_out = tmp_path / "single.pdf"
     render_and_export_customer_report(report, html_path=html_out, pdf_path=pdf_out, browser_path=browser)
-    assert len(re.findall(rb"/Type\s*/Page\b", pdf_out.read_bytes())) == 1
+    assert len(re.findall(rb"/Type\s*/Page\b", pdf_out.read_bytes())) == 2

@@ -23,6 +23,7 @@
 - `fold_scores`, 최악 폴드, 주요 구간, 잔차와 표본 수를 본다. `research_memory.candidate`의 선두 코드를 바로 활용하고 코드나 진단이 부족할 때만 `inspect_candidate`로 조회한다. 시간 초과 시 계산량을 조정한다.
 - `explore_workspace`에서 `search_data.csv`로 추가 검증과 오류 분석을 자유롭게 설계한다. 라이브 CSV 읽기는 요약을 준다. `run_python`에서 회귀·이진 후보는 `error_summary('실제 ID', by='fold_id', min_n=5)`, `lab.residuals('실제 ID')`를 쓴다. 같은 행의 두 후보는 `lab.compare_features('ID1','ID2')`로 비교한다. 인과 효과로 해석하지 않는다.
 - 직접 계산한 집계는 `emit(len(df), mean_x=df.x.mean())`처럼 표본 수와 숫자만 한 번 출력한다. `lab.residuals`는 측정값의 빈칸·가려진 값을 NaN으로 두며 코드·키·그룹은 문자열로 보존한다. 실패하면 `line`, `cause`, `hint`를 보고 원인을 고친다. 같은 계산을 반복하지 않는다.
+- 탐색 CSV 열은 `df['열 이름']`으로 접근하고, 결측을 포함한 수치 열은 `to_numpy(dtype=float, na_value=np.nan)`으로 변환한다. `utc_timestamp_columns`는 `pd.to_datetime(col, utc=True)`로 읽고 UTC 기준으로 비교한다. 기간·집단을 나눈 뒤 결측과 표본 수를 확인하고 빈 구간은 인덱싱·분위수 계산에서 제외한다.
 
 ## 검증과 종료
 - `research_note`에는 필요한 관찰 줄·후보 ID, 결과, 실패 원인과 다음 가설만 짧게 남긴다. 새 노트는 이전 내용을 교체하며 null은 유지한다.

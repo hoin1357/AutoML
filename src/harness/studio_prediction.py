@@ -6,15 +6,87 @@ import pickle
 from tempfile import TemporaryDirectory
 
 import duckdb
+import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.csv as arrow_csv
+import pyarrow.parquet as pq
 
 from .model_lab import prediction
-from .studio_parquet import _quote
+from ._artifact_io import read_json, require_plain
+from ._resources import plan_resources
+from .service_ontology.prediction_review import calendar_values, daily_inputs, reviewed_run
+from .studio_parquet import _quote, prepare_parquet
 
 
 _BATCH_ROWS = 32_768
+
+
+def _observed_history(source, recipe, development):
+    """After scoring, use the customer's dated observations as history, never as new training data."""
+    require_plain(source)
+    columns = [*prediction._columns(recipe, recipe.feature_cols), recipe.target_col]
+    if source.suffix == ".parquet":
+        # Match the frozen CSV parser, especially for identifiers with leading zeros.
+        with TemporaryDirectory(dir=source.parent) as tmp, pq.ParquetFile(source) as table:
+            path = Path(tmp) / "observations.csv"
+            schema = pa.schema([table.schema_arrow.field(c) for c in columns])
+            with path.open("wb") as stream, arrow_csv.CSVWriter(stream, schema) as writer:
+                for batch in table.iter_batches(columns=columns, use_threads=False):
+                    writer.write_batch(batch)
+            frame = prediction._read_frame(path, recipe)
+    else:
+        frame = prediction._read_frame(source, recipe)[columns]
+    prediction._normalize_input_types(frame, recipe)
+    frame[recipe.target_col] = pd.to_numeric(frame[recipe.target_col], errors="raise")
+    if not np.isfinite(frame[recipe.target_col]).all() or recipe.target_maturity_days != 0:
+        raise ValueError("Complete settled observations are required.")
+    frame[recipe.target_on_col] = frame[recipe.origin_col]
+    past = frame.loc[frame[recipe.origin_col] < recipe.holdout_start, columns]
+    if not past.reset_index(drop=True).equals(development[columns].reset_index(drop=True)):
+        raise ValueError("Observed history differs from the frozen development input.")
+    return frame
+
+
+def forecast_next_day(run_dir, source, output):
+    """Build unlabelled rows only for the day following the last observed day."""
+    summary = read_json(run_dir / "pipeline_summary.json")
+    run = reviewed_run(run_dir, summary)
+    review = summary["prediction_review"]
+    recipe = run.recipe
+    if review["mode"] != "next_day" or not review["daily_inputs"]:
+        raise ValueError("A reviewed daily forecast is required.")
+    development = pickle.loads(run.read("development.pkl"))
+    rules = daily_inputs(recipe, development)
+    if not rules or rules != review["daily_inputs"]:
+        raise ValueError("Forecast fields changed after review.")
+    policy = pickle.loads(run.read("policy.pkl"))
+    subsets = prediction.all_feature_subsets(development, recipe)
+    history = _observed_history(source, recipe, development)
+    if daily_inputs(recipe, history) != rules:
+        raise ValueError("Latest observations no longer support the reviewed assumptions.")
+    origin, group = recipe.origin_col, recipe.group_col
+    last = history[origin].max()
+    columns = prediction._columns(recipe, recipe.feature_cols)
+    future = history.loc[history[origin].eq(last), columns].reset_index(drop=True)
+    future[origin] = last + pd.Timedelta(days=1)
+    calendar = calendar_values(future[origin])
+    for name, rule in rules.items():
+        if rule != "constant":
+            future[name] = calendar[rule]
+    with TemporaryDirectory(dir=source.parent) as tmp:
+        path = Path(tmp) / "next.csv"
+        future.to_csv(path, index=False)
+        rows = prediction._inputs(path, recipe, subsets["all_features"])
+    scores, _ = prediction._predict(run, recipe, rows, history, subsets, policy)
+    if len(scores) != len(future) or not np.isfinite(scores).all():
+        raise ValueError("Incomplete forecast.")
+    day = future[origin].iloc[0].date().isoformat()
+    result = pd.DataFrame({"예측일": day, "예측값": scores, "자료 기준일": last.date().isoformat(), "용도": "참고용"})
+    if group:
+        result.insert(0, "대상", prediction._safe_text(rows[group]))
+    prediction.referee._write_once(output, result.to_csv(index=False).encode("utf-8-sig"))
+    return {"rows": len(result), "date": day, "reference_only": True}
 
 
 def _blocks(cursor, batch_size):
@@ -38,7 +110,7 @@ def _batches(db, source, query, width):
     sql = "SELECT *, row_number() OVER () FROM read_parquet(?, hive_partitioning=false)"
     if query:
         sql += f" ORDER BY {_quote(query)}, row_number() OVER ()"
-    batch_size = min(_BATCH_ROWS, max(256, 500_000 // width))
+    batch_size = min(_BATCH_ROWS, plan_resources(0, width).batch_rows)
     pending = []
     with db.cursor() as reader:
         reader.execute(sql, [str(source)])
@@ -101,7 +173,9 @@ def _export(db, recipe, threshold, summary, dest):
     sql = f"SELECT {columns} FROM scored"
     if recipe.task == "multiclass":
         sql = f"SELECT {columns}, probability FROM scored"
-    if recipe.task in {"binary", "ranking"}:
+    if summary.get("reference_only"):
+        sql = f"SELECT *, '참고용' AS prediction_use FROM ({sql})"
+    elif recipe.task in {"binary", "ranking"}:
         # Apply capacity once over each complete decision scope, never per chunk.
         scope = "PARTITION BY scope" if recipe.origin_col or recipe.task == "ranking" else ""
         tie = "raw_id" if recipe.row_id_col else "row_number"
@@ -122,27 +196,39 @@ def _export(db, recipe, threshold, summary, dest):
         raise ValueError("Prediction row count changed during export.")
 
 
-def predict_new_data(run_dir, data, output):
+def predict_new_data(run_dir, data, output, *, observed_source=None):
     """Preserve the original CSV contract and publish disk-backed results only on success."""
+    study = read_json(Path(run_dir) / "pipeline_summary.json")
+    reference = study.get("status") == "pending_operations"
     if Path(data).suffix.lower() != ".parquet":
-        return prediction.predict_new_data(run_dir, data, output)
-    run = prediction._approved_run(Path(run_dir))
+        if not reference:
+            return prediction.predict_new_data(run_dir, data, output)
+        with TemporaryDirectory() as tmp:
+            source = Path(tmp) / "input.parquet"
+            prepare_parquet([Path(data).resolve()], source)
+            return predict_new_data(run_dir, source, output, observed_source=observed_source)
+    run = reviewed_run(Path(run_dir), study) if reference else prediction._approved_run(Path(run_dir))
     development = pickle.loads(run.read("development.pkl"))
     policy = pickle.loads(run.read("policy.pkl"))
     recipe = prediction.referee._frozen_recipe(run.recipe, policy, development)
     subsets = prediction.all_feature_subsets(development, recipe)
+    if reference and observed_source and study["prediction_review"]["mode"] == "next_day":
+        development = _observed_history(observed_source, recipe, development)
     source, target = Path(data).resolve(strict=True), Path(output).absolute()
     target.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=target.parent) as tmp:
         dest = Path(tmp) / "predictions.csv"
-        config = dict(threads=1, memory_limit="512MB", temp_directory=tmp,
+        memory_mb = plan_resources(0, len(recipe.feature_cols)).memory_mb
+        config = dict(threads=1, memory_limit=f"{memory_mb}MB", temp_directory=tmp,
                       autoload_known_extensions=False, autoinstall_known_extensions=False)
         with duckdb.connect(config=config) as db:
             db.execute("SET allowed_paths = ?", [[str(source), str(dest)]])
             db.execute("SET enable_external_access = false")
             count, threshold = _score(db, source, Path(tmp) / "part.csv", run, recipe, development, subsets, policy)
             summary = dict(status="predicted", task=recipe.task, rows=count, output=str(output),
-                           deployment_recommendation=run.pre_holdout_recommendation)
+                           deployment_recommendation=None if reference else run.pre_holdout_recommendation)
+            if reference:
+                summary["reference_only"] = True
             _export(db, recipe, threshold, summary, dest)
         try:
             # Both operations fail atomically if the output name is already taken.

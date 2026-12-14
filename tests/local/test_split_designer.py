@@ -459,6 +459,36 @@ class RecordingTransport(ScriptedTransport):
         return super().send(context)
 
 
+@pytest.mark.parametrize("chronological", [False, True])
+def test_registered_plan_recompiles_identically_without_new_proposals(package, frame, tmp_path, chronological):
+    if chronological:
+        plan = chronological_plan()
+        plan.slice_specs = [{"slice_id": "busy", "column": "x", "op": "eq", "value": 1}]
+        plan.objective_spec = ObjectiveSpec(metric_id="mae")
+        settings = chronological_config()
+    else:
+        plan = SplitPlanProposal(split_mode="group_kfold", n_splits=3, confirmation_fraction=.2,
+                                 screen_fold_ids=["fold-1"], slice_specs=[], rationale="Independent groups.")
+        settings = config()
+        frame = frame.drop(columns=["origin", "target_on"])
+    path = tmp_path / "development.csv"
+    frame.to_csv(path, index=False)
+    kw = dict(package=package, data_path=path, base_config=settings, prompts_dir=PROMPTS)
+    original = design_splits_with_llm(RecordingTransport([wire(plan)]), **kw)
+    saved = json.loads(json.dumps(original["plan"], sort_keys=True))
+    transport = RecordingTransport([])
+    replay = design_splits_with_llm(transport, registered_plan=saved, **kw)
+    assert replay == {**original, "attempts": 0}
+    assert saved == original["plan"] and not transport.contexts
+
+    with pytest.raises(ValueError, match="insufficient_fold_rows"):
+        design_splits_with_llm(transport, registered_plan=saved, min_train_rows=len(frame), **kw)
+    saved["screen_fold_ids"] = ["not-registered"]
+    with pytest.raises(ValueError, match="invalid_screen_fold_ids"):
+        design_splits_with_llm(transport, registered_plan=saved, **kw)
+    assert not transport.contexts
+
+
 def test_split_metadata_preserves_lexical_query_ids(package, tmp_path):
     plan = SplitPlanProposal(split_mode="group_kfold", n_splits=2, confirmation_fraction=.25,
                              screen_fold_ids=["fold-2"], rationale="Keep full query lists.")

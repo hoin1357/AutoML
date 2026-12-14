@@ -11,6 +11,8 @@ from tempfile import TemporaryDirectory
 from .context import RoleContext
 from .transport import TransportResult, TransportStatus, wire_schema_json
 
+CODEX_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"})
+
 
 def _prompt_message(role: str, content: str, schema_name: str) -> str:
     if role == "system":
@@ -49,11 +51,11 @@ class CodexEphemeralTransport:
 
     def __init__(
         self, model: str, *, executable: str | Path = "codex",
-        reasoning_effort: str = "medium", timeout_seconds: float = 300,
+        reasoning_effort: str | None = "medium", timeout_seconds: float = 300,
     ):
         if not model.strip() or not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
             raise ValueError("A model and positive request timeout are required.")
-        if reasoning_effort not in {"minimal", "low", "medium", "high", "xhigh", "max", "ultra"}:
+        if reasoning_effort is not None and reasoning_effort not in CODEX_EFFORTS:
             raise ValueError("Unknown Codex reasoning effort.")
         resolved = shutil.which(str(executable))
         if resolved is None:
@@ -77,11 +79,12 @@ class CodexEphemeralTransport:
             workspace.mkdir()
             schema = root / "schema.json"
             final_message = root / "reply.json"
+            effort = context.reasoning_effort(self._reasoning_effort, cli=True)
             command = [
                 self._executable, "exec", "--ephemeral", "--skip-git-repo-check",
                 "--ignore-user-config", "--ignore-rules", "-s", "read-only",
                 "-C", str(workspace), *([] if self._model == "codex-default" else ["-m", self._model]),
-                "-c", f'model_reasoning_effort="{self._reasoning_effort}"',
+                *(["-c", f'model_reasoning_effort="{effort}"'] if effort else []),
                 "-c", 'approval_policy="never"', "-c", 'web_search="disabled"',
                 "-c", "project_doc_max_bytes=0",
                 "--disable", "shell_tool", "--disable", "unified_exec",

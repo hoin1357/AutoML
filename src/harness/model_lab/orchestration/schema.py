@@ -3,13 +3,31 @@
 import json
 
 from ..candidates import CandidateDesignTurn
-from ..candidates.contracts import SCHEMA_VERSION
+from ..candidates.contracts import SCHEMA_VERSION, _PUBLIC_BRANCHES, _SUBMISSION_ACTIONS, _optional_fields
 
 
+def _payload_hint(action, required):
+    # The wire schema cannot express the DTO's conditional oneOf. Use its
+    # public branches for both initial instructions and safe retry messages.
+    fields = sorted(required) + [f"{name} (optional)" for name in sorted(_optional_fields(action))]
+    signature = f"{action}({', '.join(fields)})"
+    if action in _SUBMISSION_ACTIONS:
+        signature += f" OR {action}(experiment as a JSON string)"
+    return signature
+
+
+_ACTION_PAYLOAD_HINTS = {name: _payload_hint(name, fields) for name, fields in _PUBLIC_BRANCHES.items()}
 _MAP_FIELDS = ("params", "preprocessing", "postprocess_params", "history_config", "split_options")
 _ACTION_FIELD_DESCRIPTIONS = {
-    "action": "Set all unused fields to null. screen_candidate (fast) and submit_candidate (full) require exactly one of source_code or experiment.",
-    "workspace": "Only explore_workspace: list_files, read_file (relative path, optional lines) or run_python (code).",
+    "action": (
+        "Set all unused fields to null. screen_candidate (fast) and submit_candidate (full) require exactly one "
+        "of source_code or experiment. Use these payload fields for each action.\n"
+        + "\n".join(_ACTION_PAYLOAD_HINTS.values())
+    ),
+    "workspace": (
+        "Only explore_workspace. Use list_files(), read_file(relative path, optional start_line and end_line) "
+        "or run_python(code)."
+    ),
     "source_code": "Full Python module: fit(train_df, target_col, context), predict(eval_df, model_state, context).",
     "experiment": (
         "JSON string. Use estimator_id, parent_bundle_id, or members (1–3 Search IDs with weighting and calibration). "
@@ -20,8 +38,8 @@ _ACTION_FIELD_DESCRIPTIONS = {
     "research_note": "Optional short replacement note on hypotheses, failures and next steps. Null keeps it.",
     "family_id": "Optional with source_code.",
     "required_libraries": "Optional distribution names with source_code. Approval requires request_library.",
-    "bundle_ids": "Only inspect_candidate: saved screen or full IDs from this run.",
-    "component_ids": "Only inspect_component.",
+    "bundle_ids": "Only inspect_candidate. Provide a non-empty list of saved screen or full IDs from this run.",
+    "component_ids": "Only inspect_component. Provide a non-empty list of component names and leave reason null.",
     "package_name": "Only request_library.",
     "import_name": "Only request_library.",
     "expected_gain": "Only request_library.",
@@ -33,6 +51,15 @@ _ACTION_FIELD_DESCRIPTIONS = {
         "Required for request_library, needs_enrichment, stop_and_promote (results, expected gain, budget). Optional for deploy_rule."
     ),
 }
+
+
+def action_repair_hint(action):
+    hint = _ACTION_PAYLOAD_HINTS.get(action)
+    if not hint:
+        return ""
+    details = [_ACTION_FIELD_DESCRIPTIONS[name] for name in sorted(_PUBLIC_BRANCHES[action])
+               if name in {"workspace", "bundle_ids", "component_ids"}]
+    return " ".join([f" Use {hint}. Set all unused fields to null.", *details])
 
 
 def candidate_design_schema() -> dict:

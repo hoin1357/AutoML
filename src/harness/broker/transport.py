@@ -135,6 +135,12 @@ def send_attempt(transport: APITransport, context: RoleContext) -> TransportResu
     try:
         try:
             response = transport.send(context)
+        except RuntimeError as error:
+            # A host budget refusal happened before a provider request. Do not log
+            # a phantom failed call with unknown usage.
+            if getattr(error, "budget_status", None) in {"token_budget_exhausted", "runtime_exhausted"}:
+                record = None
+            raise
         except TimeoutError:
             response = TransportResult("timeout")
         except OSError:
@@ -178,13 +184,14 @@ class OpenAIResponsesTransport:
     endpoint = "https://api.openai.com/v1"
 
     def __init__(
-        self, model: str, *, max_output_tokens: int, timeout_seconds: float = 90,
+        self, model: str, *, max_output_tokens: int | None, timeout_seconds: float = 90,
         api_key: str | None = None, client_factory: Callable | None = None,
         reasoning_effort: str | None = None,
     ):
         if (
-            not isinstance(model, str) or not model.strip() or type(max_output_tokens) is not int
-            or max_output_tokens < 1 or not math.isfinite(timeout_seconds) or timeout_seconds <= 0
+            not isinstance(model, str) or not model.strip()
+            or (max_output_tokens is not None and (type(max_output_tokens) is not int or max_output_tokens < 1))
+            or not math.isfinite(timeout_seconds) or timeout_seconds <= 0
         ):
             raise ValueError("A model and positive request limits are required")
         self._model = model
@@ -240,6 +247,9 @@ class OpenAIResponsesTransport:
 
         try:
             messages = [{"role": role, "content": content} for role, content in context.messages]
+            effort = context.reasoning_effort(self._reasoning_effort)
+            limits = (self._max_output_tokens, context.max_output_tokens)
+            output_limit = min((value for value in limits if value is not None), default=None)
             response = create(
                 model=self._model,
                 input=messages,
@@ -250,9 +260,9 @@ class OpenAIResponsesTransport:
                     "schema": json.loads(wire_schema_json(context, messages)),
                 }},
                 store=False,
-                max_output_tokens=min(self._max_output_tokens, context.max_output_tokens or self._max_output_tokens),
+                **({"max_output_tokens": output_limit} if output_limit is not None else {}),
                 **({"timeout": min(self._timeout_seconds, context.timeout_seconds)} if context.timeout_seconds else {}),
-                **({"reasoning": {"effort": self._reasoning_effort}} if self._reasoning_effort else {}),
+                **({"reasoning": {"effort": effort}} if effort else {}),
             )
         except Exception as error:
             code = getattr(error, "status_code", None)

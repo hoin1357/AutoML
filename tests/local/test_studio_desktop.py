@@ -3,7 +3,6 @@ import csv
 import gzip
 import io
 import json
-import os
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -71,9 +70,45 @@ def test_native_drop_only_accepts_pipe_paths_once_and_appends_to_selection(tmp_p
         result = client.post(endpoint, json={"mode": "drop", "drop_id": "add", "ticket": listing["ticket"]}).json()
         assert result["entries"][:2] == listing["entries"]
         assert [e["name"] for e in result["entries"][2:]] == [last.name]
-        choice = {"ticket": result["ticket"], "indices": [2, 1], "large": True}
+        monkeypatch.setattr("harness.studio_data._MAX_BYTES", data.stat().st_size)
+        choice = {"ticket": result["ticket"], "indices": [2, 1]}
         profile = client.post("/api/desktop/import", json=choice).json()
-        assert profile["large"] and profile["files"] == [last.name, data.name] and profile["rows"] == 4000
+        assert profile["files"] == [last.name, data.name] and profile["rows"] == 4000
+        assert [t["rows"] for t in profile["tables"]] == [2000, 2000]
+        draft = tmp_path / "projects" / ".drafts" / profile["id"]
+        selected = [draft / "sources" / studio_desktop.source_name(i, t) for i, t in enumerate(profile["tables"])]
+        assert studio_desktop.prepare_selected(selected, tmp_path)["storage"] == "parquet"
+
+
+def test_native_progress_weights_files_and_waits_for_draft(tmp_path, monkeypatch):
+    from harness.studio_progress import current_upload
+
+    monkeypatch.setenv("AUTOML_DESKTOP", "1")
+    monkeypatch.setattr("harness.studio_data._MAX_BYTES", 1)
+    first = _sample(tmp_path)
+    second = tmp_path / "second.csv"
+    second.write_bytes(first.read_bytes() * 3)
+    start = studio_desktop.prepare_selected
+    save = studio._save
+    observed = []
+
+    def prepare(*args, **kwargs):
+        observed.append(current_upload.get().read())
+        return start(*args, **kwargs)
+
+    def write(path, value):
+        observed.append(current_upload.get().read())
+        return save(path, value)
+
+    monkeypatch.setattr(studio_desktop, "prepare_selected", prepare)
+    monkeypatch.setattr(studio, "_save", write)
+    with _client(tmp_path, files=[first, second]) as client:
+        ticket = client.post("/api/desktop/pick", json={"mode": "drop", "drop_id": "files"}).json()["ticket"]
+        key = "a" * 32
+        result = client.post("/api/desktop/import?progress=" + key, json={"ticket": ticket, "indices": [0, 1]})
+        assert result.is_success and all(t["storage"] == "parquet" for t in result.json()["tables"])
+        assert observed == [0, 25, 99]
+        assert client.get("/api/progress/" + key).json() == {"percent": 100}
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows standard input pipe")
@@ -192,15 +227,19 @@ def test_native_zip_lists_tables_and_extracts_only_selected_files(tmp_path, monk
         assert [(f["folder"], f["name"]) for f in picked["entries"]] == [
             ("주문.zip/1월", "sales.csv.gz"), ("주문.zip/2월", "sales.csv"), ("주문.zip/unused", "test.csv")]
         assert picked["entries"][1]["size"] == len(b"id,y\n002,4\n")
-        body = {"ticket": picked["ticket"], "indices": [1, 0], "large": True}
-        info = client.post("/api/desktop/import", json=body).json()
+        monkeypatch.setattr("harness.studio_data._MAX_BYTES", 8)
+        body = {"ticket": picked["ticket"], "indices": [1, 0]}
+        key = "d" * 32
+        info = client.post("/api/desktop/import?progress=" + key, json=body).json()
+        assert client.get("/api/progress/" + key).json() == {"percent": 100}
         assert opened == ["2월/sales.csv", "1월/sales.csv.gz"]
         assert info["files"] == ["sales.csv", "sales.csv.gz"] and info["rows"] == 2
         draft = tmp_path / "projects" / ".drafts" / info["id"]
-        assert {p.name for p in draft.iterdir()} == {"profile.json", "input.parquet"}
+        assert {p.name for p in draft.iterdir()} == {"profile.json", "sources"}
+        assert [table["storage"] for table in info["tables"]] == ["parquet", "parquet"]
         with duckdb.connect() as db:
-            assert db.execute("select id from read_parquet(?)", [str(draft / "input.parquet")]).fetchall() == [
-                ("002",), ("001",)]
+            assert [db.execute("select id from read_parquet(?)", [str(draft / f"sources/{i}.parquet")]).fetchone()
+                    for i in range(2)] == [("002",), ("001",)]
         data.write_bytes(b"changed")
         assert client.post("/api/desktop/import", json=body).status_code == 400
 
@@ -227,7 +266,7 @@ def test_tsv_and_gzip_switch_to_disk_after_expansion(tmp_path, monkeypatch):
     second.write_bytes(gzip.compress(b"id,item\n" + b"002,tea\n" * 100))
     monkeypatch.setattr("harness.studio_data._MAX_BYTES", first.stat().st_size + second.stat().st_size)
     profile = studio_desktop.prepare_selected([first, second], tmp_path)
-    assert profile["large"] and profile["rows"] == 101
+    assert profile["storage"] == "parquet" and profile["rows"] == 101
     dest = tmp_path / "input.parquet"
     with duckdb.connect() as db:
         assert db.execute("SELECT * FROM read_parquet(?) LIMIT 2", [str(dest)]).fetchall() == [
@@ -268,37 +307,42 @@ def test_large_partition_preserves_every_row_and_boundaries(tmp_path, mode, key)
                 assert max(fit) < min(valid) and max(valid) < min(final)
 
 
-def test_large_project_local_training_report_and_prediction(tmp_path, monkeypatch):
+def test_legacy_local_project_preserves_report_and_prediction(tmp_path, monkeypatch):
     monkeypatch.setenv("AUTOML_DESKTOP", "1")
     data = _sample(tmp_path)
     monkeypatch.setattr(studio_desktop, "_choose", lambda mode: [str(data)])
     monkeypatch.setattr(studio_worker, "_transport", lambda *a: pytest.fail("Unexpected network request"))
     monkeypatch.setattr("harness.studio_large_model._gpu_memory", lambda: 0)
 
-    def launch(folder, settings):
-        assert settings["provider"] == "local" and "key" not in settings
-        assert studio_worker.run(folder, settings) == 0
-        return SimpleNamespace(pid=os.getpid(), poll=lambda: 0)
-
-    monkeypatch.setattr(studio, "_launch", launch)
     low, high, invalid = tmp_path / "low.tsv", tmp_path / "high.csv.gz", tmp_path / "invalid.csv"
     low.write_bytes(b"x\n1\n")
     high.write_bytes(gzip.compress(b"x\n95\n"))
     invalid.write_bytes(b"x\n1\nbad-number\n")
     with _client(tmp_path, new=[high, low, invalid]) as client:
         ticket = client.post("/api/desktop/pick", json={"mode": "files"}).json()["ticket"]
-        opts = {"ticket": ticket, "indices": [0], "large": True}
+        monkeypatch.setattr("harness.studio_data._MAX_BYTES", 100)
+        opts = {"ticket": ticket, "indices": [0]}
         profile = client.post("/api/desktop/import", json=opts).json()
-        assert profile["large"]
+        assert profile["storage"] == "parquet" and "large" not in profile
         draft = tmp_path / "projects" / ".drafts" / profile["id"]
         assert (draft / "input.parquet").is_file() and not (draft / "input.csv").exists()
         config = dict(mode="time", origin="week", features=["x"], target="revenue", task="regression")
         body = dict(draft=profile["id"], name="test", message="predict", consent=True,
                     max_seconds=900, max_tokens=20000)
-        for bad in (dict(features=["revenue"]), dict(features=["x", "x"]), dict(origin="revenue"),
-                    dict(features=["does_not_exist"]), dict(advice="no")):
-            assert client.post("/api/projects", json={**body, "options": {**config, **bad}}).status_code == 400
-        project = client.post("/api/projects", json={**body, "options": config}).json()
+        # New projects may not bypass consultation via the obsolete local training settings.
+        assert client.post("/api/projects", json={**body, "options": config}).status_code == 400
+        folder = tmp_path / "projects" / profile["id"]
+        folder.mkdir()
+        (draft / "input.parquet").rename(folder / "input.parquet")
+        profile.pop("storage")
+        profile["large"] = True
+        meta = dict(**body, id=profile["id"], profile=profile, large=True, filename=profile["filename"],
+                    config=studio_large.large_config(profile, config), created=1)
+        studio._save(folder / "meta.json", meta)
+        session = studio_worker._Session(folder, meta, None, dict(status="running", tokens=0, messages=[]))
+        studio_large.run_large(session)
+        session.publish(status="completed")
+        project = client.get("/api/projects/" + profile["id"]).json()
         assert project["status"] == "completed" and project["report"] and project["can_predict"]
         assert project["large_result"]["train_rows"] == 1600
         base = "/api/projects/" + project["id"]

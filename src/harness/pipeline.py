@@ -52,24 +52,7 @@ def _infer_task(path, target, kind, classes):
     return "multiclass" if categorical else "regression"
 
 
-def _blocking_conditions(intake):
-    ontology = intake.ontology
-    # A single action may be recorded under a technical ID rather than its
-    # customer-facing description. For multiple actions, match the agreed scope.
-    terms = intake.agreement["handoff"]["decision_terms"]
-    action = terms["action"].casefold().strip()
-    matches = [a for a in ontology.actions
-               if action in {a.action_id.casefold(), a.description.casefold().strip()}]
-    if not matches:
-        targets = {item["column"] for item in terms["outcome_columns"]}
-        matches = [a for a in ontology.actions if targets.intersection(a.required_properties)] or ontology.actions
-    ids = {a.action_id for a in matches}
-    blocked = {gap for a in matches for gap in a.blocked_by_gaps}
-    return tuple(gap.description for gap in ontology.gaps
-                 if gap.gap_id in blocked or ids.intersection(gap.blocks_tasks))
-
-
-def _execution_config(config, package, partition, development_path):
+def _execution_config(config, package, partition, development_path, *, profile=None):
     from .model_lab._referee_data import ROLLING_OBSERVED, validate_static_ranking_split
     from .model_lab.design_package import _target_type
 
@@ -110,6 +93,33 @@ def _execution_config(config, package, partition, development_path):
         config.setdefault("history_policy", ROLLING_OBSERVED)
         if "available_on" in columns:
             config.setdefault("available_on_col", "available_on")
+        # The time split is already sealed. Bind the approved series identifier
+        # as metadata so lag baselines do not pool unrelated entities.
+        grain = (package.decision_terms or {}).get("grain_columns") or []
+        table = target_source["table_id"]
+        origin = config["origin_col"]
+        if (profile and config["task"] == "regression" and "group_col" not in config and len(grain) == 2
+                and all(isinstance(ref, dict) and ref.get("table_id") == table for ref in grain)
+                and "consultation_receipt" in package.agreement):
+            from .contracts.consultation import _scope_keys
+
+            keys = {ref["column"] for ref in grain}
+            excluded = _scope_keys(package.agreement["handoff"].get("excluded_inputs") or [])
+            reserved = {target, *auxiliary, *package.approved_inputs, *package.feature_available_on.values(),
+                        *(config.get(k) for k in ("row_id_col", "cohort_on_col", "target_on_col", "available_on_col"))}
+            if len(keys) == 2 and origin in keys and keys <= columns:
+                group, = keys - {origin}
+                # A unique row identifier has no time series and should never
+                # become a mandatory input to future predictions.
+                repeated = any(
+                    col["name"] == group and 1 < col.get("column_profile", {}).get("distinct_count", 0) < src["rows"]
+                    for src in profile["tables"] if src["table_id"] == table for col in src["columns"]
+                )
+                if (repeated and group not in reserved and not _scope_keys([group, f"{table}.{group}"]) & excluded
+                        and any(entity["status"] == "materialized" and set(entity["key"]) == keys
+                                and any(target_source in prop["sources"] for prop in entity["properties"])
+                                for entity in package.ontology["entities"])):
+                    config["group_col"] = group
     elif partition.metadata["strategy"] == "group_kfold":
         config["split_mode"] = "group_kfold"
     validate_static_ranking_split(config["task"], partition.metadata["strategy"], config.get("group_col"))
@@ -154,7 +164,7 @@ def _add_attempt(usage, attempt):
 
 
 @contextmanager
-def _stage(summary, name, directory):
+def _stage(summary, name, directory, *, prior_attempts=()):
     steps = summary["stages"]
     record = steps[name] = {"status": "running", "directory": directory.name, "llm_usage": _empty_usage()}
     path = directory.parent / "pipeline_summary.json"
@@ -174,14 +184,28 @@ def _stage(summary, name, directory):
             "schema_bytes": wire_sizes.get("schema_bytes", original_bytes),
             **{field: getattr(result, field, None) for field in _TOKEN_FIELDS},
         }
-        schema_usage = usage["by_schema"].setdefault(context.schema_name, _empty_usage())
-        for counters in (usage["total"], schema_usage, record["llm_usage"]):
+        save_attempt(attempt)
+
+    def save_attempt(attempt):
+        usage = summary["llm_usage"]
+        schema_usage = usage["by_schema"].setdefault(attempt["schema"], _empty_usage())
+        stage_usage = (usage.setdefault("previous_runs", _empty_usage()) if attempt.get("previous_run")
+                       else record["llm_usage"])
+        for counters in (usage["total"], schema_usage, stage_usage):
             _add_attempt(counters, attempt)
         with (directory.parent / "llm_attempts.jsonl").open("a", encoding="utf-8") as stream:
             stream.write(json.dumps(attempt, separators=(",", ":")) + "\n")
         _dashboard.update()
 
     try:
+        for attempt in prior_attempts:
+            if isinstance(attempt, dict):
+                if ((attempt["stage"] != name and not attempt.get("previous_run"))
+                        or attempt["call"] != summary["llm_usage"]["total"]["calls"] + 1):
+                    raise ValueError("Prior attempts must form the recorded intake prefix.")
+                save_attempt(attempt)
+            else:
+                record_attempt(*attempt)
         with observe_attempts(record_attempt):
             yield record
     except Exception as error:
@@ -197,13 +221,21 @@ def _stage(summary, name, directory):
         _dashboard.update()
 
 
-def _finish_pipeline(output, summary, status, build_report, pdf):
-    from .reporting.customer_report import render_and_export_customer_report
+def _finish_pipeline(output, summary, status, build_report, pdf, *, service_client=None, prompts_dir=None):
+    from .reporting.customer_report import _brief, render_and_export_customer_report
+    from .reporting._narrative import request_narrative
 
     report_dir = output / "08_report"
     with _stage(summary, "customer_report", report_dir) as step:
         report_dir.mkdir()
         report = build_report()
+        step["narrative"] = "not_approved"
+        if status == "pending_operations":
+            from .service_ontology.prediction_review import review_prediction
+
+            step["prediction_review"] = review_prediction(service_client, output, summary, report, report_dir)
+            if report.prediction_template:
+                step["input_template"] = report.prediction_template
         if summary.get("deployment_recommendation") in {"deploy_ml", "deploy_rule"}:
             from .model_lab.prediction import prediction_columns
 
@@ -211,6 +243,12 @@ def _finish_pipeline(output, summary, status, build_report, pdf):
             with (report_dir / "input_template.csv").open("x", encoding="utf-8-sig", newline="") as stream:
                 csv.writer(stream).writerow(columns)
             step["input_template"] = "08_report/input_template.csv"
+            if not getattr(service_client, "live", False):
+                step["narrative"] = "offline"
+            elif summary["llm_usage"]["total"]["unknown_usage_calls"]:
+                step["narrative"] = "usage_missing"
+            else:
+                report.narrative, step["narrative"] = request_narrative(service_client, prompts_dir, _brief(report))
         render_and_export_customer_report(
             report, md_path=report_dir / "customer_report.md", html_path=report_dir / "customer_report.html",
             json_path=report_dir / "customer_report.json", pdf_path=report_dir / "customer_report.pdf" if pdf else None,
@@ -224,13 +262,76 @@ def _finish_pipeline(output, summary, status, build_report, pdf):
     return summary
 
 
+def _restore_search(output, prior, package, contract, development_sha256):
+    """Copy only verified Search artifacts into a new run after an interruption."""
+    import re
+    import shutil
+    from .contracts.common import canonical_sha256
+    from .model_lab import referee
+    from .model_lab.orchestration.journal import read_design_journal
+    from .service_ontology.search_eda import load_search_eda
+
+    name = prior["design_archive"]
+    if not re.fullmatch("interrupted-[a-f0-9]{32}", name):
+        raise ValueError("Invalid interrupted study reference.")
+    archive = output.parent / name
+    source = archive / "07_design_run"
+    eda = archive / "06_search_eda/search_eda"
+    for path in (archive, source, eda.parent, eda, source / "design_journal.jsonl"):
+        require_plain(path)
+    saved, _ = read_design_journal(source / "design_journal.jsonl")
+    if (not saved or canonical_sha256(saved) != prior["resume_design"]
+            or saved["confirmation"] is not None or saved["selected_bundle_id"] is not None
+            or saved["binding"]["development"] != development_sha256
+            or saved["binding"]["contract"] != canonical_sha256(contract.model_dump(mode="json"))):
+        raise ValueError("Interrupted design does not match this study.")
+    dest = output / "07_design_run"
+    dest.mkdir()
+    target = output / "06_search_eda/search_eda"
+    target.mkdir(parents=True)
+    for filename in ("ontology.json", "search_eda.json"):
+        require_plain(eda / filename)
+        shutil.copyfile(eda / filename, target / filename)
+    checked = load_search_eda(dest, package, contract, development_sha256, search_eda_dir=target)
+    if saved["binding"]["search_eda"] != checked.digest():
+        raise ValueError("Interrupted exploration does not match this study.")
+
+    def copy_plain(src, dst):
+        require_plain(src)
+        if src.is_dir():
+            dst.mkdir()
+            for item in src.iterdir():
+                copy_plain(item, dst / item.name)
+        else:
+            shutil.copyfile(src, dst)
+
+    for filename in ("design_journal.jsonl", "bundles", "screen_bundles", "search"):
+        if (source / filename).exists():
+            copy_plain(source / filename, dest / filename)
+    for row in (*saved["candidates"], *saved["screened_candidates"]):
+        ident = row["bundle_id"]
+        search = row.get("search_run")
+        if (not re.fullmatch("candidate-[a-f0-9]{24}", ident)
+                or search and not re.fullmatch(f"search/(?:engine-[0-9]+/)?{ident}", search)):
+            raise ValueError("Invalid archived model location.")
+        if search and row["evaluation_status"] == "completed":
+            files, _ = referee._open_run(dest / search, check_engine=True)
+            for filename in files:
+                if Path(filename).name != filename:
+                    raise ValueError("Invalid archived Search file.")
+                referee._snapshot(dest / search, files, filename)
+    receipt = read_json(target / "search_eda.json")
+    return {"search_rows": receipt["search_rows"], "observations_added": len(receipt["observations"]),
+            "ontology": target / "ontology.json", "receipt": target / "search_eda.json"}, saved["budget"]
+
+
 @_dashboard.monitor()
 def run_pipeline(
     *, output_dir: str | Path, service_client, data=None, sources=None, customer_card=None,
     customer_client=None, agreement=None, config=None, primary_table=None, holdout=None,
     holdout_start=None, holdout_sha256=None, offline=False, no_public_data=False, pdf=False, evaluate_holdout=True,
     ontology_options=None, design_budget=None, max_attempts=3, intake_max_attempts=4, search_eda_max_turns=12,
-    split_min_train_rows=20, split_min_val_rows=5, root=None,
+    split_min_train_rows=20, split_min_val_rows=5, root=None, intake_attempts=(), max_consultation_turns=8,
 ) -> dict:
     """Run one new forecast case and return the persisted JSON summary.
 
@@ -239,7 +340,7 @@ def run_pipeline(
     settings dict or JSON path. A new run directory is required so earlier stage
     receipts and one-time evaluation claims can't be replaced by a retry.
     """
-    from ._pipeline_intake import (IntakeConclusion, _prepared_agreement, _validate_consultation_source,
+    from ._pipeline_intake import (IntakeConclusion, _blocking_conditions, _prepared_agreement, _validate_consultation_source,
                                    attach_modeling_tables, resolve_sources, run_intake)
     from ._pipeline_partition import partition_dataset
     from .model_lab import referee
@@ -320,23 +421,28 @@ def run_pipeline(
             holdout_sha256=holdout_sha256 or config.get("holdout_sha256"), split_mode=config.get("split_mode"),
             task=config.get("task") or _objective_task(config.get("objective_spec")),
         )
+        if (prior := getattr(service_client, "consultation_prefix", None)) and prior["partition"] != partition.metadata:
+            raise ValueError("Cannot resume a consultation with a different partition.")
         atomic_json(split_dir / "data_partition.json", partition.metadata)
         step["partition_receipt"] = "05_splits/data_partition.json"
     paths = {**paths, primary_table: partition.development_path}
-    with _stage(summary, "intake", output / "02_consultation") as step:
+    with _stage(summary, "intake", output / "02_consultation", prior_attempts=intake_attempts) as step:
         intake = run_intake(
             source_paths=paths, primary_table=primary_table, agreement=agreement, customer_card=customer_card,
             service_client=service_client, customer_client=customer_client, output_dir=output, root=root,
             offline=offline or no_public_data, ontology_options=ontology_options, reserved_source_paths=reserved_paths,
-            intake_max_attempts=intake_max_attempts,
+            has_decision_clock=bool(config.get("origin_col") or partition.time_column),
+            intake_max_attempts=intake_max_attempts, max_consultation_turns=max_consultation_turns,
         )
         step.update(profile="01_profile", consultation="02_consultation")
         if (output / "03_ontology").is_dir():
             step.update(directory="03_ontology", ontology="03_ontology")
     if isinstance(intake, IntakeConclusion):
         return conclude(intake)
-    if blockers := _blocking_conditions(intake):
+    if blockers := _blocking_conditions(intake.ontology, intake.agreement["handoff"]["decision_terms"]):
         return conclude(IntakeConclusion("blocked_needs_data", intake.agreement["handoff"], blockers))
+    if intake.deployment_conditions:
+        summary["deployment_conditions"] = list(intake.deployment_conditions)
     package_dir = output / "04_package"
     package_path = package_dir / "design_package.json"
     with _stage(summary, "build_package", package_dir) as step:
@@ -347,13 +453,16 @@ def run_pipeline(
         step["design_package"] = "04_package/design_package.json"
 
     with _stage(summary, "design_splits", split_dir) as step:
+        from .model_lab.referee import check_registered_recipe
+
+        registration = (prior or {}).get("registration")
         holdout_identity = partition.metadata.get("holdout_identity_sha256", partition.holdout_sha256)
         partition = attach_modeling_tables(
             intake, partition, output_dir=output, origin_column=config.get("origin_col") or partition.time_column,
             outcome_bindings=package.outcome_bindings, approved_inputs=package.approved_inputs + package.history_only_inputs,
         )
         development_path = partition.development_path
-        base = _execution_config(config, package, partition, development_path)
+        base = _execution_config(config, package, partition, development_path, profile=intake.profile)
         if holdout_identity != partition.holdout_sha256:
             base["holdout_identity_sha256"] = holdout_identity
             atomic_json(split_dir / "modeling_partition.json", partition.metadata)
@@ -362,11 +471,23 @@ def run_pipeline(
                 service_client, package=package, data_path=development_path, base_config=base,
                 prompts_dir=root / "prompts", max_attempts=max_attempts,
                 min_train_rows=split_min_train_rows, min_val_rows=split_min_val_rows,
+                **({"registered_plan": registration["plan"]} if registration else {}),
             )
         except UnresolvedEvaluationCriteria as error:
             step["outcome"] = "evaluation_criteria_unresolved"
             return conclude(IntakeConclusion(step["outcome"], intake.agreement["handoff"], error.limitations))
+        if conditions := result["metadata"].get("deployment_conditions"):
+            summary.setdefault("deployment_conditions", []).extend(conditions)
         contract = result["contract"]
+        if registration:
+            if (result["recipe"] != registration["recipe"]
+                    or contract.model_dump(mode="json") != registration["contract"]):
+                raise ValueError("Revalidated study differs from the registered evaluation.")
+            step["registration_reused"] = True
+        # Check before EDA can see a different Search window, and before any
+        # model requests. The referee still verifies and claims atomically.
+        check_registered_recipe({holdout_identity, partition.holdout_sha256},
+                                partition.metadata["development_sha256"], result["recipe"])
         contract_path = split_dir / "execution_contract.json"
         recipe_path = split_dir / "recipe.json"
         atomic_json(contract_path, contract.model_dump(mode="json"))
@@ -378,10 +499,15 @@ def run_pipeline(
                     split_plan="05_splits/split_plan.json", recipe="05_splits/recipe.json")
 
     with _stage(summary, "search_eda", output / "06_search_eda") as step:
-        eda = explore_search(
-            service_client, design_package=package, execution_contract=contract, development_path=development_path,
-            output_dir=output / "06_search_eda", prompts_dir=root / "prompts", max_turns=search_eda_max_turns,
-        )
+        resume = bool(registration and prior.get("resume_design"))
+        if resume:
+            eda, saved_budget = _restore_search(output, prior, package, contract, partition.metadata["development_sha256"])
+            step["restored"] = True
+        else:
+            eda = explore_search(
+                service_client, design_package=package, execution_contract=contract, development_path=development_path,
+                output_dir=output / "06_search_eda", prompts_dir=root / "prompts", max_turns=search_eda_max_turns,
+            )
         eda_path = Path(eda["ontology"])
         step.update(search_rows=eda["search_rows"], observations_added=eda["observations_added"],
                     ontology=str(eda_path.relative_to(output)), receipt=str(Path(eda["receipt"]).relative_to(output)))
@@ -393,8 +519,16 @@ def run_pipeline(
             design_budget = design_budget()
         if offline or no_public_data:
             design_budget = (design_budget or DesignBudget()).model_copy(update={"allow_library_install": False})
+        if resume:
+            # Controller usage is cumulative across restarts. Studio independently
+            # enforces the remaining project-wide time and token limits.
+            design_budget = design_budget.model_copy(update={
+                k: saved_budget[k] for k in ("max_tokens", "max_runtime_seconds")
+            })
+            step["resumed"] = True
         design = IterativeDesignController(service_client, prompts_dir=root / "prompts", budget=design_budget).run(
-            package_path, contract_path, development_path, run_dir, search_eda_dir=eda_path.parent,
+            package_path, contract_path, development_path, run_dir, search_eda_dir=eda_path.parent, resume=resume,
+            skip_remaining_comparisons=resume and prior.get("skip_remaining_comparisons") is True,
         )
         atomic_json(run_dir / "design_result.json", design)
         step.update(outcome=design["status"], selected_bundle_id=design.get("selected_bundle_id"),
@@ -433,8 +567,13 @@ def run_pipeline(
         step["evaluation_status"] = receipt["status"]
         holdout_fields = ("status", "reason", "pre_holdout_recommendation", "deployment_recommendation", "official_gate_results")
         summary["holdout"] = {key: receipt[key] for key in holdout_fields if key in receipt}
+        # The sealed score stays intact. Operational approval also requires the
+        # deployment checks identified during ontology research.
+        if summary.get("deployment_conditions") and status in {"deploy_ml", "deploy_rule"}:
+            status = "pending_operations"
+            summary["deployment_recommendation"] = None
 
     return _finish_pipeline(output, summary, status, lambda: build_report_from_run(
         run_dir, design_package_path=package_path, ontology_path=eda_path,
         operator_requests_path=intake.operator_requests_path,
-    ), pdf)
+    ), pdf, service_client=service_client, prompts_dir=root / "prompts")

@@ -9,6 +9,7 @@ import pyarrow.csv as arrow_csv
 import pyarrow.parquet as parquet
 
 from .studio_data import _DataError
+from .studio_progress import current_upload, watch_rows
 
 
 def _check_names(names):
@@ -32,8 +33,13 @@ def _parquet(source, dest):
         if not table.metadata.num_rows:
             raise _DataError("데이터 행이 없는 Parquet 파일입니다.")
         with dest.open("xb") as out, arrow_csv.CSVWriter(out, schema) as writer:
+            progress = current_upload.get()
+            written = 0
             for batch in table.iter_batches(batch_size=4096, use_threads=False):
                 writer.write_batch(batch)
+                if progress:
+                    written += batch.num_rows
+                    progress.update(written / table.metadata.num_rows)
 
 
 def _object(pairs):
@@ -112,16 +118,19 @@ def _json(source, dest):
                     yield row
 
         columns = {}
-        for row in rows():
+        for row in watch_rows(rows(), stream.buffer):
             columns.update(dict.fromkeys(row))
             if len(columns) > 1024:
                 raise _DataError("열은 1,024개까지 지원합니다.")
         _check_names(columns)
+        progress = current_upload.get()
+        if progress:
+            progress.advance()
         stream.seek(0)
         with dest.open("x", encoding="utf-8", newline="") as out:
             writer = csv.DictWriter(out, fieldnames=list(columns))
             writer.writeheader()
-            writer.writerows(rows())
+            writer.writerows(watch_rows(rows(), stream.buffer))
 
 
 def stage_columnar(source: Path, dest: Path) -> None:

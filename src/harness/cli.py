@@ -164,7 +164,7 @@ def execute(args, root):
     if args.command == "run-pipeline":
         return _run_pipeline(args, root)
     if args.command == "predict":
-        from .model_lab.prediction import predict_new_data
+        from .studio_prediction import predict_new_data
 
         return predict_new_data(args.run_dir, args.data, args.output)
     if args.command == "ontology":
@@ -314,6 +314,9 @@ def _run_pipeline(args, root):
         print("첫 상담에서 목표와 조건을 정합니다. 개인정보나 원본 행은 대화에 적지 마세요.\n"
               "합의 후에는 이 창을 열어 두세요. 진행 상황은 실행 폴더의 pipeline_summary.json에 기록됩니다.",
               file=sys.stderr)
+        options["public_research"] = not (args.offline or args.no_public_data) and input(
+            "AI가 필요한 추가 공개 자료를 조사해도 될까요? 공개 주제와 지역·기간 등으로 조회합니다. [예/아니요, 기본 아니요] "
+        ).strip().casefold() in {"예", "네", "y", "yes"}
     summary = run_pipeline(
         data=args.data, sources=args.sources, agreement=args.agreement, customer_card=args.customer_card,
         service_client=_make_transport(args, root), customer_client=customer, output_dir=args.output_dir,

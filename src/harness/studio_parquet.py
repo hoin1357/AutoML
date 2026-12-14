@@ -8,11 +8,12 @@ import stat
 import tempfile
 
 import duckdb
-import psutil
 
 from ._artifact_io import ArtifactIntegrityError, require_plain
+from ._resources import plan_resources
 from .studio_data import (_DATE_NAME, _DATE_VALUE, _ID_NAME, _INCOMPATIBLE_TABLES,
                           _DataError, _excel_rows, _validated_rows)
+from .studio_progress import watch_copy
 
 
 def _stage_excel(source, dest, warnings):
@@ -169,16 +170,17 @@ def prepare_parquet(sources: list[Path], dest: Path) -> dict:
                     paths[index] = Path(folder) / f"source-{index}.csv"
                     shutil.copyfile(path, paths[index])
             staged = Path(folder) / "table.parquet"
-            mb = min(2048, max(128, psutil.virtual_memory().available // 4_000_000))
-            config = dict(threads=str(min(4, os.cpu_count() or 1, max(1, mb // 384))),
-                          memory_limit=f"{mb}MB", temp_directory=folder, preserve_insertion_order="true",
+            plan = plan_resources(0, 0, size_bytes=sum(p.stat().st_size for p in paths))
+            config = dict(threads=str(min(4, plan.threads)),
+                          memory_limit=f"{plan.memory_mb}MB", temp_directory=folder, preserve_insertion_order="true",
                           autoinstall_known_extensions="false", autoload_known_extensions="false")
             with duckdb.connect(config=config) as db:
                 db.execute("SET allowed_paths = ?", [[str(p) for p in [*paths, staged]]])
                 db.execute("SET enable_external_access = false")
                 sql, args, columns = _combine(db, paths, warnings)
-                rows = db.execute(f"COPY ({sql}) TO $dest (FORMAT PARQUET, COMPRESSION ZSTD)",
-                                  dict(args, dest=str(staged))).fetchone()[0]
+                with watch_copy(db):
+                    rows = db.execute(f"COPY ({sql}) TO $dest (FORMAT PARQUET, COMPRESSION ZSTD)",
+                                      dict(args, dest=str(staged))).fetchone()[0]
                 if not rows:
                     raise _DataError("열 이름과 데이터가 한 행 이상 있는 파일을 선택하세요.")
                 profile = _profile(db, staged, columns, rows, warnings)

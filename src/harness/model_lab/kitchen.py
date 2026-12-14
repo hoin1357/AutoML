@@ -5,6 +5,7 @@ from collections.abc import Iterable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+import io
 import json
 import keyword
 import math
@@ -365,15 +366,38 @@ class _WorkerResponse(tuple):
         return result
 
 
+def _batch_timeout(batches, timeout):
+    """Scale the default worker deadline for repeated, independently isolated predictions."""
+    if timeout != DEFAULT_WORKER_TIMEOUT_SECONDS or len(batches) < 2:
+        return timeout
+    # One serialized table may be replayed hundreds of times. Count the rows
+    # actually exposed at each cutoff, without materializing any history here.
+    rows = 0
+    for batch in batches:
+        if len(batch) == 3:
+            shared, _, bounds = batch[2]
+            rows += len(shared["table"]) if bounds is None else bounds[1] - bounds[0]
+    # Allow for a fresh model state per batch and the work to project and
+    # transform its history. Keep a finite watchdog even on very large jobs.
+    estimate = len(batches) * 0.5 + rows / 500_000
+    return min(timeout * 10, max(timeout, estimate))
+
+
 def _request(payload, timeout):
     if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("The kitchen timeout must be a positive finite number.")
+    timeout = _batch_timeout(payload.get("batches", ()), timeout)
     try:
         stage = _DIAGNOSTIC_STAGE.get()
         payload = {**payload, "diagnostic_stage": stage}
         if payload["mode"] == "fit":
             head = {key: value for key, value in payload.items() if key != "batches"}
-            request = pickle.dumps(head, protocol=4) + pickle.dumps(payload["batches"], protocol=4)
+            # Two independent pickles keep evaluation data out of fit. Write them
+            # into one buffer to avoid a second full-sized copy during concatenation.
+            with io.BytesIO() as stream:
+                pickle.dump(head, stream, protocol=4)
+                pickle.dump(payload["batches"], stream, protocol=4)
+                request = stream.getvalue()
         else:
             request = pickle.dumps(payload, protocol=4)
         execution_profile = payload.get("execution_profile", OFFICIAL_REPRODUCIBLE)
@@ -381,6 +405,7 @@ def _request(payload, timeout):
             answer = run_worker(request, timeout)
         else:
             answer = run_worker(request, timeout, execution_profile=execution_profile)
+        del request
         size, = struct.unpack("!Q", answer[:8])
         if not 0 < size <= len(answer) - 8:
             raise ValueError("Invalid response framing.")
@@ -466,6 +491,7 @@ def run_candidate_batches(source, train_df, batches, target_col, context, *,
     if collect_feature_importance and execution_profile == OFFICIAL_REPRODUCIBLE:
         request['collect_feature_importance'] = True
     response = _request(request, timeout)
+    del request, train
     predictions, model, weights = response
     diagnostics = getattr(response, 'training_diagnostics', {})
     importance = getattr(response, 'feature_importance', None)

@@ -5,6 +5,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from harness.model_lab import referee
 from harness.model_lab._referee_data import Fold, make_confirmation_folds, make_folds, parse_recipe, prepare_frame
 from harness.model_lab._referee_evidence import (
     score_search_slices, scoring_population, search_native_importance, search_permutation_importance,
@@ -16,6 +17,47 @@ from harness.model_lab.oof_cache import SearchOOFCache
 
 
 IDENTITY = {"contract_id": "contract", "data_sha256": "b" * 64, "bundle_id": "bundle"}
+
+
+@pytest.mark.parametrize("stage", ["confirmations", "holdouts"])
+def test_search_restart_checks_frozen_recipe_without_writing_registry(tmp_path, monkeypatch, stage):
+    ledger = tmp_path / "registry"
+    monkeypatch.setenv("HARNESS_REFEREE_LEDGER", str(ledger))
+    document = {"task": "regression", "target_col": "sales", "split_mode": "kfold",
+                "holdout_sha256": "a" * 64, "holdout_identity_sha256": "b" * 64}
+    recipe = parse_recipe(document)
+    digests = recipe.holdout_digests
+    development = "c" * 64
+    assert referee.registered_recipe(digests, development) is None
+    referee.check_registered_recipe(digests, development, document)
+    assert not ledger.exists()
+    referee._register_recipe(recipe, document, development)
+    before = {path: path.read_bytes() for path in ledger.rglob("*.json")}
+    assert referee.registered_recipe(digests, development) == document
+    assert referee.registered_recipe([digests[1]], development) == document
+    referee.check_registered_recipe(digests, development, document)
+    with pytest.raises(ValueError, match="preregistered"):
+        referee.check_registered_recipe(digests, development, {**document, "target_col": "returns"})
+    with pytest.raises(ValueError, match="preregistered"):
+        referee.registered_recipe(digests, "d" * 64)
+    with pytest.raises(ValueError, match="preregistered"):
+        referee.registered_recipe([*digests, "e" * 64], development)
+    assert {path: path.read_bytes() for path in ledger.rglob("*.json")} == before
+
+    claim = ledger / stage / f"{digests[0]}.json"
+    claim.parent.mkdir()
+    claim.write_bytes(b"{}")
+    with pytest.raises(ValueError, match="claimed"):
+        referee.registered_recipe([digests[1]], development)
+    claim.unlink()
+    alias = ledger / "preregistrations" / f"{digests[1]}.json"
+    alias.write_bytes(before[alias] + b" ")
+    with pytest.raises(ValueError, match="preregistered"):
+        referee.registered_recipe(digests, development)
+    alias.unlink()
+    with pytest.raises(ValueError, match="preregistered"):
+        referee.registered_recipe(digests, development)
+    assert not alias.exists()
 
 
 def _search(task="binary", **overrides):

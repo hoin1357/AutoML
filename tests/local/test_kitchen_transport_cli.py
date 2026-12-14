@@ -1,6 +1,9 @@
 import json
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 from harness.broker import RoleContext, provider_schema
 from harness.broker.codex_transport import CodexEphemeralTransport, _prompt_message
@@ -77,6 +80,52 @@ def test_codex_transport_uses_a_new_empty_read_only_workspace(monkeypatch):
     assert first.cached_input_tokens == 21
     assert first.reasoning_output_tokens == 3
     assert launches[0] != launches[1] and all(not path.exists() for path in launches)
+
+
+def test_codex_fallback_omits_both_overrides_and_preserves_isolation(monkeypatch):
+    def invoke(command, **options):
+        assert "-m" not in command
+        assert not any("model_reasoning_effort" in item for item in command)
+        assert {"--ephemeral", "--ignore-user-config", "--ignore-rules", "read-only"} <= set(command)
+        assert {"plugins", "hooks", "shell_tool", "apps", "unified_exec"} <= set(command)
+        Path(command[command.index("--output-last-message") + 1]).write_text("{}", encoding="utf-8")
+        return subprocess.CompletedProcess(command, 0, '{"type":"turn.completed","usage":{}}', "")
+
+    monkeypatch.setattr("harness.broker.codex_transport.shutil.which", lambda _: __file__)
+    monkeypatch.setattr("harness.broker.codex_transport.subprocess.run", invoke)
+    transport = CodexEphemeralTransport("codex-default", reasoning_effort=None)
+    assert transport.send(RoleContext((), "consultation", "TestSchema", "{}")).status == "completed"
+
+
+@pytest.mark.parametrize("configured", [None, "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"])
+def test_brief_request_limits_only_its_own_reasoning_effort(monkeypatch, configured):
+    from harness.broker.transport import OpenAIResponsesTransport
+
+    commands, requests = [], []
+
+    def invoke(command, **options):
+        commands.append([item for item in command if item.startswith("model_reasoning_effort=")])
+        Path(command[command.index("--output-last-message") + 1]).write_text("{}", encoding="utf-8")
+        return subprocess.CompletedProcess(command, 0, '{"type":"turn.completed","usage":{}}', "")
+
+    def create(**kwargs):
+        requests.append(kwargs.get("reasoning"))
+        part = SimpleNamespace(type="output_text", text="{}")
+        message = SimpleNamespace(type="message", status="completed", content=[part])
+        return SimpleNamespace(status="completed", output=[message])
+
+    monkeypatch.setattr("harness.broker.codex_transport.shutil.which", lambda _: __file__)
+    monkeypatch.setattr("harness.broker.codex_transport.subprocess.run", invoke)
+    codex = CodexEphemeralTransport("test-model", reasoning_effort=configured)
+    api = OpenAIResponsesTransport("test-model", max_output_tokens=1000, reasoning_effort=configured,
+                                   client_factory=lambda **_: SimpleNamespace(responses=SimpleNamespace(create=create)))
+    for context in (RoleContext((), "consultation", "TestSchema", "{}", brief=True),
+                    RoleContext((), "ontology", "TestSchema", "{}")):
+        assert codex.send(context).status == api.send(context).status == "completed"
+    brief = "minimal" if configured == "minimal" else "low"
+    assert commands == [[f'model_reasoning_effort="{brief}"'],
+                        [f'model_reasoning_effort="{configured}"'] if configured else []]
+    assert requests == ([{"effort": brief}, {"effort": configured}] if configured else [None, None])
 
 
 def test_cli_builds_real_responses_transport_without_network(tmp_path, monkeypatch):

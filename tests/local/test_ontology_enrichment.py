@@ -502,6 +502,32 @@ def _point_in_time_base(output):
     return pd.DataFrame(rows)
 
 
+def test_streamed_attachment_keeps_order_lineage_and_checks_late_batches(tmp_path, monkeypatch):
+    from harness._pipeline_intake import _assemble_attachment
+    from harness.model_lab import data_access
+
+    # Exercise the actual per-view row guard across a batch boundary.
+    monkeypatch.setattr(data_access, "MAX_ROWS", 50_000)
+    source = tmp_path / "rates.csv"
+    source.write_bytes(b"available_on,rate\r\n2024-01-01,2\r\n2024-01-02,3\r\n")
+    sources = [data_access.AsOfSource("rates", source, columns=("rate",), track_versions=True)]
+    payload = (b"origin,site,amount\r\n" + b"2024-01-01,001,10\r\n" * 50_000
+               + b'2024-01-02,"a\r\nb",11\r\n2024-01-01,002,12\r\n2023-12-31,003,13\r\n')
+    options = dict(origin_column="origin", base_table="ledger", outcome_columns={"amount"})
+    data, features, receipt = _assemble_attachment(payload, sources, **options, require_full_coverage=False)
+    assert data.endswith(b'2024-01-02,"a\r\nb",11,3\r\n2024-01-01,002,12,2\r\n2023-12-31,003,13,\r\n')
+    assert data.count(b"origin,site,amount,rate") == features.count(b"rate") == 1
+    assert receipt["row_count"] == 50_003
+    for field, content in (("base", payload), ("features", features), ("modeling_csv", data)):
+        assert receipt[field + "_sha256"] == hashlib.sha256(content).hexdigest()
+    join, = receipt["join_lineage"]
+    assert join["matched_rows"] == 50_002 and join["missing_rows"] == join["unmatched_rows"] == 1
+    assert join["match_rate"] == 50_002 / 50_003 and join["future_leakage_rows"] == 0
+    assert [(v["source_row"], v["matched_rows"]) for v in join["selected_versions"]] == [(1, 50_001), (2, 1)]
+    with pytest.raises(ValueError, match="lacks full point-in-time coverage"):
+        _assemble_attachment(payload, sources, **options, require_full_coverage=True)
+
+
 def test_enriched_asof_applies_source_cutoffs_and_preserves_base_order(tmp_path, public_run):
     ontology, _ = public_run
     base = _point_in_time_base(tmp_path)

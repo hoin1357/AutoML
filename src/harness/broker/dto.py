@@ -299,6 +299,9 @@ class GapProposal(StrictDTO):
     affected_entities: list[str]
     blocks_decisions: list[str]
     required_source: str
+    deployment_only: bool | None = Field(
+        default=None, description="과거 검증은 가능하나 실제 업무 적용 전에 필수 확인이 남으면 true, blocks_decisions는 []입니다.",
+    )
     resolution: Literal["service_operator"] | None = None
     data_category: OperatorDataCategory | None = None
     join_keys: list[str] | None = None

@@ -352,7 +352,7 @@ def _resolve_classes(recipe, search):
 
 def validate_split_plan(
     plan: SplitPlanProposal, frame: pd.DataFrame | bytes, package: ValidatedDesignPackage, base_config: dict, *,
-    min_train_rows: int = 20, min_val_rows: int = 5,
+    min_train_rows: int = 20, min_val_rows: int = 5, deployment_conditions: list[str] | None = None,
 ) -> ExecutionContract:
     if type(min_train_rows) is not int or type(min_val_rows) is not int or min(min_train_rows, min_val_rows) < 1:
         raise ValueError("Row minima must be positive integers.")
@@ -419,8 +419,18 @@ def validate_split_plan(
             "primary_slice_id requires a slice defined before split design.",
             "주 평가 구간의 조건을 분할 설계 전에 지정해야 합니다.",
         )
+    # A diagnostic requested in the interview is not the scoring population.
+    # Never weaken a registered slice, a primary metric, or a locked gate.
+    diagnostics = (deployment_conditions is not None and "slice_specs" not in merged
+                   and terms.get("slice_specs") is None and not merged.get("primary_slice_id")
+                   and not terms.get("primary_slice_id"))
     if plan.slice_specs is None or "slice_specs" in merged or terms.get("slice_specs") is not None:
         updates.pop("slice_specs")
+    elif diagnostics:
+        labels = _scope_keys(terms.get("critical_slices") or [])
+        visible = set(merged.get("feature_cols") or package.approved_inputs)
+        updates["slice_specs"] = [spec for spec in plan.slice_specs
+                                  if spec["column"] in visible or not _scope_keys([spec["slice_id"]]) & labels]
     for name in _BASELINE_FIELDS:
         if name in merged:
             updates.pop(name)
@@ -487,7 +497,12 @@ def validate_split_plan(
     ]
     if insufficient:
         raise _InvalidSplit("insufficient_fold_rows", insufficient)
-    _check_critical_slices(terms, recipe, folds)
+    try:
+        _check_critical_slices(terms, recipe, folds)
+    except UnresolvedEvaluationCriteria as error:
+        if not diagnostics or recipe.primary_slice_id is not None:
+            raise
+        deployment_conditions.extend(error.limitations)
     if recipe.primary_slice_id is not None:
         # Never use Confirmation composition to adapt the chosen population or splits.
         try:
@@ -530,6 +545,7 @@ def validate_split_plan(
 def design_splits_with_llm(
     transport: APITransport, *, package: ValidatedDesignPackage, data_path: Path, base_config: dict,
     prompts_dir: Path, max_attempts: int = 3, min_train_rows: int = 20, min_val_rows: int = 5,
+    registered_plan: dict | None = None,
 ) -> dict:
     if type(max_attempts) is not int or max_attempts < 1:
         raise ValueError("max_attempts must be a positive integer.")
@@ -568,6 +584,32 @@ def design_splits_with_llm(
     agreed_objective = cost_objective or terms.get("objective_spec") or base_config.get("objective_spec")
     if agreed_objective not in (None, {}):
         summary["objective_spec"] = validate_objective(task, agreed_objective).model_dump(mode="json")
+    human = package.agreement.get("consultation_receipt", {}).get("customer_source") == "human"
+
+    def compile_plan(plan, attempt):
+        conditions = []
+        contract = validate_split_plan(plan, content, package, base_config,
+                                       min_train_rows=min_train_rows, min_val_rows=min_val_rows,
+                                       deployment_conditions=conditions if human else None)
+        locked_fields = (*_BASELINE_FIELDS, "slice_specs", "objective_spec")
+        plan = plan.model_copy(update={name: getattr(contract, name) for name in locked_fields})
+        if conditions:
+            metadata["deployment_conditions"] = conditions
+        return {"plan": plan.model_dump(mode="json"), "contract": contract,
+                "recipe": execution_contract_to_referee_recipe(contract),
+                "metadata": metadata, "attempts": attempt}
+
+    if registered_plan is not None:
+        # Saved plans contain decoded JSON, not the provider's string fields.
+        # Fail closed on any drift; never ask the model to replace a registration.
+        validate_output(registered_plan, "")
+        plan = SplitPlanProposal.model_validate(registered_plan)
+        parse_search_slice_specs(plan.slice_specs)
+        result = compile_plan(plan, 0)
+        if canonical_json(result["plan"]) != canonical_json(registered_plan):
+            raise ValueError("Registered split plan differs from the validated plan.")
+        return result
+
     payload = {
         "metadata": metadata, "base_config": summary, "consultation": _consultation_summary(package, terms),
         "objective_options": {metric_id: {"params": list(metric.params), "lower_is_better": metric.lower_is_better}
@@ -577,12 +619,16 @@ def design_splits_with_llm(
     }
     validate_output(payload, "")
     instruction = split_design_instruction(prompts_dir)
+    if human and terms.get("critical_slices"):
+        instruction += ("\n전체 표본이 주 평가 대상이면 승인된 입력으로 측정 가능한 추가 구간을 모두 등록한다. "
+                        "확인할 수 없는 추가 구간은 추측하거나 대체 열을 쓰지 않고 rationale에 남긴다. "
+                        "해당 구간의 검증이 남으면 연구 결과의 업무 적용은 보류된다.")
     schema = canonical_json(split_plan_wire_schema())
     reason = _CONTRACT_FAILURE
     transport_failures = 0
     for attempt in range(1, max_attempts + 1):
         context = RoleContext((("system", instruction), ("user", canonical_json(payload))),
-                              "split_designer", "SplitPlanProposal", schema)
+                              "split_designer", "SplitPlanProposal", schema, is_recovery=attempt > 1)
         result = send_attempt(transport, context)
         if result.status != "completed":
             transport_failures += 1
@@ -606,8 +652,7 @@ def design_splits_with_llm(
             decoded = decode_split_plan(raw)
             validate_output(decoded, "")
             plan = SplitPlanProposal.model_validate(decoded)
-            contract = validate_split_plan(plan, content, package, base_config,
-                                           min_train_rows=min_train_rows, min_val_rows=min_val_rows)
+            return compile_plan(plan, attempt)
         except _InvalidSplit as exc:
             if isinstance(exc, UnresolvedEvaluationCriteria) and attempt == max_attempts:
                 raise
@@ -616,12 +661,6 @@ def design_splits_with_llm(
                 payload["fold_row_counts"] = exc.fold_row_counts
         except (ValueError, TypeError, KeyError) as exc:
             reason = _contract_error_reason(exc, SplitPlanProposal)
-        else:
-            locked_fields = (*_BASELINE_FIELDS, "slice_specs", "objective_spec")
-            plan = plan.model_copy(update={name: getattr(contract, name) for name in locked_fields})
-            return {"plan": plan.model_dump(mode="json"), "contract": contract,
-                    "recipe": execution_contract_to_referee_recipe(contract),
-                    "metadata": metadata, "attempts": attempt}
         payload["validation_error"] = reason
         try:
             validate_output(payload, "")

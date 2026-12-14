@@ -22,6 +22,7 @@ _FRAMEWORK_ERROR_MESSAGES = {
     "CatBoostError": "CatBoost reported an error during candidate execution.",
     "LightGBMError": "LightGBM reported an error during candidate execution.",
     "XGBoostError": "XGBoost reported an error during candidate execution.",
+    "MemoryError": "The candidate ran out of memory. Reduce feature expansion, model depth or ensemble size.",
     "ConvergenceWarning": "An estimator did not converge.",
 }
 TRACEBACK_ERROR_TYPES = frozenset({
@@ -29,7 +30,7 @@ TRACEBACK_ERROR_TYPES = frozenset({
     "OverflowError", "TimeoutError", "RecursionError",
     "IndexError", "KeyError", "ValueError", "TypeError", "AttributeError",
     "ZeroDivisionError", "RuntimeError", "ImportError", "NameError", "FloatingPointError",
-    "MemoryError", "LinAlgError", "NotFittedError", "InvalidParameterError", *_FRAMEWORK_ERROR_MESSAGES,
+    "LinAlgError", "NotFittedError", "InvalidParameterError", *_FRAMEWORK_ERROR_MESSAGES,
 })
 _IDENTIFIER = r"[A-Za-z_][A-Za-z_0-9]{0,63}"
 _CALLABLE = rf"{_IDENTIFIER}(?:\.{_IDENTIFIER}){{0,2}}"
@@ -39,7 +40,9 @@ _API_NAMES = frozenset({
     "regression", "binary", "multiclass", "ranking", "mse", "mae", "huber", "quantile", "logloss",
     "lightgbm", "hist_gbdt", "linear_regularized", "catboost", "xgboost",
 })
+_DEVICE_HINT = "mlkit uses seeded CPU estimators. Remove device overrides from estimator parameters."
 _API_MESSAGES = frozenset({
+    _DEVICE_HINT,
     "Prediction feature columns differ from training.",
     "Input X contains NaN.", "Input y contains NaN.",
     "Cannot set different distribution kind to the same parameter name.",
@@ -198,6 +201,10 @@ def safe_exception_message(exc_type, raw_message, *, source="", candidate_line=N
             if len(details) <= 40 and re.fullmatch(rf"\['{_IDENTIFIER}'(?:, '{_IDENTIFIER}')*\]", details):
                 params = re.findall(_IDENTIFIER, details)
                 if all(param in tokens for param in params):
+                    if label.startswith("Factory-controlled") and set(params).issubset(
+                        {"device", "device_type", "gpu_id", "task_type"}
+                    ):
+                        return _DEVICE_HINT
                     return f"{label}: {details}."
             return label + "."
 
@@ -283,7 +290,10 @@ def _materialize_history(shared, cutoff, bounds):
             selected.sort()
         table = table.iloc[selected]
     # Own the data so pandas views cannot expose any other rows or share mutations.
-    history = table.loc[:, shared["columns"]].copy(deep=True).reset_index(drop=True)
+    selected = table if list(table.columns) == shared["columns"] else table.loc[:, shared["columns"]]
+    history = selected.copy(deep=True)
+    history.columns = history.columns.copy(deep=True)
+    history.reset_index(drop=True, inplace=True)
     for column, publication in shared["publications"].items():
         clock = table[publication]
         known = clock.lt(cutoff) if eligibility["strictly_prior"] else clock.le(cutoff)
@@ -318,11 +328,23 @@ class _HistoryContext(Mapping):
 
 def predict_batches(prepare, batches, numpy):
     predictions = []
+    cached_history = None
     for index, batch in enumerate(batches):
         eval_df, context, *history = batch
         candidate, state = prepare(index)
         if history:
-            context = {**context, "history_df": _materialize_history(*history[0])}
+            # Consecutive mutation probes share the exact same history tuple.
+            # Keep only its masked projection and give each candidate private data.
+            projected = cached_history if cached_history is not None else _materialize_history(*history[0])
+            following = batches[index + 1] if index + 1 < len(batches) else ()
+            if len(following) == 3 and following[2] is history[0]:
+                cached_history = projected
+                projected = projected.copy(deep=True)
+                projected.columns = projected.columns.copy(deep=True)
+            else:
+                cached_history = None
+            context = {**context, "history_df": projected}
+            del projected
         values = numpy.asarray(candidate.predict(eval_df, state, context), dtype=float)
         if (
             values.ndim not in (1, 2)
@@ -408,7 +430,7 @@ def _model_artifact(state):
     return model, stream.digest.hexdigest()
 
 
-def execute(request, request_pipe):
+def execute(request, request_pipe, *, release_train=False):
     import numpy
 
     # The compiled code is immutable. Recreate the module and its state for each batch.
@@ -416,6 +438,14 @@ def execute(request, request_pipe):
     if request["mode"] == "fit":
         candidate = load_candidate(code)
         state = candidate.fit(request["train"], request["target_col"], request["context"])
+        visible = None
+        if request.get('collect_feature_importance') and request.get('execution_profile') != 'screen_fast':
+            outcomes = [request['target_col'], *request['context'].get('auxiliary_target_cols', ())]
+            visible = request['train'].columns.drop(outcomes)
+        if release_train:
+            # The isolated process owns this request. Drop its reference before
+            # serializing the model and loading the evaluation data.
+            del request["train"]
         model, semantic_state_sha256 = b"", None
         if request.get("execution_profile", "official_reproducible") != "screen_fast":
             model, semantic_state_sha256 = _model_artifact(state)
@@ -443,11 +473,9 @@ def execute(request, request_pipe):
             metadata["semantic_state_sha256"] = semantic_state_sha256
         from harness.model_lab.components.contracts import _training_diagnostics
         metadata['training_diagnostics'] = _training_diagnostics(state)
-        if request.get('collect_feature_importance') and request.get('execution_profile') != 'screen_fast':
+        if visible is not None:
             from harness.model_lab.components._importance import native_feature_importance
 
-            outcomes = [request['target_col'], *request['context'].get('auxiliary_target_cols', ())]
-            visible = request['train'].columns.drop(outcomes)
             metadata['feature_importance'] = native_feature_importance(state, visible)
         if isinstance(state, dict) and "blend_weights" in state:
             weights = numpy.asarray(state["blend_weights"], dtype=float)
@@ -485,7 +513,7 @@ def main():
             prepare_platform()
             sys.addaudithook(restrict_process_access)
             request = pickle.load(request_pipe)
-            metadata, model = execute(request, request_pipe)
+            metadata, model = execute(request, request_pipe, release_train=True)
         except Exception as exc:
             stage = request.get("diagnostic_stage") if type(request) is dict else None
             source = request.get("source", "") if stage in DIAGNOSTIC_STAGES else ""

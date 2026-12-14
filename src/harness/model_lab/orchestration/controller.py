@@ -1,5 +1,6 @@
 """Persistent, budgeted candidate design with a single private promotion."""
 
+from concurrent.futures import CancelledError
 import hashlib
 import json
 from pathlib import Path
@@ -8,6 +9,7 @@ import subprocess
 import sys
 import time
 
+from harness._artifact_io import ArtifactIntegrityError
 from harness.broker import APITransport, RoleContext
 from harness.broker.injection_guard import InjectionBlocked, validate_output
 from harness.broker.release import autonomous_model_design_instruction, canonical_json
@@ -19,20 +21,21 @@ from harness.contracts.common import canonical_sha256
 from .. import _kitchen_sandbox as sandbox, components, kitchen, referee
 from .._referee_metrics import metric_definition
 from ..candidates import CandidateDesignTurn, assemble_candidate, load_bundle, save_bundle, validate_library_request
+from ..candidates.contracts import _PUBLIC_BRANCHES
 from ..design_package import (
     ExecutionContract, ValidatedDesignPackage, build_execution_contract, execution_contract_to_referee_recipe,
 )
 from .context import (PROMOTE_REVIEW_FIELDS, _best_screen, build_model_design_context, build_search_data_profile,
                       candidate_memory, clear_runtime_inventory_cache, compact_model_design_context,
                       project_quick_screen_feedback, project_search_feedback, recent_research_memory,
-                      safe_error, safe_error_fields,
+                      repair_excerpt, repair_request, safe_error, safe_error_fields,
                       search_fold_ids, search_leader)
 from .journal import DesignJournal, atomic_json
-from .policy import DesignBudget, budget_signal, passed_probe, select_final_candidate
+from .policy import DesignBudget, budget_signal, passed_probe, qualified_search_candidates, select_final_candidate
 from .research import (comparison_limit, comparison_plan, opening_proposal, opening_role,
                        research_brief, research_state, reserve_comparisons, resolve_composition)
-from .schema import batch_candidate, candidate_design_schema, decode_candidate_turn
-from .workspace import SearchWorkspace
+from .schema import action_repair_hint, batch_candidate, candidate_design_schema, decode_candidate_turn
+from .workspace import SearchWorkspace, SummaryTooLarge
 
 
 def _load(value, model):
@@ -62,6 +65,38 @@ def _install(package_name, *, timeout_seconds):
 
 def _remaining(limit, used):
     return None if limit is None else max(0, limit - used)
+
+
+def _search_error(error):
+    """Only a Search failure may enter the designer's repair cycle."""
+    if getattr(error, "host_stop", False) is True or isinstance(error, (ArtifactIntegrityError, CancelledError)) or (
+        isinstance(error, kitchen.KitchenExecutionError) and error.diagnostic_stage is not None
+        and error.diagnostic_stage not in kitchen.DIAGNOSTIC_STAGES
+    ):
+        raise error
+    if isinstance(error, SummaryTooLarge):
+        return "workspace_summary_too_large"
+    return safe_error(error)
+
+
+def _finalization_reserve(state, recipe):
+    """Estimate remaining local work using only public Search timings and scores."""
+    candidates = state["candidates"]
+    eligible = qualified_search_candidates(candidates, recipe)
+    # Leave room for the one private confirmation, refit, holdout and report.
+    # An in-flight fit is synchronous, so these estimates are not hard deadlines.
+    if eligible:
+        return max(5., 2 * max(entry.get("search_seconds", 0.) for entry in eligible)), None
+    attempted = {entry["source_sha256"] for entry in candidates}
+    available = (entry for entry in state["screened_candidates"]
+                 if entry["source_sha256"] not in attempted)
+    screen = _best_screen(available, referee.lower_is_better(referee.objective_for(recipe)))
+    if screen is None:
+        return 0., None
+    # A quick score is never sufficient for promotion. Allow one full Search
+    # on this exact saved source, including the normal safety and replay checks.
+    estimate = max(5., 3 * (screen["quick_screen"].get("elapsed_seconds") or 0.))
+    return 3 * estimate, screen["bundle_id"]
 
 
 def _validate_design_output(raw, instruction):
@@ -128,9 +163,7 @@ _STRUCTURAL_FEEDBACK = {
     "response_not_object": "Return a JSON object with one action and its payload fields.",
     "output_policy_blocked": "Use only the approved Search context and permitted workspace references.",
     "execution_contract_id_mismatch": "Omit execution_contract_id; the host binds the current contract.",
-    "invalid_action_payload_fields_set_unused_to_null": (
-        "Supply the required fields for the selected action and set unused fields to null."
-    ),
+    "invalid_action_payload_fields_set_unused_to_null": "Supply only the payload for the selected action.",
     "invalid_response_shape": "Check the action, required fields, types and allowed values in CandidateDesignTurn.",
 }
 
@@ -193,7 +226,9 @@ class IterativeDesignController:
         self.sleep = sleep if sleep is not None else time.sleep
 
     def run(self, design_package, execution_contract, development_path, output_dir, *, resume=False,
-            search_eda_dir=None) -> dict:
+            search_eda_dir=None, skip_remaining_comparisons=False) -> dict:
+        if skip_remaining_comparisons and not resume:
+            raise ValueError("Skipping remaining comparisons requires an interrupted comparison stage.")
         try:
             package = _load(design_package, ValidatedDesignPackage)
             contract = _load(execution_contract, ExecutionContract)
@@ -211,11 +246,12 @@ class IterativeDesignController:
         # Hash bytes locally; neither the bytes nor their path enter an LLM request.
         with development_path.open("rb") as data:
             development_digest = hashlib.file_digest(data, "sha256").hexdigest()
+        current_budget = self.budget.model_dump(mode="json")
         binding = {"package": canonical_sha256(package.model_dump(mode="json")),
                    "contract": canonical_sha256(contract.model_dump(mode="json")),
                    "development": development_digest,
                    "instruction": hashlib.sha256(instruction.encode()).hexdigest(),
-                   "budget": canonical_sha256(self.budget.model_dump(mode="json")),
+                   "budget": canonical_sha256(current_budget),
                    "engine": referee._engine_digest()}
         journal = DesignJournal(output_dir)
         with journal.exclusive():
@@ -230,7 +266,6 @@ class IterativeDesignController:
             if resume:
                 state = journal.restore()
                 saved_budget = state.get("budget")
-                current_budget = self.budget.model_dump(mode="json")
                 expandable = {"max_turns", "max_candidates", "max_failed_attempts", "max_screen_attempts",
                               "max_inspect_turns", "max_explore_turns", "max_library_requests", "max_runtime_seconds",
                               "max_tokens"}
@@ -287,6 +322,15 @@ class IterativeDesignController:
                     state.update(phase="STOPPED", status="confirmation_interrupted")
                     journal.record(state, "confirmation_not_replayed")
                     return self._result(state, output_dir)
+                if skip_remaining_comparisons:
+                    # Keep every committed score. In-flight trials were marked interrupted
+                    # above. Skip only optional trials, before the normal selection and gates.
+                    pending_trials = [trial for trial in state["research"].get("comparisons", ())
+                                      if trial["status"] == "pending"]
+                    if not pending_trials:
+                        raise ValueError("No pending comparisons in the saved study.")
+                    for trial in pending_trials:
+                        trial.update(status="skipped", code="user_requested_final_evaluation")
                 resumed_at = time.monotonic()
                 state["elapsed_seconds"] += resumed_at - started
                 started = resumed_at
@@ -301,7 +345,7 @@ class IterativeDesignController:
                          "failed_attempts": 0, "screen_attempts": 0, "explore_turns": 0, "consecutive_failures": 0,
                          "transport_failures": 0, "consecutive_transport_failures": 0,
                          "token_usage": {"input_tokens": 0, "output_tokens": 0, "estimated_tokens": 0},
-                         "workspace_results": [], "budget": self.budget.model_dump(mode="json"),
+                         "workspace_results": [], "budget": current_budget,
                          "elapsed_seconds": 0., "checkpoint_at": time.time(),
                          "extra_allowed_modules": [], "inspected_components": [],
                          "screened_candidates": [], "inspected_candidates": [],
@@ -412,8 +456,10 @@ class IterativeDesignController:
 
             def reject_structure(action, code, error=None):
                 details = safe_error_fields(error) if error is not None else {}
-                feedback(action, "rejected", code, charge_failure=True,
-                         message=_STRUCTURAL_FEEDBACK[code], **details)
+                message = _STRUCTURAL_FEEDBACK[code]
+                if code in {"invalid_action_payload_fields_set_unused_to_null", "invalid_response_shape"}:
+                    message += action_repair_hint(action)
+                feedback(action, "rejected", code, charge_failure=True, message=message, **details)
 
             def recommend_rule():
                 state.update(status="deploy_rule", selected_bundle_id=None, rule_recommendation=search_rule)
@@ -508,14 +554,21 @@ class IterativeDesignController:
                     return
                 except Exception as error:
                     entry["evaluation_status"] = "failed"
+                    code = _search_error(error)
                     diagnostics = safe_error_fields(error, bundle.source_code,
                                                     fold_ids=search_fold_ids(recipe))
-                    feedback(action, "rejected", safe_error(error), candidate=entry, charge_failure=True,
+                    if code in {"unknown_component_id", "invalid_request_or_execution_failed"}:
+                        code = "candidate_evaluation_failed"
+                    feedback(action, "rejected", code, candidate=entry, charge_failure=True,
                              **diagnostics)
                     return
                 if not screening and not (projected["gates"]["leakage"]
                                           and projected["gates"]["reproducibility"]):
-                    feedback(action, "rejected", "search_safety_check_failed", candidate=entry, charge_failure=True)
+                    failed = projected["leakage_check"]["failed_checks"]
+                    timeout = next((check for check in failed if "reason_code" in check), None)
+                    details = {key: timeout[key] for key in ("reason_code", "phase", "fold_id")} if timeout else {}
+                    feedback(action, "rejected", "search_safety_check_failed", candidate=entry, charge_failure=True,
+                             **details)
                 else:
                     feedback(action, "completed", "screen_feedback_available" if screening else "search_feedback_available",
                              candidate=entry)
@@ -533,9 +586,12 @@ class IterativeDesignController:
 
             try:
                 stop_limits = ("runtime_seconds", "tokens", "turns", "candidates", "failed_attempts", "consecutive_failures")
+                reserve_seconds, final_screen = 0., None
                 while ("comparisons" not in research
                        and state["phase"] not in {"SELECT_FINAL", "CONFIRM_ONCE", "FREEZE"}):
                     available = remaining()
+                    if self.budget.reserve_finalization:
+                        reserve_seconds, final_screen = _finalization_reserve(state, parsed_recipe)
                     pending = state.get("pending_experiments")
                     if pending:
                         rows = state["last_batch"]["results"]
@@ -555,6 +611,11 @@ class IterativeDesignController:
                     if exhausted:
                         state["stop_reason"] = exhausted
                         break
+                    if reserve_seconds and available["runtime_seconds"] is not None:
+                        next_turn = elapsed_seconds() / max(1, state["turns"])
+                        if available["runtime_seconds"] <= reserve_seconds + next_turn:
+                            state["stop_reason"] = "finalization_reserve"
+                            break
                     if not pending and reserve_comparisons(research, available, state["candidates"], parsed_recipe):
                         state["stop_reason"] = "comparison_reserve"
                         break
@@ -565,7 +626,7 @@ class IterativeDesignController:
                         try:
                             evaluate_candidate(batch_candidate(pending, index))
                         except Exception as error:
-                            feedback(pending["action"], "rejected", safe_error(error), charge_failure=True,
+                            feedback(pending["action"], "rejected", _search_error(error), charge_failure=True,
                                      **safe_error_fields(error))
                         continue
                     checkpoint("PREPARE_CONTEXT")
@@ -596,6 +657,10 @@ class IterativeDesignController:
                         validate_output(context["research_plan"], instruction)
                         researcher = context["research_plan"]["researcher"]
                     view = compact_model_design_context(context)
+                    repair = repair_request(context["feedback"], history)
+                    if repair:
+                        validate_output(repair, instruction)
+                        view["repair"] = repair
                     reviewed = history.get("inspected_candidates", ())
                     if last_feedback.get("code") == "screen_feedback_available" and state.get("reviewed_leader_id"):
                         # A later inspection of a challenger must not evict the reviewed leader.
@@ -623,6 +688,15 @@ class IterativeDesignController:
                     signal = budget_signal(context["remaining_budget"], turns=state["turns"],
                                            tokens_used=sum(usage.values()), elapsed_seconds=elapsed_seconds(),
                                            prompt_reserve=reserve + output_reserve)
+                    if reserve_seconds:
+                        if "tokens" in signal["reasons"]:
+                            state["stop_reason"] = "tokens"
+                            break
+                        if runtime_left is not None:
+                            runtime_left -= reserve_seconds
+                            if runtime_left <= 0:
+                                state["stop_reason"] = "finalization_reserve"
+                                break
                     if blind and (signal["likely_last_turn"]
                                   or (available["turns"] is not None
                                       and available["turns"] < 4 - len(research["proposals"]))
@@ -656,6 +730,7 @@ class IterativeDesignController:
                         break
                     request = RoleContext(messages=(("system", instruction), ("user", payload)),
                                           role="model_design", schema_name="CandidateDesignTurn", schema_json=schema,
+                                          is_recovery=bool(repair and not signal.get("decision_summary_only")),
                                           timeout_seconds=runtime_left,
                                           max_output_tokens=None if tokens_left is None else tokens_left - reserve)
                     usage["estimated_tokens"] += reserve
@@ -669,7 +744,18 @@ class IterativeDesignController:
                         state["turns"] -= 1
                         break
                     try:
-                        response = send_attempt(self.transport, request)
+                        try:
+                            response = send_attempt(self.transport, request)
+                        except RuntimeError as error:
+                            # The host can reject admission before making a billable call.
+                            reason = {"token_budget_exhausted": "tokens", "runtime_exhausted": "runtime_seconds"}.get(
+                                getattr(error, "budget_status", None))
+                            if not self.budget.reserve_finalization or not reason:
+                                raise
+                            usage["estimated_tokens"] -= reserve
+                            state["turns"] -= 1
+                            state["stop_reason"] = reason
+                            break
                         # Charge every attempt before parsing, including retries and invalid replies.
                         if response.input_tokens is not None:
                             usage["estimated_tokens"] -= reserve
@@ -703,6 +789,9 @@ class IterativeDesignController:
                                 checkpoint("STOPPED")
                                 return self._result(state, output_dir)
                             runtime_left = retry_budget["runtime_seconds"]
+                            if reserve_seconds and runtime_left is not None and runtime_left <= reserve_seconds + delay:
+                                state["stop_reason"] = "finalization_reserve"
+                                break
                             wait = delay if runtime_left is None else min(delay, runtime_left)
                             if wait:
                                 self.sleep(wait)
@@ -724,10 +813,7 @@ class IterativeDesignController:
                             reject_structure(action, "response_not_object")
                             continue
                         proposed_action = raw.get("action")
-                        if type(proposed_action) is str and proposed_action in {
-                            "inspect_component", "inspect_candidate", "request_library", "submit_candidate",
-                            "screen_candidate", "needs_enrichment", "stop_and_promote", "explore_workspace", "deploy_rule",
-                        }:
+                        if type(proposed_action) is str and proposed_action in _PUBLIC_BRANCHES:
                             action = proposed_action
                         # Inspection/library requests reserve their own budgets up front.
                         # Candidate/screen budgets count only completed evaluations.
@@ -774,6 +860,13 @@ class IterativeDesignController:
                         if runtime_left == 0 and action != "stop_and_promote":
                             state["stop_reason"] = "runtime_seconds"
                             break
+                        if reserve_seconds and runtime_left is not None and action not in {
+                            "stop_and_promote", "deploy_rule", "needs_enrichment"
+                        }:
+                            runtime_left -= reserve_seconds
+                            if runtime_left <= elapsed_seconds() / state["turns"]:
+                                state["stop_reason"] = "finalization_reserve"
+                                break
                         if action == "explore_workspace":
                             request = turn.workspace
                             if request.operation == "list_files":
@@ -783,6 +876,8 @@ class IterativeDesignController:
                             else:
                                 result = workspace.run_python(request.code, timeout_seconds=(
                                     60.0 if runtime_left is None else min(60.0, runtime_left)))
+                                if result.get("exit_code") and result.get("aggregate_only") and result.get("hint"):
+                                    result.update(repair_excerpt(request.code, result.get("line")))
                             result = workspace.sanitize(result)
                             validate_output(result, instruction)
                             state["workspace_results"] = [*state["workspace_results"], {
@@ -912,14 +1007,31 @@ class IterativeDesignController:
                                     active_trial = proposal
                                 evaluate_candidate(turn)
                     except Exception as error:
-                        code = str(error) if isinstance(error, _LibraryDenied) else safe_error(error)
+                        code = str(error) if isinstance(error, _LibraryDenied) else _search_error(error)
                         feedback(action, "denied" if action == "request_library" else "rejected", code,
                                  charge_failure=True, **safe_error_fields(error))
                     finally:
                         active_trial = None
                 # These fixed Search trials need no further LLM calls. Keep the
                 # plan durable so recovery never repeats an in-flight trial.
-                if research["mode"] != "legacy" and state["phase"] not in {"SELECT_FINAL", "CONFIRM_ONCE", "FREEZE"}:
+                closing = self.budget.reserve_finalization and state.get("stop_reason") in {
+                    "tokens", "runtime_seconds", "finalization_reserve"}
+                if closing and "pending_experiments" in state:
+                    pending = state.pop("pending_experiments")
+                    batch = state["last_batch"]
+                    batch.update(not_run=len(pending["experiment"]["experiments"]) - len(batch["results"]),
+                                 stop_reason=state["stop_reason"])
+                if closing:
+                    research["comparison_skipped"] = "finalization_reserve"
+                    available = remaining()
+                    if state["stop_reason"] != "runtime_seconds" and final_screen and all(
+                        available[limit] != 0 for limit in stop_limits if limit not in {"tokens", "turns"}
+                    ):
+                        researcher = "finalization"
+                        research["final_screen"] = final_screen
+                        evaluate_candidate(CandidateDesignTurn(action="submit_candidate",
+                                                               experiment={"parent_bundle_id": final_screen}))
+                elif research["mode"] != "legacy" and state["phase"] not in {"SELECT_FINAL", "CONFIRM_ONCE", "FREEZE"}:
                     if "comparisons" not in research:
                         plan = comparison_plan(state["candidates"], parsed_recipe)
                         if plan and "pending_experiments" not in state:
@@ -936,7 +1048,8 @@ class IterativeDesignController:
                         if trial["status"] != "pending":
                             continue
                         spec = trial["experiment"]
-                        limit = comparison_limit(remaining(), spec, state["candidates"])
+                        minimum = _finalization_reserve(state, parsed_recipe)[0] if self.budget.reserve_finalization else 0.
+                        limit = comparison_limit(remaining(), spec, state["candidates"], minimum)
                         if limit:
                             trial.update(status="skipped", code=limit)
                             continue
@@ -944,7 +1057,7 @@ class IterativeDesignController:
                         try:
                             evaluate_candidate(CandidateDesignTurn(action="submit_candidate", experiment=spec))
                         except Exception as error:
-                            feedback("submit_candidate", "rejected", safe_error(error), charge_failure=True,
+                            feedback("submit_candidate", "rejected", _search_error(error), charge_failure=True,
                                      **safe_error_fields(error))
                         finally:
                             active_trial = None
@@ -954,7 +1067,9 @@ class IterativeDesignController:
                     near_tie_tolerance_ratio=self.budget.near_tie_tolerance_ratio, return_audit=True)
                 # Recompute from the journaled evaluations: the loop can stop
                 # immediately after an official candidate was evaluated.
-                if selected is None and search_rule and search_rule.get("eligible_rule"):
+                time_up = remaining()["runtime_seconds"] == 0 or (closing and state["stop_reason"] == "runtime_seconds")
+                if selected is None and search_rule and search_rule.get("eligible_rule") and not (
+                        time_up and self.budget.reserve_finalization):
                     objective = referee.objective_for(parsed_recipe)
                     primary = objective.metric_id
                     leader = search_leader(state["candidates"], primary, referee.lower_is_better(objective))
@@ -962,7 +1077,6 @@ class IterativeDesignController:
                     if _rule_exit_denial(parsed_recipe, search_rule, score, qualified=False) is None:
                         recommend_rule()
                         return self._result(state, output_dir)
-                time_up = remaining()["runtime_seconds"] == 0
                 if selected is None or time_up:
                     if time_up:
                         state.update(status="runtime_exhausted", stop_reason="runtime_seconds")

@@ -8,16 +8,30 @@ import sys
 from time import monotonic, sleep, time
 
 from ._artifact_io import read_json
+from ._resources import plan_resources
 from .broker import BrokerError
 from .broker.codex_transport import CodexCLITransport
-from .broker.transport import OpenAIResponsesTransport, TransportFailure
+from .broker.transport import OpenAIResponsesTransport, TransportFailure, observe_attempts
 from .model_lab.orchestration import DesignBudget
 from .model_lab.orchestration.journal import atomic_json
-from .pipeline import run_pipeline
+from .model_lab.referee import screen_training_limit
+from .model_lab.runtime.common import worker_thread_budget
+from .pipeline import _finish_pipeline, run_pipeline
+from .studio_desktop import input_name
+from .studio_overview import prepare_choice, review_tables
 
 
 class _Stopped(RuntimeError):
     """A host decision with a safe, user-facing explanation."""
+
+    host_stop = True
+
+
+class _BudgetExhausted(_Stopped):
+    def __init__(self, budget_status):
+        self.budget_status = budget_status
+        resource = "작업 시간" if budget_status == "runtime_exhausted" else "토큰"
+        super().__init__(f"남은 {resource} 한도로 다음 연구 단계를 진행하기 어려워 추가 AI 호출을 중단했어요.")
 
 
 def _transport(settings):
@@ -25,24 +39,32 @@ def _transport(settings):
     effort = settings.get("effort") or None
     if settings["provider"] == "codex-cli":
         return CodexCLITransport(model, executable=os.environ.get("CODEX_APP_RUNTIME_CLI_PATH") or "codex",
-                                 reasoning_effort=effort or "medium")
+                                 reasoning_effort=effort)
     if settings["provider"] != "openai" or not settings.get("key"):
         raise _Stopped("설정에서 AI 연결을 확인해 주세요.")
     return OpenAIResponsesTransport(model, api_key=settings["key"], timeout_seconds=300,
-                                    max_output_tokens=16000, reasoning_effort=effort)
+                                    max_output_tokens=None, reasoning_effort=effort)
 
 
 class _Session:
     """Adapt pipeline text prompts to the UI and meter every model attempt."""
 
-    def __init__(self, project, meta, transport, state):
+    def __init__(self, project, meta, transport, state, *, allow_brief_effort=True):
         self.project, self.meta, self.state = project, meta, state
         self.transport = transport
+        self.allow_brief_effort = allow_brief_effort
         self.live = transport is not None and transport.live
-        self.deadline = monotonic() + meta["max_seconds"]
+        self.deadline = None if meta["max_seconds"] is None else monotonic() + meta["max_seconds"]
+        self.eda_costs = []
+        self.input_overhead = 0
+        self.reply_reserve = 2048
+        self.first_message = meta["message"]
+        self.consultation_hint = None
 
     def run_spec(self):
-        return self.transport.run_spec()
+        return {**self.transport.run_spec(), "brief_roles": ["ontology_preview", "consultation", "ontology_prediction"]
+                if self.allow_brief_effort else [],
+                "consultation_visuals": True}
 
     def publish(self, **changes):
         self.state.update(changes)
@@ -54,12 +76,13 @@ class _Session:
 
     def remaining(self):
         self.check_cancel()
-        seconds = self.deadline - monotonic()
-        tokens = self.meta["max_tokens"] - self.state["tokens"]
-        if seconds <= 0:
-            raise _Stopped("설정한 작업 시간이 끝나 추가 AI 호출을 중단했습니다.")
-        if tokens <= 0:
-            raise _Stopped("상담을 포함한 전체 토큰 한도에 도달해 추가 AI 호출을 중단했습니다.")
+        seconds = None if self.deadline is None else self.deadline - monotonic()
+        limit = self.meta["max_tokens"]
+        tokens = None if limit is None else limit - self.state["tokens"]
+        if seconds is not None and seconds <= 0:
+            raise _BudgetExhausted("runtime_exhausted")
+        if tokens is not None and tokens <= 0:
+            raise _BudgetExhausted("token_budget_exhausted")
         if self.state.get("usage_missing"):
             raise _Stopped("AI 제공자가 사용량을 보내지 않아 예산 확인을 위해 추가 호출을 중단했습니다.")
         return seconds, tokens
@@ -67,26 +90,140 @@ class _Session:
     def design_budget(self):
         seconds, tokens = self.remaining()
         return DesignBudget(research_mode=self.meta.get("research_mode", "guided"),
-                            max_tokens=tokens, max_runtime_seconds=seconds, allow_library_install=False)
+                            max_tokens=tokens, max_runtime_seconds=seconds, allow_library_install=False,
+                            reserve_finalization=True)
+
+    def eda_turns_left(self, remaining):
+        """Keep roughly half the post-split budget for design, using observed costs."""
+        if not self.eda_costs:
+            return remaining
+        seconds, tokens = self.remaining()
+        for left, spent in zip((seconds, tokens), zip(*self.eda_costs)):
+            average = sum(spent) / len(spent)
+            if left is not None and average > 0:
+                remaining = min(remaining, max(1, int((left - sum(spent)) / (2 * average))))
+        return remaining
 
     def send(self, context):
         seconds, tokens = self.remaining()
+        if self.live and tokens is not None:
+            # Admission estimate only. Account solely for provider-reported usage.
+            # Model design also applies its own stricter byte reservation.
+            request_bytes = len(context.schema_json.encode()) + sum(len(s.encode()) for _, s in context.messages)
+            prompt_estimate = (request_bytes + 2) // 3
+            tokens -= prompt_estimate + self.input_overhead
+            # Codex CLI cannot enforce an output cap. Leave room for its reply.
+            if tokens < (self.reply_reserve if self.meta.get("provider") == "codex-cli" else 256):
+                raise _BudgetExhausted("token_budget_exhausted")
+        if context.is_recovery:
+            self.publish(recoveries=self.state.get("recoveries", 0) + 1)
+        started = monotonic()
+        # An automatic session still observes each role's own response limit.
+        output_tokens = context.max_output_tokens
+        if tokens is not None:
+            output_tokens = min(tokens, output_tokens or tokens)
+        timeout = context.timeout_seconds
+        if seconds is not None:
+            timeout = min(seconds, timeout or seconds)
         result = self.transport.send(replace(
-            context, timeout_seconds=min(seconds, context.timeout_seconds or seconds),
-            max_output_tokens=min(tokens, context.max_output_tokens or tokens),
+            context, timeout_seconds=timeout,
+            max_output_tokens=output_tokens,
+            brief=self.allow_brief_effort and (context.brief or context.role == "consultation"),
         ))
         if self.live and result.status == "completed" and None in (result.input_tokens, result.output_tokens):
             self.state["usage_missing"] = True
+        if self.live and tokens is not None and result.input_tokens is not None:
+            # The CLI adds a sizable system prompt not present in RoleContext.
+            # Learn its cost from this session, including cached input tokens.
+            self.input_overhead = max(self.input_overhead, result.input_tokens - prompt_estimate)
+            self.reply_reserve = max(2048, result.output_tokens or 0)
         used = (result.input_tokens or 0) + (result.output_tokens or 0)
+        if context.role == "ontology_search_eda":
+            self.eda_costs.append((monotonic() - started, used))
         self.publish(tokens=self.state["tokens"] + used)
         self.check_cancel()
         return result
 
+    def wait_for_reply(self, **changes):
+        self.remaining()
+        turn = self.state["turn"] + 1
+        self.publish(status="waiting", turn=turn, waiting_since=time(), **changes)
+        waiting = monotonic()
+        reply = self.project / f"reply-{turn}.json"
+        while not reply.exists():
+            self.check_cancel()
+            sleep(0.2)
+        self.check_cancel()
+        paused = monotonic() - waiting
+        if self.deadline is not None:
+            self.deadline += paused
+        self.publish(status="running", offer=False, waiting_since=None,
+                     waited_seconds=self.state.get("waited_seconds", 0) + paused)
+        return read_json(reply)
+
+    def overview(self, tables, feedback=""):
+        self.publish(reviewing=True)
+        try:
+            return review_tables(self, tables, feedback)
+        finally:
+            self.publish(reviewing=False)
+
+    def select_tables(self):
+        source = self.meta.get("source_profile") or self.meta["profile"]
+        tables = source.get("tables") or [source]
+        messages = self.state["messages"]
+        if not messages:
+            messages.append({"role": "user", "text": self.first_message})
+        else:
+            self.first_message = "\n".join(m["text"] for m in messages if m["role"] == "user")
+        feedback = ""
+        repairing = False
+        while True:
+            review = self.overview(tables, feedback)
+            if review and review["strategy"] == "clarify":
+                messages.append({"role": "assistant", "text": review["direction"] + "\n" + review["question"]})
+                text = self.wait_for_reply(review={"roles": review["roles"]})["text"]
+                messages.append({"role": "user", "text": text})
+                self.first_message += "\n" + text
+                feedback = "앞서 물은 내용에 대해 고객이 답했으니 이 목표로 분석 범위를 정한다."
+                continue
+            if review:
+                try:
+                    profile, config = prepare_choice(self.project, self.meta, review)
+                    break
+                except ValueError:
+                    # No raw exception, filenames or unverified key values go to the model.
+                    if repairing and len(review["indices"]) > 1:
+                        review["indices"] = review["indices"][:1]
+                        review["strategy"] = "single"
+                        review["direction"] = "자료를 연결할 근거가 부족해 기준 자료로 먼저 살펴볼게요. 나머지는 별도로 보관했어요."
+                        try:
+                            profile, config = prepare_choice(self.project, self.meta, review)
+                            break
+                        except ValueError:
+                            pass
+            if repairing:
+                raise _Stopped("자료의 용도나 검증 기준을 안전하게 정하지 못했어요. 원본은 그대로 보관했어요.")
+            repairing = True
+            prior = [i + 1 for i in review["indices"]] if review else []
+            feedback = (f"재검토 필요. 직전 후보 {prior}의 구성이나 검증 조건이 맞지 않았다. "
+                        "예측·제출 자료를 빼고 기준 표 하나로 single을 다시 정한다. 날짜와 고유 번호 후보를 확인한다.")
+
+        self.meta.update(profile=profile, config=config, filename=profile["filename"])
+        if source.get("tables"):
+            self.meta["selected_indices"] = review["indices"]
+            messages.append({"role": "assistant", "text": review["direction"]})
+        self.consultation_hint = {"direction": review["direction"], "selected": [i + 1 for i in review["indices"]]}
+        atomic_json(self.project / "meta.json", self.meta)
+        self.publish(review={"roles": review["roles"]})
+
     def answer(self, _prompt):
         self.check_cancel()
         messages = self.state["messages"]
-        if not messages:
-            text = self.meta["message"]
+        if self.first_message is not None:
+            text, self.first_message = self.first_message, None
+            if not messages:
+                messages.append({"role": "user", "text": text})
         else:
             self.remaining()
             # Read the recorded action rather than inferring consent from rendered prose.
@@ -95,17 +232,8 @@ class _Session:
             last = read_json(saved / "consultation_receipt.json")["calls"][-1]["envelope"]
             offer = last["action"] == "propose_scope_adjustment"
             messages.append({"role": "assistant", "text": question})
-            turn = self.state["turn"] + 1
-            self.publish(status="waiting", turn=turn, offer=offer)
-            waiting = monotonic()
-            reply = self.project / f"reply-{turn}.json"
-            while not reply.exists():
-                self.check_cancel()
-                sleep(0.2)
-            self.check_cancel()
-            self.deadline += monotonic() - waiting
-            text = read_json(reply)["text"]
-        messages.append({"role": "user", "text": text})
+            text = self.wait_for_reply(offer=offer)["text"]
+            messages.append({"role": "user", "text": text})
         self.publish(status="running", offer=False)
         return text
 
@@ -124,9 +252,19 @@ def _error_message(error, project):
             "rejected": "AI 요청이 거절됐습니다. 선택한 모델과 추론 설정을 확인해 주세요.",
         }.get(status, "AI 응답을 받지 못했습니다. 연결 설정을 확인해 주세요.")
     if isinstance(error, BrokerError):
-        return "AI 답변이 상담 또는 데이터 검증 조건을 충족하지 못했습니다. 목표와 데이터 설명을 확인해 주세요."
+        if error.reason == "no_eligible_inputs":
+            return "예측 시점에 사용할 수 있는 입력을 확인하지 못했어요. 결과가 나온 뒤의 값은 학습에서 제외했어요."
+        if (project / "run/02_consultation/design_agreement.json").exists():
+            return "AI가 제안한 자료 관계나 사용 시점을 검증하지 못해 연구를 중단했어요."
+        return "AI가 상담 제안을 완성하지 못했어요. 지금까지 주신 답변은 프로젝트에 저장했어요."
+    if isinstance(error, MemoryError):
+        return "현재 단계에 필요한 메모리가 부족해요. 다른 작업을 종료하거나 입력 열을 줄여 다시 시도하세요."
     if isinstance(error, OSError):
         return "파일을 처리하지 못했습니다. 저장 공간과 폴더 권한을 확인해 주세요."
+    if str(error).startswith(("This holdout already has a different preregistered", "This holdout has already been claimed",
+                              "Revalidated study differs", "Registered split plan differs")):
+        return ("이 자료에 등록된 평가 조건이 달라졌거나 독립 검증이 이미 시작됐어요. "
+                "이전 연구의 평가 기록을 보호하기 위해 새 실험을 시작하지 않았어요.")
     if str(error).startswith("Split design failed after"):
         return "검증 가능한 평가 구간을 정하지 못했습니다. 날짜 범위와 그룹별 자료 건수를 확인해 주세요."
     if not (project / "run" / "05_splits" / "data_partition.json").exists():
@@ -134,38 +272,126 @@ def _error_message(error, project):
     return "연구를 마치지 못했습니다. 진행 단계와 입력 자료의 구조를 확인해 주세요."
 
 
-def run(project, settings):
-    state = dict(status="running", messages=[], turn=0, offer=False, tokens=0,
+def _report_interruption(project, state, error):
+    """Give an interrupted Studio run a receipt without inventing scores or approval."""
+    from .reporting.customer_report import CustomerFeedbackReport
+
+    output = project / "run"
+    path = output / "pipeline_summary.json"
+    if not path.is_file() or (output / "08_report").exists():
+        return
+    summary = read_json(path)
+    if summary.get("status") != "failed" or "holdout" in summary["stages"]:
+        return  # Never replace an official evaluation or its reporting outcome.
+    labels = {"reserve_data": "평가 자료 분리", "intake": "상담", "build_package": "연구 조건 정리",
+              "design_splits": "검증 방법 설계", "search_eda": "데이터 탐색", "design_run": "모델 실험"}
+    if (output / "03_ontology").is_dir():
+        labels["intake"] = "데이터 구조 분석"
+    stopped = next((key for key, step in summary["stages"].items() if step["status"] == "failed"), None)
+    if stopped not in labels:
+        return
+    status = error.budget_status if isinstance(error, _BudgetExhausted) else "failed"
+    code = "research_budget_exhausted" if status != "failed" else "failed"
+    facts = {"멈춘 단계": labels[stopped], "확인된 토큰 사용량": f"{state['tokens']:,}개"}
+    if state.get("recoveries"):
+        facts["자동 복구 시도"] = f"{state['recoveries']}회"
+    report = CustomerFeedbackReport(
+        report_title="연구 진행 내역", service_name="AutoML Studio", recommendation_code=code,
+        recommendation_headline="독립 평가 전 중단", holdout_scored=False,
+        official_model_name="확정 전", strongest_rule_name="확정 전", primary_metric_name="평가 전",
+        evaluation_window_summary="독립 평가 전 중단", timestamp_tier="not_applicable",
+        timestamp_notice="검증 미완료", consultation_summary=facts, limitations=[state["error"]],
+    )
+    summary.update(holdout={"status": "skipped", "reason": status}, deployment_recommendation=None)
+    _finish_pipeline(output, summary, status, lambda: report, False)
+
+
+def review_completed_prediction(project, settings):
+    """Review an older report without reopening training, confirmation or scoring."""
+    from tempfile import TemporaryDirectory
+    from ._artifact_io import require_plain
+    from .pipeline import _stage
+    from .reporting.customer_report import CustomerFeedbackReport, render_and_export_customer_report
+    from .service_ontology.prediction_review import review_prediction
+
+    output = project / "run"
+    directory = output / "08_report"
+    for path in (output, directory):
+        require_plain(path)
+    summary = read_json(output / "pipeline_summary.json")
+    state = read_json(project / "state.json")
+    meta = read_json(project / "meta.json")
+    if (state["status"] != "completed" or summary["status"] != "pending_operations"
+            or summary.get("prediction_review") or settings["provider"] != meta["provider"]
+            or settings["model"] != meta["model"] or summary["llm_usage"]["total"]["known_tokens"] != state["tokens"]):
+        raise ValueError("This project cannot be reviewed.")
+    report = CustomerFeedbackReport.model_validate(read_json(directory / "customer_report.json"))
+    session = _Session(project, meta, _transport({**settings, "effort": meta.get("effort", "")}), state,
+                       allow_brief_effort=settings.get("allow_brief_effort", True))
+    if session.deadline is not None:
+        session.deadline -= max(0, state["ended"] - state["started"] - state.get("waited_seconds", 0))
+    session.remaining()
+    with TemporaryDirectory(dir=output) as tmp:
+        staged = Path(tmp)
+        with _stage(summary, "prediction_review", directory) as step:
+            step["outcome"] = review_prediction(session, output, summary, report, staged)
+            review = summary.pop("prediction_review", None)
+        if not review:
+            raise ValueError("Prediction review unavailable.")
+        render_and_export_customer_report(report, html_path=staged / "customer_report.html",
+                                          md_path=staged / "customer_report.md",
+                                          json_path=staged / "customer_report.json")
+        for path in staged.iterdir():
+            path.replace(directory / path.name)
+        if report.prediction_template:
+            step["input_template"] = report.prediction_template
+        summary["prediction_review"] = review
+        atomic_json(output / "pipeline_summary.json", summary)
+
+
+def run(project, settings, *, prior_intake=None):
+    state = dict(status="running", messages=[], turn=0, offer=False, tokens=0, waited_seconds=0,
                  error="", started=time(), ended=None)
+    if prior_intake:
+        state.update(prior_intake["progress"])
     atomic_json(project / "state.json", state)
     try:
         meta = read_json(project / "meta.json")
-        if meta.get("large"):
-            from .studio_large import run_large
-            session = _Session(project, meta, _transport(settings) if meta["config"]["advice"] else None, state)
-            try:
-                run_large(session)
-            except ValueError as exc:
-                # Only show the application's Korean validation messages, never raw library errors.
-                msg = str(exc)
-                if type(exc) is ValueError and msg and "가" <= msg[0] <= "힣":
-                    raise _Stopped(msg) from None
-                raise
-            except _Stopped:
-                raise
-            except Exception:
-                raise _Stopped("대용량 학습을 마치지 못했습니다. 열의 값과 형식, 디스크 공간을 확인하세요.") from None
-            summary = {"status": "completed"}
-        else:
-            session = _Session(project, meta, _transport(settings), state)
+        session = _Session(project, meta, _transport(settings), state,
+                           allow_brief_effort=settings.get("allow_brief_effort", True))
+        session.check_cancel()
+        # Classify before partitioning and include these calls in the intake budget.
+        intake_attempts = []
+        if prior_intake:
+            session.consultation_prefix = prior_intake["prefix"]
+            session.first_message = None
+            intake_attempts = prior_intake["attempts"]
+            if session.deadline is not None:
+                session.deadline -= max(0, time() - state["started"] - state["waited_seconds"])
+            session.remaining()
+        elif meta.get("source_profile") or meta.get("profile", {}).get("columns"):
+            with observe_attempts(lambda *attempt: intake_attempts.append(attempt)):
+                session.select_tables()
+            session.remaining()
+        profile = meta.get("profile", {})
+        data = project / input_name(profile)
+        plan = plan_resources(profile.get("rows", 0), len(profile.get("columns", ())),
+                              size_bytes=data.stat().st_size)
+        public_research = meta.get("public_research") is True
+        # Keep trial budgets constant across candidates in this run.
+        with worker_thread_budget(plan.threads), screen_training_limit(plan.screen_rows):
             summary = run_pipeline(
-                data=project / "input.csv", output_dir=project / "run", config=meta.get("config"),
+                data=data, output_dir=project / "run", config=meta.get("config"),
                 customer_client=session.answer, service_client=session,
-                design_budget=session.design_budget, no_public_data=True,
+                design_budget=session.design_budget, no_public_data=not public_research,
+                ontology_options={"public_research": public_research},
+                intake_attempts=intake_attempts, max_consultation_turns=None,
             )
         session.check_cancel()
         if summary["status"] == "transport_failed":
             raise TransportFailure("design_run", summary["stages"]["design_run"].get("transport_status", "unavailable"))
+        if summary["status"] in ("runtime_exhausted", "token_budget_exhausted"):
+            raise _BudgetExhausted(summary["status"])
         if summary["status"] == "failed":
             session.remaining()
             raise _Stopped("모델 연구 중 실행 문제가 발생했습니다. 진행 단계와 보고서를 확인해 주세요.")
@@ -176,13 +402,22 @@ def run(project, settings):
         state["diagnostic"] = dict(kind=type(error).__name__, code=getattr(error, "winerror", None),
                                    frames=[f"{Path(f.filename).name}:{f.lineno}"
                                            for f in traceback.extract_tb(error.__traceback__)[-8:]])
+        if isinstance(error, BrokerError):
+            state["diagnostic"].update(code=error.code, reason=error.reason)
         cancelled = (project / "cancel").exists()
         state.update(status="cancelled" if cancelled else "failed",
                      error="" if cancelled else _error_message(error, project))
+        if not cancelled:
+            try:
+                _report_interruption(project, state, error)
+            except Exception as report_error:
+                # Reporting must not mask the original failure, including disk exhaustion.
+                state["diagnostic"]["report_error"] = type(report_error).__name__
     state.update(ended=time(), offer=False)
     atomic_json(project / "state.json", state)
     return 1 if state["status"] == "failed" else 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(run(Path(sys.argv[1]), json.loads(sys.stdin.buffer.readline())))
+    settings = json.loads(sys.stdin.buffer.readline())
+    raise SystemExit(run(Path(sys.argv[1]), settings, prior_intake=settings.pop("prior_intake", None)))

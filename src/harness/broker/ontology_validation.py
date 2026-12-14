@@ -585,7 +585,7 @@ def _check_public_reference(reference, sources, bindings, external_sources):
 
 def validate_ontology(action, payload, inputs, *, extended=True):
     """Raise a semantic error without echoing untrusted proposal text."""
-    input_ids = {item["artifact_id"] for item in inputs if item["kind"] != "domain_literature"}
+    input_ids = {item["artifact_id"] for item in inputs if item["kind"] not in {"domain_literature", "development_checks"}}
     if extended:
         _unique(payload.entities, "name")
     else:
@@ -723,6 +723,8 @@ def _check_actions_and_gaps(payload, bindings):
     _unique(actions, "action_id", reason=_ACTION)
     _unique(gaps, "gap_id", reason=_GAP)
     for gap in gaps:
+        _require(not (gap.deployment_only and gap.blocks_decisions),
+                 "Deployment-only conditions cannot block historical research.", reason=_GAP)
         _require(set(gap.affected_entities) <= bindings.keys(), "A gap identifies an unknown entity.", reason=_GAP)
         if gap.resolution == "service_operator":
             _require(gap.data_category is not None and _text(gap.required_source),

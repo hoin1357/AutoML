@@ -8,9 +8,11 @@ from collections.abc import Iterator, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime
 import io
+from itertools import islice
 import math
 from pathlib import Path
 import re
+import tempfile
 from typing import Literal
 
 import numpy as np
@@ -613,64 +615,86 @@ def _read_frame(
 ) -> pd.DataFrame:
     if isinstance(data, pd.DataFrame):
         return data.copy(deep=True)
+    # Rewind the same immutable snapshot for selection and projection. Decoding the
+    # entire CSV into StringIO would keep another full copy alive during parsing.
     raw = data if isinstance(data, bytes) else Path(data).read_bytes()
     try:
-        stream = io.StringIO(raw.decode("utf-8-sig"), newline="")
+        with io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8-sig", newline="") as stream:
+            return _read_csv_frame(stream, recipe, search_only, preserve_source_rows, allow_chronological_holdout_rows)
+    except (UnicodeError, csv.Error, pd.errors.ParserError) as exc:
+        raise ValueError("Referee input must be a valid UTF-8 CSV.") from exc
+
+
+def _read_csv_frame(stream, recipe, search_only, preserve_source_rows, allow_chronological_holdout_rows):
+    headings = next(csv.reader(stream, strict=True), [])
+    if not headings or len(set(headings)) != len(headings) or any(not name.strip() for name in headings):
+        raise ValueError("CSV requires a nonempty header with unique column names.")
+
+    def records():
+        stream.seek(0)
         rows = csv.reader(stream, strict=True)
-        headings = next(rows, [])
-        if not headings or len(set(headings)) != len(headings) or any(not name.strip() for name in headings):
-            raise ValueError("CSV requires a nonempty header with unique column names.")
-        chrono_search = search_only and recipe.confirmation_folds and recipe.cohort_column in headings
-        grouped_confirmation = recipe.confirmation_fraction is not None and recipe.split_mode == "group_kfold"
-        split_column = recipe.group_col if grouped_confirmation else recipe.target_col
-        static_search = search_only and recipe.confirmation_fraction is not None and split_column in headings
-        records = []
+        next(rows)
         for row in rows:
             if row and len(row) != len(headings):
                 raise ValueError("CSV rows must match the registered header width.")
-            if row and (chrono_search or static_search):
-                records.append(row)
-        text_columns = {name for name, kind in recipe.column_types.items() if kind in _TEXT_TYPES}
-        if recipe.classes and isinstance(recipe.classes[0], str):
-            text_columns.add(recipe.target_col)
-        if recipe.task == "multiclass" and recipe.target_col in text_columns:
-            text_columns.update(recipe.rule_baselines)
-        if grouped_confirmation or recipe.static_ranking:
-            text_columns.add(recipe.group_col)
-        if recipe.row_id_col:
-            text_columns.add(recipe.row_id_col)
-        # Converters preserve lexical identifiers (including 'NA') while leaving
-        # pandas' customary missing-value handling intact for untyped columns.
-        converters = dict.fromkeys(text_columns, _lexical_value)
-        if chrono_search:
-            # Read only the clocks before inferring any predictor or label types.
-            settlement = recipe.target_on_col if recipe.target_maturity_days is None else recipe.origin_col
-            if settlement not in headings:
-                raise ValueError(f"Referee data is missing registered columns: {settlement}")
-            clocks = pd.DataFrame({
-                name: [row[i] for row in records] for i, name in enumerate(headings)
-                if name in (recipe.cohort_column, settlement)
-            })
-            selected = np.flatnonzero(_chronological_search_mask(
+            if row:
+                yield row
+
+    chrono_search = search_only and recipe.confirmation_folds and recipe.cohort_column in headings
+    grouped_confirmation = recipe.confirmation_fraction is not None and recipe.split_mode == "group_kfold"
+    split_column = recipe.group_col if grouped_confirmation else recipe.target_col
+    static_search = search_only and recipe.confirmation_fraction is not None and split_column in headings
+    text_columns = {name for name, kind in recipe.column_types.items() if kind in _TEXT_TYPES}
+    if recipe.classes and isinstance(recipe.classes[0], str):
+        text_columns.add(recipe.target_col)
+    if recipe.task == "multiclass" and recipe.target_col in text_columns:
+        text_columns.update(recipe.rule_baselines)
+    if grouped_confirmation or recipe.static_ranking:
+        text_columns.add(recipe.group_col)
+    if recipe.row_id_col:
+        text_columns.add(recipe.row_id_col)
+    # Preserve lexical identifiers (including 'NA') while leaving pandas'
+    # customary missing-value handling intact for untyped columns.
+    converters = dict.fromkeys(text_columns, _lexical_value)
+    if chrono_search:
+        settlement = recipe.target_on_col if recipe.target_maturity_days is None else recipe.origin_col
+        if settlement not in headings:
+            raise ValueError(f"Referee data is missing registered columns: {settlement}")
+        names = list(dict.fromkeys((recipe.cohort_column, settlement)))
+        positions = [headings.index(name) for name in names]
+        keys = (tuple(row[i] for i in positions) for row in records())
+        masks = []
+        while block := list(islice(keys, 32768)):
+            clocks = pd.DataFrame(block, columns=names)
+            masks.append(_chronological_search_mask(
                 clocks, recipe, allow_holdout_rows=allow_chronological_holdout_rows,
             ).to_numpy())
-        elif static_search:
-            stream.seek(0)
-            split_keys = pd.read_csv(stream, usecols=[split_column], converters=converters)
-            selected, _ = static_confirmation_indices(split_keys, recipe)
-        if chrono_search or static_search:
-            # Infer predictor and target dtypes from Search records alone.
-            stream = io.StringIO(newline="")
-            writer = csv.writer(stream)
-            writer.writerow(headings)
-            writer.writerows(records[position] for position in selected)
+        keep = np.concatenate(masks) if masks else np.empty(0, dtype=bool)
+    else:
+        count = sum(1 for _ in records())
         stream.seek(0)
-        frame = pd.read_csv(stream, index_col=False, on_bad_lines="error", converters=converters)
-        if preserve_source_rows and (chrono_search or static_search):
-            frame.index = selected
-        return frame
-    except (UnicodeError, csv.Error, pd.errors.ParserError) as exc:
-        raise ValueError("Referee input must be a valid UTF-8 CSV.") from exc
+        if not static_search:
+            return pd.read_csv(stream, index_col=False, on_bad_lines="error", converters=converters)
+        if recipe.split_mode == "kfold":
+            split_keys = pd.DataFrame(index=pd.RangeIndex(count))
+        else:
+            split_keys = pd.read_csv(stream, usecols=[split_column], converters=converters)
+        selected, _ = static_confirmation_indices(split_keys, recipe)
+        keep = np.zeros(count, dtype=bool)
+        keep[selected] = True
+        del split_keys, selected
+
+    # Only Search records may affect predictor and target dtypes. Match logical
+    # CSV records, not physical line numbers, so quoted newlines stay intact.
+    with tempfile.SpooledTemporaryFile(max_size=8 * 1024**2, mode="w+", encoding="utf-8", newline="") as search:
+        writer = csv.writer(search)
+        writer.writerow(headings)
+        writer.writerows(row for row, include in zip(records(), keep, strict=True) if include)
+        search.seek(0)
+        frame = pd.read_csv(search, index_col=False, on_bad_lines="error", converters=converters)
+    if preserve_source_rows:
+        frame.index = np.flatnonzero(keep)
+    return frame
 
 
 def _lexical_value(value):

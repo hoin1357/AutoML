@@ -137,6 +137,26 @@ def test_comparison_resume_does_not_replay_or_request_more_tokens(inputs):
     assert result["confirmation_attempts"] == 1
 
 
+def test_resume_finishes_with_only_completed_comparisons_and_one_confirmation(inputs):
+    c = inputs[1]
+    judge = FoldEvaluator(search_scores=[.5, .6, .45], errors=[None, None, None, KeyboardInterrupt()])
+    transport = Transport([*proposals(c)[:2], turn(c, "stop_and_promote")])
+    controller = IterativeDesignController(transport, prompts_dir=PROMPTS, evaluator=judge)
+    with pytest.raises(ValueError, match="interrupted comparison"):
+        controller.run(*inputs, skip_remaining_comparisons=True)
+    with pytest.raises(KeyboardInterrupt):
+        controller.run(*inputs)
+    original = DesignJournal(inputs[3]).restore()["research"]["comparisons"][0]
+    result = controller.run(*inputs, resume=True, skip_remaining_comparisons=True)
+    trials = result["research"]["comparisons"]
+    assert [t["status"] for t in trials] == ["completed", "interrupted", "skipped"]
+    assert trials[0] == original and trials[2]["code"] == "user_requested_final_evaluation"
+    assert result["selected_bundle_id"] == original["bundle_id"]
+    assert len(transport.contexts) == 3 and len(judge.calls) == 5
+    assert judge.calls[-1]["evaluate_confirmation"] and result["confirmation_attempts"] == 1
+    assert controller.run(*inputs, resume=True) == result and len(judge.calls) == 5
+
+
 def test_researcher_can_combine_saved_candidates_but_cannot_reuse_a_blend(inputs):
     c = inputs[1]
     models = proposals(c)[:2]

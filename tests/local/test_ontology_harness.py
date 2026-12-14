@@ -353,6 +353,48 @@ def test_profiled_entity_uses_real_keys_with_a_gap_for_unverified_uniqueness():
     assert documented["key_columns"] == []
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_development_review_counts_only_verified_rows_and_pairs_within_each_series(tmp_path, stream):
+    from harness._pipeline_intake import _verify_development_keys
+    from harness.model_lab.onboard import inspect_sources
+
+    path = tmp_path / "entries.csv"
+    path.write_text("asset,day,planned_units,availability_at,settled_units\n" + "".join(
+        f"{asset},2026-01-{day:02},2,2025-12-31,{' ' if day == 2 else 0}\n"
+        for asset, days in (("001", [8, 1, 2, 3, 5, 6, 7]), ("1", [2, 1, 3]))
+        for day in days
+    ), encoding="utf-8")
+    paths = {"entries": path}
+    profile = inspect_sources(paths, include_missing_rates=True, stream=stream)
+    artifacts = (_artifact("inputs", "data_profile", profile),)
+    catalog = ontology_proposal_to_service_ontology(_dispatch(_proposal(), artifacts), artifacts)
+    options = dict(profile=profile, stream_table="entries" if stream else None,
+                   outcome_columns=[{"table_id": "entries", "column": "settled_units"}])
+    [table] = _verify_development_keys(catalog, paths, (), **options)["tables"]
+    assert table == {"table_id": "entries", "rows": 10, "key_columns": ["asset", "day"],
+                     "unique_non_null_key": True,
+                     "outcomes": [{"column": "settled_units", "missing": 2, "non_missing": 8}],
+                     "calendar": {"column": "day", "first_date": "2026-01-01", "last_date": "2026-01-08",
+                                  "distinct_dates": 7, "within_series_calendar_gaps": 1,
+                                  "rows_with_same_key_7_days_earlier": 1}}
+    profile["tables"][0]["columns"][-1]["missing_rate"] = 0.25
+    assert _verify_development_keys(catalog, paths, (), **options)["tables"][0]["outcomes"] == []
+    with path.open("a", encoding="utf-8") as source:
+        source.write("1,2026-01-04,2,2025-12-31,0\n")
+    with pytest.raises(ValueError, match="changed after profiling|expected SHA-256"):
+        _verify_development_keys(catalog, paths, (), **options)
+
+
+def test_weekly_keys_do_not_imply_missing_daily_records():
+    import pandas as pd
+    from harness._pipeline_intake import _development_calendar
+
+    data = pd.DataFrame({"day": ["2026-01-08", "2026-01-01", "2026-01-15"]})
+    assert _development_calendar(data, ["day"], "day") == {
+        "column": "day", "first_date": "2026-01-01", "last_date": "2026-01-15", "distinct_dates": 3,
+    }
+
+
 def test_cannot_validate_join_for_an_entity_marked_documented():
     proposal = _proposal(with_external=True)
     proposal["payload"]["entities"][1].update(source_status="documented", properties=[])

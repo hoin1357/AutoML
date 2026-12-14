@@ -108,7 +108,7 @@ def test_desktop_combined_size_switches_excel_and_csv_to_disk(tmp_path, monkeypa
     sales = _csv(tmp_path / "sales.csv", "store,sales\n007,100\n007,200\n")
     monkeypatch.setattr("harness.studio_data._MAX_BYTES", source.stat().st_size)
     result = prepare_selected([sales, source], tmp_path)
-    assert result["large"] and result["rows"] == 2 and result["dates"] == ["opened"]
+    assert result["storage"] == "parquet" and result["rows"] == 2 and result["dates"] == ["opened"]
     assert "정보" in str(result["warnings"])
     dest = tmp_path / "input.parquet"
     assert _read(dest) == [("007", "100", "2020-01-02T00:00:00"), ("007", "200", "2020-01-02T00:00:00")]
@@ -132,6 +132,6 @@ def test_excel_expansion_retries_only_on_desktop_and_checks_cells(tmp_path, monk
     book.active["A2"] = "=1+1"
     book.save(source)
     with pytest.raises(ValueError, match="수식"):
-        prepare_selected([source], tmp_path, large=True)
+        prepare_selected([source], tmp_path)
     assert len(_read(dest)) == 100
     assert set(tmp_path.iterdir()) == {source, dest}

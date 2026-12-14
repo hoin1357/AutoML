@@ -26,6 +26,19 @@ def test_resource_ceilings_and_timeout_defaults():
         assert inspect.signature(function).parameters['timeout'].default == common.DEFAULT_WORKER_TIMEOUT_SECONDS
 
 
+def test_worker_timeout_counts_each_history_projection_and_respects_custom_limits():
+    from harness.model_lab.kitchen import _batch_timeout
+
+    shared = {"table": range(800_000)}
+    batch = (None, {}, (shared, None, (300_000, 800_000)))
+    assert _batch_timeout([batch], 120) == 120
+    assert _batch_timeout([batch] * 450, 120) == 675
+    assert _batch_timeout([batch] * 450, 45) == 45
+    assert _batch_timeout([(None, {}, (shared, None, None))] * 100, 120) == 210
+    assert _batch_timeout([batch] * 10000, 120) == 1200
+    assert _batch_timeout([(None, {})] * 2, 120) == 120
+
+
 @pytest.mark.parametrize('module', [
     'warnings', 'copy', 'dataclasses', 'enum', 'bisect', 'heapq', 'operator', 'decimal', 'fractions',
 ])

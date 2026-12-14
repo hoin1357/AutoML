@@ -7,13 +7,13 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from harness.broker.transport import ScriptedTransport
+from harness.broker.transport import ScriptedTransport, TransportFailure, TransportResult
 from harness.cli import main
 from harness.model_lab import referee
 from harness.model_lab.design_package import (
     build_design_package, build_execution_contract, execution_contract_to_referee_recipe, save_design_package,
 )
-from harness.model_lab.orchestration.workspace import SearchWorkspace
+from harness.model_lab.orchestration.workspace import SearchWorkspace, SummaryTooLarge
 from harness.service_ontology.catalog import ServiceOntology
 from harness.service_ontology.linkml_store import load_linkml_ontology
 from harness.service_ontology.search_eda import explore_search, load_search_eda
@@ -186,6 +186,31 @@ def test_invalid_actions_and_tool_failures_return_safe_retry_details(inputs):
     assert result["attempts"] == 6
 
 
+@pytest.mark.parametrize("failure", [SummaryTooLarge("private"), MemoryError("private")])
+def test_live_tool_recovery_corrects_the_analysis_without_citing_failure(inputs, monkeypatch, failure):
+    package, contract, development, output, _ = inputs
+    model = RecordingTransport([
+        turn("read_file", path="search_data.csv", end_line=3),
+        turn("run_python", code="import pandas as pd\ndf=pd.read_csv('search_data.csv')\nemit(len(df), mean_x=df.x.mean())"),
+        turn("finish"),
+    ])
+    model.live = True
+    model.eda_turns_left = lambda remaining: 1
+
+    def fail_read(*args, **kwargs):
+        raise failure
+
+    monkeypatch.setattr(SearchWorkspace, "read_file", fail_read)
+    result = explore_search(model, design_package=package, execution_contract=contract, development_path=development,
+                            output_dir=output, prompts_dir=PROMPTS, max_turns=3)
+    assert result["status"] == "completed"
+    assert [c.is_recovery for c in model.contexts] == [False, True, False]
+    retry, finish = (json.loads(c.messages[1][1]) for c in model.contexts[1:])
+    assert "run_python" in retry["feedback"] and "private" not in retry["feedback"]
+    assert not retry["must_finish_now"] and finish["must_finish_now"]
+    assert not retry["eligible_evidence_tool_ids"] and finish["eligible_evidence_tool_ids"] == ["tool-02"]
+
+
 def test_bad_evidence_is_rejected_and_does_not_publish(inputs):
     package, contract, development, output, _ = inputs
     model = RecordingTransport([
@@ -193,6 +218,91 @@ def test_bad_evidence_is_rejected_and_does_not_publish(inputs):
         turn("finish", observations=[observation(evidence_tool_ids=["unknown"])])
     ])
     with pytest.raises(ValueError, match=r"^Search EDA exhausted its turns without an accepted finish action\.$"):
+        explore_search(model, design_package=package, execution_contract=contract, development_path=development,
+                       output_dir=output, prompts_dir=PROMPTS, max_turns=2)
+    assert not (output / "search_eda").exists()
+
+
+def test_studio_final_inspection_keeps_audited_tools_without_inventing_findings(inputs):
+    package, contract, development, output, _ = inputs
+    model = RecordingTransport([turn("list_files")] * 11 + [turn("read_file", path="search_data.csv", end_line=3)])
+    model.live = True
+    model.eda_turns_left = lambda remaining: remaining
+    result = explore_search(model, design_package=package, execution_contract=contract, development_path=development,
+                            output_dir=output, prompts_dir=PROMPTS)
+    receipt = json.loads(Path(result["receipt"]).read_bytes())
+    assert result["attempts"] == len(model.contexts) == len(receipt["tools"]) == 12
+    assert receipt["completion_reason"] == result["completion_reason"] == "studio_inspection_only"
+    assert not receipt["observations"] and not result["observations_added"]
+    assert receipt["tools"][-1]["result"]["search_rows_consumed"]
+    assert "918273645" not in json.dumps(receipt)
+    digest = hashlib.sha256(development.read_bytes()).hexdigest()
+    assert load_search_eda(output, package, contract, digest) == ServiceOntology.model_validate(package.ontology)
+    receipt["attempts"] += 1
+    Path(result["receipt"]).write_text(json.dumps(receipt), encoding="utf-8")
+    with pytest.raises(ValueError, match="locked run inputs"):
+        load_search_eda(output, package, contract, digest)
+
+
+@pytest.mark.parametrize("last,reason", [
+    (turn("finish", observations=[observation()]), "invalid_response"),
+    (TransportResult("completed", '{"action":'), "invalid_response"),
+    (turn("run_python", code="raise MemoryError()"), "tool_error"),
+    (turn("run_python", code="print(1/0)"), "tool_error"),
+])
+def test_studio_discards_unusable_final_attempt_after_search_inspection(inputs, monkeypatch, last, reason):
+    package, contract, development, output, _ = inputs
+    model = RecordingTransport([turn("read_file", path="search_data.csv", end_line=3), last])
+    model.live = True
+    model.eda_turns_left = lambda remaining: remaining
+    if isinstance(last, dict) and last.get("code") == "raise MemoryError()":
+        def fail(*args, **kwargs):
+            raise MemoryError("private diagnostic")
+        monkeypatch.setattr(SearchWorkspace, "run_python", fail)
+    result = explore_search(model, design_package=package, execution_contract=contract, development_path=development,
+                            output_dir=output, prompts_dir=PROMPTS, max_turns=2)
+    receipt = json.loads(Path(result["receipt"]).read_bytes())
+    assert receipt["attempts"] == len(model.contexts) == 2
+    assert receipt["completion_reason"] == "studio_inspection_only"
+    assert receipt["discarded_attempt"] == {
+        "attempt": 2, "last_tool_id": "tool-01" if reason == "invalid_response" else "tool-02", "reason": reason,
+    }
+    assert receipt["observations"] == [] and result["observations_added"] == 0
+    assert "private diagnostic" not in json.dumps(receipt)
+    digest = hashlib.sha256(development.read_bytes()).hexdigest()
+    assert load_search_eda(output, package, contract, digest) == ServiceOntology.model_validate(package.ontology)
+    receipt["attempts"] += 1
+    Path(result["receipt"]).write_text(json.dumps(receipt), encoding="utf-8")
+    with pytest.raises(ValueError, match="locked run inputs"):
+        load_search_eda(output, package, contract, digest)
+
+
+def test_studio_does_not_hide_provider_failure_after_inspection(inputs):
+    package, contract, development, output, _ = inputs
+    model = RecordingTransport([turn("read_file", path="search_data.csv", end_line=3),
+                                TransportResult("quota_exceeded")])
+    model.eda_turns_left = lambda remaining: remaining
+    with pytest.raises(TransportFailure, match="quota_exceeded"):
+        explore_search(model, design_package=package, execution_contract=contract, development_path=development,
+                       output_dir=output, prompts_dir=PROMPTS, max_turns=2)
+    assert not (output / "search_eda").exists()
+
+
+@pytest.mark.parametrize("studio, first, last", [
+    (False, turn("list_files"), turn("read_file", path="search_data.csv", end_line=3)),
+    (True, turn("list_files"), turn("list_files")),
+    (True, turn("read_file", path="search_data.csv", end_line=3), turn("read_file", path="missing.csv")),
+    (True, turn("read_file", path="search_data.csv", end_line=3), turn("read_file", path="../private.csv")),
+    (True, turn("read_file", path="search_data.csv", end_line=3), turn("read_file", path="holdout.csv")),
+    (True, turn("read_file", path="search_data.csv", end_line=3), turn("run_python", code="import socket")),
+    (True, turn("list_files"), TransportResult("completed", '{"action":')),
+])
+def test_studio_inspection_does_not_mask_missing_evidence_or_failures(inputs, studio, first, last):
+    package, contract, development, output, _ = inputs
+    model = RecordingTransport([first, last])
+    if studio:
+        model.eda_turns_left = lambda remaining: remaining
+    with pytest.raises(ValueError, match="exhausted its turns"):
         explore_search(model, design_package=package, execution_contract=contract, development_path=development,
                        output_dir=output, prompts_dir=PROMPTS, max_turns=2)
     assert not (output / "search_eda").exists()
@@ -427,6 +537,20 @@ def test_chronological_eda_only_exposes_search_origins(inputs):
                             output_dir=output, prompts_dir=PROMPTS)
     prompt_context = model.contexts[-1].messages[1][1]
     assert result["search_rows"] == 5
+    files = json.loads(model.contexts[0].messages[1][1])["workspace_files"]
+    csv_info = next(item for item in files if item["path"] == "search_data.csv")
+    assert set(csv_info["utc_timestamp_columns"]) == {"origin", "target_on"}
+    workspace = SearchWorkspace(output.parent / "timestamp-check", development, package, contract,
+                                aggregate_only=True)
+    failure = workspace.run_python("import numpy as np\nnp.quantile(np.array([]), .99)")
+    assert failure["reason_code"] == "IndexError"
+    assert "empty groups" in failure["hint"] and "utc=True" in failure["hint"]
+    success = workspace.run_python(
+        "import pandas as pd\ndf = pd.read_csv('search_data.csv')\n"
+        "t = pd.to_datetime(df.origin, utc=True, errors='coerce')\n"
+        "emit(len(df), matched=(t < pd.Timestamp('2025-01-04', tz='UTC')).sum(), missing=t.isna().sum())"
+    )
+    assert json.loads(success["stdout"]) == {"n": 5, "matched": 3, "missing": 0}
     assert "2025-01-05" in prompt_context
     assert all(value not in prompt_context for value in ("918273645", "2025-01-06", "2025-01-10", "holdout_sha256"))
     frame.loc[8, ["origin", "target_on"]] = pd.Timestamp("2025-01-10")

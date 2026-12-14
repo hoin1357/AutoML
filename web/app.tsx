@@ -1,11 +1,12 @@
-import {useState,useEffect,useRef} from 'react'
+import {useState,useEffect,useRef,type ReactNode} from 'react'
 import {createRoot} from 'react-dom/client'
 import {Activity,ArrowDownToLine,ArrowUpRight,Check,ChevronRight,CircleHelp,FileCheck2,FileDown,
-  House,KeyRound,LoaderCircle,MessageSquare,PanelLeft,Plus,Settings2,Square,TriangleAlert,X,ChartNoAxesCombined,FolderOpen,Paperclip} from 'lucide-react'
-import {api,live,modes,nice,outcomes,researchModes,sample,stageNames,upload,type Connection,type Options,type Profile,type Project,type ResearchMode,type Summary,type Desktop,type LargeOptions} from './api'
+  House,KeyRound,LoaderCircle,MessageSquare,PanelLeft,Plus,Settings2,Square,Trash2,TriangleAlert,X,ChartNoAxesCombined,FolderOpen,Paperclip} from 'lucide-react'
+import {api,effortName,live,modelName,modes,nice,outcomes,researchModes,sample,stageNames,upload,type Connection,type Profile,type Project,type ResearchMode,type Summary,type Desktop} from './api'
 import {Budget,Composer,FileInfo,FilePicker,Help,Intake,Modal,Settings} from './controls'
-import {dropped,FolderPicker,picked,tables,TableSelection,useNativePicker,type TableFile,type NativeSelection} from './folder'
-import {Elapsed,Hardware,LargeIntake,LargeProgress} from './large'
+import {dropped,FolderPicker,importProfile,picked,tables,UploadProgress,useNativePicker,type TableFile,type NativeSelection} from './folder'
+import {Elapsed,Hardware,LegacyProgress} from './large'
+import {FileChart,Turn} from './consultation'
 
 function Mark(){
   return <svg className="mark" viewBox="0 0 32 32" fill="currentColor" aria-hidden>
@@ -28,19 +29,10 @@ function Trace(){
       <circle cx={x} cy={y} r="3.7" fill="#5965ee" stroke="white" strokeWidth="1.6"/></g>)}
   </svg>
 }
-function Turn({text}:{text:string}){
-  const lines=text.split('\n')
-  const plan=lines.find(x=>x.startsWith('제안 — '))
-  if(!plan||lines.length<5)return <div className="prose">{text}</div>
-  const questions=lines.filter(x=>x.includes('?')||x.startsWith('확인 질문'))
-  return <><h3>이렇게 진행해 볼까요?</h3><div className="prose">{plan.slice(5)}</div>
-    <details className="terms"><summary>계획과 평가 조건 전체 보기</summary><div className="prose">{text}</div></details>
-    {questions.filter(x=>x!==plan).map((q,i)=><p key={i}>{q}</p>)}</>
-}
-
 function Tracker({job,stop}:{job:Project,stop:()=>void}){
   const {stages={},researching}=job.progress
   const design=stages.design_run
+  const sources=job.public_research_summary
   return <aside className="tracker">
     <h3><Activity/>연구 현황</h3>
     {Object.entries(stageNames).map(([id,name])=>{
@@ -53,22 +45,43 @@ function Tracker({job,stop}:{job:Project,stop:()=>void}){
     })}
     <div className="budget">
       <div>누적 사용량 <strong>{nice(job.tokens||0)} 토큰</strong></div>
-      <progress max={job.max_tokens} value={job.tokens||0}/>
+      {job.max_tokens!=null&&<progress aria-label="토큰 사용량" max={job.max_tokens} value={job.tokens||0}/>}
       {job.cost!=null&&<div>예상 비용 (할인 전) <span>{job.cost.toFixed(3)} USD</span></div>}
       <div>연구 방식 <span>{researchModes[job.research_mode??'legacy'].name}</span></div>
-      <div>전체 토큰 한도 <span>{nice(job.max_tokens)}</span></div>
-      <div>작업 시간 한도 <span>{job.max_seconds/60}분</span></div>
-      <div>경과 시간 <Elapsed job={job}/></div>
+      {job.public_research!=null&&<div>추가 공개 자료 <span>{job.public_research?'조사 허용':'외부 조회 없음'}</span></div>}
+      {job.public_research&&sources&&<>
+        <div>공개 문헌 <span>{sources.status==='unavailable'?'조회 실패':
+          sources.status==='skipped'||sources.status==='rejected'?'조회 안 함':nice(sources.papers)+'건 조회'}</span></div>
+        <div>연결한 공개 자료 <span>표 {nice(sources.joined)}개</span></div>
+        {sources.blocked>0&&<div>보류한 자료 <span>{nice(sources.blocked)}건</span></div>}
+      </>}
+      {job.effort!=null&&<div>추론 강도 <span>{effortName(job.effort)}</span></div>}
+      <div>토큰 한도 <span>{job.max_tokens==null?'자동 · 상한 없음':nice(job.max_tokens)}</span></div>
+      <div>작업 시간 한도 <span>{job.max_seconds==null?'상한 없음':nice(job.max_seconds/60)+'분'}</span></div>
+      <div>{job.waited_seconds==null?'경과 시간':job.waiting_since?'작업 시간 (대기 중)':'사용한 작업 시간'} <Elapsed job={job}/></div>
       {design?.turns!=null&&<div>모델 연구 <span>{design.turns}회</span></div>}
       {design?.screen_attempts!=null&&<div>빠른 실험 <span>{design.screen_attempts}개</span></div>}
       {design?.candidate_attempts!=null&&<div>전체 실험 <span>{design.candidate_attempts}개</span></div>}
-      <small>{job.model} · {job.provider==='openai'?'OpenAI API':'Codex CLI'}</small>
+      {!!job.recoveries&&<div>자동 복구 시도 <span>{job.recoveries}회</span></div>}
+      <small>{modelName(job.model)} · {job.provider==='openai'?'OpenAI API':'Codex CLI'}</small>
     </div>
     {live(job)&&<button className="plain danger" onClick={stop}><Square/>작업 중단</button>}
   </aside>
 }
 
-function Results({job,reload,desktop}:{job:Project,reload:()=>void,desktop:boolean}){
+function Retry({retry,resume,finish,busy,review,design}:{retry:()=>void,resume?:()=>void,finish?:()=>void,busy:boolean,review:boolean,design?:boolean}){
+  return <div className="row wrap">
+    {resume&&<button className="primary" disabled={busy} onClick={resume}>{design?'저장된 실험부터 이어서 연구':review?'기존 계획으로 연구 재검토':'상담 이어서 진행'}</button>}
+    {finish&&<button className="soft" disabled={busy} onClick={finish}>남은 추가 비교 없이 최종 평가</button>}
+    <button className="soft" disabled={busy} onClick={retry}>이 파일로 다시 준비</button>
+    {finish&&<small>최종 평가를 선택하면 완료된 실험만으로 후보를 선정해요. 검증 기준을 통과하면 독립 평가 후 보고서를 작성해요.</small>}
+    <small>{design?'검증이 끝난 후보와 탐색 결과를 복원해요. 중간에 끊긴 실험은 미완료로 남고, 사용량은 누적돼요. 추가 AI 사용료가 발생할 수 있어요.':
+      review?'수락한 계획으로 자료 검토부터 다시 시작해요. 이전 실행 기록은 보관하고 사용량은 누적돼요. 추가 AI 사용료가 발생할 수 있어요.':
+      resume?'이어서 진행하면 저장된 답변과 기존 한도를 그대로 사용해요. 추가 AI 사용료가 발생할 수 있어요.':
+      '새 의뢰로 준비해요. 상담을 시작하면 새 예산이 적용되고 사용료가 발생할 수 있어요.'}</small></div>
+}
+
+function Results({job,reload,desktop,recovery}:{job:Project,reload:()=>void,desktop:boolean,recovery:ReactNode}){
   const base='projects/'+job.id
   const url='/api/'+base+'/files/'
   const result=job.large_result
@@ -79,6 +92,28 @@ function Results({job,reload,desktop}:{job:Project,reload:()=>void,desktop:boole
   const [busy,wait]=useState(false)
   const [notice,notify]=useState('')
   const [error,fail]=useState('')
+  const [printing,setPrinting]=useState(false)
+  const [pdfError,setPdfError]=useState('')
+  async function useCurrent(review:boolean){
+    if(busy)return
+    wait(true);notify('');fail('')
+    try{
+      if(review){
+        await api(base+'/review-prediction',{})
+      }else{
+        const r=await api<{date:string,rows:number}>(base+'/predict-current',{})
+        notify(r.date+' 기준 '+nice(r.rows)+'건을 예측했어요. 아래에서 결과를 받으세요.')
+      }
+      reload()
+    }catch(e){fail((e as Error).message)}finally{wait(false)}
+  }
+  async function downloadPdf(){
+    setPrinting(true);setPdfError('')
+    try{
+      await api(base+'/pdf',{})
+      window.location.assign(url+'pdf')
+    }catch(e){setPdfError((e as Error).message)}finally{setPrinting(false)}
+  }
   async function predict(choice:NativeSelection|File){
     notify('');fail('')
     const native=!(choice instanceof File)
@@ -94,21 +129,40 @@ function Results({job,reload,desktop}:{job:Project,reload:()=>void,desktop:boole
     try{await predict(files[0])}catch(e){fail((e as Error).message)}finally{wait(false)}
   }
   return <div className="results">
-    <small className="eyebrow"><FileCheck2/>{result?'대용량 학습 결과':'연구 결과'}</small>
+    <small className="eyebrow"><FileCheck2/>{result?'학습 결과':'연구 결과'}</small>
     {result?<><h1>{result.target} 예측 결과</h1>
       <p>{result.model} · {result.device==='cuda'?'GPU (CUDA)':result.device.toUpperCase()} · 학습 {nice(result.train_rows)}행 · 평가 {nice(result.holdout_rows)}행 · <Elapsed job={job}/></p>
       {!job.can_predict&&<p className="well">비교 기준을 넘지 못해 새 데이터 예측은 보류했어요.</p>}
       {job.advice&&<details className="terms"><summary>AI 조언 보기</summary><p className="prose">{job.advice}</p></details>}
-    </>:<h1>{outcomes[job.progress.status||'']||'분석 결과를 확인하세요.'}</h1>}
+    </>:<h1>{job.reference_only?'독립 평가를 통과해 참고용 예측을 할 수 있어요.':
+      job.can_resume&&job.status==='completed'?'연구 보류 사유를 기존 자료로 다시 검토할 수 있어요.':
+      outcomes[job.progress.status||'']||(job.status==='failed'?outcomes.failed:'분석 결과를 확인하세요.')}</h1>}
     {job.error&&<p role="alert">{job.error}</p>}
+    {(job.status==='failed'||job.status==='cancelled'||job.can_resume)&&<section className="retry">{recovery}</section>}
     {score?.score!=null&&<div className="scores"><div>최종 독립 평가 · {metric(score.primary_metric)}<b>{nice(score.score)}</b></div>
       {score.baseline_score!=null&&<div>같은 조건의 비교 규칙<b>{nice(score.baseline_score)}</b></div>}
       {reduction!=null&&Math.abs(reduction)>=0.05&&<div>규칙 대비 {reduction>0?'감소':'증가'}<b className={reduction>0?'gain':''}>{Math.abs(reduction).toFixed(1)}%</b></div>}</div>}
-    <div className="row wrap"><a className="primary" href={url+'report'}><ArrowDownToLine/>보고서 다운로드</a>
+    <div className="row wrap">
+      <button className="primary" onClick={downloadPdf} disabled={printing}>
+        {printing?<><LoaderCircle className="spin"/>PDF 준비 중</>:<><ArrowDownToLine/>PDF 보고서 받기</>}</button>
+      <a className="soft" href={url+'report'}><ArrowDownToLine/>HTML 받기</a>
       <a className="soft" href={url+'report?inline=true'} target="_blank" rel="noreferrer">새 창에서 보기<ArrowUpRight/></a>
       {!result&&<a className="plain" href={url+'markdown'}>텍스트 파일</a>}</div>
+    {pdfError&&<p role="alert">{pdfError}</p>}
+    {job.can_review_prediction&&<section className="predict">
+      <h3>현재 자료로 예측할 수 있는지 확인해 보세요</h3>
+      <p>온톨로지 AI가 기존 조건과 입력 항목을 검토해요. 재학습이나 재평가는 하지 않으며 AI 사용료가 발생할 수 있어요.</p>
+      <button className="primary" disabled={busy} onClick={()=>useCurrent(true)}>{busy?'검토 중…':'예측 가능 범위 확인'}</button>
+      {error&&<p role="alert">{error}</p>}
+    </section>}
+    {job.prediction_guidance&&!job.can_predict&&<p className="well">{job.prediction_guidance}</p>}
     {job.can_predict&&<section className={'predict'+(picker.drag?' drag':'')}
       onDragOver={e=>e.preventDefault()} onDrop={e=>{e.preventDefault();if(!desktop)browserPredict(Array.from(e.dataTransfer.files))}}>
+      {job.reference_only&&<><h3>참고용 예측</h3>
+        <p>{job.prediction_guidance} 업무에 반영하기 전에는 보고서의 확인 사항을 점검하세요.</p></>}
+      {job.can_forecast&&<><button className="primary" disabled={busy||picker.busy} onClick={()=>useCurrent(false)}>
+        {busy?'예측 중…':'현재 자료로 다음 날 예측'}</button>
+        <p>마지막 기록일에 자료가 있는 대상만 예측해요. 예측일은 자료의 마지막 날짜 다음 날이에요.</p></>}
       <h3>새 데이터로 예측</h3>
       <p>{desktop?'입력 양식에 맞춘 파일이나 폴더를 끌어 놓거나 선택하세요.':'입력 양식에 맞춘 CSV나 XLSX를 이곳에 끌어 놓거나 선택하세요.'} 큰 자료도 이 PC에서 학습된 모델로 예측해요.</p>
       <div className="row wrap">{busy||picker.busy?<LoaderCircle className="spin"/>:desktop?<><button className="primary" onClick={()=>picker.pick('files')}><Paperclip/>예측할 파일 선택</button>
@@ -116,9 +170,9 @@ function Results({job,reload,desktop}:{job:Project,reload:()=>void,desktop:boole
       <a className="plain" href={url+'template'}><FileDown/>입력 양식 받기</a></div>
       {picker.dialog}
       {notice&&<p role="status">{notice}</p>}{error&&<p role="alert">{error}</p>}
-      {job.predictions.map(p=><a className="history" href={url+p.id} key={p.id}><FileDown/>예측 결과 CSV<span>{new Date(p.created*1000).toLocaleString('ko-KR')}</span></a>)}
+      {job.predictions.map(p=><a className="history" href={url+p.id} key={p.id}><FileDown/>{job.reference_only?'참고용 ':''}예측 결과 CSV<span>{new Date(p.created*1000).toLocaleString('ko-KR')}</span></a>)}
     </section>}
-    <iframe title="분석 보고서" sandbox="allow-downloads" src={url+'report?inline=true'}/>
+    <iframe key={job.prediction_guidance} title="분석 보고서" sandbox="allow-downloads" src={url+'report?inline=true'}/>
   </div>
 }
 
@@ -133,7 +187,7 @@ function Experiments({job}:{job:Project}){
     <h1>모델별 개발 성능</h1>
     <p>모델을 선택하기 위해 개발 자료에서 측정한 점수예요. 실제 사용 여부는 독립 평가가 끝난 후 보고서에서 확인하세요.</p>
     <div className="trials">{trials.map(t=><div key={t.number}>
-      <div><strong>{t.number}. {t.family}</strong><small>{t.selected?'선정한 후보':t.qualified?'개발 기준 통과':'개발 기준 미충족'}</small></div>
+      <div><strong>{t.number}. {t.family}</strong><small>{t.incomplete_check?'시간·자원 제한으로 검증 미완료':t.selected?'선정한 후보':t.qualified?'개발 기준 통과':'개발 기준 미충족'}</small></div>
       <div><small>{metric(t.metric)}</small><strong>{nice(t.score)}</strong></div>
     </div>)}</div>
     <small>↓ 낮을수록 좋음 · ↑ 높을수록 좋음</small>
@@ -152,22 +206,39 @@ function Workspace({job,reload,apply,retry,desktop}:{job:Project,reload:()=>void
   useEffect(()=>{if(job.report)select('report')},[job.report])
   useEffect(()=>{if(tab==='chat')last.current?.scrollIntoView({block:'start'})},[job.messages.length,tab,job.status])
   async function reply(text:string){
-    if(!text.trim()||busy)return
+    if(busy||!text.trim())return
     wait(true);fail('')
     try{
       await api(base+'/reply',{text,turn:job.turn})
       write('');reload()
     }catch(e){fail((e as Error).message)}finally{wait(false)}
   }
+  async function resume(skipComparisons=false){
+    if(busy||job.can_resume!==true)return
+    wait(true);fail('')
+    try{
+      const resumed=await api<Project>(base+'/resume'+(skipComparisons?'?skip_remaining_comparisons=true':''),{})
+      select('chat');apply(resumed)
+    }catch(e){fail((e as Error).message)}finally{wait(false)}
+  }
+  const recovery=<><Retry retry={retry} busy={busy} review={job.resume_research??(job.status==='completed'&&!!job.can_resume)}
+    design={job.resume_design} resume={job.can_resume?()=>resume():undefined}
+    finish={job.can_skip_comparisons?()=>resume(true):undefined}/>
+    {tab==='report'&&error&&<p role="alert">{error}</p>}</>
   const confirm=cancel&&<Modal title="작업을 중단할까요?" close={()=>ask(false)}><p>{job.large?'현재 학습을 멈춥니다. 같은 자료로 다시 시작할 수 있어요.':'상담과 연구가 멈춥니다. 이미 처리한 AI 요청에는 비용이 발생할 수 있어요.'}</p>
     <div className="buttons"><button className="plain" onClick={()=>ask(false)}>계속 진행</button>
       <button className="primary" onClick={async()=>{ask(false);try{apply(await api<Project>(base+'/cancel',{}))}catch(e){fail((e as Error).message)}}}>중단하기</button></div></Modal>
   if(job.large)return <div className="mainpane">
-    {job.report?<Results job={job} reload={reload} desktop={desktop}/>:<LargeProgress job={job} stop={()=>ask(true)} retry={retry}/>}
+    {job.report?<Results job={job} reload={reload} desktop={desktop} recovery={recovery}/>:<LegacyProgress job={job} stop={()=>ask(true)} retry={retry}/>}
     {error&&<p role="alert">{error}</p>}{confirm}</div>
-  const current=Object.keys(job.progress.stages||{}).pop()||'reserve_data'
+  const current=Object.keys(job.progress.stages||{}).pop()
   const studying=current!=='intake'||job.progress.researching
   const active=job.status==='waiting'
+  const firstReply=job.messages.findIndex(m=>m.role==='assistant')
+  const working=job.reviewing?'AI가 자료의 용도와 함께 쓸 표를 살펴보고 있어요.':
+    !current?'분석에 쓸 자료를 준비하고 있어요.':
+    job.progress.rechecking?'자료를 직접 확인한 결과로 가능한 실험을 다시 검토하고 있어요.':
+    studying?(job.progress.researching&&current==='intake'?'데이터 구조 분석':stageNames[current])+' 진행 중':'상담 내용을 검토하고 있어요.'
   const footer=<div className="workfooter">
     {active&&job.offer&&<div className="decide row wrap"><button className="primary" disabled={busy} onClick={()=>reply('수락')}><Check/>계획 수락</button>
       <button className="soft" disabled={busy} onClick={()=>reply('원안 유지')}>원안 유지</button>
@@ -175,13 +246,12 @@ function Workspace({job,reload,apply,retry,desktop}:{job:Project,reload:()=>void
       <small>수락하면 추가 질문 없이 진행해요.</small></div>}
     {active&&<Composer text={answer} change={write} submit={()=>reply(answer)} disabled={busy||!answer.trim()}
       placeholder={job.offer?'바꾸고 싶은 조건이 있으면 적어주세요.':'답변을 입력하세요.'}><small>Shift + Enter로 줄바꿈</small></Composer>}
-    {job.status==='running'&&<div className="thinking"><LoaderCircle className="spin"/>{studying?(job.progress.researching&&current==='intake'?'데이터 구조 분석':stageNames[current])+' 진행 중':'상담 내용을 검토하고 있어요.'}</div>}
+    {job.status==='running'&&<div className="thinking"><LoaderCircle className="spin"/>{working}</div>}
     {!live(job)&&<div className="done">
       {job.error&&<p role="alert">{job.error}</p>}
-      {job.report?<button className="primary" onClick={()=>select('report')}><FileCheck2/>보고서 확인</button>:
-        job.status==='completed'?<p>{outcomes[job.progress.status||'']||'상담이 끝났습니다.'}</p>:<>
-        <p>작업이 중단됐습니다. 다시 시작하면 새 상담으로 진행되며 사용료가 발생할 수 있습니다.</p>
-        <button className="soft" onClick={retry}>이 파일로 다시 준비</button></>}
+      {job.report?<><button className="primary" onClick={()=>select('report')}><FileCheck2/>보고서 확인</button>
+        {job.can_resume&&recovery}</>:
+        job.status==='completed'?<p>{outcomes[job.progress.status||'']||'상담이 끝났습니다.'}</p>:recovery}
     </div>}
     {error&&<p role="alert">{error}</p>}
   </div>
@@ -192,11 +262,13 @@ function Workspace({job,reload,apply,retry,desktop}:{job:Project,reload:()=>void
     <button className="toggle" onClick={()=>expand(!details)}><Activity/>{details?'닫기':'연구 현황'}</button>
   </div>
   <div className="working">
-    <div className="mainpane">{tab==='report'?<Results job={job} reload={reload} desktop={desktop}/>:tab==='trials'?<Experiments job={job}/>:<>
+    <div className="mainpane">{tab==='report'?<Results job={job} reload={reload} desktop={desktop} recovery={recovery}/>:tab==='trials'?<Experiments job={job}/>:<>
       <div className="scroll"><div className="thread">
-        <FileInfo profile={{...job.profile,filename:job.filename}}/>
+        <FileInfo profile={job.source_profile??{...job.profile,filename:job.filename}}/>
         {job.messages.map((m,i)=><div key={i} className={m.role} ref={i===job.messages.length-1?last:null}>
-          {m.role==='user'?m.text:<><div className="author"><Mark/>AutoML</div><Turn text={m.text}/></>}</div>)}
+          {m.role==='user'?m.text:<><div className="author"><Mark/>AutoML</div>
+            <Turn text={m.text} coverage={job.coverage}/>
+            {i===firstReply&&<FileChart job={job}/>}</>}</div>)}
       </div></div>{footer}</>}
     </div>
     <div className={details?'side open':'side'}><Tracker job={job} stop={()=>ask(true)}/></div>
@@ -211,7 +283,8 @@ function App(){
   const [projects,list]=useState<Summary[]>([])
   const [conn,configure]=useState<Connection>()
   const [job,show]=useState<Project>()
-  const [modal,open]=useState('')
+  const [modal,open]=useState<string|Summary>('')
+  const removing=typeof modal==='string'?undefined:modal
   const [busy,wait]=useState(false)
   const [error,fail]=useState('')
   const [note,notify]=useState('')
@@ -219,8 +292,9 @@ function App(){
   const [message,write]=useState('')
   const [profile,attach]=useState<Profile>()
   const [items,review]=useState<TableFile[]>([])
+  const [percent,setPercent]=useState<number>()
   const [device,detect]=useState<Desktop>()
-  const [tokens,budget]=useState(modes[0].tokens)
+  const [tokens,budget]=useState<number|null>(null)
   const [mins,duration]=useState(modes[0].mins)
   const [drag,hover]=useState(false)
   const [lost,offline]=useState(false)
@@ -276,39 +350,47 @@ function App(){
     }
   },[active,projects])
   useEffect(()=>{if(note){const timer=setTimeout(()=>notify(''),5000);return ()=>clearTimeout(timer)}},[note])
+  useEffect(()=>{
+    if(percent!==100)return
+    const timer=setTimeout(()=>setPercent(undefined),650)
+    return ()=>clearTimeout(timer)
+  },[percent])
   function home(){
     history.replaceState(null,'',location.pathname)
     current.current='';show(undefined);fail('');offline(false);refresh()
     if(innerWidth<=800)toggle(false)
   }
-  function settings(next=false){fail('');after(next);open('settings')}
+  async function settings(next=false){
+    if(busy)return
+    fail('');wait(true)
+    try{
+      const current=await api<Connection>('settings')
+      configure(current);after(next);open(next&&current.ready?'intake':'settings')
+    }catch(e){setError(e)}finally{wait(false)}
+  }
   function close(){open('');fail('')}
   function discard(){
     if(profile)api('discard/'+profile.id,{}).catch(()=>{})
-    attach(undefined)
+    picker.clear();review([]);attach(undefined)
   }
   const picker=useNativePicker(!!device&&!job&&!modal&&!busy,fail,async choice=>{
-    const result=await api<Profile>('desktop/import',choice)
+    const result=await importProfile('desktop/import',choice,setPercent)
     discard();attach(result)
   })
-  function addFolders(files:File[]){
-    const key=({file,folder}:TableFile)=>JSON.stringify([folder,file.name,file.size,'lastModified' in file?file.lastModified:0])
-    const current=new Set(items.map(key))
-    const added=tables(picked(files)).filter(item=>!current.has(key(item)))
-    if(added.length)inspect([...items,...added])
-    else fail('추가할 새 CSV나 XLSX 파일이 없어요.')
-  }
-  function inspect(input:TableFile[]){
+  function inspect(input:TableFile[],add=false){
     const files=tables(input)
     if(!files.length){fail('첨부할 CSV 또는 XLSX 파일이 없어요. 폴더 안의 파일을 확인해 주세요.');return}
-    fail('')
-    if(files.length===1&&!files[0].folder)return choose(files)
-    review(files)
+    if(!add||!items.length)return choose(files)
+    const key=({file,folder}:TableFile)=>JSON.stringify([folder,file.name,file.size,'lastModified' in file?file.lastModified:0])
+    const current=new Set(items.map(key))
+    const added=files.filter(item=>!current.has(key(item)))
+    if(added.length)return choose([...items,...added])
+    else fail('추가할 새 CSV나 XLSX 파일이 없어요.')
   }
   async function drop(data:DataTransfer){
     if(busy)return
     wait(true);fail('')
-    try{await inspect(await dropped(data))}
+    try{await inspect(await dropped(data),true)}
     catch{fail('폴더를 읽지 못했어요. 폴더 첨부 버튼으로 다시 선택하세요.')}
     finally{wait(false)}
   }
@@ -317,38 +399,56 @@ function App(){
     wait(true);fail('')
     try{
       let result:Profile
-      if(!files)result=await api<Profile>('upload?demo=true',{})
+      if(!files)result=await importProfile('upload?demo=true',{},setPercent)
       else{
         const picked=files.map(item=>item.file)
         if(picked.every(file=>file instanceof File)){
+          if(picked.length>1000)throw Error('한 번에 1,000개까지 첨부할 수 있어요.')
           if(picked.reduce((sum,file)=>sum+file.size,0)>70_000_000)throw Error('합계가 70MB를 넘으면 데스크톱 앱에서 첨부하세요.')
-          result=await api<Profile>('upload',upload(...picked))
+          result=await importProfile('upload',upload(...picked),setPercent)
         }else throw Error('선택 목록이 바뀌었어요. 다시 선택하세요.')
       }
-      discard();attach(result);review([])
+      discard();attach(result);review(files||[])
       if(!files)write(sample)
     }catch(e){setError(e)}finally{wait(false)}
   }
   function submit(){
     fail('')
     if(!profile){fail('분석할 파일이나 폴더를 첨부하세요. 예시 데이터로 시작할 수도 있어요.');return}
-    if(!message.trim()){fail('이 자료로 해결하고 싶은 일을 한 줄로 적어주세요.');return}
-    if(!profile.large&&!conn?.ready){settings(true);return}
-    open('intake')
+    if(!message.trim())write('상담시작')
+    settings(true)
   }
-  async function start(name:string,options:Options|LargeOptions,research_mode:ResearchMode='guided',prices:number[]=[]){
+  async function start(name:string,research_mode:ResearchMode,prices:number[],public_research:boolean){
     if(!profile)return
     wait(true);fail('')
     try{
-      const project=await api<Project>('projects',{name,options,research_mode,draft:profile.id,message,max_tokens:tokens,max_seconds:mins*60,consent:true,input_price:prices[0],output_price:prices[1]})
-      close();attach(undefined);write('');current.current=project.id;show(project)
+      const project=await api<Project>('projects',{name,research_mode,public_research,draft:profile.id,message,max_tokens:tokens,max_seconds:mins==null?null:mins*60,consent:true,input_price:prices[0],output_price:prices[1]})
+      close();picker.clear();review([]);attach(undefined);write('');current.current=project.id;show(project)
     }catch(e){setError(e)}finally{wait(false)}
   }
   async function retry(){
-    if(!job)return
+    if(!job||busy)return
+    wait(true)
     try{const file=await api<Profile>('projects/'+job.id+'/retry',{})
-      discard();attach(file);write(job.message);home()
-    }catch(e){setError(e)}
+      const replies=job.status==='failed'&&job.progress.stages?.intake?.status==='failed'
+        ?job.messages.filter(m=>m.role==='user').slice(1).map(m=>m.text.trim())
+          .filter(t=>t&&!/^(수락|거절|동의)(합니다)?$|^원안 유지$/.test(t)):[]
+      discard();attach(file)
+      write(replies.length?[job.message,'','이전 상담에서 제가 답한 내용입니다. 새 계획은 다시 확인해 주세요.',...replies].join('\n'):job.message)
+      home()
+      if(replies.length)notify('이전 답변을 초안에 담았어요. 내용을 확인하고 수정한 뒤 보내세요.')
+    }catch(e){setError(e)}finally{wait(false)}
+  }
+  async function deleteProject(project:Summary){
+    if(busy||live(project))return
+    fail('');wait(true)
+    try{
+      await api('projects/'+project.id+'/delete',{})
+      close()
+      if(project.id===current.current||project.id===job?.id)home()
+      else refresh()
+      notify('프로젝트를 삭제했어요.')
+    }catch(e){setError(e)}finally{wait(false)}
   }
   return <div className="layout">
     {sidebar&&<><button className="veil" onClick={()=>toggle(false)} aria-label="메뉴 닫기"/>
@@ -358,10 +458,14 @@ function App(){
       <div className="recent">최근 프로젝트</div>
       <div className="list">
         {projects.length===0&&<p>작업을 시작하면 여기에<br/>프로젝트가 저장돼요.</p>}
-        {projects.map(p=><button key={p.id} className={p.id===job?.id?'selected':''} onClick={()=>load(p.id)}>
-          {p.status==='running'?<LoaderCircle className="spin"/>:p.status==='failed'?<TriangleAlert/>:<MessageSquare/>}
-          <span>{p.name}</span>{p.status==='waiting'&&<i aria-label="답변 대기"/>}
-        </button>)}
+        {projects.map(p=><div className="project-row" key={p.id}>
+          <button className={p.id===job?.id?'selected':''} onClick={()=>load(p.id)} title={p.name}>
+            {p.status==='running'?<LoaderCircle className="spin"/>:p.status==='failed'?<TriangleAlert/>:<MessageSquare/>}
+            <span>{p.name}</span>{p.status==='waiting'&&<i aria-label="답변 대기"/>}
+          </button>
+          <button className="remove-project" aria-label={p.name+' 삭제'} title="프로젝트 삭제"
+            disabled={busy||picker.busy} onClick={()=>{fail('');open(p)}}><Trash2/></button>
+        </div>)}
       </div>
       {device&&<Hardware device={device}/>}
       <div className="bottom">
@@ -377,44 +481,55 @@ function App(){
           {conn?.ready?<><i/>{conn.provider==='openai'?'OpenAI API':'Codex CLI'}</>:<><KeyRound/>AI 연결</>}
         </button>
       </header>
-      {(error&&modal!=='intake'&&!items.length||note||lost)&&<div className={'toast '+(error||lost?'bad':'')} role="status">
+      {(error&&modal!=='intake'&&!removing||note||lost)&&<div className={'toast '+(error||lost?'bad':'')} role="status">
         {lost?'연결을 복구하고 있어요. AutoML이 실행 중인지 확인하세요.':error||note}
         <button className="icon" aria-label="알림 닫기" onClick={()=>{fail('');notify('');offline(false)}}><X/></button>
       </div>}
-      {job?<Workspace key={job.id} job={job} reload={()=>load(job.id)} apply={show} retry={retry} desktop={!!device}/>:<section
+      {job?<Workspace key={job.id} job={job} reload={()=>load(job.id)} apply={j=>{if(current.current===j.id)show(j)}} retry={retry} desktop={!!device}/>:<section
         className={'home '+(drag?'drag':'')} onDragOver={e=>{e.preventDefault();hover(true)}} onDragLeave={e=>{if(!e.currentTarget.contains(e.relatedTarget as Node))hover(false)}}
         onDrop={e=>{e.preventDefault();hover(false);if(!device)drop(e.dataTransfer)}}>
         <div className="welcome">
           <Trace/>
           <h1>무엇을 예측하고 싶으세요?</h1>
-          <p>{profile?.large?'목표를 적고 보내기를 누르면 예측할 열과 평가 방법을 선택할 수 있어요.':'데이터를 첨부하고 고민을 들려주세요. AI가 모델을 만들고 성능을 검증해요.'}</p>
-          {profile&&<FileInfo profile={profile} remove={discard}/>}
+          <p>파일이나 폴더를 첨부하면 상담에서 AI가 표를 자동으로 분류해요.</p>
+          {percent!==undefined?<UploadProgress percent={percent}/>:profile&&<FileInfo profile={profile} remove={discard}/>}
           <Composer text={message} change={write} disabled={busy||picker.busy||!conn} submit={submit}
-            placeholder="예를 들어, 이번 달에 어떤 고객이 이탈할지 알고 싶어요.">
+            placeholder={profile?'바로 보내도 돼요. 원하는 분석이 있다면 적어주세요.':'예를 들어, 이번 달에 어떤 고객이 이탈할지 알고 싶어요.'}>
             {busy||picker.busy||!conn?<LoaderCircle className="spin"/>:device?<><button className="soft" onClick={()=>picker.pick('files')}><Paperclip/>{profile?'파일 변경':'파일 첨부'}</button>
-              <button className="soft" onClick={()=>picker.pick('folder')}><FolderOpen/>폴더 첨부</button></>:<>
+              <button className="soft" onClick={()=>picker.pick('folder')}><FolderOpen/>{picker.canAdd?'폴더 추가':'폴더 첨부'}</button></>:<>
               <FilePicker multiple choose={files=>inspect(picked(files))} label={profile?'파일 변경':'파일 첨부'}/>
-              <FolderPicker select={files=>inspect(picked(files))}/></>}
-            {!profile?.large&&<Budget tokens={tokens} mins={mins} set={(t,m)=>{budget(t);duration(m)}}/>}
+              <FolderPicker add={!!items.length} select={files=>inspect(picked(files),true)}/></>}
+            <Budget tokens={tokens} mins={mins} set={(t,m)=>{budget(t);duration(m)}}/>
           </Composer>
           <div className="hints"><span>{device?'CSV, XLSX, TSV, Parquet, JSON, JSONL, CSV.GZ, ZIP · 끌어놓기 지원':'CSV, XLSX · 합계 70MB까지'}</span>
-            <button disabled={busy} onClick={()=>choose()}><House/>주택 가격 예시로 시작<ChevronRight/></button></div>
+            <button disabled={busy||picker.busy} onClick={()=>choose()}><House/>주택 가격 예시로 시작<ChevronRight/></button></div>
           {(drag||picker.drag)&&<div className="drop">파일이나 폴더를 여기에 놓으세요</div>}
         </div>
-        <div className="hintbottom">{profile?.large?'대용량 모드에서는 이 PC에서 학습하고, 원할 때만 AI 조언을 받아요.':'이 PC에 프로젝트가 저장되고, 상담과 연구에 연결한 AI 계정이 사용돼요.'}</div>
+        <div className="hintbottom">이 PC에 프로젝트가 저장되고, 상담과 연구에 연결한 AI 계정이 사용돼요.</div>
       </section>}
     </main>
-    {picker.dialog}
-    {!!items.length&&<TableSelection items={items} busy={busy} error={error} apply={choose} reset={()=>fail('')}
-      addFolder={addFolders} close={()=>{review([]);fail('')}}/>}
     {modal==='help'&&<Help close={close} desktop={!!device}/>}
+    {removing&&<Modal title={live(removing)?'진행 중인 프로젝트예요':'프로젝트를 삭제할까요?'} close={()=>{if(!busy)close()}}>
+      <div className="prose"><strong>{removing.name}</strong><small>{new Date(removing.created*1000).toLocaleString('ko-KR')} 시작</small></div>
+      {live(removing)?<>
+        <p>상담이나 연구를 마치거나 중단한 뒤 삭제할 수 있어요.</p>
+        <div className="buttons"><button className="plain" onClick={close}>취소</button>
+          <button className="soft" onClick={()=>{close();load(removing.id)}}>프로젝트 열기</button></div>
+      </>:<>
+        <p>이 PC에 저장된 이 프로젝트의 첨부 파일 사본, 상담 기록, 연구 결과를 모두 삭제해요. 원본 파일은 그대로 남아요. 삭제한 프로젝트는 복구할 수 없어요.</p>
+        {error&&<p role="alert">{error}</p>}
+        <div className="buttons"><button className="plain" disabled={busy} onClick={close}>취소</button>
+          <button className="primary confirm-delete" disabled={busy} onClick={()=>deleteProject(removing)}>
+            {busy?<LoaderCircle className="spin"/>:<Trash2/>}{busy?'삭제 중':'프로젝트 삭제'}
+          </button></div>
+      </>}
+    </Modal>}
     {modal==='settings'&&conn&&<Settings conn={conn} close={close} update={c=>{
       configure(c);close();if(continueSetup&&c.ready)open('intake');else notify(c.note||'연결을 해제했어요.')
     }}/>}
-    {modal==='intake'&&conn&&profile&&(profile.large?
-      <LargeIntake profile={profile} conn={conn} start={start} close={close} busy={busy} error={error}/>:
+    {modal==='intake'&&conn&&profile&&
       <Intake profile={profile} settings={conn} start={start} close={close} message={message} tokens={tokens}
-        minutes={mins} busy={busy} error={error}/>)}
+        minutes={mins} busy={busy} error={error}/>}
   </div>
 }
 createRoot(document.getElementById('root')!).render(<App/>)
