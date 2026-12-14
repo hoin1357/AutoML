@@ -1,12 +1,10 @@
 # AutoML Studio 4.0 베타
 
-**[Windows 10·11 x64 설치 파일 다운로드 (베타 3)](https://github.com/hoin1357/AutoML/releases/download/v4.0.0-beta.3/AutoML-Studio-4.0.0-beta.3-windows-x64-setup.exe)** · [릴리스 정보와 SHA-256](https://github.com/hoin1357/AutoML/releases/tag/v4.0.0-beta.3)
+**[Windows 10·11 x64 설치 파일 다운로드 (베타 4)](https://github.com/hoin1357/AutoML/releases/download/v4.0.0-beta.4/AutoML-Studio-4.0.0-beta.4-windows-x64-setup.exe)** · [릴리스 정보와 SHA-256](https://github.com/hoin1357/AutoML/releases/tag/v4.0.0-beta.4)
 
 설치 후 시작 메뉴에서 **AutoML Studio 4**를 여세요. Python과 학습 라이브러리가 포함돼 있습니다. Microsoft Edge WebView2 런타임이 필요합니다. 창을 닫으면 트레이에서 계속 실행됩니다. 끝내려면 트레이 아이콘을 우클릭해 종료하세요. 학습을 중단하려면 작업실에서 먼저 중단 버튼을 누르세요. 프로젝트는 사용자 홈의 `.harness/studio/projects`에 저장됩니다.
 
 ### 파일이나 폴더를 선택한 뒤
-
-아래는 현재 소스로 빌드한 앱의 동작입니다. 위의 베타 3 설치 파일에는 대용량 자료를 별도로 학습하는 이전 방식이 들어 있습니다.
 
 - **모든 새 프로젝트**가 기존 v3.5 AI 상담, 온톨로지 연구, 모델 설계와 비교, 독립 평가, 보고서 흐름을 사용합니다. 연결 화면에서 설치된 Codex CLI 또는 입력한 OpenAI API 키로 조회한 모델을 선택합니다. Codex 기본값은 로컬 설정과 활성 프로필을 반영합니다. 실제 응답 형식 지원 여부는 상담에서 확인됩니다.
 - **파일이나 폴더를 첨부**하면 지원하는 표를 이 PC에 각각 저장하고 읽기 진행률을 표시합니다. 병합본과 원본, 테스트 파일을 미리 구분할 필요가 없습니다. 목표를 비워 두면 ‘상담시작’으로 진행합니다.

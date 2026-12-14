@@ -9,7 +9,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $BuildRoot = [IO.Path]::GetFullPath($BuildRoot)
-$version = '4.0.0-beta.3'
+$version = '4.0.0-beta.4'
 $setup = Join-Path $BuildRoot "AutoML-Studio-$version-windows-x64-setup.exe"
 $runtime = Join-Path $BuildRoot 'runtime'
 $binary = Join-Path $BuildRoot 'target\release\AutoML-Studio.exe'
