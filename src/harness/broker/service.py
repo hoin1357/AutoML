@@ -1078,7 +1078,7 @@ def _customer_excluded_input(label, clauses):
     for clause in clauses:
         if re.search(
             rf"{label}(?:은|는|을|를|도|만)?{_KOREAN_INPUT_LIST}"
-            rf"\s*(?:(?:열|컬럼|변수)(?:은|는|을|를)?\s+)?"
+            rf"\s*(?:(?:열|컬럼|변수)(?:은|는|을|를)?\s+)?(?:(?:계속|여전히|그대로)\s+)?"
             rf"(?:(?:(?:어떤|모든)\s+)?모델(?:에도|에서도|에서)\s+)?"
             rf"(?:(?:입력|변수|모델)(?:에(?:는|도)?|에서|으로)\s+)?{_INPUT_EXCLUSION_SUFFIX}", clause
         ) or re.search(
@@ -1125,6 +1125,50 @@ def _removed_scope_values(previous, current, group):
 
 _INPUT_TOTAL = re.compile(rf"(?:총|합계|모두)\s*(\d+)\s*개(?:\s*{_INPUT_ATTRIBUTES})?")
 _INPUT_BINDING = re.compile(r'''[“"‘']([^“”"'‘’()\n]{2,60})[”"’']\s*\(([^()\n]+)\)''')
+_INPUT_EXCLUSION_RELEASE = re.compile(
+    r"(?<!\w)제외\s*(?:조건|제한)(?:을|를|은|는)?\s+"
+    r"(?:철회|해제)(?:합니다|할게요|하겠습니다|해\s*주세요)$"
+)
+_SMALL_KOREAN_COUNTS = dict(zip("한 두 세 네 다섯 여섯 일곱 여덟 아홉 열".split(), range(1, 11), strict=True))
+_CONFIRM_WHOLE_INPUT_SET = re.compile(
+    r"(?:(\d{1,6}|" + "|".join(_SMALL_KOREAN_COUNTS) + r")\s*(?:가지|개)\s+)?"
+    r"(?:모두|전부|다)\s+(.+)"
+)
+
+
+def _confirmed_input_set(previous, current, latest_clauses):
+    """Bind a scoped withdrawal to a separately confirmed, exact set of inputs."""
+    before, after = previous["decision_terms"], current["decision_terms"]
+    if any(after.get(field) != value for field, value in before.items() if field != "signal_columns"):
+        return False  # This evidence concerns inputs only.
+    signals = after["signal_columns"]
+    if not all(ref in signals for ref in before["signal_columns"]):
+        return False
+    statements = [clause for index, clause in enumerate(latest_clauses)
+                  if latest_clauses[index + 1:index + 2] != ["?"]]
+    if not any(_INPUT_EXCLUSION_RELEASE.search(clause) for clause in statements):
+        return False
+    confirmations = [match[1] for clause in statements
+                     if (match := _CONFIRM_WHOLE_INPUT_SET.fullmatch(clause))
+                     and _KOREAN_SCOPED_INPUT_COMMAND.fullmatch(match[2])]
+    if not confirmations or any(count is not None and (_SMALL_KOREAN_COUNTS.get(count) or int(count)) != len(signals)
+                                for count in confirmations):
+        return False
+    labels = [_scope_column_keys(ref) for ref in signals]
+    excluded = _scope_keys([*(previous.get("excluded_inputs") or ()), *(current.get("excluded_inputs") or ())])
+    qualified = {_normalize(f'{ref["table_id"]}.{ref["column"]}') for ref in signals}
+    competing = {value.rsplit(".", 1)[-1] for value in excluded - qualified if "." in value}
+    for clause in statements:
+        prefix = re.split(r"\s+(?:모두|전부|다)\s+", clause, maxsplit=1)
+        if len(prefix) != 2 or _INPUT_NEGATION.search(prefix[1]):
+            continue
+        names = re.split(r"\s*[,·]\s*|\s+(?:및|와|과|and)\s+", prefix[0])
+        # Ambiguous names do not stand in for a qualified column reference.
+        if len(names) == len(labels) and len(set(names)) == len(names) and not competing.intersection(names) and (
+                all(sum(name in keys for name in names) == 1 for keys in labels)
+                and all(sum(name in keys for keys in labels) == 1 for name in names)):
+            return True
+    return False
 
 
 def _quoted_input_requests(bindings, additions, requests, clauses):
@@ -1150,7 +1194,7 @@ def _quoted_input_requests(bindings, additions, requests, clauses):
         rf"(?<!\w)({group})(?:을|를|도|은|는)?\s*"
         r"(?:(?![^,]*(?:제외|빼|말고|없이|않|아니))[\w ]{1,40}단위로\s+)?"
         rf"(?:(?:포함|추가)(?:해서|해|하여)\s+{_INPUT_TOTAL.pattern}(?:을|를)?\s*)?"
-        rf"(?:{_KOREAN_INPUT_COMMAND}|추가해{_KOREAN_PREDICATE_END})"
+        rf"(?:(?:둘\s*다|모두|전부)\s+)?(?:{_KOREAN_INPUT_COMMAND}|추가해{_KOREAN_PREDICATE_END})"
     )
     requested = {name for clause in requests for match in request.finditer(clause)
                  for name in re.findall(names, match[1])}
@@ -1218,6 +1262,7 @@ def _valid_exclusion_revision(previous, current, turns):
         bindings, restored, requests, latest_clauses, dropped)
     if dropped and not release:
         return False
+    exact = not dropped and _confirmed_input_set(previous, current, latest_clauses)
     aliases = _displayed_input_labels(previous, added_refs)
 
     def mention(ref):
@@ -1226,14 +1271,14 @@ def _valid_exclusion_revision(previous, current, turns):
 
     for ref in added_refs:
         label = mention(ref)
-        if _customer_excluded_input(label, latest_clauses if release and ref in restored else clauses):
+        if _customer_excluded_input(label, latest_clauses if (release or exact) and ref in restored else clauses):
             return False
     for value in removed:
         matches = [ref for ref in signals if value in _scope_column_keys(ref)]
         if len(matches) != 1:
             return False
         label = mention(matches[0])
-        if not (release or quoted or all_inputs or any(_requests_named_input(label, clause) for clause in requests)):
+        if not (release or quoted or exact or all_inputs or any(_requests_named_input(label, clause) for clause in requests)):
             return False
     return True
 
@@ -1396,7 +1441,8 @@ def _recorded_revision(payload, pending, turns, old, restored_inputs):
             condition = _request_words(clause)
             if condition and len(condition & change_words) < min(2, len(condition)):
                 return False
-    if len(messages) > 1 and not _plain_acceptance(messages[-1], turns[-2]["text"]):
+    if (len(messages) > 1 and not _plain_acceptance(messages[-1], turns[-2]["text"])
+            and not (restored_inputs and _confirmed_input_set(old, current_scope, _input_clauses(messages[-1])))):
         current = focus(clauses[-1])
         answer = _normalize(messages[-1]).rstrip(".!? ")
         if (not current or (not _REQUEST.search(answer) and answer not in direction

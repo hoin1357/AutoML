@@ -1244,6 +1244,101 @@ def test_customer_revision_cannot_restore_an_input_the_customer_previously_exclu
     assert error.value.reason == "invalid_scope_revision"
 
 
+@pytest.mark.parametrize("mode", [
+    "direct", "confirmed", "qualified", "ambiguous", "not-revoked", "conditional", "mismatched-count", "partial-list",
+    "later-veto", "silent-drop", "different-target", "negated-revocation", "question-not-command",
+])
+def test_exact_input_permission_survives_clarification_without_reopening_other_terms(mode):
+    text = "검사 전 확인한 값으로 품질을 구분해 주세요."
+    opening = {"role": "customer", "turn_id": "u1",
+               "text": text + " 처음에는 센서 두 개를 빼 주세요. offset은 빼 주세요."}
+    names = ("current", "voltage", "sensor_a", "sensor_b")
+    sources = {"meta": {"tables": [{"table_id": "t", "status": "profiled",
+                                    "columns": ["id", *names, "offset", "quality"]}]}}
+    if mode != "direct":
+        opening["text"] += " sensor_a와 sensor_b는 빼 주세요."
+    original = offer()
+    original["payload"].update(
+        recommended_track="predictive_modeling", proposed_direction="전류와 전압으로 품질을 구분합니다.",
+        adjustment_reason=None, excluded_inputs=["sensor_a", "sensor_b", "t.offset", "t.quality", "t.id"],
+        rejected_terms=["실제 업무 적용 금지"], rejected_external_tables=["site"],
+    )
+    original["payload"]["decision_terms"].update(
+        original_option=text, action="검사 우선순위 정하기", decision_time="검사 직전", comparison="최빈값",
+        prediction_target="품질", prediction_horizon="검사 직후",
+        grain_columns=[ref("id", "t")], outcome_columns=[ref("quality", "t")],
+        signal_columns=[ref(name, "t") for name in names[:2]],
+    )
+    revised = deepcopy(original)
+    terms = revised["payload"]["decision_terms"]
+    terms["signal_columns"] = [ref(name, "t") for name in names]
+    excluded = ["t.offset", "t.quality", "t.id"]
+    direction = ("기존 두 입력과 “첫 번째 센서”(t.sensor_a), “두 번째 센서”(t.sensor_b)를 써서 품질을 구분합니다."
+                 if mode == "direct" else "전류, 전압, sensor_a, sensor_b로 같은 품질을 구분합니다.")
+    answer = ("네 가지 모두 사용해 주세요. current, voltage, sensor_a, sensor_b 모두 검사 전 아는 값입니다. "
+              "이전에 말씀드린 센서 제외 조건을 철회합니다.")
+    edit_request = ("조건을 바꿀게요. 처음에 빼 달라고 했던 첫 번째 센서와 두 번째 센서도 둘 다 써 주세요. "
+                    "나머지 조건은 그대로입니다.")
+    if mode in {"ambiguous", "qualified"}:
+        sources["meta"]["tables"].append({"table_id": "archive", "status": "profiled", "columns": ["sensor_b"]})
+        original["payload"]["excluded_inputs"].append("archive.sensor_b")
+        excluded.append("archive.sensor_b")
+    if mode == "qualified":
+        answer = answer.replace("sensor_b 모두", "t.sensor_b 모두")
+    if mode == "not-revoked":
+        answer = answer.split(" 이전에")[0]
+    if mode == "conditional":
+        answer = "가능하면 " + answer
+    if mode == "mismatched-count":
+        answer = answer.replace("네 가지", "세 가지")
+    if mode == "partial-list":
+        answer = answer.replace(", sensor_b", "")
+    if mode == "later-veto":
+        answer += " sensor_b는 계속 제외해 주세요."
+    if mode == "silent-drop":
+        excluded.remove("t.offset")
+    if mode == "different-target":
+        terms["prediction_target"] = "매출"
+    if mode == "negated-revocation":
+        answer = answer.replace("철회합니다", "철회하지 않습니다")
+    if mode == "question-not-command":
+        answer = answer.replace("사용해 주세요.", "사용해 주세요?")
+    revised["payload"].update(
+        questions=["새 범위로 진행할까요?"], source_turn_ids=["u1", "u2"] if mode == "direct" else ["u1", "u3"],
+        adjustment_reason="customer_revision", proposed_direction=direction, excluded_inputs=excluded,
+    )
+    q = "네 가지를 모두 사용할까요?"
+    ask = question(source_turn_ids=["u2"], questions=[q])
+    last_user = "u3" if mode == "direct" else "u4"
+    final = handoff(revised, last_user)
+    final["payload"]["ready_for_ontology"] = True
+    broker = broker_for(original, *([] if mode == "direct" else [ask]), revised, final)
+    draft = dispatch(broker, [opening], sources=sources)
+    turns = [opening, *exchange(draft, "revise", edit_request)]
+    calls = [(draft, "q1")]
+    if mode != "direct":
+        followup = dispatch(broker, turns, sources=sources)
+        turns.extend([{"turn_id": "q2", "role": "consultation", "text": q},
+                      {"turn_id": "u3", "role": "customer", "text": answer}])
+        calls.append((followup, "q2"))
+    if mode not in {"direct", "confirmed", "qualified"}:
+        with pytest.raises(BrokerError, match="^LLM_SEMANTIC_INVALID$"):
+            dispatch(broker, turns, sources=sources)
+        return
+    counteroffer = dispatch(broker, turns, sources=sources)
+    assert counteroffer["action"] == "propose_scope_adjustment"
+    turns.extend(exchange(counteroffer, index=2 if mode == "direct" else 3, text="수락합니다."))
+    accepted = dispatch(broker, turns, sources=sources)
+    calls.extend(((counteroffer, "q2" if mode == "direct" else "q3"), (accepted, "c3" if mode == "direct" else "c4")))
+    decision = _bind_house_price_decision(turns, *calls)
+    assert decision.evidence["acceptance"]["customer_turn_id"] == last_user
+    assert decision.handoff["decision_terms"]["signal_columns"] == [ref(name, "t") for name in names]
+    assert decision.handoff["decision_terms"]["outcome_columns"] == [ref("quality", "t")]
+    assert decision.handoff["excluded_inputs"] == excluded
+    assert decision.handoff["rejected_external_tables"] == ["site"]
+    assert decision.handoff["rejected_terms"] == ["실제 업무 적용 금지"]
+
+
 @pytest.mark.parametrize("case", [
     "restore", "unspecified-first-inputs", "unrelated-ban", "external-data", "stop", "conditional",
     "missing-name", "prior-veto", "extra-input", "wrong-total", "outcome", "negation",
