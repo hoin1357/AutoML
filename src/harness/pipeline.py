@@ -308,7 +308,7 @@ def _finish_pipeline(output, summary, status, build_report, pdf, *, service_clie
     return summary
 
 
-def _restore_search(output, prior, package, contract, development_sha256):
+def _restore_search(output, prior, package, contract, development_sha256, *, prompts_dir):
     """Copy only verified Search artifacts into a new run after an interruption."""
     import re
     import shutil
@@ -338,7 +338,8 @@ def _restore_search(output, prior, package, contract, development_sha256):
     for filename in ("ontology.json", "search_eda.json"):
         require_plain(eda / filename)
         shutil.copyfile(eda / filename, target / filename)
-    checked = load_search_eda(dest, package, contract, development_sha256, search_eda_dir=target)
+    checked = load_search_eda(dest, package, contract, development_sha256,
+                              search_eda_dir=target, prompts_dir=prompts_dir)
     if saved["binding"]["search_eda"] != checked.digest():
         raise ValueError("Interrupted exploration does not match this study.")
 
@@ -580,7 +581,8 @@ def run_pipeline(
     with _stage(summary, "search_eda", output / "06_search_eda") as step:
         resume = bool(registration and prior.get("resume_design"))
         if resume:
-            eda, saved_budget = _restore_search(output, prior, package, contract, partition.metadata["development_sha256"])
+            eda, saved_budget = _restore_search(output, prior, package, contract, partition.metadata["development_sha256"],
+                                                prompts_dir=root / "prompts")
             step["restored"] = True
         else:
             eda = explore_search(

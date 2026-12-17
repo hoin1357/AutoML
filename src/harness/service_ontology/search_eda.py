@@ -14,6 +14,7 @@ from typing import Literal, Self
 
 from pydantic import Field, ValidationError, model_validator
 
+from harness import _llm_json
 from harness._artifact_io import (
     ArtifactIntegrityError, publish_staged_directory, read_artifact_bytes, require_plain, write_atomic_bytes,
 )
@@ -28,6 +29,7 @@ from harness.model_lab.design_package import (
 from harness.model_lab.orchestration.context import project_decision_summary
 from harness.model_lab.orchestration.journal import DesignJournal, atomic_json
 from harness.model_lab.orchestration.workspace import SearchWorkspace, SummaryTooLarge, _aggregate_stdout
+from harness.paths import project_root
 
 from .catalog import OntologyObservation, ServiceOntology
 
@@ -403,7 +405,7 @@ def _run_agent(transport, instruction, workspace, ontology, decision_summary, co
             if len(result.output.encode("utf-8")) > 256 * 1024:
                 feedback = "Response exceeds the 256 KiB limit. Shorten the response."
                 continue
-            turn = SearchEDATurn.model_validate_json(result.output)
+            turn = SearchEDATurn.model_validate(_llm_json.loads(result.output))
             validate_output(turn.model_dump(mode="json"), instruction)
             if turn.action == "finish":
                 if not any(_inspected_search(item) for item in tools):
@@ -414,11 +416,13 @@ def _run_agent(transport, instruction, workspace, ontology, decision_summary, co
             feedback = _MERGE_FEEDBACK[error.reason]
             invalid_response = True
             continue
+        except _llm_json.InvalidResponseJSON:
+            feedback = "Return one valid JSON object matching SearchEDATurn."
+            invalid_response = True
+            continue
         except ValidationError as error:
             errors = error.errors(include_context=False, include_input=False, include_url=False)
-            if any(item["type"] == "json_invalid" for item in errors):
-                feedback = "Return one valid JSON object matching SearchEDATurn."
-            elif any(item["type"] in {"string_too_long", "too_long"} for item in errors):
+            if any(item["type"] in {"string_too_long", "too_long"} for item in errors):
                 feedback = "A field exceeds its schema size limit. Shorten text or use fewer list items."
             else:
                 feedback = _SCHEMA_FEEDBACK
@@ -538,14 +542,17 @@ def explore_search(
             "workspace": str(destination / "search_workspace")}
 
 
-def load_search_eda(output_dir, package, contract, development_sha256, *, search_eda_dir=None):
+def load_search_eda(output_dir, package, contract, development_sha256, *, search_eda_dir=None, prompts_dir=None):
     """Load only a verified observation delta for this run's exact locked inputs."""
     directory = Path(search_eda_dir) if search_eda_dir is not None else Path(output_dir) / _DIRECTORY
     if search_eda_dir is None and not (directory.exists() or directory.is_symlink()):
         return None
     try:
         require_plain(directory)
-        receipt = json.loads(read_artifact_bytes(directory / _RECEIPT, limit=_MAX_RECEIPT_BYTES))
+        receipt = _llm_json.loads(read_artifact_bytes(directory / _RECEIPT, limit=_MAX_RECEIPT_BYTES))
+        instruction = ontology_search_eda_instruction(prompts_dir if prompts_dir is not None else project_root() / "prompts")
+        if receipt.get("prompt_sha256") != hashlib.sha256(instruction.encode("utf-8")).hexdigest():
+            raise ValueError("Search EDA instructions differ from the current release.")
         if (receipt.get("schema_version") not in (_SCHEMA_VERSION, _PRIOR_SCHEMA) or receipt.get("status") != "completed"
                 or receipt.get("binding") != _binding(package, contract, development_sha256)
                 or receipt.get("confirmation_rows_exposed") != 0 or receipt.get("holdout_rows_exposed") != 0):
@@ -560,7 +567,7 @@ def load_search_eda(output_dir, package, contract, development_sha256, *, search
         merged = _merge(ServiceOntology.model_validate(package.ontology), drafts, tools,
                         legacy=receipt["schema_version"] == _PRIOR_SCHEMA)
         document = read_artifact_bytes(directory / _ONTOLOGY)
-        if merged != ServiceOntology.model_validate_json(document) or merged.digest() != receipt["ontology_sha256"]:
+        if merged != ServiceOntology.model_validate(_llm_json.loads(document)) or merged.digest() != receipt["ontology_sha256"]:
             raise ValueError("Invalid Search EDA ontology digest.")
         return merged
     except (ArtifactIntegrityError, OSError, ValueError, KeyError, TypeError, AttributeError) as error:

@@ -726,6 +726,7 @@ def test_reference_prediction_uses_review_and_latest_history_without_rescoring(
                    pre_holdout_recommendation="deploy_rule", deployment_conditions=conditions, deployment_recommendation=None)
     report = CustomerFeedbackReport(
         report_title="일별 예상", service_name="테스트", recommendation_code="pending_operations",
+        decision_overview={"prediction_horizon": "다음 날", "objective_explanation": "하루 단위의 절대 오차"},
         recommendation_headline="확인 필요", official_model_name="규칙", strongest_rule_name="전날",
         primary_metric_name="평균 절대 오차", lower_is_better=True, evaluation_window_summary="마지막 기간",
         timestamp_notice="확인 필요", pre_holdout_recommendation="deploy_rule", holdout_scored=True,

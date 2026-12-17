@@ -161,8 +161,18 @@ def _call_record(envelope: dict, *, consultation_turn_id: str | None = None) -> 
     return record
 
 
+def _intake_rules_digest():
+    """Pin the active validators separately from archived prompt text and schemas."""
+    source = Path(__file__).resolve().parent
+    paths = ("_llm_json.py", "broker/service.py", "broker/context.py", "broker/capabilities.py",
+             "broker/column_eligibility.py", "broker/dto.py", "broker/ontology_validation.py",
+             "broker/injection_guard.py", "contracts/consultation.py", "service_ontology/bridge.py")
+    return canonical_sha256({p: hashlib.sha256((source / p).read_bytes()).hexdigest() for p in paths})
+
+
 def _broker(root: Path, transport: APITransport, audit_dir: Path, limit: int | None) -> AutoMessageBroker:
     release = PromptRelease.load(root / "prompts", model_config=transport.run_spec())
+    rules_digest = _intake_rules_digest()
     attempts = 0
 
     def authorize(request):
@@ -173,6 +183,8 @@ def _broker(root: Path, transport: APITransport, audit_dir: Path, limit: int | N
         _write_json(audit_dir / f"{request.request_id}.json", {
             "actor": request.scope.actor,
             "prompt_release_id": request.prompt_release_id,
+            "intake_rules_sha256": rules_digest,
+            "response_schema_sha256": hashlib.sha256(request.context.schema_json.encode("utf-8")).hexdigest(),
             "input_artifact_hashes": dict(request.input_artifact_hashes),
             "rendered_context_sha256": request.rendered_context_hash,
             "llm_attempt_id": request.llm_attempt_id,

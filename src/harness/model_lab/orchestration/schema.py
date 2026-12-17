@@ -1,6 +1,6 @@
 """Strict provider schema and host binding for candidate turns."""
 
-import json
+from harness import _llm_json
 
 from ..candidates import CandidateDesignTurn
 from ..candidates.contracts import SCHEMA_VERSION, _PUBLIC_BRANCHES, _SUBMISSION_ACTIONS, _optional_fields
@@ -97,7 +97,7 @@ def decode_candidate_turn(raw: dict, *, execution_contract_id: str | None = None
     """Bind the active contract and decode old transport adapters and replay data."""
     raw = dict(raw)
     if isinstance(raw.get("experiment"), str):
-        experiment = json.loads(raw["experiment"])
+        experiment = _llm_json.loads(raw["experiment"])
         if not isinstance(experiment, dict):
             raise ValueError("Experiment must encode an object.")
         raw["experiment"] = experiment
@@ -112,12 +112,12 @@ def decode_candidate_turn(raw: dict, *, execution_contract_id: str | None = None
         compose = dict(compose)
         for field in _MAP_FIELDS:
             if isinstance(compose.get(field), str):
-                compose[field] = json.loads(compose[field])
+                compose[field] = _llm_json.loads(compose[field])
         for field in ('param_grid', 'postprocess_steps'):
             if isinstance(compose.get(field), str):
-                compose[field] = json.loads(compose[field])
+                compose[field] = _llm_json.loads(compose[field])
             if isinstance(compose.get(field), list):
-                compose[field] = [json.loads(value) if isinstance(value, str) else value for value in compose[field]]
+                compose[field] = [_llm_json.loads(value) if isinstance(value, str) else value for value in compose[field]]
         raw["compose"] = compose
     return raw
 

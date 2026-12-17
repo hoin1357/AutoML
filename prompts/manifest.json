@@ -1,8 +1,8 @@
 {
   "schema_version": "3.0",
   "version": "3.0.0",
-  "revision": "v3.5-research-recovery.21",
-  "change_reason": "예측 단위와 검증 방법, 원본 입력과 파생 특성을 구분한다.",
+  "revision": "v3.5-research-recovery.22",
+  "change_reason": "공통 입력 검증을 강화하고 자동 예측 범위를 고객이 합의한 관측 한 구간에 한정한다.",
   "common": "common_rules.md",
   "context_builder_version": "7",
   "roles": {

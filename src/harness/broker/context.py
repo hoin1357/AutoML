@@ -388,9 +388,14 @@ class RoleContext:
                 inputs["previous_selection"] = {
                     key: revision_scope.get(key) for key in ("rejected_terms", "rejected_external_tables", "excluded_inputs")
                 }
+                if revision_scope.get("proposed_grain"):
+                    inputs["previous_selection"]["proposed_grain"] = revision_scope["proposed_grain"]
                 previous_terms = revision_scope.get("decision_terms") or {}
-                for field in ("signal_columns", "outcome_columns", "alternative_outcomes", "objective_spec", "preserve_class_ratio"):
-                    if field in previous_terms:
+                for field in ("signal_columns", "grain_columns", "outcome_columns", "alternative_outcomes",
+                              "decision_time", "prediction_target", "prediction_horizon", "prediction_kind",
+                              "objective_spec", "preserve_class_ratio", "capacity", "miss_cost", "false_alarm_cost",
+                              "under_cost", "over_cost"):
+                    if previous_terms.get(field) is not None:
                         inputs["previous_selection"][field] = previous_terms[field]
             feedback = inputs.get("previous_validation_error", {})
             if feedback.get("detail_code") == "invalid_scope_revision_rejected_drop":

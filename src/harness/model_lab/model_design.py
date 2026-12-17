@@ -4,8 +4,7 @@ import json
 import re
 from typing import Literal
 
-from pydantic import ValidationError
-
+from harness import _llm_json
 from harness.broker.context import RoleContext
 from harness.broker.release import canonical_json, digest
 from harness.broker.transport import OpenAIResponsesTransport, TransportFailure, send_attempt
@@ -357,8 +356,8 @@ def propose(context, *, model, transport=None, root=None, agreement=None, recipe
     if reply.status != "completed":
         raise TransportFailure("Model lab proposal", reply.status)
     try:
-        wire = _WireProposal.model_validate_json(reply.output)
-    except ValidationError:
+        wire = _WireProposal.model_validate(_llm_json.loads(reply.output))
+    except ValueError:
         raise ValueError("Model lab proposal did not match the response schema.") from None
     advice = wire.model_dump(mode="json",exclude_none=True)
     if wire.decision_policy is not None:

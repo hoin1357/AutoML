@@ -337,8 +337,7 @@ def _make_transport(args, root):
 def _customer_assess(args, root):
     from dataclasses import replace
 
-    from pydantic import ValidationError
-
+    from harness import _llm_json
     from harness.broker import ContextBuilder, PromptRelease, RoleArtifact, RoleScope, provider_schema
     from harness.broker.dto import RatedCustomerAssessment
     from harness.broker.release import canonical_json
@@ -373,8 +372,8 @@ def _customer_assess(args, root):
     if result.status != "completed":
         raise TransportFailure("Customer assessment", result.status)
     try:
-        assessment = RatedCustomerAssessment.model_validate_json(result.output)
-    except ValidationError:
+        assessment = RatedCustomerAssessment.model_validate(_llm_json.loads(result.output))
+    except ValueError:
         raise ValueError("Customer assessment did not match the response schema.") from None
     return {
         **assessment.model_dump(mode="json"),

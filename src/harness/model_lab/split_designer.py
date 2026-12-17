@@ -5,7 +5,6 @@ from __future__ import annotations
 from copy import deepcopy
 from hashlib import sha256
 from io import BytesIO
-import json
 import logging
 from pathlib import Path
 import re
@@ -15,6 +14,7 @@ from typing import Literal
 import pandas as pd
 from pydantic import Field, ValidationError
 
+from harness import _llm_json
 from harness.broker.context import RoleContext
 from harness.broker.injection_guard import InjectionBlocked, validate_output
 from harness.broker.release import canonical_json, split_design_instruction
@@ -176,12 +176,12 @@ def decode_split_plan(raw: dict) -> dict:
     encoded = document["temporal_rule_baselines"]
     if not isinstance(encoded, str):
         raise ValueError("contract_validation_failed")
-    document["temporal_rule_baselines"] = json.loads(encoded)
+    document["temporal_rule_baselines"] = _llm_json.loads(encoded)
     encoded_objective = document["objective_spec"]
     if encoded_objective is not None:
         if not isinstance(encoded_objective, str):
             raise ValueError("contract_validation_failed")
-        objective = json.loads(encoded_objective)
+        objective = _llm_json.loads(encoded_objective)
         if not isinstance(objective, dict):
             raise ValueError("contract_validation_failed")
         document["objective_spec"] = objective
@@ -733,10 +733,10 @@ def design_splits_with_llm(
         payload.pop("fold_row_counts", None)
         try:
             try:
-                raw = json.loads(result.output)
-            except ValueError:
+                raw = _llm_json.loads(result.output)
+                decoded = decode_split_plan(raw)
+            except _llm_json.InvalidResponseJSON:
                 raise _InvalidSplit("invalid_json_encoding") from None
-            decoded = decode_split_plan(raw)
             validate_output(decoded, "")
             plan = SplitPlanProposal.model_validate(decoded)
             return compile_plan(plan, attempt)

@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 
+from harness import _llm_json
 from harness._artifact_io import ArtifactIntegrityError
 from harness.broker import APITransport, RoleContext
 from harness.broker.injection_guard import InjectionBlocked, validate_output
@@ -243,7 +244,7 @@ class IterativeDesignController:
 
             package_snapshot = output_dir / "design_package.json"
             search_ontology = load_search_eda(output_dir, package, contract, binding["development"],
-                                              search_eda_dir=search_eda_dir)
+                                              search_eda_dir=search_eda_dir, prompts_dir=self.prompts_dir)
             if search_ontology is not None:
                 binding["search_eda"] = search_ontology.digest()
             started = time.monotonic()
@@ -843,7 +844,7 @@ class IterativeDesignController:
                             reject_structure(action, "response_too_large")
                             continue
                         try:
-                            raw = json.loads(response.output)
+                            raw = _llm_json.loads(response.output)
                         except ValueError:
                             reject_structure(action, "invalid_json_encoding")
                             continue
