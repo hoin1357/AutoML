@@ -155,6 +155,50 @@ def _history_numbers(values):
     return numbers
 
 
+def _ordered_prefixes(values, dates, events, releases, origins, *, strict, groups, query_groups):
+    """Index monotone, unrevised observations once. Other clocks use the full replay."""
+    # searchsorted would coerce a higher-resolution query to the clock's unit.
+    if any(clock.dtype != origins.dtype for clock in (dates, events, releases)):
+        return None
+    if groups is None:
+        history_rows = {0: np.arange(len(dates))}
+        query_rows = {0: np.arange(len(origins))}
+    else:
+        # Keep missing keys together; do not turn a string ID into a number.
+        keys = pd.concat([groups.astype(object), query_groups.astype(object)], ignore_index=True)
+        codes, _ = pd.factorize(keys, sort=False)
+        history_rows = keys.iloc[:len(dates)].groupby(codes[:len(dates)], sort=False).indices
+        query_rows = keys.iloc[len(dates):].groupby(codes[len(dates):], sort=False).indices
+    result = [None] * len(origins)
+    weekdays = origins.dt.day_of_week.to_numpy()
+    for group, positions in query_rows.items():
+        rows = history_rows.get(group, np.empty(0, dtype=int))
+        rows = rows[np.isfinite(values[rows])]
+        rows = rows[np.argsort(dates.array.asi8[rows], kind='stable')]
+        ordered = dates.iloc[rows]
+        clocks = ordered, events.iloc[rows], releases.iloc[rows]
+        if not ordered.is_unique or not all(clock.is_monotonic_increasing for clock in clocks):
+            return None
+        # Each clock independently bounds a prefix. The event and observation
+        # must strictly precede the decision, even when same-time release is allowed.
+        decisions = origins.iloc[positions]
+        ends = np.minimum.reduce([
+            clock.searchsorted(decisions, side=side)
+            for clock, side in zip(clocks, ('left', 'left', 'left' if strict else 'right'))
+        ])
+        series = values[rows]
+        day = ordered.dt.day_of_week.to_numpy()
+        by_day = {}
+        for position, end in zip(positions, ends):
+            weekday = weekdays[position]
+            if weekday not in by_day:
+                items = np.flatnonzero(day == weekday)
+                by_day[weekday] = items, series[items]
+            indices, same_day = by_day[weekday]
+            result[position] = series[:end], same_day[:indices.searchsorted(end)]
+    return result
+
+
 def build_rolling_history_features(
     frame, history_df, *, target_col, origin_col, target_on_col,
     available_on_col=None, group_col=None, feature_available_on=None,
@@ -222,6 +266,19 @@ def build_rolling_history_features(
     observation_weekdays = observation_dates.dt.day_of_week.to_numpy()
     group_series = history[group_col] if group_col else None
     result = []
+    if (len(origins) > 1 and not calendar_days and history_max_origins is None
+            and len(columns) == 1 and not pub_times):
+        prefixes = _ordered_prefixes(
+            numeric_vals[target_col], observation_dates, events, releases, origins, strict=strict,
+            groups=group_series, query_groups=frame[group_col] if group_col else None,
+        )
+        if prefixes is not None:
+            for series_vals, wd_vals in prefixes:
+                row = [float(series_vals[-n]) if len(series_vals) >= n else np.nan for n in lags]
+                row.extend(_stat(series_vals[-n:], stat, n) for n in windows for stat in stats)
+                row.extend(_stat(wd_vals[-n:], stat, n) for n in same_weekday_windows for stat in same_weekday_stats)
+                result.append(row)
+            return pd.DataFrame(result, columns=names, index=frame.index, dtype=float)
     for position, origin in enumerate(origins):
         base = _history_mask(events, history_origins, releases, origin, strict=strict, limit=history_max_origins)
         if group_col:

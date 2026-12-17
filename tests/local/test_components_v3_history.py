@@ -41,6 +41,40 @@ def test_rolling_history_accepts_numeric_values_with_missing_entries():
     assert np.isposinf(history['feature'].iloc[2])
 
 
+@pytest.mark.parametrize('strict', [False, True])
+@pytest.mark.parametrize('clocks', ['ordered', 'duplicate', 'late', 'missing'])
+def test_batched_observations_match_single_row_replay_exactly(clocks, strict):
+    dates = pd.date_range('2025-01-01', periods=20, tz='UTC')
+    source = pd.DataFrame(dict(origin=dates, event=dates + pd.Timedelta(days=1),
+                               release=dates + pd.Timedelta(days=2), y=np.arange(20, dtype=float)))
+    source.loc[3, 'y'] = np.nan
+    if clocks == 'duplicate':
+        source.loc[2, 'origin'] = dates[1]
+    elif clocks == 'late':
+        source.loc[1, 'release'] = dates[-1]
+    elif clocks == 'missing':
+        source.loc[2, 'event'] = pd.NaT
+    groups = [1, '01', None]
+    history = pd.concat([source.assign(group=g, y=source.y + i * 10) for i, g in enumerate(groups)])
+    history = history.sample(frac=1, random_state=17)
+    frame = pd.DataFrame({'origin': list(dates[[10, 8, 19, 2, 1, 0, 18]]) + [dates[2] + pd.Timedelta(seconds=1)],
+                          'group': [1, None, '01', '01', 'unseen', None, 1, None]}, index=[0] * 8)
+    options = dict(target_col='y', origin_col='origin', target_on_col='event', available_on_col='release',
+                   group_col='group', strict_history=strict, lags=(1, 2, 7), windows=(2, 7),
+                   stats=('mean', 'median', 'std', 'ewma', 'trend'), same_weekday_windows=(2,))
+    batch = build_rolling_history_features(frame, history, **options)
+    single = pd.concat([build_rolling_history_features(frame.iloc[[i]], history, **options) for i in range(len(frame))])
+    pd.testing.assert_frame_equal(batch, single, check_exact=True)
+
+
+def test_subsecond_decision_is_not_rounded_down_to_a_coarser_history_clock():
+    dates = pd.date_range('2025-01-01', periods=3, tz='UTC')
+    history = pd.DataFrame(dict(y=[1., 2., 3.], event=dates.as_unit('s')))
+    queries = pd.DataFrame(dict(origin=dates.as_unit('ns') + pd.Timedelta(1, unit='ns')))
+    result = build_rolling_history_features(queries, history, target_col='y', origin_col='origin', target_on_col='event')
+    assert result.y_lag_1.to_list() == [1., 2., 3.]
+
+
 def test_calendar_windows_on_irregular_utc_dates_and_duplicate_days():
     history = pd.DataFrame({
         'event': ['2025-01-01', '2025-01-04 09:00', '2025-01-04 22:00-03:00',
