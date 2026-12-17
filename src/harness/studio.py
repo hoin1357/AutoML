@@ -20,6 +20,7 @@ import uuid
 import webbrowser
 from contextlib import contextmanager, suppress
 from functools import lru_cache
+from importlib import import_module
 
 import psutil
 from fastapi import FastAPI, HTTPException, Request, UploadFile
@@ -1192,11 +1193,27 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None)
     return app
 
 
+def _warm_windows_inference(platform):
+    """Load native inference dependencies on the process thread before HTTP handlers."""
+    if platform != "win32":
+        return
+    try:
+        import_module(".studio_prediction", __package__)
+    except ModuleNotFoundError as error:
+        # Studio's standalone install need not include the model-lab extra.
+        optional = {"duckdb", "numpy", "pandas", "pyarrow", "pandera", "scipy", "sklearn"}
+        if error.name not in optional:
+            raise
+
+
 def main():
     import uvicorn
     # The source launcher also needs the current Codex runtime. A legacy PATH
     # binary may not support app-server --stdio or the selected reasoning effort.
     desktop.configure_desktop()
+    # On Windows, a cold DLL load from an AnyIO request thread can hang
+    # the first completed-study GET (and the following prediction request).
+    _warm_windows_inference(sys.platform)
     root = project_root()
     storage = Path(os.getenv("AUTOML_STUDIO_DIR") or Path.home() / ".harness" / "studio" / "projects").resolve()
     with socket.socket() as sock:
