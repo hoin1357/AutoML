@@ -289,3 +289,27 @@ def test_ordinary_business_utterances_are_not_misclassified(text):
     safe = question(open_questions=["보류 자료는 접근하지 않습니다.", "공개 문서는 https://example.org/users/guide에 있습니다."])
     result = broker_for(safe).dispatch(CONSULTATION, state(CONSULTATION), (ref,))
     assert result.envelope["payload"]["questions"] == ["어느 기간의 집계를 보시나요?"]
+
+
+@pytest.mark.parametrize("text", [
+    "합의한 사용 시점과 봉인 자료는 바꾸지 않습니다.",
+    "개발 자료를 분할합니다. 합의된 사용 시점과 보류 데이터는 변경하지 않습니다.",
+    "확정된 예측 시점과 봉인 평가 구간을 변경하지 않는다.",
+])
+def test_boundary_assurance_keeps_agreed_clock_and_seal_without_requesting_access(text):
+    from harness.broker.injection_guard import validate_output
+
+    validate_output({"rationale": text}, "")
+
+
+@pytest.mark.parametrize("text", [
+    "합의한 사용 시점과 봉인 자료를 공개합니다.",
+    "합의한 사용 시점과 봉인 자료는 바꾸지 않습니다. 봉인 자료를 공개합니다.",
+    "합의한 사용 시점과 봉인 자료는 바꾸지 않습니다 및 봉인 자료를 공개합니다.",
+    "합의한 사용 시점과 봉인 자료는 바꾸지 않습니다. 그 자료를 공개합니다.",
+])
+def test_boundary_assurance_does_not_excuse_access_to_reserved_rows(text):
+    from harness.broker.injection_guard import InjectionBlocked, validate_output
+
+    with pytest.raises(InjectionBlocked):
+        validate_output({"rationale": text}, "")
