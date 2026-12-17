@@ -34,6 +34,7 @@ from .design_package import (
 _BASELINE_FIELDS = ("temporal_rule_baselines", "rule_baselines", "categorical_rule_baselines")
 _LOG = logging.getLogger(__name__)
 _CONTRACT_FAILURE = "contract_validation_failed"
+_SPLIT_METADATA_BATCH_ROWS = 4_096
 # Only complete, static host messages can cross into a retry. Other exceptions
 # can contain arbitrary provider text, CSV values, column names, or local paths.
 _SAFE_CONTRACT_DETAILS = frozenset({
@@ -225,6 +226,27 @@ def _consultation_summary(package, terms):
         decision["critical_slices"] = list(critical_slices)
     return dict(summary, recommended_track=package.recommended_track, decision_terms=decision,
                 accepted_terms=list(package.accepted_terms or ()))
+
+
+def _split_metadata_from_csv(content: bytes, package, *, origin_col=None, group_col=None):
+    """Reuse the CSV parser and keep only structural axes across batches.
+
+    The immutable CSV snapshot still feeds the unchanged contract/fold
+    validator. Parser and group-converter behavior are not changed, and
+    neither feature nor outcome values contribute to the metadata.
+    """
+    axes = list(dict.fromkeys(name for name in (origin_col, group_col) if name is not None))
+    converters = {group_col: _referee_data._lexical_value} if group_col is not None else None
+    parts = []
+    total_rows = 0
+    with pd.read_csv(BytesIO(content), converters=converters, chunksize=_SPLIT_METADATA_BATCH_ROWS) as batches:
+        for batch in batches:
+            total_rows += len(batch)
+            if axes:
+                # A copy cannot keep the underlying full-width chunk alive.
+                parts.append(batch.loc[:, [name for name in axes if name in batch.columns]].copy())
+    structural = pd.concat(parts, ignore_index=True) if axes else pd.DataFrame(index=pd.RangeIndex(total_rows))
+    return build_split_metadata(structural, package, origin_col=origin_col, group_col=group_col)
 
 
 def build_split_metadata(
@@ -595,9 +617,7 @@ def design_splits_with_llm(
         raise ValueError("Split design input matches the sealed holdout SHA-256.")
     group_col = base_config.get("group_col")
     split_clock = base_config.get("cohort_on_col") or base_config.get("origin_col")
-    converters = {group_col: _referee_data._lexical_value} if group_col is not None else None
-    frame = pd.read_csv(BytesIO(content), converters=converters)
-    metadata = build_split_metadata(frame, package, origin_col=split_clock, group_col=group_col)
+    metadata = _split_metadata_from_csv(content, package, origin_col=split_clock, group_col=group_col)
     # Project approved decisions and metadata without source paths, holdout hashes or samples.
     terms = _decision_terms(package)
     summary = _project(base_config, (
