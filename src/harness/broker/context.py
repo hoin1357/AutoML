@@ -109,6 +109,11 @@ _VALIDATION_REASONS = {
         '빠짐없이 role="input"으로 등록하세요. '
         '누락된 열과 role="metadata" 또는 availability="unknown"으로 분류한 열을 확인하세요. '
         'availability는 "static", "known_in_advance" 또는 availability_basis로 결정 전 조회를 확인한 "at_event", "after_close"를 쓰세요.',
+        "unconfirmed_ontology_input_timing": (
+            "합의된 input_timing과 실제 원장의 가용 시점을 대조하세요. 정확한 열·시점 근거가 없으면 "
+            "설명 용어를 바꿔 통과시키지 말고, 확인할 시점을 구체적으로 남기세요."
+        ),
+        "invalid_consultation_input_timing": "시점 근거는 합의한 입력의 고객 발언에서 그대로 인용하세요. 늦거나 불명확한 입력은 확인하세요.",
         "invalid_ontology_input_basis": 'at_event 또는 after_close 입력은 availability_basis에 결정 전 조회 근거를 적으세요. '
         '예를 들어 "결정 전 조회 가능" 또는 "명단 확정 시점 사전 확보"라고 적으세요. '
         '정적 열은 "static", 결정 전에 확정된 열은 "known_in_advance"를 쓰세요.',
@@ -394,7 +399,7 @@ class RoleContext:
                 if revision_scope.get("proposed_grain"):
                     inputs["previous_selection"]["proposed_grain"] = revision_scope["proposed_grain"]
                 previous_terms = revision_scope.get("decision_terms") or {}
-                for field in ("signal_columns", "input_scope", "grain_columns", "outcome_columns", "alternative_outcomes",
+                for field in ("signal_columns", "input_scope", "input_timing", "grain_columns", "outcome_columns", "alternative_outcomes",
                               "decision_time", "prediction_target", "prediction_horizon", "prediction_kind",
                               "objective_spec", "preserve_class_ratio", "capacity", "miss_cost", "false_alarm_cost",
                               "under_cost", "over_cost"):
@@ -470,7 +475,11 @@ class RoleContext:
 - 고객이 공개 조사를 거절하면 rejected_external_tables에 public_holidays, weather_forecast, macro_indicator, crossref를 모두 기록한다. 일부만 거절하면 해당 ID만 기록한다. 원본 값·식별 정보는 외부에 보내지 않는다.""")
         if semantic_proposals:
             schema = interactive_consultation_schema(schema, revision=revision)
-            system = ("system", system[1] + "\n자연어의 의미와 다음 상담 행동은 당신이 판단합니다. "
+            system = ("system", system[1] + "\n"
+                      "사건이나 마감에 확인되는 합의 입력은 decision_terms.input_timing에 물리 열, at_event 또는 after_close, "
+                      "실제로 확인된 업무 시점 known_at, 같은 decision_time 및 고객 발언 ID와 정확한 인용을 적습니다. "
+                      "그 값이 해당 결정에 앞서 확인된다는 고객 근거가 없으면 먼저 짧게 확인합니다. 없으면 []입니다. "
+                      "자연어의 의미와 다음 상담 행동은 당신이 판단합니다. "
                       "의미가 분명하면 제안하고, 중요한 부분이 불명확하면 짧게 묻습니다. "
                       "원문에 적힌 업무 전체 중단만 end_consultation으로 처리하고 마지막 고객 발언을 정확히 인용합니다. "
                       "바뀐 제안은 현재 previous_selection에서 고객이 바꾼 필드만 고치고 "
@@ -499,10 +508,9 @@ class RoleContext:
     def for_research(self, public_research: bool) -> "RoleContext":
         artifacts = json.loads(self.messages[1][1])["artifacts"]
         review = any(item["kind"] == "development_checks" for item in artifacts)
-        restricted = any(
-            (item["content"].get("decision_terms") or {}).get("input_scope") == "only_listed"
-            for item in artifacts if item["kind"] == "consultation_handoff"
-        )
+        selected_terms = [(item["content"].get("decision_terms") or {}) for item in artifacts
+                          if item["kind"] == "consultation_handoff"]
+        restricted = any(terms.get("input_scope") == "only_listed" for terms in selected_terms)
         instruction = (
             "\nsignal_columns가 비어 있어도 전체 원본 열을 직접 검토한다. 표의 관계와 의미를 근거로 "
             "결정 당시 실제로 사용 가능한 신호는 모두 role=input으로 등록한다. 실적과 함께 집계되는 값, "
@@ -511,6 +519,11 @@ class RoleContext:
         )
         if restricted:
             instruction = "\n합의된 signal_columns만 input으로 등록한다. 다른 열은 입력으로 추가하지 않는다."
+        if any(terms.get("input_timing") is not None for terms in selected_terms):
+            instruction += (
+                "\n사건·마감 입력은 고객이 수락한 input_timing의 정확한 열과 가용 시점을 따른다. "
+                "설명 문구만으로 확인되지 않은 사전 가용성을 추가하지 않는다."
+            )
         if public_research:
             instruction += (
                 "\n공개 자료는 상담 예시에 한정하지 말고 목표·가설에 맞춰 직접 발굴한다. approved_public_sources 범위에서 "

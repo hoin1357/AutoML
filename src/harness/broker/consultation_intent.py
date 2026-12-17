@@ -6,6 +6,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from harness.contracts.consultation import DecisionColumn, _scope_keys
 
+from .column_eligibility import LATE_BASIS
+
 
 POLICY = "interactive-proposal.v1"
 STOP_COMMANDS = frozenset({
@@ -59,6 +61,15 @@ def _authored(evidence, turns, *, latest_only=False):
         customer = {turns[-1]["turn_id"]: customer.get(turns[-1]["turn_id"], "")}
     return all(item.quote.strip() == item.quote and item.quote in customer.get(item.turn_id, "")
                for item in evidence)
+
+
+def authored_input_timing(terms, turns, source_turn_ids, *, tainted=()):
+    customer = {turn["turn_id"]: turn["text"] for turn in turns if turn["role"] == "customer"
+                and turn["turn_id"] in source_turn_ids and turn["turn_id"] not in tainted}
+    return all(item.quote.strip() == item.quote
+               and item.quote in customer.get(item.customer_turn_id, "")
+               and not LATE_BASIS.search(item.quote) and not LATE_BASIS.search(item.known_at)
+               for item in terms.input_timing or ())
 
 
 def authored_stop(document, turns):

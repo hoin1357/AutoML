@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from urllib.parse import urlsplit
 
+from harness.contracts.consultation import approved_input_clocks
+
 from .capabilities import _column_list
 from .column_eligibility import PREDECISION_BASIS, column_input_exclusion, source_metadata_columns
 
@@ -23,6 +25,7 @@ _GRAIN_IDENTIFIER = re.compile(r"[a-z0-9]+(?:_[a-z0-9]+)+", re.IGNORECASE)
 
 _INPUT_CLOCK = "invalid_ontology_input_clock"
 _INPUT_BASIS = "invalid_ontology_input_basis"
+_UNCONFIRMED_INPUT_TIMING = "unconfirmed_ontology_input_timing"
 _INPUT_SOURCE = "invalid_ontology_input_source"
 _AGREED_SIGNAL_ROLE = "invalid_ontology_agreed_signal_role"
 _GRAIN = "invalid_ontology_grain"
@@ -240,7 +243,7 @@ def _entity_status(entity, source):
     return entity.source_status or (source.status if source is not None else "unavailable")
 
 
-def _check_property(prop, entity, source):
+def _check_property(prop, entity, source, timing):
     recorded = source.columns.get(prop.column, {}) if source is not None else {}
     approved = _columns(source.approved).get(prop.column, {}) if source is not None and source.approved else {}
     records = (recorded, approved)
@@ -275,13 +278,18 @@ def _check_property(prop, entity, source):
              reason=_INPUT_CLOCK)
     _require("late_basis" not in exclusions, "A value explicitly unavailable before the decision cannot serve as input.",
              reason=_INPUT_BASIS)
+    typed = timing.get((source.table_id, prop.column)) if timing is not None and not source.external else None
+    if typed is not None:
+        _require(typed == prop.availability, "A property must retain its agreed availability.",
+                 reason=_INPUT_CLOCK)
     if prop.availability in {"at_event", "after_close"}:
         registered = any(record.get("available_before_decision") is True
                          or (_text(record.get("availability_basis")) and record["availability_basis"] == basis)
                          for record in records)
-        _require(_text(basis) and (registered or PREDECISION_BASIS.search(basis)),
+        legacy_basis = (timing is None or source.external) and PREDECISION_BASIS.search(basis or "")
+        _require(_text(basis) and (registered or typed or legacy_basis),
                  "An event or close-time input needs a basis placing its value before the decision.",
-                 reason=_INPUT_BASIS)
+                 reason=_UNCONFIRMED_INPUT_TIMING if timing is not None and not source.external else _INPUT_BASIS)
 
 
 def _registered_publication(reference, source, decision_time):
@@ -617,6 +625,13 @@ def validate_ontology(action, payload, inputs, *, extended=True):
                                                        and cited <= paper_ids)),
                  "Only supplied literature can inform hypotheses or caveats.", reason=_OBSERVATION)
     sources = OntologySources(inputs)
+    agreements = list(_handoffs(inputs))
+    clocks = [approved_input_clocks(terms) for handoff in agreements
+              if (terms := handoff.get("decision_terms")) and handoff.get("ready_for_ontology") is True]
+    typed = [rows for rows in clocks if rows is not None]
+    # Multiple approved handoffs cannot widen each other's input permissions.
+    timing = ({key: clock for key, clock in typed[0].items() if all(rows.get(key) == clock for rows in typed)}
+              if typed else None)
     bindings = {}
     for name, entity in entities.items():
         table_id = entity.source_table_id
@@ -636,7 +651,7 @@ def validate_ontology(action, payload, inputs, *, extended=True):
             _require(source is not None and source.status == "materialized" and entity.key_columns,
                      "A materialized entity needs a real profiled source and keys.", reason=_COLUMNS)
         for prop in properties:
-            _check_property(prop, entity, source)
+            _check_property(prop, entity, source, timing)
 
     for edge in payload.relationships:
         left, right = bindings[edge.left_entity], bindings[edge.right_entity]
@@ -658,7 +673,6 @@ def validate_ontology(action, payload, inputs, *, extended=True):
              reason=_COLUMNS)
     joined_sources = {(src.artifact_id, src.table_id) for ref in refs if ref.status == "joined"
                       if (src := external[ref.reference_id]) is not None}
-    agreements = list(_handoffs(inputs))
     decision_times = [(agreement.get("decision_terms") or {}).get("decision_time") for agreement in agreements]
     for ref in refs:
         source = external[ref.reference_id]

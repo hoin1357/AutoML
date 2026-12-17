@@ -18,6 +18,16 @@ class DecisionColumn(Contract):
     column: str
 
 
+class AgreedInputTiming(DecisionColumn):
+    """A customer's confirmed knowledge time for a physical observation."""
+
+    availability: Literal["at_event", "after_close"]
+    known_at: Text = Field(max_length=160, description="당시 값이 확인되는 업무 시점")
+    decision_time: Text = Field(description="합의 제안의 decision_time과 정확히 같아야 합니다.")
+    customer_turn_id: ID
+    quote: Text = Field(min_length=5, max_length=500, description="해당 입력을 이 결정에 앞서 알고 있다는 고객 발언의 정확한 구절")
+
+
 class AgreedMetric(Contract):
     """Metrics with no free parameters. Costs and capacity have separate consent fields."""
 
@@ -40,6 +50,9 @@ class DecisionTerms(Contract):
     signal_columns: list[DecisionColumn]
     input_scope: Literal["only_listed", "eligible_discretion"] | None = Field(
         default=None, description="합의한 열로 제한하면 only_listed, 다른 적격 입력을 검토할 수 있으면 eligible_discretion. 미정이면 null.",
+    )
+    input_timing: list[AgreedInputTiming] | None = Field(
+        default=None, max_length=64, description="사건 시점·마감 시점 입력의 고객 확인 가용 시점. 없으면 []로 둡니다.",
     )
     outcome_columns: list[DecisionColumn]
     alternative_outcomes: list[DecisionColumn] | None = Field(
@@ -71,6 +84,17 @@ class DecisionTerms(Contract):
     critical_slices: list[Text] | None = Field(default=None, description="고객이 특히 중시하는 날짜, 상황 또는 집단입니다.")
 
     @model_validator(mode="after")
+    def check_input_timing(self) -> Self:
+        if self.input_timing:
+            stated = {(item.table_id, item.column) for item in self.input_timing}
+            signals = {(item.table_id, item.column) for item in self.signal_columns}
+            protected = {(item.table_id, item.column) for item in (*self.grain_columns, *self.outcome_columns)}
+            if (len(stated) != len(self.input_timing) or not stated <= signals or stated & protected
+                    or any(item.decision_time != self.decision_time for item in self.input_timing)):
+                raise ValueError("Input timing must bind an agreed physical predictor to this exact decision time.")
+        return self
+
+    @model_validator(mode="after")
     def check_alternatives(self) -> Self:
         if not self.alternative_outcomes:
             return self
@@ -93,6 +117,15 @@ class DecisionTerms(Contract):
         if under is None or over is None or min(under, over) < 0 or under + over == 0:
             raise ValueError("Regression costs must be paired, nonnegative and not both zero.")
         return self
+
+
+def approved_input_clocks(terms: dict) -> dict[tuple[str, str], str] | None:
+    """None denotes an archived/legacy handoff; an empty map grants no timing."""
+    timing = terms.get("input_timing")
+    if timing is None:
+        return None
+    normalized = DecisionTerms.model_validate(terms)
+    return {(item.table_id, item.column): item.availability for item in normalized.input_timing or ()}
 
 
 def _scope_keys(values: Iterable[str]) -> set[str]:
@@ -289,6 +322,8 @@ def render_consultation_offer(payload: dict, *, legacy_label: bool = False) -> s
     for key, label in (("grain_columns", "단위를 구분할 열"), ("signal_columns", "입력"), ("outcome_columns", "결과")):
         if terms[key]:
             lines.append(f"{label} — " + ", ".join(f"{item['table_id']}.{item['column']}" for item in terms[key]))
+    for item in terms.get("input_timing") or ():
+        lines.append(f"결정 전에 실제 확인되는 입력 — {item['table_id']}.{item['column']}: {item['known_at']}")
     if alternatives := terms.get("alternative_outcomes"):
         primary, = [r for r in terms["outcome_columns"] if r not in alternatives]
         names = ", ".join(f"{r['table_id']}.{r['column']}" for r in alternatives)

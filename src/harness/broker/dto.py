@@ -500,13 +500,15 @@ def consultation_revision_schema(schema: dict) -> dict:
     references = {choice["$ref"] for field in terms.values()
                   for choice in field.get("anyOf", [field]) if "$ref" in choice}
     nested = {ref.rsplit("/", 1)[-1] for ref in references}
+    array_defs = [key for key in ("DecisionColumn", "AgreedInputTiming") if key in definitions]
+    array_items = [{"type": "string"}, *({"$ref": f"#/$defs/{key}"} for key in array_defs)]
     change = {
         "type": "object", "additionalProperties": False, "required": ["field", "value"],
         "properties": {
             "field": {"type": "string", "enum": editable},
             "value": {"anyOf": [
                 {"type": kind} for kind in ("string", "number", "boolean", "null")
-            ] + [{"type": "array", "items": {"anyOf": [{"type": "string"}, {"$ref": "#/$defs/DecisionColumn"}]}}]
+            ] + [{"type": "array", "items": {"anyOf": array_items}}]
               + [{"$ref": ref} for ref in sorted(references)]},
         },
     }
@@ -521,7 +523,7 @@ def consultation_revision_schema(schema: dict) -> dict:
     }
     return {
         "type": "object", "additionalProperties": False, "required": ["action", "payload"],
-        "$defs": {key: definitions[key] for key in ("DecisionColumn", "ConsultationQuestions", *sorted(nested))},
+        "$defs": {key: definitions[key] for key in (*array_defs, "ConsultationQuestions", *sorted(nested))},
         "properties": {
             "action": {"type": "string", "enum": ["propose_scope_adjustment", "ask_questions"]},
             "payload": {"anyOf": [revised, {"$ref": "#/$defs/ConsultationQuestions"}]},

@@ -362,7 +362,13 @@ def bind_customer_decision(handoff, *, consultation_receipt, transcript):
     _require(questions is None or (isinstance(questions, list) and all(
         isinstance(question, str) and question in displayed for question in questions
     )), "The transcript does not display the recorded offer questions.")
-    DecisionTerms.model_validate(terms)
+    verified_terms = DecisionTerms.model_validate(terms)
+    if verified_terms.input_timing:
+        from harness.broker import consultation_intent
+
+        _require(interactive and consultation_intent.authored_input_timing(
+            verified_terms, turns[:index - 1], offer.get("source_turn_ids") or (),
+        ), "Input timing must cite an earlier, recorded customer statement.")
     proof = {"proposal_turn_id": offer_id, "customer_turn_id": customer["turn_id"],
              "handoff_sha256": canonical_sha256(handoff), "transcript_sha256": canonical_sha256(turns),
              "consultation_receipt_sha256": canonical_sha256(receipt)}

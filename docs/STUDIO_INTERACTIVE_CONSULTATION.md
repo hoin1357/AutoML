@@ -34,3 +34,17 @@ Verification distinguishes local contract tests, read-only replay of an
 existing interaction, and a fresh actual application test. Do not use old
 graded holdouts to demonstrate a new release. This change does not claim a
 provider-quality improvement, or authorize external calls.
+
+
+### Event and close-time inputs
+
+For interactive approvals, the consultation can record an event/close-time
+input's exact table and column, availability class, observed business time,
+decision time, and a verified quotation from the customer. The offer displays
+each observed time. The ontology and execution package can then accept the
+same field without a required phrase in the ontology's explanatory prose.
+The app does not treat the quoted timing as an independently audited source:
+date/version checks and source, identity, outcome, and exclusion guards still
+apply. A missing timing claim cannot authorize a new event/close-time input
+merely because its description says it was available. Earlier receipts without
+the timing field keep their existing semantics.

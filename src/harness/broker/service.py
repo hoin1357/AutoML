@@ -1562,6 +1562,14 @@ def _validate_scope_terms(payload, inputs, turns, pending, action, revision_vers
                        for turn in turns if turn["role"] == "customer")
             or any(value is not None and value < 0 for value in (terms.capacity, terms.miss_cost, terms.false_alarm_cost))):
         raise BrokerError("LLM_SEMANTIC_INVALID", reason="invalid_scope_terms")
+    # The first consultation must record whether a timing proof was agreed at
+    # all. Absence of this field continues to identify older saved offers.
+    if semantic_proposals and action == "propose_scope_adjustment" and terms.input_timing is None:
+        terms.input_timing = []
+    if terms.input_timing and (not semantic_proposals or not consultation_intent.authored_input_timing(
+        terms, turns, payload.source_turn_ids, tainted=tainted,
+    )):
+        raise BrokerError("LLM_SEMANTIC_INVALID", reason="invalid_consultation_input_timing")
     evidence = set(payload.data_evidence_ids)
     metadata = [item for item in inputs if item["kind"] in DATA_KINDS]
     visible = [item["content"] for item in metadata]

@@ -15,7 +15,9 @@ from pydantic import Field, StrictInt, model_serializer, model_validator
 
 from harness.broker.column_eligibility import LATE_BASIS, PREDECISION_BASIS, column_input_exclusion
 from harness.contracts.common import Contract, SHA256, Text, canonical_sha256
-from harness.contracts.consultation import DecisionColumn, DecisionTerms, Transcript, _scope_keys, validate_consultation_scope
+from harness.contracts.consultation import (
+    DecisionColumn, DecisionTerms, Transcript, _scope_keys, approved_input_clocks, validate_consultation_scope,
+)
 from harness.contracts.modeling import ClassLabel, FinalFitScope, ObjectiveSpec, PredictionSpec, TaskType
 from harness.service_ontology.catalog import PublicParameters, ServiceOntology
 from .design_agreement import DesignAgreement, bind_customer_decision, prepare_design_agreement
@@ -404,13 +406,17 @@ def _compile_package_fields(catalog, agreement, *, include_verified_public=False
     forbidden_history_refs = set()
     explicitly_excluded_refs = set()
     late_properties = set()
+    typed_clocks = approved_input_clocks(terms) if receipt_bound else None
     for key, prop in properties.items():
         basis = prop.availability_basis or ""
         direct_refs = {(s.table_id, s.column) for s in prop.sources}
         verified_asof = bool(receipt_bound and direct_refs and direct_refs <= public_refs)
+        verified_input_time = (bool(direct_refs) and all(
+            typed_clocks.get(ref) == prop.availability for ref in direct_refs
+        ) if typed_clocks is not None else PREDECISION_BASIS.search(basis))
         if prop.availability in {"after_outcome", "unknown"} or LATE_BASIS.search(basis) or (
             receipt_bound and prop.availability in {"at_event", "after_close"}
-            and not verified_asof and not PREDECISION_BASIS.search(basis)
+            and not verified_asof and not verified_input_time
         ):
             late_properties.add(key)
         if not direct_refs:

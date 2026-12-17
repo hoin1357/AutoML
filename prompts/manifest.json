@@ -1,8 +1,8 @@
 {
   "schema_version": "3.0",
   "version": "3.0.0",
-  "revision": "v3.5-research-recovery.23",
-  "change_reason": "상호작용 상담에서 의미 해석은 인용 근거가 있는 새 제안으로 처리하고, 별도의 수락과 입력 경계를 고정한다.",
+  "revision": "v3.5-research-recovery.24",
+  "change_reason": "사건·마감 입력의 시점은 고객이 확인한 자료·열·결정 시점에 연결하고, 예전 제안은 원래 범위로 검증한다.",
   "common": "common_rules.md",
   "context_builder_version": "7",
   "roles": {

@@ -1,5 +1,57 @@
 {
   "$defs": {
+    "AgreedInputTiming": {
+      "additionalProperties": false,
+      "description": "A customer's confirmed knowledge time for a physical observation.",
+      "properties": {
+        "table_id": {
+          "type": "string"
+        },
+        "column": {
+          "type": "string"
+        },
+        "availability": {
+          "enum": [
+            "at_event",
+            "after_close"
+          ],
+          "type": "string"
+        },
+        "known_at": {
+          "description": "당시 값이 확인되는 업무 시점",
+          "maxLength": 160,
+          "minLength": 1,
+          "type": "string"
+        },
+        "decision_time": {
+          "description": "합의 제안의 decision_time과 정확히 같아야 합니다.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "customer_turn_id": {
+          "maxLength": 200,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+          "type": "string"
+        },
+        "quote": {
+          "description": "해당 입력을 이 결정에 앞서 알고 있다는 고객 발언의 정확한 구절",
+          "maxLength": 500,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "table_id",
+        "column",
+        "availability",
+        "known_at",
+        "decision_time",
+        "customer_turn_id",
+        "quote"
+      ],
+      "type": "object"
+    },
     "AgreedMetric": {
       "additionalProperties": false,
       "description": "Metrics with no free parameters. Costs and capacity have separate consent fields.",
@@ -409,6 +461,21 @@
           ],
           "description": "합의한 열로 제한하면 only_listed, 다른 적격 입력을 검토할 수 있으면 eligible_discretion. 미정이면 null."
         },
+        "input_timing": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/AgreedInputTiming"
+              },
+              "maxItems": 64,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "사건 시점·마감 시점 입력의 고객 확인 가용 시점. 없으면 []로 둡니다."
+        },
         "outcome_columns": {
           "items": {
             "$ref": "#/$defs/DecisionColumn"
@@ -621,6 +688,7 @@
         "accepted_external_tables",
         "rejected_external_tables",
         "input_scope",
+        "input_timing",
         "alternative_outcomes",
         "approved_public_sources",
         "capacity",
