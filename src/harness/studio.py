@@ -495,10 +495,13 @@ def _details(folder):
     rendered = snapshot.get("stages", {}).get("customer_report", {}).get("status") == "completed"
     report = (complete or rendered) and (report_dir / "customer_report.html").is_file()
     pending = complete and report and snapshot.get("status") == "pending_operations"
+    review = None
+    automatic = False
     if pending:
-        from .service_ontology.prediction_review import passed_decision
+        from .service_ontology.prediction_review import automatic_forecast, passed_decision
         pending = bool(passed_decision(summary))
-    review = summary.get("prediction_review") if pending else None
+        review = summary.get("prediction_review") if pending else None
+        automatic = automatic_forecast(review)
     reference = bool(review and review.get("mode") in ("new_rows", "next_period", "next_day"))
     can_predict = complete and report and (report_dir / "input_template.csv").is_file() and (
         meta.get("large") or snapshot.get("deployment_recommendation") in ("deploy_ml", "deploy_rule") or reference
@@ -530,7 +533,7 @@ def _details(folder):
     return {**meta, **state, "progress": snapshot, "report": report, "can_predict": can_predict,
             "can_review_prediction": bool(pending and not review),
             "prediction_guidance": review.get("reason") if review else None,
-            "reference_only": reference, "can_forecast": bool(can_predict and review and review["mode"] in {"next_period", "next_day"}),
+            "reference_only": reference, "can_forecast": bool(can_predict and automatic),
             "public_research_summary": research, "can_resume": can_resume,
             "resume_research": can_resume and (run / "02_consultation/design_agreement.json").is_file(),
             "resume_design": bool(checkpoint and checkpoint["prefix"].get("resume_design")),

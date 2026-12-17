@@ -16,8 +16,9 @@ from .model_lab import prediction
 from .model_lab._referee_data import _target_maturity_times
 from ._artifact_io import read_json, require_plain
 from ._resources import plan_resources
-from .service_ontology.prediction_review import (calendar_values, daily_inputs, next_observation,
-                                                   observation_interval, reviewed_run)
+from .service_ontology.prediction_review import (
+    automatic_forecast, calendar_values, daily_inputs, next_observation, observation_interval, reviewed_run,
+)
 from .studio_parquet import _quote, prepare_parquet
 
 
@@ -68,7 +69,7 @@ def forecast_next_period(run_dir, source, output):
     run = reviewed_run(run_dir, summary)
     review = summary["prediction_review"]
     recipe = run.recipe
-    if review["mode"] not in {"next_period", "next_day"} or not review["daily_inputs"]:
+    if not automatic_forecast(review):
         raise ValueError("A reviewed forecast interval is required.")
     development = pickle.loads(run.read("development.pkl"))
     rules = daily_inputs(recipe, development)

@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
+from harness import _llm_json
 from harness.contracts.consultation import _scope_keys, explicit_acceptance, render_consultation_offer, validate_consultation_scope
 
 from . import injection_guard
@@ -411,7 +412,7 @@ class AutoMessageBroker:
                          and actor in {"consultation", "ontology"})
         risks = json.loads(request.context.input_risks_json)
         try:
-            data = json.loads(result.output, object_pairs_hook=_unique_json_object, parse_constant=_reject_constant)
+            data = _llm_json.loads(result.output)
         except (ValueError, TypeError):
             raise BrokerError("LLM_SCHEMA_INVALID", reason="invalid_json") from None
         try:
@@ -500,19 +501,6 @@ class AutoMessageBroker:
             "action": proposal.action,
             "payload": _payload_dump(proposal.payload),
         }
-
-
-def _unique_json_object(entries: list[tuple[str, object]]) -> dict:
-    result = {}
-    for key, value in entries:
-        if key in result:
-            raise ValueError("Duplicate JSON property")
-        result[key] = value
-    return result
-
-
-def _reject_constant(_: str) -> None:
-    raise ValueError("Unsupported JSON number")
 
 
 def _check_pinned_fields(value, schema, definitions):

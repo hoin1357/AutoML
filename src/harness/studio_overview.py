@@ -8,6 +8,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
+from . import _llm_json
 from ._artifact_io import require_plain
 from .broker.capabilities import _column_name, reserved_identifier
 from .broker.context import RoleContext
@@ -115,7 +116,7 @@ def review_tables(session, tables, feedback="", *, confirmed_history=False):
     if result.status != "completed":
         raise TransportFailure("ontology_preview", result.status)
     try:
-        review = OntologyOverview.model_validate_json(result.output)
+        review = OntologyOverview.model_validate(_llm_json.loads(result.output))
         validate_output(review.model_dump(), _INSTRUCTION)
     except ValueError:
         return None

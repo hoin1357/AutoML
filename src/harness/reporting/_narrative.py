@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 
 from pydantic import field_validator
 
+from harness import _llm_json
 from harness.broker import APITransport, RoleContext
 from harness.broker.injection_guard import validate_output
 from harness.broker.release import canonical_json, customer_report_instruction
@@ -60,7 +61,7 @@ def request_narrative(transport: APITransport, prompts_dir: Path, brief: "_Brief
         response = send_attempt(transport, context)
         if response.status != "completed":
             return None, response.status
-        narrative = ReportNarrative.model_validate_json(response.output or "")
+        narrative = ReportNarrative.model_validate(_llm_json.loads(response.output))
         validate_output(narrative.model_dump(), instruction)
         return narrative, "accepted"
     except ValueError:

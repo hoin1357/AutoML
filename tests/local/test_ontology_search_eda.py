@@ -600,7 +600,7 @@ def test_search_eda_rejects_unlocked_or_sealed_sources_before_model_calls(inputs
     assert transport.contexts == []
 
 
-def test_invalidated_binding_or_changed_ontology_cannot_enter_design(inputs):
+def test_invalidated_binding_or_changed_ontology_cannot_enter_design(inputs, tmp_path):
     package, contract, development, output, _ = inputs
     transport = RecordingTransport([turn("read_file", path="search_data.csv", end_line=2), turn("finish")])
     result = explore_search(transport, design_package=package, execution_contract=contract, development_path=development,
@@ -609,6 +609,15 @@ def test_invalidated_binding_or_changed_ontology_cannot_enter_design(inputs):
     assert load_search_eda(output, package, contract, digest) == ServiceOntology.model_validate(package.ontology)
     with pytest.raises(ValueError, match="locked run inputs"):
         load_search_eda(output, package, contract, "0" * 64)
+    custom = tmp_path / "custom_prompts"
+    custom.mkdir()
+    for name in ("manifest.json", "common_rules.md", "ontology_search_eda.md"):
+        (custom / name).write_bytes((PROMPTS / name).read_bytes())
+    assert load_search_eda(output, package, contract, digest, prompts_dir=custom)
+    with (custom / "ontology_search_eda.md").open("a", encoding="utf-8") as stream:
+        stream.write("\nDifferent search instruction.")
+    with pytest.raises(ValueError, match="locked run inputs"):
+        load_search_eda(output, package, contract, digest, prompts_dir=custom)
     path = Path(result["ontology"])
     changed = json.loads(path.read_text(encoding="utf-8"))
     changed["scope"] = "Changed after split"

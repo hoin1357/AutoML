@@ -7,10 +7,10 @@ import json
 import re
 from urllib.parse import urlencode
 
+from harness import _llm_json
 from harness.broker.context import RoleContext
 from harness.broker.injection_guard import InjectionBlocked, validate_output
 from harness.broker.release import canonical_json
-from harness.broker.service import _unique_json_object
 from harness.broker.transport import send_attempt
 
 from ._public_http import fetch_pinned_https
@@ -94,7 +94,7 @@ def choose_public_topic(transport, handoff: dict) -> str | None:
     if result.status != "completed":
         return None
     try:
-        choice = json.loads(result.output, object_pairs_hook=_unique_json_object)
+        choice = _llm_json.loads(result.output)
         if not isinstance(choice, dict) or choice.keys() != {"domain", "method"}:
             return None
         domain, method = _DOMAINS.get(choice["domain"]), _METHODS.get(choice["method"])

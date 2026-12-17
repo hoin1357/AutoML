@@ -758,6 +758,27 @@ def test_named_veto_before_a_display_request_must_match_the_actual_exclusion(hou
     assert "t.SaleType" in proposal["payload"]["excluded_inputs"]
 
 
+def test_expand_two_inputs_to_four_preserves_unmodified_terms(house_price_revision):
+    opening, first, _, sources = house_price_revision
+    columns = ["area", "age", "distance", "height"]
+    sources["meta"]["tables"][0]["columns"].extend(columns)
+    previous = first["payload"]["decision_terms"]
+    previous["signal_columns"] = [ref(c, "t") for c in columns[:2]]
+    counter = deepcopy(first)
+    counter["payload"]["decision_terms"]["signal_columns"] = [ref(c, "t") for c in columns]
+    counter["payload"].update(source_turn_ids=["u1", "u2"], questions=["이대로 진행할까요?"],
+                              proposed_direction="area, age를 유지하고 distance, height를 추가합니다.",
+                              adjustment_reason="customer_revision")
+    broker = broker_for(first, counter)
+    draft = dispatch(broker, [opening], sources=sources)
+    text = "area, age 외에 distance, height를 추가해서 총 4개 입력으로 바꿔 주세요. 다른 조건은 그대로입니다."
+    result = dispatch(broker, [opening, *exchange(draft, "revise", text)], sources=sources)
+    terms = result["payload"]["decision_terms"]
+    assert terms["signal_columns"] == [ref(c, "t") for c in columns]
+    for field in ("grain_columns", "outcome_columns", "decision_time", "prediction_target", "prediction_horizon"):
+        assert terms.get(field) == previous.get(field)
+
+
 @pytest.mark.parametrize(("total", "valid"), [(3, True), (4, False)])
 def test_newly_named_inputs_count_towards_total_even_when_not_previously_excluded(house_price_revision, total, valid):
     opening, first, _, sources = house_price_revision
@@ -901,6 +922,11 @@ def test_intake_retry_gives_specific_scope_revision_guidance(
     )
     receipt, _ = dispatch_intake(broker, SCOPE, artifacts, audit_dir=audit_dir, max_attempts=2)
     assert receipt["payload"]["proposed_direction"] == revised["payload"]["proposed_direction"]
+    records = [json.loads(path.read_text(encoding="utf-8")) for path in audit_dir.glob("*.json")]
+    requests = [r for r in records if "prompt_release_id" in r]
+    assert len(requests) == len(contexts)
+    assert len({r["intake_rules_sha256"] for r in requests}) == 1
+    assert all(len(r["response_schema_sha256"]) == len(r["intake_rules_sha256"]) == 64 for r in requests)
     before, retry = (json.loads(context.messages[1][1]) for context in contexts[1:])
     feedback = retry.pop("previous_validation_error")
     assert retry == before
@@ -1546,8 +1572,11 @@ def test_input_restoration_retry_preserves_active_offer_and_asks_for_clarificati
         if repeated:
             assert fields["action"]["enum"] == ["ask_questions"]
             assert fields["payload"] == {"$ref": "#/$defs/ConsultationQuestions"}
-    prior = {"rejected_terms": ["제삼자 자료 제외"], "excluded_inputs": ["x", "y"],
-             "decision_terms": {"signal_columns": [{"table_id": "t", "column": "v"}]}}
+    prior = {"rejected_terms": ["제삼자 자료 제외"], "excluded_inputs": ["x", "y"], "proposed_grain": "일별",
+             "decision_terms": {"signal_columns": [{"table_id": "t", "column": "v"}],
+                                "grain_columns": [{"table_id": "t", "column": "date"}],
+                                "prediction_horizon": "4일 후", "prediction_target": "수요",
+                                "decision_time": "영업 종료", "preserve_class_ratio": False}}
     protected = context.with_previous_validation_error(dict(error, detail_code="invalid_scope_revision_rejected_drop"))
     recovery = protected.for_consultation(revision=True, proposal_turn_id="t3", revision_scope=prior)
     selection = json.loads(recovery.messages[1][1])["previous_selection"]
@@ -1555,7 +1584,8 @@ def test_input_restoration_retry_preserves_active_offer_and_asks_for_clarificati
     assert selection["excluded_inputs"] == ["x", "y"]
     assert "표 이름 유무까지 원문 그대로" in recovery.messages[0][1]
     assert "이미 답한 항목은 되묻지 않는다" in recovery.messages[0][1]
-    assert selection["signal_columns"] == prior["decision_terms"]["signal_columns"]
+    assert selection["proposed_grain"] == "일별"
+    assert prior["decision_terms"].items() <= selection.items()
     changes = json.loads(recovery.schema_json)["properties"]["payload"]["anyOf"][0]["properties"]["changes"]
     allowed = changes["items"]["properties"]["field"]["enum"]
     assert "rejected_terms" not in allowed and "rejected_external_tables" not in allowed

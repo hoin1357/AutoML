@@ -9,6 +9,7 @@ import tempfile
 
 import psutil
 
+from . import _llm_json
 from ._artifact_io import write_atomic_bytes, json_bytes
 from .broker.context import RoleContext
 
@@ -120,7 +121,10 @@ def _advice(session, cfg, train):
     ))
     if reply.status != "completed":
         raise ValueError("No advice")
-    return str(json.loads(reply.output)["advice"])[:2500]
+    document = _llm_json.loads(reply.output)
+    if not isinstance(document, dict) or document.keys() != {"advice"} or not isinstance(document["advice"], str):
+        raise ValueError("Invalid advice")
+    return document["advice"][:2500]
 
 
 def _report(folder, cfg, result, partition, advice):
