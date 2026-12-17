@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 from harness.contracts.consultation import ScopeResponse
 
 from .capabilities import DATA_KINDS, build_data_capability_summary, check_metadata_scope, reserved_identifier, structural_evidence
-from .dto import consultation_revision_schema
+from .dto import consultation_revision_schema, interactive_consultation_schema
 from .injection_guard import inspect_inputs
 from .release import UNTRUSTED_DATA_CONTEXT_VERSION, PromptRelease, canonical_json, digest
 
@@ -50,6 +50,8 @@ _VALIDATION_REASONS = {
         "invalid_pinned_contract": "이번 요청에 지정된 스키마의 필수 필드를 채우고 등록된 필드만 사용하세요.",
     },
     "LLM_SEMANTIC_INVALID": {
+        "invalid_consultation_intent": "연결된 최신 고객 발언의 ID와 맞는 원문을 인용하세요. 철회한 입력과 변경 목록을 맞추고, "
+                                       "기존 금지 조건을 보존하세요. 뜻이 분명하지 않으면 짧게 질문하세요.",
         "missing_decision_columns": "예측 제안에는 대상과 단위에 맞는 실제 결과 열(outcome_columns)과 "
         "단위 열(grain_columns)을 채우세요. 입력 열은 온톨로지가 선정합니다.",
         "no_eligible_inputs": "결정 전에 알 수 있는 실제 원본 속성을 찾아 role=input과 가용 시점 근거를 지정하세요. "
@@ -350,7 +352,8 @@ class RoleContext:
         return configured
 
     def for_consultation(self, *, revision: bool = False, proposal_turn_id: str | None = None,
-                         revision_scope: dict | None = None, visuals: bool = False, public_research: bool | None = None) -> "RoleContext":
+                         revision_scope: dict | None = None, visuals: bool = False, public_research: bool | None = None,
+                         semantic_proposals: bool = False) -> "RoleContext":
         """Compact only the provider view. The broker validates against the full transcript and profiles."""
         inputs = json.loads(self.messages[1][1])
         for item in inputs["artifacts"]:
@@ -391,7 +394,7 @@ class RoleContext:
                 if revision_scope.get("proposed_grain"):
                     inputs["previous_selection"]["proposed_grain"] = revision_scope["proposed_grain"]
                 previous_terms = revision_scope.get("decision_terms") or {}
-                for field in ("signal_columns", "grain_columns", "outcome_columns", "alternative_outcomes",
+                for field in ("signal_columns", "input_scope", "grain_columns", "outcome_columns", "alternative_outcomes",
                               "decision_time", "prediction_target", "prediction_horizon", "prediction_kind",
                               "objective_spec", "preserve_class_ratio", "capacity", "miss_cost", "false_alarm_cost",
                               "under_cost", "over_cost"):
@@ -409,7 +412,7 @@ class RoleContext:
         else:
             schema["properties"]["action"]["enum"] = ["ask_questions", "propose_scope_adjustment"]
         system = self.messages[0]
-        if revision and revision_scope:
+        if revision and revision_scope and not semantic_proposals:
             system = ("system", system[1] + "\nprevious_selection은 현재 표시된 제안이다. 바뀌지 않은 필드는 changes에 적지 않는다. "
                       "이전 거절 조건과 외부 자료 금지는 문구까지 유지한다. 단, 고객이 입력 제한을 명시적으로 취소하고 "
                       "항목을 지목해 포함을 요청하면 그 입력만을 금지한 문구도 함께 해제하여 새 동의를 받는다. "
@@ -465,6 +468,19 @@ class RoleContext:
 - 고객이 명시적으로 금지한 입력은 excluded_inputs에만 기록한다. rejected_terms는 거절한 업무나 조건에 쓰며 입력 목록과 중복하지 않는다. 미확인 열 이름을 open_hypotheses에 나열하지 않는다. 시점에 대한 주의는 data_limitations에 짧은 문장으로 남긴다.
 - 이 프로젝트의 추가 공개 자료 조사는 {permission}이다. 허락을 다시 묻거나 조사 대상을 미리 확정하지 않는다. approved_public_sources는 프로그램이 채우므로 비워 둔다. 선택적 후보를 accepted_external_tables나 필수 조건에 넣지 않는다. 아직 조회하지 않은 내용을 사실처럼 말하지 않는다.
 - 고객이 공개 조사를 거절하면 rejected_external_tables에 public_holidays, weather_forecast, macro_indicator, crossref를 모두 기록한다. 일부만 거절하면 해당 ID만 기록한다. 원본 값·식별 정보는 외부에 보내지 않는다.""")
+        if semantic_proposals:
+            schema = interactive_consultation_schema(schema, revision=revision)
+            system = ("system", system[1] + "\n자연어의 의미와 다음 상담 행동은 당신이 판단합니다. "
+                      "의미가 분명하면 제안하고, 중요한 부분이 불명확하면 짧게 묻습니다. "
+                      "원문에 적힌 업무 전체 중단만 end_consultation으로 처리하고 마지막 고객 발언을 정확히 인용합니다. "
+                      "바뀐 제안은 현재 previous_selection에서 고객이 바꾼 필드만 고치고 "
+                      "intent.evidence에 연결된 고객 발언의 원문을 인용합니다. 최신 발언을 반드시 포함합니다. "
+                      "입력 금지를 철회했다면 intent.restored_inputs에 다시 넣기 원하는 실제 열만 적고, "
+                      "그 열만 excluded_inputs에서 뺍니다. 외부 자료 금지와 운영 제한은 유지합니다. "
+                      "고객이 특정 입력만 쓰라고 하면 input_scope=only_listed, 적격 입력 탐색을 맡기면 eligible_discretion입니다. "
+                      "기존 제한을 넓힐 때는 입력 범위가 바뀐다는 사실도 보여 줍니다. "
+                      "변경된 입력과 범위를 고객이 알아보도록 설명하고 새 제안에 별도로 동의를 받습니다. "
+                      "승인은 앱에 맡기고 확인을 추정하지 않습니다.")
         if visuals:
             system = ("system", system[1] + "\nStudio 상담 화면에서는 설명을 짧고 쉽게 시각화한다. "
                       "ask_questions에서 자료를 설명하거나 선택지를 비교할 때 첫 질문 앞에 "
@@ -481,13 +497,20 @@ class RoleContext:
                        schema_json=canonical_json(schema))
 
     def for_research(self, public_research: bool) -> "RoleContext":
-        review = any(item["kind"] == "development_checks" for item in json.loads(self.messages[1][1])["artifacts"])
+        artifacts = json.loads(self.messages[1][1])["artifacts"]
+        review = any(item["kind"] == "development_checks" for item in artifacts)
+        restricted = any(
+            (item["content"].get("decision_terms") or {}).get("input_scope") == "only_listed"
+            for item in artifacts if item["kind"] == "consultation_handoff"
+        )
         instruction = (
             "\nsignal_columns가 비어 있어도 전체 원본 열을 직접 검토한다. 표의 관계와 의미를 근거로 "
             "결정 당시 실제로 사용 가능한 신호는 모두 role=input으로 등록한다. 실적과 함께 집계되는 값, "
             "사후에만 알 수 있는 값, 고객 금지 항목은 입력에서 뺀다. 가용성이 불확실한 후보는 metadata로 남긴다. "
             "기술적 선택이나 선택 자료가 없다는 이유로 고객에게 되묻지 않는다."
         )
+        if restricted:
+            instruction = "\n합의된 signal_columns만 input으로 등록한다. 다른 열은 입력으로 추가하지 않는다."
         if public_research:
             instruction += (
                 "\n공개 자료는 상담 예시에 한정하지 말고 목표·가설에 맞춰 직접 발굴한다. approved_public_sources 범위에서 "

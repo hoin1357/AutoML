@@ -17,6 +17,7 @@ from ._artifact_io import json_bytes, read_artifact_bytes, require_plain
 from ._pipeline_partition import ReservedDataset, _csv_bytes
 from .broker import APITransport, AutoMessageBroker, BrokerError, PromptRelease, RoleArtifact, RoleScope
 from .broker.capabilities import reserved_identifier
+from .broker.consultation_intent import stop_command
 from .broker.context import _VALIDATION_REASONS, _validation_feedback
 from .broker.injection_guard import validate_output
 from .broker.transport import transport_retry_delay
@@ -165,7 +166,7 @@ def _intake_rules_digest():
     """Pin the active validators separately from archived prompt text and schemas."""
     source = Path(__file__).resolve().parent
     paths = ("_llm_json.py", "broker/service.py", "broker/context.py", "broker/capabilities.py",
-             "broker/column_eligibility.py", "broker/dto.py", "broker/ontology_validation.py",
+             "broker/column_eligibility.py", "broker/dto.py", "broker/consultation_intent.py", "broker/ontology_validation.py",
              "broker/injection_guard.py", "contracts/consultation.py", "service_ontology/bridge.py")
     return canonical_sha256({p: hashlib.sha256((source / p).read_bytes()).hexdigest() for p in paths})
 
@@ -254,7 +255,7 @@ def _validate_consultation_source(agreement, customer_card, customer_client):
 _DECLINE = {"거절", "거절합니다"}
 
 
-def _customer_reply(customer_input, turns, *, offer):
+def _customer_reply(customer_input, turns, *, offer, semantic_consultation=False):
     prompt = turns[-1]["text"] if turns else (
         "최근 어떤 결정을 내리기 어려우셨나요? 자료로 알아내고 싶은 일과 그 결과로 바꿀 일을 편하게 말씀해 주세요."
     )
@@ -274,7 +275,7 @@ def _customer_reply(customer_input, turns, *, offer):
             choice = "accept"
         elif command == "원안 유지":
             choice = "keep_original"
-        elif command in _DECLINE:
+        elif command in _DECLINE or (semantic_consultation and stop_command(command)):
             choice = "decline"
         else:
             choice = "revise"
@@ -327,6 +328,7 @@ def _run_consultation(*, card, profile_artifact, source_register, profile, direc
                       customer_client, case_id, episode_id, max_consultation_turns, intake_max_attempts, local_tables,
                       public_research=None, source_clocks=None):
     interactive = callable(customer_client)
+    semantic = interactive and bool(getattr(service_client, "semantic_consultation", False))
     if not interactive and (not isinstance(card, dict) or not card):
         raise ValueError("Supply a nonempty customer-card JSON object.")
     if max_consultation_turns is None and interactive:
@@ -389,7 +391,8 @@ def _run_consultation(*, card, profile_artifact, source_register, profile, direc
             turn = turns[-1]
         else:
             if interactive:
-                response = _customer_reply(customer_client, turns, offer=offer is not None)
+                response = _customer_reply(customer_client, turns, offer=offer is not None,
+                                           semantic_consultation=semantic)
             else:
                 customer_envelope, _ = _dispatch(
                     customer, customer_scope, (card_artifact, transcript()), audit_dir=customer_attempts,
@@ -407,7 +410,8 @@ def _run_consultation(*, card, profile_artifact, source_register, profile, direc
             turns.append(turn)
             save_progress()
         choice = (turn.get("scope_response") or {}).get("choice")
-        if choice == "decline" or interactive and turn["text"].strip() in _DECLINE:
+        if (choice == "decline" or interactive and
+                (turn["text"].strip() in _DECLINE or (semantic and stop_command(turn["text"])))):
             if interactive:
                 return IntakeConclusion("declined", {})
             raise ValueError("The customer declined the scope. No design agreement was issued.")
@@ -423,10 +427,14 @@ def _run_consultation(*, card, profile_artifact, source_register, profile, direc
                 adviser, adviser_scope, inputs, audit_dir=service_attempts,
                 max_attempts=intake_max_attempts, turn_count=len(turns), awaiting_offer=True,
                 **({"public_research": public_research} if public_research is not None else {}),
+                **({"semantic_consultation": True} if semantic else {}),
             )
         action, payload = adviser_envelope["action"], adviser_envelope["payload"]
         turn_id = f"consultation-{len(adviser_calls) + 1}"
         adviser_calls.append(_call_record(adviser_envelope, consultation_turn_id=turn_id))
+        if action == "end_consultation":
+            save_progress()
+            return IntakeConclusion("declined", {})
         if action == "submit_consultation_handoff":
             receipt["handoff_accepted"] = True
             decision = bind_customer_decision(payload, consultation_receipt=receipt, transcript=turns)

@@ -273,7 +273,8 @@ def test_close_time_feature_and_its_alias_need_a_predecision_basis(basis, approv
 
 
 @pytest.mark.parametrize("track", ["predictive_modeling", "reframed_prediction"])
-def test_receipt_admits_all_safe_pre_call_inputs_alongside_agreed_signals(track, tmp_path):
+@pytest.mark.parametrize("restricted", [False, True])
+def test_receipt_admits_safe_pre_call_inputs_within_agreed_scope(track, restricted, tmp_path):
     from test_design_package import config
 
     features = [
@@ -291,6 +292,8 @@ def test_receipt_admits_all_safe_pre_call_inputs_alongside_agreed_signals(track,
 
     terms = dict(evidence()["handoff"]["decision_terms"], grain_columns=[ref("row_id")],
                  signal_columns=[ref(name) for name in signals], outcome_columns=[ref("y")])
+    if restricted:
+        terms["input_scope"] = "only_listed"
     accepted = _accepted(recommended_track=track, decision_terms=terms, excluded_inputs=["calls.blocked"],
                          rejected_terms=["CALLS.REJECTED"], open_hypotheses=["experimental"],
                          data_limitations=["Agreed static K-fold snapshot without historical value timestamps."])
@@ -320,12 +323,13 @@ def test_receipt_admits_all_safe_pre_call_inputs_alongside_agreed_signals(track,
     ))
 
     package = build_design_package(ontology=catalog, design_agreement=accepted)
-    assert package.approved_inputs == sorted(features)
+    allowed = sorted(signals if restricted else features)
+    assert package.approved_inputs == allowed
     assert {p["name"] for p in rejected} <= set(package.excluded_inputs)
     assert package.outcome_columns == ["y"]
     assert package.decision_terms["signal_columns"] == [ref(name) for name in signals]
     contract = build_execution_contract(package, {**config("binary"), "target_col": "y", "row_id_col": "row_id"})
-    assert contract.feature_cols == sorted(features)
+    assert contract.feature_cols == allowed
     assert contract.split_mode == "stratified_kfold"
 
     plain = accepted["handoff"]
