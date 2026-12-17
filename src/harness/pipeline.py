@@ -14,6 +14,7 @@ from .broker import BrokerError
 from .broker.transport import TransportFailure, observe_attempts
 from .model_lab.orchestration.journal import atomic_json
 from .paths import project_root
+from .report_recovery import apply_receipt, report_digest, report_inputs
 
 
 def _config_object(config):
@@ -265,12 +266,14 @@ def _stage(summary, name, directory, *, prior_attempts=()):
 
 
 def _finish_pipeline(output, summary, status, build_report, pdf, *, service_client=None, prompts_dir=None,
-                     supplement=None):
+                     supplement=None, prior_report_usage=None):
     from .reporting.customer_report import _brief, render_and_export_customer_report
     from .reporting._narrative import request_narrative
 
     report_dir = output / "08_report"
     with _stage(summary, "customer_report", report_dir) as step:
+        if prior_report_usage is not None:
+            step.update(llm_usage=prior_report_usage, recovered=True)
         report_dir.mkdir()
         report = build_report()
         step["narrative"] = "not_approved"
@@ -303,6 +306,8 @@ def _finish_pipeline(output, summary, status, build_report, pdf, *, service_clie
                     json="08_report/customer_report.json")
         if pdf:
             step["pdf"] = "08_report/customer_report.pdf"
+        if "holdout" in summary["stages"]:
+            step["report_digest"] = report_digest(report_dir, step)
     summary["status"] = status
     atomic_json(output / "pipeline_summary.json", summary)
     return summary
@@ -628,6 +633,8 @@ def run_pipeline(
         if design.get("transport_status") not in {None, "completed"}:
             step["transport_status"] = design["transport_status"]
 
+        step["report_inputs"] = report_inputs(output, summary)
+
     with _stage(summary, "holdout", run_dir) as step:
         status = design["status"]
         pre_holdout_recommendation = "deploy_ml" if status == "ready_for_holdout" else status
@@ -649,17 +656,7 @@ def run_pipeline(
             receipt = {"status": "skipped", "reason": "disabled" if not evaluate_holdout else design["status"]}
             if status == "deploy_rule":
                 status = "ready_for_holdout"
-        status = receipt.get("deployment_recommendation", status)
-        summary["pre_holdout_recommendation"] = receipt.get("pre_holdout_recommendation", pre_holdout_recommendation)
-        summary["deployment_recommendation"] = receipt.get("deployment_recommendation")
-        step["evaluation_status"] = receipt["status"]
-        holdout_fields = ("status", "reason", "pre_holdout_recommendation", "deployment_recommendation", "official_gate_results")
-        summary["holdout"] = {key: receipt[key] for key in holdout_fields if key in receipt}
-        # The sealed score stays intact. Operational approval also requires the
-        # deployment checks identified during ontology research.
-        if summary.get("deployment_conditions") and status in {"deploy_ml", "deploy_rule"}:
-            status = "pending_operations"
-            summary["deployment_recommendation"] = None
+        status = apply_receipt(summary, step, receipt, status, pre_holdout_recommendation)
 
     def supplement(report):
         from .model_lab.alternatives import investigate

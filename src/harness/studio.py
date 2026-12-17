@@ -27,7 +27,8 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
-from . import _dashboard, studio_desktop as desktop
+from . import _dashboard, studio_desktop as desktop, studio_lifecycle as lifecycle
+from ._append_ledger import ledger_lock
 from ._artifact_io import ArtifactIntegrityError, read_artifact_bytes, read_json, require_plain, write_atomic_bytes
 from .paths import project_root
 from .studio_connection import Connection
@@ -141,21 +142,26 @@ def _launch(folder, settings):
     )
     try:
         with process.stdin as pipe:
+            # The child cannot see credentials or start work until a durable PID/birth binding exists.
+            lifecycle.register(folder, process.pid, settings["generation"])
             pipe.write(json.dumps(settings).encode() + b"\n")
-    except OSError:
-        process.terminate()
+    except (OSError, psutil.Error, ValueError):
+        with suppress(OSError):
+            process.terminate()
+        process.wait()
         raise
     return process
 
 
-def _process(folder):
-    ref = _get(folder / "worker.json", {})
-    if "pid" in ref:
-        with suppress(psutil.Error):
-            proc = psutil.Process(ref["pid"])
-            if proc.create_time() == ref["born"] and proc.is_running():
-                return proc
-    return None
+def _start_worker(folder, settings, generation):
+    process = _launch(folder, {**settings, "generation": generation})
+    # In-process test/embedded hosts can also supply a launcher with an already running PID.
+    if lifecycle.worker_ref(folder).get("generation") != generation:
+        lifecycle.register(folder, process.pid, generation)
+    return process
+
+
+_process = lifecycle.active_process
 
 
 def _stop(folder):
@@ -185,7 +191,7 @@ def _status(folder):
     if state["status"] in ("running", "waiting"):
         if (folder / "cancel").exists():
             state.update(status="cancelled", offer=False)
-        elif (folder / "worker.json").exists() and not _process(folder):
+        elif (meta.get("resume_contract") or (folder / "worker.json").exists()) and not _process(folder):
             state.update(status="failed", offer=False, error="실행 프로세스가 종료됐습니다. 자료와 설정을 확인하고 다시 시작하세요.")
         elif state["status"] == "waiting" and (folder / f"reply-{state['turn']}.json").exists():
             state.update(status="running", offer=False)
@@ -233,6 +239,8 @@ def _registered_study(folder, prefix):
 
 def _consultation_checkpoint(folder, meta, state):
     """Resume a verified interview or restart accepted research before confirmation."""
+    if meta.get("resume_contract") != lifecycle.resume_contract():
+        return None
     cancelled = state["status"] == "cancelled"
     if (state["status"] not in {"failed", "completed", "cancelled"} or cancelled != (folder / "cancel").exists()
             or meta.get("id") != folder.name or (folder / f"reply-{state['turn'] + 1}.json").exists()):
@@ -253,7 +261,13 @@ def _consultation_checkpoint(folder, meta, state):
     design = run / "07_design_run"
     resume_design = False
     can_skip_comparisons = False
-    if "holdout" in summary["stages"] or (design.exists() and not restarting):
+    # A skipped stage is not by itself a score. The design/journal checks below still
+    # forbid any confirmed, frozen or selected candidate and any untrusted stage.
+    holdout = summary["stages"].get("holdout")
+    if (holdout is not None and not (holdout.get("status") == "completed"
+            and holdout.get("evaluation_status") == "skipped"
+            and summary.get("holdout", {}).get("status") == "skipped"
+            and not holdout.get("receipt"))) or (design.exists() and not restarting):
         return None
     ended = state.get("ended")
     if restarting:
@@ -384,6 +398,12 @@ def _recovery_event(folder, meta, state, prior):
 
 
 def _resume_project(folder, settings, *, skip_remaining_comparisons=False, automatic=False):
+    with ledger_lock(folder / "supervisor"):
+        lifecycle.reconcile_restart(folder)
+        return _restart(folder, settings, skip_remaining_comparisons, automatic)
+
+
+def _restart(folder, settings, skip_remaining_comparisons, automatic):
     meta, state = _status(folder)
     if _process(folder) or not (prior := _consultation_checkpoint(folder, meta, state)):
         raise ValueError("지금은 이 상담을 이어서 진행할 수 없어요.")
@@ -404,27 +424,23 @@ def _resume_project(folder, settings, *, skip_remaining_comparisons=False, autom
     # The pipeline only writes to a fresh directory. Retain the failed run and
     # its original usage and evidence alongside the new one for diagnosis.
     run = folder / "run"
-    archive = folder / ("interrupted-" + uuid.uuid4().hex)
+    generation = uuid.uuid4().hex
+    archive = folder / ("interrupted-" + generation)
     if run.resolve().parent != folder.resolve() or archive.resolve().parent != folder.resolve():
         raise ValueError("저장된 프로젝트 경로를 확인해 주세요.")
-    raw_state = read_json(folder / "state.json")
-    run.rename(archive)
+    lifecycle.begin_restart(folder, generation)
     try:
+        run.rename(archive)
         if state["status"] == "cancelled":
             (folder / "cancel").rename(archive / "cancel")
         if prior["prefix"].get("resume_design"):
             prior["prefix"]["design_archive"] = archive.name
         _save(archive / "studio_state.json", state)
         _save(folder / "state.json", dict(prior["progress"], status="running", offer=False, error="", ended=None))
-        process = _launch(folder, {**settings, "effort": meta.get("effort", ""), "prior_intake": prior})
+        return _start_worker(folder, {**settings, "effort": meta.get("effort", ""), "prior_intake": prior}, generation)
     except Exception:
-        if (archive / "cancel").exists():
-            (archive / "cancel").rename(folder / "cancel")
-        archive.rename(run)
-        _save(folder / "state.json", raw_state)
+        lifecycle.reconcile_restart(folder)
         raise
-    _save(folder / "worker.json", {"pid": process.pid, "born": psutil.Process(process.pid).create_time()})
-    return process
 
 
 def _experiments(run, snapshot):
@@ -522,6 +538,119 @@ def _details(folder):
             "experiments": _experiments(run, snapshot), "cost": cost, "predictions": results}
 
 
+_RECOVERY_ERRORS = (OSError, psutil.Error, ArtifactIntegrityError, ValueError, KeyError, TypeError)
+
+
+def _finish_interrupted_report(folder):
+    """Redeem only a durable result. No consultation, fit, evaluation or remote calls here."""
+    meta = read_json(folder / "meta.json")
+    state = _get(folder / "state.json", {})
+    if (meta.get("resume_contract") != lifecycle.resume_contract()
+            or state.get("status") not in {"running", "failed"}
+            or state.get("llm_in_flight") or state.get("usage_missing") or (folder / "cancel").exists()):
+        return False
+    output = folder / "run"
+    if "holdout" not in _get(output / "pipeline_summary.json", {}).get("stages", {}):
+        return False
+    from .report_recovery import recover_report
+
+    summary = recover_report(output, state["tokens"], search_only=meta.get("search_only", False))
+    if summary is None:
+        return False
+    state.update(status="completed", ended=time.time(), offer=False, error="", report_recovered=True)
+    _save(folder / "state.json", state)
+    return True
+
+
+class RunSupervisor:
+    """Keep one watcher per live generation, including workers surviving an app restart."""
+
+    def __init__(self, lock, in_use, settings, projects):
+        self.lock, self.in_use = lock, in_use
+        self.settings, self.projects = settings, projects
+        self.watching = {}
+
+    def watch(self, folder, process):
+        if process is not None and not callable(getattr(process, "wait", None)):
+            return
+        generation = lifecycle.worker_ref(folder)["generation"]
+        self.watching[folder.name] = generation
+        threading.Thread(target=self._monitor, args=(folder, process, generation), daemon=True).start()
+
+    def reattach(self, storage):
+        for folder in storage.iterdir():
+            if not re.fullmatch("[a-f0-9]{32}", folder.name):
+                continue
+            with suppress(*_RECOVERY_ERRORS):
+                require_plain(folder)
+                meta = read_json(folder / "meta.json")
+                if meta.get("id") != folder.name or meta.get("resume_contract") != lifecycle.resume_contract():
+                    continue
+                with ledger_lock(folder / "supervisor"):
+                    lifecycle.reconcile_restart(folder)
+                    state = _get(folder / "state.json", {})
+                    ref = lifecycle.worker_ref(folder)
+                    if (state.get("status", "running") not in {"running", "waiting"}
+                            or not re.fullmatch("[a-f0-9]{32}", ref.get("generation", ""))
+                            or (folder / "cancel").exists()):
+                        continue
+                    process = _process(folder)
+                    if process and "harness.studio_worker" not in process.cmdline():
+                        continue
+                    self.watch(folder, process)
+
+    def _monitor(self, folder, process, generation):
+        ident = folder.name
+        try:
+            while True:
+                if process is not None:
+                    with suppress(psutil.NoSuchProcess):
+                        process.wait()
+                with self.lock:
+                    if (self.watching.get(ident) != generation or ident in self.in_use
+                            or not folder.is_dir() or (folder / "cancel").exists()):
+                        return
+                    with ledger_lock(folder / "supervisor"):
+                        if lifecycle.worker_ref(folder).get("generation") != generation:
+                            return
+                        if (process := _process(folder)) is not None:
+                            # A Windows launcher may exit before its registered Python child.
+                            continue
+                        lifecycle.reconcile_restart(folder)
+                        if (lifecycle.worker_ref(folder).get("generation") != generation
+                                or _finish_interrupted_report(folder)):
+                            return
+                        if (_status(folder)[1]["status"] != "failed"
+                                or any(p["id"] != ident and p["status"] in ("running", "recovering")
+                                       for p in self.projects())):
+                            return
+                        process = _restart(folder, self.settings(), False, True)
+                        generation = lifecycle.worker_ref(folder)["generation"]
+                        self.watching[ident] = generation
+        except _RECOVERY_ERRORS:
+            # An uncertain bill, receipt or generation must remain interrupted.
+            return
+        finally:
+            with self.lock:
+                if self.watching.get(ident) == generation:
+                    self.watching.pop(ident, None)
+
+    def visible(self, folder, read):
+        # Re-read after a concurrent generation change, instead of publishing a stale
+        # terminal event that would disconnect the browser before the restart.
+        while True:
+            generation = self.watching.get(folder.name)
+            data = read(folder)
+            if generation == self.watching.get(folder.name):
+                break
+        if generation and data["status"] == "failed":
+            data.update(status="recovering", running=True, error="", offer=False, can_resume=False)
+        return data
+
+    def details(self, folder):
+        return self.visible(folder, _details)
+
+
 def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None):
     root = root or project_root()
     web = root / "web" / "public"
@@ -545,7 +674,6 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None)
         conn.connect("codex-cli")
     lock = threading.Lock()
     pdf_lock = threading.Lock()
-    children = {}
     in_use = set()
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     cookie = "studio_" + origin.rsplit(":", 1)[-1]
@@ -726,31 +854,14 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None)
             if not re.fullmatch("[a-f0-9]{32}", folder.name) or not (folder / "meta.json").is_file():
                 continue
             with suppress(OSError, KeyError, ValueError):
-                meta, state = _status(folder)
+                meta = read_json(folder / "meta.json")
+                state = supervisor.visible(folder, lambda project: _status(project)[1])
                 items.append({"id": folder.name, "name": meta["name"], "created": meta["created"],
                               "status": state["status"]})
         return sorted(items, key=lambda r: r["created"], reverse=True)
 
-    def monitor(folder, process):
-        ident = folder.name
-        while process.wait() != 0:
-            with lock:
-                if children.get(ident) is not process or ident in in_use or (folder / "cancel").exists():
-                    return
-                try:
-                    if (_get(folder / "worker.json", {}).get("pid") != process.pid
-                            or any(p["id"] != ident and p["status"] == "running" for p in projects())):
-                        return
-                    process = _resume_project(folder, conn.settings(), automatic=True)
-                    children[ident] = process
-                except (OSError, psutil.Error, ArtifactIntegrityError, ValueError, KeyError, TypeError):
-                    # A failed integrity or authorization check leaves the interruption visible.
-                    return
-
-    def supervise(folder, process):
-        children[folder.name] = process
-        if callable(getattr(process, "wait", None)):
-            threading.Thread(target=monitor, args=(folder, process), daemon=True).start()
+    supervisor = RunSupervisor(lock, in_use, conn.settings, projects)
+    supervisor.reattach(storage)
 
     @app.post("/api/projects")
     def start(body: Start):
@@ -767,14 +878,12 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None)
                 raise HTTPException(400, "첨부한 파일을 확인할 수 없어요. 다시 첨부하세요.") from None
             except ValueError as exc:
                 raise HTTPException(400, str(exc)) from None
-            for k in list(children):
-                if children[k].poll() is not None:
-                    del children[k]
-            if any(p["status"] == "running" for p in projects()):
+            if any(p["status"] in ("running", "recovering") for p in projects()):
                 raise HTTPException(409, "다른 프로젝트가 처리 중이에요. 답변 대기 상태가 되거나 작업이 끝나면 시작할 수 있어요.")
             folder = storage / body.draft
             folder.mkdir()
             meta = {"id": folder.name, "name": body.name.strip(), "filename": profile["filename"],
+                    "resume_contract": lifecycle.resume_contract(),
                     "message": body.message.strip(), "profile": profile, "config": cfg, "created": time.time(),
                     "research_mode": body.research_mode, "max_tokens": body.max_tokens, "max_seconds": body.max_seconds,
                     "input_price": body.input_price, "output_price": body.output_price,
@@ -788,18 +897,18 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None)
             (draft / "profile.json").unlink()
             draft.rmdir()
             try:
-                process = _launch(folder, settings)
-                _save(folder / "worker.json", {"pid": process.pid, "born": psutil.Process(process.pid).create_time()})
-                supervise(folder, process)
+                with ledger_lock(folder / "supervisor"):
+                    process = _start_worker(folder, settings, uuid.uuid4().hex)
+                    supervisor.watch(folder, process)
             except (OSError, psutil.Error):
                 if not (folder / "state.json").is_file():
                     _save(folder / "state.json", {"status": "failed", "messages": [], "tokens": 0,
                           "error": "프로그램을 시작하지 못했습니다. 설치 상태와 디스크 공간을 확인하세요."})
-            return _details(folder)
+            return supervisor.details(folder)
 
     @app.get("/api/projects/{ident}")
     def project(ident: str):
-        return _details(_checked(storage, ident))
+        return supervisor.details(_checked(storage, ident))
 
     @app.get("/api/projects/{ident}/events")
     async def events(ident: str):
@@ -808,12 +917,12 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None)
         async def watch():
             previous = ""
             while True:
-                data = await asyncio.to_thread(_details, folder)
+                data = await asyncio.to_thread(supervisor.details, folder)
                 encoded = json.dumps(data, ensure_ascii=False)
                 if previous != encoded:
                     yield f"data: {encoded}\n\n"
                     previous = encoded
-                if data["status"] not in ("running", "waiting"):
+                if data["status"] not in ("running", "waiting", "recovering"):
                     break
                 await asyncio.sleep(1)
         return StreamingResponse(watch(), media_type="text/event-stream")
@@ -826,7 +935,7 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None)
             answer = {"text": body.text.strip()}
             if state["status"] != "waiting" or body.turn != state["turn"] or not answer["text"]:
                 raise HTTPException(409, "이미 답한 질문이거나 빈 답변입니다. 최신 질문을 확인하세요.")
-            if any(p["id"] != ident and p["status"] == "running" for p in projects()):
+            if any(p["id"] != ident and p["status"] in ("running", "recovering") for p in projects()):
                 raise HTTPException(409, "다른 프로젝트가 처리 중이에요. 답변 대기 상태가 되거나 작업이 끝나면 보내세요.")
             _save(folder / f"reply-{body.turn}.json", answer)
         return {"ok": True}
@@ -835,7 +944,7 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None)
     def cancel(ident: str):
         folder = _checked(storage, ident)
         with lock:
-            if _status(folder)[1]["status"] in ("running", "waiting"):
+            if supervisor.visible(folder, lambda project: _status(project)[1])["status"] in ("running", "waiting", "recovering"):
                 (folder / "cancel").touch()
                 threading.Thread(target=_stop, args=(folder,), daemon=True).start()
         return _details(folder)
@@ -851,14 +960,13 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None)
                     raise HTTPException(404, "프로젝트를 찾지 못했습니다.")
                 if state["status"] not in {"completed", "failed", "cancelled"}:
                     raise HTTPException(409, "상담이나 연구를 마치거나 중단한 뒤 삭제하세요.")
-                if ident in in_use or _process(folder) or (ident in children and children[ident].poll() is None):
+                if ident in in_use or _process(folder) or ident in supervisor.watching:
                     raise HTTPException(409, "작업을 정리하고 있어요. 잠시 뒤 다시 삭제하세요.")
                 # Never traverse a linked directory or a Windows junction into an original data location.
                 for directory, subdirs, _ in os.walk(folder):
                     for child in subdirs:
                         require_plain(Path(directory) / child)
                 shutil.rmtree(folder)
-                children.pop(ident, None)
             except (OSError, ArtifactIntegrityError, ValueError, KeyError):
                 raise HTTPException(409, "프로젝트 폴더와 사용 중인 파일을 확인한 뒤 다시 삭제하세요.") from None
         return {"ok": True}
@@ -869,14 +977,14 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None)
             folder = _checked(storage, ident)
             if (folder / "cancel").exists() and _process(folder):
                 raise HTTPException(409, "이전 연구를 중단하고 있어요. 잠시 후 다시 시도하세요.")
-            if ident in in_use or any(p["status"] == "running" for p in projects()):
+            if ident in in_use or any(p["status"] in ("running", "recovering") for p in projects()):
                 raise HTTPException(409, "다른 작업을 처리하고 있어요. 잠시 뒤 다시 시도하세요.")
             try:
                 process = _resume_project(folder, conn.settings(), skip_remaining_comparisons=skip_remaining_comparisons)
-                supervise(folder, process)
+                supervisor.watch(folder, process)
             except (OSError, psutil.Error, ArtifactIntegrityError, ValueError, KeyError, TypeError):
                 raise HTTPException(409, "기존 상담 기록과 해당 AI 모델의 연결 상태를 확인하세요.") from None
-            return _details(folder)
+            return supervisor.details(folder)
 
     @app.post("/api/projects/{ident}/retry")
     def retry(ident: str):
@@ -964,7 +1072,7 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None)
                 raise HTTPException(409, str(error)) from None
             except (OSError, ValueError, ArtifactIntegrityError):
                 raise HTTPException(409, "기존 AI 모델의 연결과 평가 기록을 확인하세요. 원래 평가 결과는 유지됩니다.") from None
-            return _details(folder)
+            return supervisor.details(folder)
 
     @app.post("/api/projects/{ident}/predict-current")
     def predict_current(ident: str):
