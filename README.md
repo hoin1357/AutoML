@@ -19,7 +19,7 @@
 
 ### 소스에서 Windows 설치 파일 빌드
 
-PowerShell 7, Rust MSVC, Visual Studio 2022 C++ 빌드 도구 및 Windows SDK, Node.js와 npm, uv, NSIS 3.13이 필요합니다. `makensis.exe`를 PATH에 넣고 저장소 루트에서 `pwsh -File scripts/build_desktop.ps1`을 실행하세요. 빌드 폴더는 `%LOCALAPPDATA%\AutoMLBuild`입니다. 실행 환경을 새로 만들려면 비어 있는 `-BuildRoot`를 지정하세요.
+PowerShell 7, Rust MSVC, Visual Studio 2022 C++ 빌드 도구 및 Windows SDK, Node.js와 npm, uv, NSIS 3.13이 필요합니다. `makensis.exe`를 PATH에 넣고 저장소 루트에서 `pwsh -File scripts/build_desktop.ps1`을 실행하세요. 빌드 폴더는 `%LOCALAPPDATA%\AutoMLBuild`입니다. Python 실행 환경은 설치 목록과 조립 스크립트의 해시가 같은 경우에만 재사용합니다. 중단된 빌드는 비어 있는 `-BuildRoot`로 다시 시작하세요. 설치 파일 구성이 바뀌었거나 기존 설치본에 구성 기록이 없을 때는 이전 프로그램을 제거한 뒤 설치하거나 빈 폴더를 선택하세요. 사용자 프로젝트는 설치 폴더 바깥에 보관됩니다.
 
 ## v3.5 연구 엔진
 

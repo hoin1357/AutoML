@@ -12,7 +12,11 @@ concurrency:
 jobs:
   contracts:
     runs-on: windows-latest
-    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [contracts, research]
+    timeout-minutes: 20
     defaults:
       run:
         shell: pwsh
@@ -41,6 +45,7 @@ jobs:
       - name: Check model design CLI
         run: python -m harness model-lab --help
       - name: Run native Windows integration contracts
+        if: matrix.group == 'contracts'
         run: >-
           python -m pytest -q
           tests/local/test_paths.py
@@ -79,10 +84,33 @@ jobs:
           tests/local/test_broker.py
           --durations=10
       - name: Run ontology and delivery contracts
+        if: matrix.group == 'research'
         run: >-
           python -m pytest -q
           tests/local/test_service_ontology_catalog.py
           tests/local/test_ontology_enrichment.py
           tests/local/test_model_lab_contract.py
           tests/local/test_customer_report_export.py
+          tests/local/test_research_validation.py
+          tests/local/test_research_integration.py
+          tests/local/test_pipeline_dashboard.py
+          tests/local/test_studio_recovery.py
+          tests/local/test_living_ontology_lifecycle.py
+          tests/local/test_pipeline_partition_maturity.py
+          tests/local/test_components_v3_history.py
+          tests/local/test_components_v3_tuning.py
           --durations=10
+      - uses: actions/setup-node@v4
+        if: matrix.group == 'research'
+        with:
+          node-version: '24'
+      - name: Check Studio reconnect behavior and bundled UI
+        if: matrix.group == 'research'
+        run: |
+          node --test web/watch.test.mjs
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm.cmd ci --prefix web
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm.cmd run build --prefix web
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git diff --exit-code -- web/public/app.js

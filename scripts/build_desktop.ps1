@@ -11,7 +11,15 @@ $root = Split-Path -Parent $PSScriptRoot
 $BuildRoot = [IO.Path]::GetFullPath($BuildRoot)
 $version = '4.0.0-beta.5'
 $setup = Join-Path $BuildRoot "AutoML-Studio-$version-windows-x64-setup.exe"
-$runtime = Join-Path $BuildRoot 'runtime'
+# Keep older caches intact. The same interpreter name is not a runtime lock.
+$inputs = 'desktop-requirements.txt','build_desktop_runtime.ps1' | ForEach-Object {
+    (Get-FileHash -LiteralPath (Join-Path $PSScriptRoot $_) -Algorithm SHA256).Hash
+}
+$runtimeKey = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData(
+    [Text.Encoding]::UTF8.GetBytes(($inputs -join ':'))))
+$runtimeRoot = Join-Path $BuildRoot ('py-' + $runtimeKey.Substring(0,16))
+$runtime = Join-Path $runtimeRoot 'runtime'
+$stamp = Join-Path $runtimeRoot 'runtime.sha256'
 $binary = Join-Path $BuildRoot 'target\release\AutoML-Studio.exe'
 if (-not $MakeNsis) {
     $MakeNsis = Join-Path $BuildRoot 'nsis-3.13\makensis.exe'
@@ -37,12 +45,19 @@ if (-not $SkipBuild) {
         } finally {
             $env:CARGO_ENCODED_RUSTFLAGS = $savedFlags
         }
-        if (-not (Test-Path -LiteralPath "$runtime\python.exe")) {
+        if (-not (Test-Path -LiteralPath $runtime)) {
             & "$PSScriptRoot\build_desktop_runtime.ps1" -Destination $runtime
+            Set-Content -LiteralPath $stamp -Value $runtimeKey -Encoding ascii
         }
     } finally {
         Pop-Location
     }
+}
+
+if (-not (Test-Path -LiteralPath $stamp -PathType Leaf) -or
+    (Get-Content -LiteralPath $stamp -Raw).Trim() -cne $runtimeKey -or
+    -not (Test-Path -LiteralPath "$runtime\python.exe" -PathType Leaf)) {
+    throw 'Desktop runtime is incomplete or stale. Run a full build in an empty -BuildRoot.'
 }
 
 $binaryText = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($binary))
@@ -60,7 +75,7 @@ foreach ($path in @('pyproject.toml', 'README.md', 'web\public\index.html', 'web
     $files.Add($path, (Join-Path $root $path))
 }
 foreach ($dir in 'src\harness', 'src\mlkit', 'prompts', 'schemas', 'runtime') {
-    $base = if ($dir -eq 'runtime') { $BuildRoot } else { $root }
+    $base = if ($dir -eq 'runtime') { $runtimeRoot } else { $root }
     foreach ($item in Get-ChildItem -LiteralPath (Join-Path $base $dir) -Recurse -Force -File) {
         $path = [IO.Path]::GetRelativePath($base, $item.FullName)
         if ($path -match '\\(__pycache__|[^\\]+\.egg-info)\\|\.py[co]$') { continue }
@@ -99,7 +114,10 @@ foreach ($folder in $folders | Sort-Object Length -Descending) {
 $install | Set-Content -LiteralPath "$BuildRoot\install-files.nsh" -Encoding utf8BOM
 $remove | Set-Content -LiteralPath "$BuildRoot\remove-files.nsh" -Encoding utf8BOM
 Write-Host "Packaging $($files.Count) files ($([Math]::Ceiling($bytes / 1MB)) MiB)"
-$defines = @("/DVERSION=$version", "/DOUTPUT=$setup", "/DBUILD=$BuildRoot",
+# Refuse an in-place overlay when this file set could leave stale modules behind.
+$payload = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData(
+    [Text.Encoding]::UTF8.GetBytes(($files.Keys -join "|"))))
+$defines = @("/DPAYLOAD=$payload", "/DVERSION=$version", "/DOUTPUT=$setup", "/DBUILD=$BuildRoot",
              "/DAPP_ICON=$root\desktop\icons\icon.ico", "/DSIZE_KB=$([Math]::Ceiling($bytes / 1KB))")
 & $MakeNsis /NOCD /V2 /INPUTCHARSET UTF8 @defines "$PSScriptRoot\desktop-installer.nsi"
 if ($LASTEXITCODE) { throw 'NSIS build failed' }
