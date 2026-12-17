@@ -16,12 +16,20 @@ from .studio_data import (_DATE_VALUE, _ID_NAME, _INCOMPATIBLE_TABLES,
 from .studio_progress import watch_copy
 
 
+class TableResourceError(ValueError):
+    """Storage problems are not fixable by asking the provider for another schema."""
+
+
+class TableMemoryError(TableResourceError):
+    memory_exhausted = True
+
+
 def _stage_excel(source, dest, warnings):
     try:
         with source.open("rb") as book, dest.open("x", encoding="utf-8", newline="") as out:
             rows = _excel_rows(book, warnings, streaming=True)
             csv.writer(out).writerows(_validated_rows(rows))
-    except (_DataError, OSError):
+    except (_DataError, OSError, MemoryError):
         raise
     except Exception:
         raise _DataError("엑셀을 읽지 못했습니다. 암호가 없는 XLSX 또는 UTF-8 CSV로 저장하세요.") from None
@@ -189,8 +197,10 @@ def prepare_parquet(sources: list[Path], dest: Path) -> dict:
             return profile
     except _DataError:
         raise
-    except (OSError, ArtifactIntegrityError, duckdb.IOException, duckdb.OutOfMemoryException):
-        raise ValueError("자료를 처리할 수 없습니다. 저장 공간과 메모리, 파일 접근 권한을 확인하세요.") from None
+    except (MemoryError, duckdb.OutOfMemoryException):
+        raise TableMemoryError("자료를 정리할 메모리가 부족해요. 다른 작업을 종료한 뒤 다시 시도하세요.") from None
+    except (OSError, ArtifactIntegrityError, duckdb.IOException):
+        raise TableResourceError("자료를 저장하거나 읽지 못했어요. 저장 공간과 파일 접근 권한을 확인하세요.") from None
     except (csv.Error, UnicodeError, duckdb.Error) as error:
         if str(error).startswith("Invalid Input Error: studio_missing_key"):
             raise ValueError("기준 파일의 공통 열에 연결할 수 없는 값이 있습니다.") from None

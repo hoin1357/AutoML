@@ -19,6 +19,7 @@ from .model_lab.referee import screen_training_limit
 from .model_lab.runtime.common import worker_thread_budget
 from .pipeline import _finish_pipeline, run_pipeline
 from .studio_desktop import input_name
+from .studio_parquet import TableResourceError
 from .studio_overview import prepare_choice, review_tables, single_file_role
 
 
@@ -211,6 +212,8 @@ class _Session:
                 try:
                     profile, config = prepare_choice(self.project, self.meta, review)
                     break
+                except TableResourceError:
+                    raise
                 except ValueError:
                     # No raw exception, filenames or unverified key values go to the model.
                     if repairing and len(review["indices"]) > 1:
@@ -220,6 +223,8 @@ class _Session:
                         try:
                             profile, config = prepare_choice(self.project, self.meta, review)
                             break
+                        except TableResourceError:
+                            raise
                         except ValueError:
                             pass
             if repairing:
@@ -259,7 +264,7 @@ class _Session:
 
 
 def _error_message(error, project):
-    if isinstance(error, _Stopped):
+    if isinstance(error, (_Stopped, TableResourceError)):
         return str(error)
     status = getattr(error, "transport_status", None)
     if status:
@@ -374,6 +379,8 @@ def run(project, settings, *, prior_intake=None):
                  error="", started=time(), ended=None)
     if prior_intake:
         state.update(prior_intake["progress"])
+    if settings.get("generation"):
+        state["generation"] = settings["generation"]
     atomic_json(project / "state.json", state)
     try:
         meta = read_json(project / "meta.json")
@@ -427,7 +434,7 @@ def run(project, settings, *, prior_intake=None):
         state["diagnostic"] = dict(kind=type(error).__name__, code=getattr(error, "winerror", None),
                                    frames=[f"{Path(f.filename).name}:{f.lineno}"
                                            for f in traceback.extract_tb(error.__traceback__)[-8:]])
-        if isinstance(error, MemoryError):
+        if isinstance(error, MemoryError) or getattr(error, "memory_exhausted", False):
             # NumPy and other allocators use subclasses with their own names.
             state["diagnostic"]["memory_exhausted"] = True
         if isinstance(error, BrokerError):
@@ -447,5 +454,12 @@ def run(project, settings, *, prior_intake=None):
 
 
 if __name__ == "__main__":
-    settings = json.loads(sys.stdin.buffer.readline())
-    raise SystemExit(run(Path(sys.argv[1]), settings, prior_intake=settings.pop("prior_intake", None)))
+    from .studio_lifecycle import check_worker
+
+    project = Path(sys.argv[1])
+    line = sys.stdin.buffer.readline()
+    if not line.endswith(b"\n"):
+        raise SystemExit(1)
+    settings = json.loads(line)
+    check_worker(project, settings.get("generation"))
+    raise SystemExit(run(project, settings, prior_intake=settings.pop("prior_intake", None)))
