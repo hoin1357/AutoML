@@ -2,7 +2,7 @@ import {useState,useEffect,useRef,type ReactNode} from 'react'
 import {createRoot} from 'react-dom/client'
 import {Activity,ArrowDownToLine,ArrowUpRight,Check,ChevronRight,CircleHelp,FileCheck2,FileDown,
   Table2,KeyRound,LoaderCircle,MessageSquare,PanelLeft,Plus,Settings2,Square,Trash2,TriangleAlert,X,ChartNoAxesCombined,FolderOpen,Paperclip} from 'lucide-react'
-import {api,effortName,live,watchProject,usageNote,modelName,modes,nice,outcomes,researchModes,sample,stageNames,upload,type Connection,type Profile,type Project,type ResearchMode,type Summary,type Desktop} from './api'
+import {api,effortName,live,watchProject,usageNote,modelName,isAssistedProject,providerLabel,evaluationGateNote,modes,nice,outcomes,researchModes,sample,stageNames,upload,type Connection,type Profile,type Project,type ResearchMode,type Summary,type Desktop} from './api'
 import {Budget,Composer,FileInfo,FilePicker,Help,Intake,Modal,Settings} from './controls'
 import {dropped,FolderPicker,importProfile,picked,tables,UploadProgress,useNativePicker,type TableFile,type NativeSelection} from './folder'
 import {Elapsed,Hardware,LegacyProgress} from './large'
@@ -34,6 +34,7 @@ function Tracker({job,stop}:{job:Project,stop:()=>void}){
   const design=stages.design_run
   const sources=job.public_research_summary
   const usage=usageNote(job)
+  const assisted=isAssistedProject(job)
   return <aside className="tracker">
     <h3><Activity/>연구 현황</h3>
     {job.status==='recovering'&&<p role="status">저장된 작업을 복구하고 있어요.</p>}
@@ -48,10 +49,12 @@ function Tracker({job,stop}:{job:Project,stop:()=>void}){
       </div>
     })}
     <div className="budget">
-      <div>{usage?'확인된 사용량':'누적 사용량'} <strong>{nice(job.tokens||0)} 토큰</strong></div>
-      {usage&&<small role="status">{usage}</small>}
-      {!usage&&job.max_tokens!=null&&<progress aria-label="토큰 사용량" max={job.max_tokens} value={job.tokens||0}/>}
-      {!usage&&job.cost!=null&&<div>예상 비용 (할인 전) <span>{job.cost.toFixed(3)} USD</span></div>}
+      {assisted?<p className="well" role="status">역할 응답을 연결한 시험이에요. 실제 모델 사용량을 측정하지 않았어요.</p>:<>
+        <div>{usage?'확인된 사용량':'누적 사용량'} <strong>{nice(job.tokens||0)} 토큰</strong></div>
+        {usage&&<small role="status">{usage}</small>}
+        {!usage&&job.max_tokens!=null&&<progress aria-label="토큰 사용량" max={job.max_tokens} value={job.tokens||0}/>}
+        {!usage&&job.cost!=null&&<div>예상 비용 (할인 전) <span>{job.cost.toFixed(3)} USD</span></div>}
+      </>}
       <div>연구 방식 <span>{researchModes[job.research_mode??'legacy'].name}</span></div>
       {job.public_research!=null&&<div>추가 공개 자료 <span>{job.public_research?'조사 허용':'외부 조회 없음'}</span></div>}
       {job.public_research&&sources&&<>
@@ -68,7 +71,7 @@ function Tracker({job,stop}:{job:Project,stop:()=>void}){
       {design?.screen_attempts!=null&&<div>빠른 실험 <span>{design.screen_attempts}개</span></div>}
       {design?.candidate_attempts!=null&&<div>전체 실험 <span>{design.candidate_attempts}개</span></div>}
       {!!job.recoveries&&<div>자동 복구 시도 <span>{job.recoveries}회</span></div>}
-      <small>{modelName(job.model)} · {job.provider==='openai'?'OpenAI API':'Codex CLI'}</small>
+      <small>{!assisted&&<>{modelName(job.model)} · </>}{providerLabel(job.provider)}</small>
     </div>
     {live(job)&&<button className="plain danger" onClick={stop}><Square/>작업 중단</button>}
   </aside>
@@ -90,7 +93,9 @@ function Results({job,reload,desktop,recovery}:{job:Project,reload:()=>void,desk
   const base='projects/'+job.id
   const url='/api/'+base+'/files/'
   const result=job.large_result
-  const score=result?{...result,primary_metric:result.metric}:job.progress.holdout
+  const score=result?{...result,primary_metric:result.metric}:
+    job.progress.holdout?.status==='OFFICIAL_HOLDOUT_SCORED'?job.progress.holdout:undefined
+  const gateNote=evaluationGateNote(job)
   const reduction=score?.score!=null&&score.baseline_score&&score.baseline_score>0&&
     (result||['mae','rmse','avg_decision_cost','asymmetric_cost'].includes(score.primary_metric||''))?
     (1-score.score/score.baseline_score)*100:null
@@ -144,6 +149,8 @@ function Results({job,reload,desktop,recovery}:{job:Project,reload:()=>void,desk
       outcomes[job.progress.status||'']||(job.status==='failed'?outcomes.failed:'분석 결과를 확인하세요.')}</h1>}
     {job.error&&<p role="alert">{job.error}</p>}
     {(job.status==='failed'||job.status==='cancelled'||job.can_resume)&&<section className="retry">{recovery}</section>}
+    {isAssistedProject(job)&&<p className="well">{providerLabel(job.provider)}</p>}
+    {gateNote&&<p className="well" role="status">{gateNote}</p>}
     {score?.score!=null&&<div className="scores"><div>최종 독립 평가 · {metric(score.primary_metric)}<b>{nice(score.score)}</b></div>
       {score.baseline_score!=null&&<div>같은 조건의 비교 규칙<b>{nice(score.baseline_score)}</b></div>}
       {reduction!=null&&Math.abs(reduction)>=0.05&&<div>규칙 대비 {reduction>0?'감소':'증가'}<b className={reduction>0?'gain':''}>{Math.abs(reduction).toFixed(1)}%</b></div>}</div>}

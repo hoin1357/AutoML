@@ -1,6 +1,24 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {live, outcomes, usageNote, watchProject} from './api.ts'
+import {evaluationGateNote, isAssistedProject, live, outcomes, providerLabel, stageNames, usageNote, watchProject} from './api.ts'
+
+test('role-assisted proof is not labelled a live Codex provider', ()=>{
+  assert.equal(isAssistedProject({provider:'agent-assisted-replay'}),true)
+  assert.equal(isAssistedProject({provider:'codex-cli'}),false)
+  assert.match(providerLabel('agent-assisted-replay'),/실제 제공자 호출 없음/)
+  assert.equal(providerLabel('future-unknown'),'연결 방식 미확인')
+  assert.equal(stageNames.study_decision,'확인 결과 검토')
+})
+
+test('only app-confirmed skipped holdout allows the no-evaluation badge', ()=>{
+  const held={status:'completed', can_predict:false, can_review_prediction:false,
+    progress:{status:'confirmation_failed', holdout:{status:'skipped'}, stages:{study_decision:{status:'completed'}}}}
+  assert.match(evaluationGateNote(held),/최종 독립 평가는 하지 않았고/)
+  assert.equal(evaluationGateNote({...held, status:'running'}),'')
+  assert.equal(evaluationGateNote({...held, can_predict:true}),'')
+  assert.equal(evaluationGateNote({...held, progress:{status:'confirmation_failed'}}),'')
+  assert.equal(evaluationGateNote({...held, progress:{...held.progress, holdout:{status:'OFFICIAL_HOLDOUT_SCORED'}}}),'')
+})
 
 function setup(t) {
   const streams=[], states=[], alerts=[], reads=[]

@@ -19,7 +19,7 @@ export const researchModes={
 }
 export type ResearchMode = keyof typeof researchModes
 export type Summary = {id:string, name:string, created:number, status:string}
-type Result = {primary_metric?:string, score?:number, baseline_score?:number}
+type Result = {status?:string, primary_metric?:string, score?:number, baseline_score?:number}
 type Stage = {status:string, evaluation_status?:string, turns?:number, screen_attempts?:number, candidate_attempts?:number}
 export type Project = Summary & {
   // Only projects created by the previous local XGBoost workflow use these fields.
@@ -57,17 +57,37 @@ export function upload(...files:File[]){
   return body
 }
 export const nice=(value:number)=>value.toLocaleString('ko-KR',{maximumFractionDigits:Math.abs(value)<1?5:2})
-export const live=(j:Summary)=>j.status==='running'||j.status==='recovering'||j.status==='waiting'
+export const live=(j:Pick<Summary,'status'>)=>j.status==='running'||j.status==='recovering'||j.status==='waiting'
 export function usageNote(job:Project){
   if(job.usage_missing||job.progress.llm_usage?.total?.unknown_usage_calls||(job.llm_in_flight&&!live(job)))
     return '사용량을 확인하지 못한 요청이 있어요. 최종 합계는 미확정이에요.'
   return job.llm_in_flight?'현재 요청은 응답 후에 반영돼요.':''
+}
+// Test provenance is explicit. A missing or future provider identifier is
+// not evidence of a verified account or measured token usage.
+export const isAssistedProject=(job:Pick<Project,'provider'>)=>job.provider==='agent-assisted-replay'
+export function providerLabel(provider:string){
+  if(provider==='openai')return 'OpenAI API'
+  if(provider==='codex-cli')return 'Codex CLI'
+  if(provider==='agent-assisted-replay')return '보조 검증 · 실제 제공자 호출 없음'
+  return '연결 방식 미확인'
+}
+export function evaluationGateNote(job:Pick<Project,'progress'|'status'|'can_predict'|'can_review_prediction'>){
+  // Give the holdout claim only when the app recorded that no evaluation was run.
+  if(live(job)||job.can_predict||job.can_review_prediction)return ''
+  if(job.progress.holdout?.status!=='skipped'&&job.progress.stages?.holdout?.evaluation_status!=='skipped')return ''
+  if(job.progress.status==='confirmation_failed')
+    return '확인 검증을 통과하지 못해 최종 독립 평가는 하지 않았고 새 예측도 제공하지 않았어요.'
+  if(job.progress.stages?.study_decision?.status==='completed'&&job.progress.status!=='search_only')
+    return '검토는 끝났지만 최종 독립 평가는 하지 않았어요. 예측을 보류한 이유는 보고서에서 확인하세요.'
+  return ''
 }
 export const sample='이 자료로 어떤 일을 개선할 수 있을까요? 실제로 확인할 수 있는 결과를 기준으로 추천해 주세요.'
 export const modes=[{name:'시간 제한 없음',mins:null},{name:'빠른 연구',mins:30},{name:'표준 연구',mins:180},{name:'심층 연구',mins:1440}]
 export const stageNames:Record<string,string>={
   reserve_data:'평가 자료 분리',intake:'상담 및 데이터 이해',build_package:'분석 자료 구성',
   design_splits:'검증 기준 확정',search_eda:'데이터 탐색',design_run:'모델 학습과 비교',
+  study_decision:'확인 결과 검토',
   holdout:'최종 독립 평가',customer_report:'보고서 작성'
 }
 export const outcomes:Record<string,string>={
