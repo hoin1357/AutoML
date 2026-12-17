@@ -23,7 +23,7 @@ from ..kitchen import KitchenSecurityError, validate_extra_allowed_modules
 from ..runtime.common import (
     COMPONENT_EXPORTS, DEFAULT_WORKER_TIMEOUT_SECONDS, SANDBOX_ERROR_MESSAGES, worker_thread_environment,
 )
-from .policy import best_screen, qualified_search_candidates, search_gate_results
+from .policy import best_screen, passed_probe, qualified_search_candidates, search_gate_results
 
 
 BASE_ML_LIBRARIES = (
@@ -823,12 +823,23 @@ def _exploration_status(recipe, candidates, screened_candidates):
     objective = referee.objective_for(recipe)
     primary = objective.metric_id
     lower = referee.lower_is_better(objective)
-    official = qualified_search_candidates(candidates, recipe)
+    # A protocol-safe but less accurate challenger is evidence of exploration,
+    # not an eligible model. Screens, stale engines and unsafe runs are neither.
+    measured = [
+        candidate for candidate in candidates
+        if candidate.get("evaluation_status") == "completed"
+        and (report := candidate.get("search", {})).get("stage") == "search"
+        and passed_probe(report.get("leakage_check", {}))
+        and passed_probe(report.get("reproducibility", {}))
+        and _number(report.get("metrics", {}).get(primary)) is not None
+        and _number(report["metrics"].get(referee._worst_metric(recipe))) is not None
+    ]
     turn = "evaluation_turn"
-    if all(type(candidate.get(turn)) is int for candidate in official):
-        official.sort(key=lambda candidate: candidate[turn])
+    if all(type(candidate.get(turn)) is int for candidate in measured):
+        measured.sort(key=lambda candidate: candidate[turn])
+    official = qualified_search_candidates(measured, recipe)
 
-    families = list(dict.fromkeys(candidate["family_id"] for candidate in official
+    families = list(dict.fromkeys(candidate["family_id"] for candidate in measured
                                   if isinstance(candidate.get("family_id"), str)))
     scores = [candidate["search"]["metrics"][primary] for candidate in official]
 
@@ -839,7 +850,7 @@ def _exploration_status(recipe, candidates, screened_candidates):
         candidate, best_score = official[index], scores[index]
         best_bundle_id = candidate.get("bundle_id")
         gain = _number(first_score - best_score if lower else best_score - first_score)
-        stale_rounds = len(scores) - index - 1
+        stale_rounds = next(i for i, row in enumerate(reversed(measured)) if row is candidate)
         search = candidate["search"]
         worst = _number(search["metrics"].get(referee.worst_metric(objective)))
         if worst is None:
@@ -863,6 +874,7 @@ def _exploration_status(recipe, candidates, screened_candidates):
         "primary_metric": primary,
         "direction": "lower_is_better" if lower else "higher_is_better",
         "completed_official_count": len(official),
+        "measured_search_count": len(measured),
         "completed_screen_count": sum(c.get("evaluation_status") == "completed" for c in screened_candidates),
         "distinct_families_tried": families,
         "first_official_score": first_score,

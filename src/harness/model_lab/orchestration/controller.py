@@ -1025,14 +1025,17 @@ class IterativeDesignController:
                                              message="Run submit_candidate first. A screen alone cannot qualify a model.")
                                     continue
                             challenges = state.get("promote_challenges", 0)
-                            if (self.budget.challenge_early_promote and not signal["likely_last_turn"]
-                                    and (action_budget["turns"] is None or action_budget["turns"] >= 2)
-                                    and (action_budget["candidates"] is None or action_budget["candidates"] >= 1)
-                                    and (runtime_left is None or runtime_left > next_experiment_seconds("submit_candidate"))
-                                    and (len(exploration["distinct_families_tried"]) <= 1
-                                         or exploration["stale_rounds_since_best"] == 0)
-                                    and ("promote_reviewed_best" not in state
-                                         or state["promote_reviewed_best"] != exploration["best_bundle_id"])):
+                            can_compare = (
+                                self.budget.challenge_early_promote and not signal["likely_last_turn"]
+                                and (action_budget["turns"] is None or action_budget["turns"] >= 2)
+                                and action_budget["candidates"] != 0
+                                and (runtime_left is None or
+                                     runtime_left > reserve_seconds + next_experiment_seconds("submit_candidate"))
+                            )
+                            reviewed = ("promote_reviewed_best" in state
+                                        and state["promote_reviewed_best"] == exploration["best_bundle_id"])
+                            if (can_compare and not reviewed and (len(exploration["distinct_families_tried"]) <= 1
+                                                                   or exploration["stale_rounds_since_best"] == 0)):
                                 state["promote_reviewed_best"] = exploration["best_bundle_id"]
                                 state["promote_challenges"] = challenges + 1
                                 feedback(
@@ -1045,6 +1048,13 @@ class IterativeDesignController:
                                              "개선 여지가 있으면 다른 접근을 검증하세요. 충분하면 비교한 결과와 약점, 추가 이득이 작은 근거를 reason에 담아 승격을 요청하세요."),
                                 )
                                 continue
+                            if reviewed and exploration["best_bundle_id"]:
+                                # The researcher owns the stopping decision. Record
+                                # measured alternatives, not a repeated request as evidence.
+                                research["promotion_review"] = {
+                                    "measured_alternatives": exploration["measured_search_count"] - 1,
+                                    "trials_since_leader": exploration["stale_rounds_since_best"],
+                                }
                             state["llm_recommended_bundle_id"] = bundle_id
                             state.update(stop_reason=action, stop_rationale=turn.reason)
                             break

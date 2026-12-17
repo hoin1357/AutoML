@@ -809,9 +809,33 @@ def test_early_stop_requests_review_and_accepts_same_bundle_next_turn(inputs):
     assert transport.contexts[2]["remaining_budget"]["consecutive_failures"] == 1
     assert result["status"] == "ready_for_holdout" and result["selected_bundle_id"] == bundle.bundle_id
     assert result["turns"] == 3 and result["candidate_attempts"] == 1
+    assert result["research"]["promotion_review"] == {"measured_alternatives": 0, "trials_since_leader": 0}
     assert result["failed_attempts"] == result["consecutive_failures"] == 0
     assert result["confirmation_attempts"] == 1
     assert [call["evaluate_confirmation"] for call in evaluator.calls] == [False, True]
+
+
+def test_promotion_counts_a_measured_alternative_without_requiring_a_second_winner(inputs):
+    class WeakerChallenger(Evaluator):
+        def __call__(self, *a, **kw):
+            report = super().__call__(*a, **kw)
+            if len(self.calls) == 2:
+                report["metrics"]["baseline_gain"] = -.2
+                report["search_qualified"] = False
+            return report
+
+    contract = inputs[1]
+    stop = turn(contract, "stop_and_promote")
+    challenger = turn(contract, implementation_kind="compose", compose={"estimator_id": "hist_gbdt"})
+    result, transport, evaluator = run(
+        inputs, [turn(contract), stop, challenger, stop], evaluator=WeakerChallenger(search_scores=(.5, .9)),
+        budget=DesignBudget(challenge_early_promote=True))
+    assert result["research"]["promotion_review"] == {"measured_alternatives": 1, "trials_since_leader": 1}
+    status = transport.contexts[3]["exploration_status"]
+    assert status["measured_search_count"] == len(status["distinct_families_tried"]) == 2
+    assert status["completed_official_count"] == 1 and status["stale_rounds_since_best"] == 1
+    assert result["status"] == "ready_for_holdout" and result["selected_bundle_id"] == status["best_bundle_id"]
+    assert [call["evaluate_confirmation"] for call in evaluator.calls] == [False, False, True]
 
 
 def test_early_stop_review_runs_more_search_before_promoting_best(inputs):
