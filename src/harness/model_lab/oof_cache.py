@@ -145,7 +145,7 @@ class SearchOOFCache(_SearchRecord):
         if recipe.chronological:
             window = next((window for window in recipe.folds if window.fold_id == fold.fold_id), None)
             if (window is None or window.train_end != cutoff
-                    or not evaluation[recipe.target_on_col].lt(recipe.search_end).all()
+                    or not evaluation[recipe.target_on_col].lt(recipe.search_label_end).all()
                     or not evaluation[recipe.cohort_column].between(window.validation_start, window.validation_end).all()):
                 raise ValueError("OOF predictions must come from a registered Search validation window.")
             origins = evaluation[recipe.origin_col].map(lambda origin: origin.isoformat())
