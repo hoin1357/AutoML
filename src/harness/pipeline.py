@@ -731,9 +731,17 @@ def run_pipeline(
             step["receipt"] = "07_design_run/confirmation/holdout.json"
         elif evaluate_holdout and status == "deploy_rule":
             rule_run = run_dir / "rule_evaluation"
-            referee.freeze_search_rule(
-                recipe_path, development_path, rule_run, expected_recommendation=design["rule_recommendation"],
-            )
+            if getattr(service_client, "requires_explicit_rule_choice", False) is True:
+                from .model_lab.orchestration import rule_selection
+                service_client.remaining()
+                # No fallback to the legacy implicit strongest rule on an absent or stale decision.
+                rule_selection.freeze(recipe_path, development_path, rule_run, package, design["rule_choice"])
+                summary["rule_choice"] = design["rule_choice"]
+                service_client.remaining()
+            else:
+                referee.freeze_search_rule(
+                    recipe_path, development_path, rule_run, expected_recommendation=design["rule_recommendation"],
+                )
             receipt = referee.freeze_and_evaluate_holdout(rule_run, partition.holdout_path, approve_rule=True)
             step["receipt"] = "07_design_run/rule_evaluation/holdout.json"
         else:

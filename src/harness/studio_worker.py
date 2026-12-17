@@ -55,6 +55,7 @@ def _transport(settings):
 class _Session:
     """Adapt pipeline text prompts to the UI and meter every model attempt."""
 
+    requires_explicit_rule_choice = True
     derive_observation_fields = True
     semantic_consultation = True
 

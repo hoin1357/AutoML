@@ -24,7 +24,8 @@ from .broker.transport import transport_retry_delay
 from .contracts.common import canonical_sha256
 from .contracts.consultation import _scope_keys, explicit_acceptance, render_consultation_offer
 from .model_lab import rows
-from .model_lab.design_agreement import DesignAgreement, bind_customer_decision, prepare_design_agreement
+from .model_lab.design_agreement import DesignAgreement, prepare_design_agreement
+from .studio_rule_consent import bind_studio_customer_decision
 from .model_lab.design_package import OntologyProposalConflict, _compile_package_fields, _normalize_agreement
 from .model_lab.data_access import _read_source, build_asof_view
 from .model_lab.onboard import _ensure_key, inspect_sources
@@ -146,7 +147,7 @@ def _prepared_agreement(value) -> dict:
     value = _read_document(value)
     if not isinstance(value, dict) or not {"consultation_receipt", "transcript"} <= value.keys():
         raise ValueError("A prepared agreement requires its original consultation receipt and transcript.")
-    decision = bind_customer_decision(value.get("handoff"), consultation_receipt=value["consultation_receipt"],
+    decision = bind_studio_customer_decision(value.get("handoff"), consultation_receipt=value["consultation_receipt"],
                                       transcript=value["transcript"])
     if decision.handoff.get("recommended_track") in {"rule_first", "blocked_needs_data"}:
         return decision.evidence
@@ -167,7 +168,7 @@ def _intake_rules_digest():
     source = Path(__file__).resolve().parent
     paths = ("_llm_json.py", "broker/service.py", "broker/context.py", "broker/capabilities.py",
              "broker/column_eligibility.py", "broker/dto.py", "broker/consultation_intent.py", "broker/ontology_validation.py",
-             "broker/injection_guard.py", "contracts/consultation.py", "service_ontology/bridge.py")
+             "broker/injection_guard.py", "contracts/consultation.py", "service_ontology/bridge.py", "studio_rule_consent.py")
     return canonical_sha256({p: hashlib.sha256((source / p).read_bytes()).hexdigest() for p in paths})
 
 
@@ -437,7 +438,7 @@ def _run_consultation(*, card, profile_artifact, source_register, profile, direc
             return IntakeConclusion("declined", {})
         if action == "submit_consultation_handoff":
             receipt["handoff_accepted"] = True
-            decision = bind_customer_decision(payload, consultation_receipt=receipt, transcript=turns)
+            decision = bind_studio_customer_decision(payload, consultation_receipt=receipt, transcript=turns)
             save_progress()
             if decision.handoff.get("recommended_track") in {"rule_first", "blocked_needs_data"}:
                 return decision.evidence
@@ -714,7 +715,7 @@ def run_intake(*, source_paths, primary_table, output_dir, root, service_client,
         _write_json(consult_dir / "transcript.json", agreement["transcript"])
         _write_json(consult_dir / "consultation_receipt.json", agreement["consultation_receipt"])
     _write_json(consult_dir / "design_agreement.json", agreement)
-    decision = bind_customer_decision(agreement.get("handoff"), consultation_receipt=agreement["consultation_receipt"],
+    decision = bind_studio_customer_decision(agreement.get("handoff"), consultation_receipt=agreement["consultation_receipt"],
                                       transcript=agreement["transcript"])
     track = decision.handoff.get("recommended_track")
     if track in {"rule_first", "blocked_needs_data"}:
@@ -1004,7 +1005,7 @@ def attach_modeling_tables(intake: IntakeResult, partition: ReservedDataset, *, 
     """Attach approved as-of columns independently to development and private ledgers."""
     if approved_inputs is None:
         raise ValueError("ASOF attachment requires the design package's approved inputs.")
-    decision = bind_customer_decision(intake.agreement.get("handoff"),
+    decision = bind_studio_customer_decision(intake.agreement.get("handoff"),
                                       consultation_receipt=intake.agreement["consultation_receipt"],
                                       transcript=intake.agreement["transcript"])
     approved_outcomes = {(ref["table_id"], ref["column"]) for ref in decision.terms["outcome_columns"]}

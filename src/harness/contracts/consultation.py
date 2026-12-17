@@ -1,11 +1,12 @@
 """Customer-owned consultation choices and handoff contracts."""
 
+import json
 import re
 from collections.abc import Iterable
-from typing import Literal, Self
+from typing import Annotated, Literal, Self
 from unicodedata import normalize
 
-from pydantic import Field, model_validator
+from pydantic import Field, model_serializer, model_validator
 
 from .common import Contract, ID, Text, Timestamp, parse_timestamp
 
@@ -35,6 +36,31 @@ class AgreedMetric(Contract):
                        "log_loss", "brier", "pr_auc", "roc_auc", "f1"]
 
 
+_RULE_ID = Annotated[str, Field(min_length=1, max_length=180)]
+
+
+class RulePolicy(Contract):
+    """Optional user-declared comparison and restrictions, not a research approval gate."""
+
+    comparison_rule_id: _RULE_ID | None = Field(
+        default=None, description="고객이 특정 비교 규칙을 명시했을 때의 정확한 ID. 아니면 null.",
+    )
+    allowed_fallback_rule_ids: list[_RULE_ID] | None = Field(
+        default=None, max_length=32,
+        description=("고객이 직접 제한한 경우만 허용 ID 목록을 적습니다. 대체 규칙을 금지했으면 [], "
+                     "추가 제한이 없으면 null입니다."),
+    )
+
+    @model_validator(mode="after")
+    def check_exact_rule_ids(self) -> Self:
+        fallback = self.allowed_fallback_rule_ids or ()
+        distinct = set(fallback)
+        names = distinct | ({self.comparison_rule_id} if self.comparison_rule_id is not None else set())
+        if len(distinct) != len(fallback) or any(n.strip() != n or not n.isprintable() for n in names):
+            raise ValueError("Rule IDs must be exact, distinct, printable names without outer whitespace.")
+        return self
+
+
 class DecisionTerms(Contract):
     """Customer-approved terms that can be compared to a later design."""
 
@@ -46,6 +72,11 @@ class DecisionTerms(Contract):
     action: str
     decision_time: str
     comparison: str
+    rule_policy: RulePolicy | None = Field(
+        default=None,
+        description=("고객이 비교 규칙을 특정하거나 대체 규칙을 제한한 경우만 해당 조건을 기록합니다. "
+                     "일반적인 실험·검증은 합의한 범위에서 진행하고 이 항목을 위해 따로 질문하거나 승인을 받지 않습니다. 아니면 null."),
+    )
     grain_columns: list[DecisionColumn]
     signal_columns: list[DecisionColumn]
     input_scope: Literal["only_listed", "eligible_discretion"] | None = Field(
@@ -82,6 +113,16 @@ class DecisionTerms(Contract):
     error_importance: Text | None = Field(default=None, description="어떤 오차가 업무에 어떤 손해를 주는지 고객의 말로 적습니다.")
     error_asymmetry: Text | None = Field(default=None, description="과소·과대 예측 또는 놓침·헛경보 중 더 부담되는 방향을 적습니다.")
     critical_slices: list[Text] | None = Field(default=None, description="고객이 특히 중시하는 날짜, 상황 또는 집단입니다.")
+
+    @model_serializer(mode="wrap")
+    def serialize_terms(self, handler):
+        document = handler(self)
+        if self.rule_policy is None:
+            document.pop("rule_policy", None)
+        elif "rule_policy" in document:
+            # Preserve explicit null for comparison-only semantics even in normalized offers.
+            document["rule_policy"] = self.rule_policy.model_dump(mode="json")
+        return document
 
     @model_validator(mode="after")
     def check_input_timing(self) -> Self:
@@ -268,6 +309,20 @@ def matches_consultation_offer(displayed: str, payload: dict) -> bool:
     )
 
 
+_RULE_LABELS = {
+    "constant_mean": "학습 자료 결과의 평균을 사용",
+    "constant_median": "학습 자료 결과의 중앙값을 사용",
+    "class_prior": "학습 자료의 종류별 비율을 사용",
+    "majority_class": "학습 자료에서 가장 흔한 종류를 사용",
+}
+
+
+def _render_rule_name(name: str) -> str:
+    literal = json.dumps(name, ensure_ascii=False)
+    label = _RULE_LABELS.get(name)
+    return f"{label} ({literal})" if label else literal
+
+
 def render_consultation_offer(payload: dict, *, legacy_label: bool = False) -> str:
     terms = payload["decision_terms"]
     track = {
@@ -298,6 +353,17 @@ def render_consultation_offer(payload: dict, *, legacy_label: bool = False) -> s
         "over_cost": "과대 예측 비용",
     }
     lines.extend(f"{label} — {terms[key]}" for key, label in labels.items() if terms.get(key) is not None)
+    if terms.get("rule_policy") is not None:
+        policy = RulePolicy.model_validate(terms["rule_policy"])
+        comparator = policy.comparison_rule_id
+        restrictions = policy.allowed_fallback_rule_ids
+        if comparator is not None or restrictions is not None:
+            lines.append("비교용 규칙 — " + (_render_rule_name(comparator) if comparator is not None else "지정 안 함"))
+        if restrictions is not None:
+            fallback = " / ".join(_render_rule_name(name) for name in restrictions)
+            lines.append("모델 대신 사용할 수 있는 규칙 — " + (fallback or "없음"))
+            if fallback:
+                lines.append("이 목록에 있는 규칙만, 개발 검증을 통과하고 연구 AI가 고른 경우 별도 평가합니다.")
     if terms.get("prediction_kind"):
         meaning = {"category": "종류나 여부를 구분", "quantity": "크기나 개수를 추정"}
         lines.append("결과의 의미 — " + meaning[terms["prediction_kind"]])

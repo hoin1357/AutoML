@@ -187,6 +187,9 @@ class IterativeDesignController:
                 raise ValueError("Resume inputs, instructions or budget differ from the saved run.") from None
             raise
         development_path, output_dir = Path(development_path).resolve(), Path(output_dir).resolve()
+        from . import rule_selection
+        strict_rule = getattr(self.transport, "requires_explicit_rule_choice", False) is True
+        rule_policy = (package.decision_terms or {}).get("rule_policy")
         instruction = autonomous_model_design_instruction(self.prompts_dir)
         # Hash bytes locally; neither the bytes nor their path enter an LLM request.
         with development_path.open("rb") as data:
@@ -198,6 +201,8 @@ class IterativeDesignController:
                    "instruction": hashlib.sha256(instruction.encode()).hexdigest(),
                    "budget": canonical_sha256(current_budget),
                    "engine": referee._engine_digest(), "decision_policy": RESEARCH_DECISION_POLICY}
+        if strict_rule:
+            binding["decision_policy"] += "/named-rule-v2"
         journal = DesignJournal(output_dir)
         with journal.exclusive():
             from harness.service_ontology.search_eda import load_search_eda
@@ -316,7 +321,8 @@ class IterativeDesignController:
 
             def score_search_rule():
                 try:
-                    summary = referee.evaluate_search_rules(recipe, development_path)
+                    summary = (rule_selection.measure(recipe, development_path, rule_policy, package.agreement_sha256)
+                               if strict_rule else referee.evaluate_search_rules(recipe, development_path))
                 except ValueError:
                     return None
                 if summary["development_sha256"] != binding["development"]:
@@ -370,7 +376,7 @@ class IterativeDesignController:
                     row["eligible"] = row["bundle_id"] in eligible
                 research["search_evidence"] = {
                     "primary_metric": referee._primary_metric(parsed_recipe),
-                    "baseline": None if search_rule is None else search_rule.get("primary_score"),
+                    "baseline": (search_rule or {}).get("strongest_baseline_score" if strict_rule else "primary_score"),
                     "measured_candidates": len(rows),
                     "eligible_candidates": len(eligible),
                     "recent_candidates": rows[-12:],
@@ -407,8 +413,14 @@ class IterativeDesignController:
                 feedback(action, "rejected", code, charge_failure=True, message=message, **details)
 
             def recommend_rule():
+                recommended = search_rule
+                if strict_rule:
+                    exact = state["rule_choice"]
+                    recommended = {**search_rule, "comparison_rule_id": exact["comparison_rule_id"],
+                                   "eligible_rule": exact["recommended_rule_id"], "primary_score": exact["selected_search_score"],
+                                   "metrics": {exact["primary_metric"]: exact["selected_search_score"]}}
                 state.update(status="search_only" if self.budget.search_only else "deploy_rule",
-                             selected_bundle_id=None, rule_recommendation=search_rule)
+                             selected_bundle_id=None, rule_recommendation=recommended)
                 checkpoint("DONE", "rule_recommended")
 
             def saved_bundle(bundle_id):
@@ -526,10 +538,19 @@ class IterativeDesignController:
                     feedback(action, "completed", "screen_feedback_available" if screening else "search_feedback_available",
                              candidate=entry)
 
-            schema = canonical_json(candidate_design_schema())
+            design_schema = candidate_design_schema()
+            if strict_rule:
+                design_schema["properties"]["recommended_rule_id"] = {"type": ["string", "null"], "description":
+                    "For deploy_rule, name exactly one ID listed in fallback_rules.eligible_rules and give a reason. Otherwise null."}
+                design_schema["required"].append("recommended_rule_id")
+            schema = canonical_json(design_schema)
             codex_cli = self.transport.live and self.transport.run_spec().get("provider") == "codex_ephemeral"
 
             def encode_request(view):
+                if strict_rule:
+                    ev = (search_rule or {}).get("choice_evidence") or {}
+                    view = dict(view, fallback_rules={k: ev[k] for k in (
+                        "comparison_rule_id", "comparison_score", "eligible_rules", "primary_metric") if k in ev})
                 payload = json.dumps(view, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
                 # Keep the conservative byte reservation. Replays may report
                 # recorded usage but have no billable request of their own.
@@ -777,6 +798,11 @@ class IterativeDesignController:
                             continue
                         checkpoint("VALIDATE_CANDIDATE", "action_reserved")
                         try:
+                            chosen_rule = raw.pop("recommended_rule_id", None) if strict_rule else None
+                            if chosen_rule is not None:
+                                if action != "deploy_rule":
+                                    raise ValueError("recommended_rule_id is only for deploy_rule.")
+                                validate_output({"recommended_rule_id": chosen_rule}, instruction)
                             raw = decode_candidate_turn(raw, execution_contract_id=contract.contract_id)
                             _validate_design_output(raw, instruction)
                             turn = CandidateDesignTurn.model_validate(raw)
@@ -864,7 +890,16 @@ class IterativeDesignController:
                             feedback(action, "approved", "import_approved",
                                      engine_generation=state.get("engine_generation", 0))
                         elif action in {"needs_enrichment", "deploy_rule", "stop_and_promote"}:
-                            decision = research_decision(turn, state["candidates"], parsed_recipe, search_rule)
+                            action_evidence = search_rule
+                            if strict_rule and action == "deploy_rule":
+                                choice = rule_selection.bind(search_rule, chosen_rule, turn.reason, parsed_recipe.task)
+                                if choice is None:
+                                    # A rejected choice is evidence for the next LLM turn, not a
+                                    # recommendation, an automatic rule, or a new approval request.
+                                    feedback(action, "denied", "no_registered_fallback_matches_selection")
+                                    continue
+                                action_evidence = {"eligible_rule": choice["recommended_rule_id"]}
+                            decision = research_decision(turn, state["candidates"], parsed_recipe, action_evidence)
                             if decision.denial:
                                 feedback(action, "denied", decision.denial)
                                 continue
@@ -877,6 +912,8 @@ class IterativeDesignController:
                                 checkpoint("STOPPED", "enrichment_requested")
                                 return self._result(state, output_dir)
                             if decision.action == "deploy_rule":
+                                if strict_rule:
+                                    state["rule_choice"] = choice
                                 recommend_rule()
                                 return self._result(state, output_dir)
                             research["decision"]["bundle_id"] = decision.bundle_id
@@ -1048,4 +1085,5 @@ class IterativeDesignController:
                 "extra_allowed_modules": state["extra_allowed_modules"], "output_dir": str(output_dir),
                 **({"confirmation_failure": confirmation_failure} if confirmation_failure is not None else {}),
                 **({"enrichment": state["enrichment"]} if "enrichment" in state else {}),
+                **({"rule_choice": state["rule_choice"]} if "rule_choice" in state else {}),
                 **({"rule_recommendation": state["rule_recommendation"]} if "rule_recommendation" in state else {})}

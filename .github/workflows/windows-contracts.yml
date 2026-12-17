@@ -125,7 +125,9 @@ jobs:
     name: Grouped preview (${{ matrix.check }})
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'push' && github.ref == 'refs/heads/feature/llm-owned-decisions')
+      (github.event_name == 'push' &&
+      (github.ref == 'refs/heads/feature/llm-owned-decisions' ||
+      github.ref == 'refs/heads/qa/automl-fallback-native'))
     strategy:
       fail-fast: false
       matrix:
@@ -162,3 +164,6 @@ jobs:
       - name: Run real Studio with a scripted synthetic role
         if: runner.os == 'Windows'
         run: python tests/qa/studio_composite_probe.py --expect candidate
+      - name: Verify exact fallback choice and one-shot scoring in Studio HTTP
+        if: runner.os == 'Windows' && hashFiles('tests/qa/studio_fallback_probe.py') != ''
+        run: python tests/qa/studio_fallback_probe.py --expect candidate

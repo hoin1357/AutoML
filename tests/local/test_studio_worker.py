@@ -32,11 +32,18 @@ def _preview(**changes):
     return TransportResult("completed", json.dumps({**plan, **changes}), input_tokens=23, output_tokens=7)
 
 
-def _research_service(holdout_start=None, *, preview=False, plans=()):
+def _research_service(holdout_start=None, *, preview=False, plans=(), authorize_rule=True):
     offer = _customer_offer("customer-2")
     offer["payload"].update(proposed_grain="item and day", excluded_inputs=[])
     for field in ("critical_slices", "error_asymmetry"):
         offer["payload"]["decision_terms"].pop(field)
+    named_choice = {"action": "deploy_rule"}
+    if authorize_rule:
+        offer["payload"]["decision_terms"]["rule_policy"] = {
+            "comparison_rule_id": "constant_median",
+            "allowed_fallback_rule_ids": ["constant_median"],
+        }
+        named_choice.update(recommended_rule_id="constant_median", reason="The accepted safe baseline.")
     split = _split_response()
     if holdout_start is not None:
         split["holdout_start"] = holdout_start
@@ -44,7 +51,7 @@ def _research_service(holdout_start=None, *, preview=False, plans=()):
         {"action": "ask_questions", "payload": {"source_turn_ids": ["customer-1"],
                                                "questions": ["언제 몇 건을 점검하시나요?"], "open_questions": []}},
         offer, _ontology_response(), split,
-        eda_turn("read_file", path="search_data.csv", end_line=3), eda_turn("finish"), {"action": "deploy_rule"},
+        eda_turn("read_file", path="search_data.csv", end_line=3), eda_turn("finish"), named_choice,
     ]
     return RecordingTransport(([_preview()] if preview else list(plans)) + [
         TransportResult("completed", json.dumps(item).replace("events", "input"), input_tokens=60, output_tokens=7)
@@ -286,7 +293,10 @@ def test_bad_reference_keys_use_safe_main_after_one_repair(tmp_path):
     session = worker._Session(tmp_path, meta, service, {"tokens": 0, "messages": []})
     session.select_tables()
     assert len(service.contexts) == 2 and session.meta["selected_indices"] == [0]
-    assert (tmp_path / "input.csv").read_bytes() == paths[0].read_bytes()
+    # The native import canonicalizes CSV line endings before table selection.
+    staged_main = tmp_path / "sources/0.csv"
+    assert staged_main.read_text(encoding="utf8").splitlines() == ["store,units", "1,10", "2,20"]
+    assert (tmp_path / "input.csv").read_bytes() == staged_main.read_bytes()
     assert "별도로" in session.state["messages"][-1]["text"]
 
 
