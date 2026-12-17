@@ -64,7 +64,7 @@ def configure_desktop():
                 os.environ["CODEX_APP_RUNTIME_CLI_PATH"] = str(cli)
         except (OSError, subprocess.SubprocessError):
             pass
-    if shutil.which(os.getenv("CODEX_APP_RUNTIME_CLI_PATH") or "codex"):
+    if os.getenv("AUTOML_DESKTOP") == "1" and shutil.which(os.getenv("CODEX_APP_RUNTIME_CLI_PATH") or "codex"):
         os.environ.setdefault("AUTOML_PROVIDER", "codex-cli")
 
 

@@ -19,7 +19,7 @@ _STAGES = ("reserve_data", "intake", "build_package", "design_splits", "search_e
 _SCHEMAS = ("CustomerTurn", "ConsultationStep", "OntologyProposal", "SplitPlanProposal",
             "SearchEDATurn", "CandidateDesignTurn")
 _VERDICTS = ("deploy_ml", "deploy_rule", "hold_needs_data_or_enrichment")
-_OUTCOMES = (*_VERDICTS, "running", "failed", "declined", "rule_first", "blocked_needs_data", "pending_operations",
+_OUTCOMES = (*_VERDICTS, "running", "failed", "declined", "rule_first", "blocked_needs_data", "pending_operations", "search_only",
              "evaluation_criteria_unresolved", "needs_enrichment", "ready_for_holdout",
              "confirmation_failed", "confirmation_interrupted", "runtime_exhausted",
              "token_budget_exhausted", "no_qualified_candidate", "transport_failed")

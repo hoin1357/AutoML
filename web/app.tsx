@@ -2,7 +2,7 @@ import {useState,useEffect,useRef,type ReactNode} from 'react'
 import {createRoot} from 'react-dom/client'
 import {Activity,ArrowDownToLine,ArrowUpRight,Check,ChevronRight,CircleHelp,FileCheck2,FileDown,
   Table2,KeyRound,LoaderCircle,MessageSquare,PanelLeft,Plus,Settings2,Square,Trash2,TriangleAlert,X,ChartNoAxesCombined,FolderOpen,Paperclip} from 'lucide-react'
-import {api,effortName,live,modelName,modes,nice,outcomes,researchModes,sample,stageNames,upload,type Connection,type Profile,type Project,type ResearchMode,type Summary,type Desktop} from './api'
+import {api,effortName,live,watchProject,modelName,modes,nice,outcomes,researchModes,sample,stageNames,upload,type Connection,type Profile,type Project,type ResearchMode,type Summary,type Desktop} from './api'
 import {Budget,Composer,FileInfo,FilePicker,Help,Intake,Modal,Settings} from './controls'
 import {dropped,FolderPicker,importProfile,picked,tables,UploadProgress,useNativePicker,type TableFile,type NativeSelection} from './folder'
 import {Elapsed,Hardware,LegacyProgress} from './large'
@@ -35,12 +35,15 @@ function Tracker({job,stop}:{job:Project,stop:()=>void}){
   const sources=job.public_research_summary
   return <aside className="tracker">
     <h3><Activity/>연구 현황</h3>
+    {job.status==='recovering'&&<p role="status">저장된 작업을 복구하고 있어요.</p>}
     {Object.entries(stageNames).map(([id,name])=>{
       let s=stages[id]?.status
       if(!live(job)&&s==='running')s='failed'
+      if(job.status==='recovering'&&s==='failed')s='running'
+      if(id==='holdout'&&stages[id]?.evaluation_status==='skipped')s='skipped'
       return <div key={id} className={'step '+(s||'')}>
         {s==='completed'?<Check/>:s==='running'?<LoaderCircle className="spin"/>:s==='failed'?<X/>:<i/>}
-        {id==='intake'&&researching?'데이터 구조 분석':name}
+        {id==='intake'&&researching?'데이터 구조 분석':name}{s==='skipped'?' · 미실시':''}
       </div>
     })}
     <div className="budget">
@@ -235,7 +238,8 @@ function Workspace({job,reload,apply,retry,desktop}:{job:Project,reload:()=>void
   const studying=current!=='intake'||job.progress.researching
   const active=job.status==='waiting'
   const firstReply=job.messages.findIndex(m=>m.role==='assistant')
-  const working=job.reviewing?'AI가 자료의 용도와 함께 쓸 표를 살펴보고 있어요.':
+  const working=job.status==='recovering'?'작업이 중단돼 저장된 단계부터 자동으로 복구하고 있어요.':
+    job.reviewing?'AI가 자료의 용도와 함께 쓸 표를 살펴보고 있어요.':
     !current?'분석에 쓸 자료를 준비하고 있어요.':
     job.progress.rechecking?'자료를 직접 확인한 결과로 가능한 실험을 다시 검토하고 있어요.':
     studying?(job.progress.researching&&current==='intake'?'데이터 구조 분석':stageNames[current])+' 진행 중':'상담 내용을 검토하고 있어요.'
@@ -246,7 +250,7 @@ function Workspace({job,reload,apply,retry,desktop}:{job:Project,reload:()=>void
       <small>수락하면 추가 질문 없이 진행해요.</small></div>}
     {active&&<Composer text={answer} change={write} submit={()=>reply(answer)} disabled={busy||!answer.trim()}
       placeholder={job.offer?'바꾸고 싶은 조건이 있으면 적어주세요.':'답변을 입력하세요.'}><small>Shift + Enter로 줄바꿈</small></Composer>}
-    {job.status==='running'&&<div className="thinking"><LoaderCircle className="spin"/>{working}</div>}
+    {live(job)&&!active&&<div className="thinking" role="status"><LoaderCircle className="spin"/>{working}</div>}
     {!live(job)&&<div className="done">
       {job.error&&<p role="alert">{job.error}</p>}
       {job.report?<><button className="primary" onClick={()=>select('report')}><FileCheck2/>보고서 확인</button>
@@ -330,15 +334,9 @@ function App(){
   useEffect(()=>{
     if(!job||!active)return
     const id=job.id
-    const events=new EventSource('/api/projects/'+id+'/events')
-    events.onmessage=e=>{
-      if(id!==current.current)return
-      const data:Project=JSON.parse(e.data)
-      show(data);offline(false)
-      if(!live(data))events.close()
-    }
-    events.onerror=()=>{if(events.readyState!==EventSource.CLOSED)offline(true)}
-    return ()=>events.close()
+    return watchProject(id,data=>{if(id===current.current)show(data)},lost=>{
+      if(id===current.current)offline(lost)
+    })
   },[job?.id,active])
   useEffect(()=>{
     if(job){history.replaceState(null,'','#'+job.id);refresh()}
@@ -460,7 +458,7 @@ function App(){
         {projects.length===0&&<p>작업을 시작하면 여기에<br/>프로젝트가 저장돼요.</p>}
         {projects.map(p=><div className="project-row" key={p.id}>
           <button className={p.id===job?.id?'selected':''} onClick={()=>load(p.id)} title={p.name}>
-            {p.status==='running'?<LoaderCircle className="spin"/>:p.status==='failed'?<TriangleAlert/>:<MessageSquare/>}
+            {p.status==='recovering'?<LoaderCircle className="spin" aria-label="자동 복구 중"/>:p.status==='running'?<LoaderCircle className="spin"/>:p.status==='failed'?<TriangleAlert/>:<MessageSquare/>}
             <span>{p.name}</span>{p.status==='waiting'&&<i aria-label="답변 대기"/>}
           </button>
           <button className="remove-project" aria-label={p.name+' 삭제'} title="프로젝트 삭제"

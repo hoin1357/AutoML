@@ -141,3 +141,15 @@ def test_same_millisecond_newer_run_wins_and_test_runs_leave_it_alone(checkout, 
     with _dashboard.monitor():
         _dashboard.begin(checkout, tmp_path, _summary(), client)
     assert _read(checkout)["status"] == "deploy_rule"
+
+
+def test_search_only_is_not_a_failure_or_an_independent_score(tmp_path):
+    summary = _summary("search_only")
+    summary.update(holdout={"status": "skipped", "reason": "disabled"})
+    summary["stages"]["holdout"] = {"status": "completed", "evaluation_status": "skipped", "llm_usage": {}}
+    snapshot = _dashboard._snapshot(summary, tmp_path, False)
+    assert snapshot["status"] == "search_only"
+    assert snapshot["holdout"] == {"status": "skipped"}
+    assert snapshot["stages"]["holdout"]["evaluation_status"] == "skipped"
+    assert _dashboard._snapshot(summary, tmp_path, True)["status"] == "failed"
+    assert _dashboard._snapshot(_summary("unknown"), tmp_path, False)["status"] == "failed"

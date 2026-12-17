@@ -20,7 +20,7 @@ export const researchModes={
 export type ResearchMode = keyof typeof researchModes
 export type Summary = {id:string, name:string, created:number, status:string}
 type Result = {primary_metric?:string, score?:number, baseline_score?:number}
-type Stage = {status:string, turns?:number, screen_attempts?:number, candidate_attempts?:number}
+type Stage = {status:string, evaluation_status?:string, turns?:number, screen_attempts?:number, candidate_attempts?:number}
 export type Project = Summary & {
   // Only projects created by the previous local XGBoost workflow use these fields.
   large?:boolean, stage_message?:string, advice?:string,
@@ -56,7 +56,7 @@ export function upload(...files:File[]){
   return body
 }
 export const nice=(value:number)=>value.toLocaleString('ko-KR',{maximumFractionDigits:Math.abs(value)<1?5:2})
-export const live=(j:Summary)=>j.status==='running'||j.status==='waiting'
+export const live=(j:Summary)=>j.status==='running'||j.status==='recovering'||j.status==='waiting'
 export const sample='이 자료로 어떤 일을 개선할 수 있을까요? 실제로 확인할 수 있는 결과를 기준으로 추천해 주세요.'
 export const modes=[{name:'시간 제한 없음',mins:null},{name:'빠른 연구',mins:30},{name:'표준 연구',mins:180},{name:'심층 연구',mins:1440}]
 export const stageNames:Record<string,string>={
@@ -70,7 +70,68 @@ export const outcomes:Record<string,string>={
   evaluation_criteria_unresolved:'합의한 평가 조건을 적용할 수 없었어요.',needs_enrichment:'자료를 보강한 후 다시 검토하세요.',
   token_budget_exhausted:'남은 토큰으로 검증을 마치기 어려워 적용을 보류했어요.',runtime_exhausted:'작업 시간 안에 검증을 마치지 못해 적용을 보류했어요.',
   failed:'연구가 멈춘 이유와 진행 내역을 확인하세요.',
+  search_only:'개발 자료에서 모델 비교를 마쳤어요. 최종 독립 평가는 진행하지 않았어요.',
+  transport_failed:'AI 연결이 끊겨 연구를 멈췄어요.',
+  confirmation_interrupted:'후보 확인 검증이 중단됐어요.',
   deploy_ml:'예측 모델이 독립 평가를 통과했어요.',deploy_rule:'검증을 통과한 규칙을 사용할 수 있어요.',
   pending_operations:'독립 평가를 통과했어요. 업무에 적용하기 전 보고서의 확인 사항을 점검하세요.',
   no_qualified_candidate:'검증을 통과한 후보가 없어요.',hold_needs_data_or_enrichment:'검증 결과에 따라 사용을 보류했어요.'
+}
+
+// A WebView may close its stream permanently on network error. Re-read the
+// authoritative snapshot before reconnecting, including terminal events missed
+// while offline. Never reopen a disposed project or replay a POST.
+export function watchProject(id:string,show:(data:Project)=>void,offline:(lost:boolean)=>void){
+  const path='projects/'+id
+  let stream:EventSource|undefined
+  let timer:ReturnType<typeof setTimeout>|undefined
+  let closed=false
+  let delay=1000
+  function close(){
+    closed=true
+    clearTimeout(timer)
+    stream?.close()
+  }
+  function publish(data:Project){
+    if(closed||data.id!==id)return false
+    offline(false)
+    show(data)
+    if(!live(data))close()
+    return !closed
+  }
+  function reconnect(){
+    if(closed||timer!==undefined)return
+    stream?.close()
+    stream=undefined
+    offline(true)
+    timer=setTimeout(async()=>{
+      timer=undefined
+      if(closed)return
+      try{
+        const data=await api<Project>(path)
+        if(data.id!==id)throw Error()
+        if(publish(data))connect()
+      }catch{
+        reconnect()
+      }
+    },delay)
+    delay=Math.min(15000,delay*2)
+  }
+  function connect(){
+    if(closed)return
+    const events=new EventSource('/api/'+path+'/events')
+    stream=events
+    events.onmessage=e=>{
+      if(stream!==events||closed)return
+      try{
+        const data:Project=JSON.parse(e.data)
+        if(data.id!==id)throw Error()
+        delay=1000
+        publish(data)
+      }catch{reconnect()}
+    }
+    events.onerror=()=>{if(stream===events)reconnect()}
+  }
+  connect()
+  return close
 }

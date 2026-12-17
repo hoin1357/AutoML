@@ -1,0 +1,80 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {live, outcomes, watchProject} from './api.ts'
+
+function setup(t) {
+  const streams=[], states=[], alerts=[], reads=[]
+  const original=globalThis.EventSource
+  globalThis.EventSource=class {
+    constructor(url){assert.equal(url, '/api/projects/a/events');streams.push(this)}
+    send(status){this.onmessage({data:JSON.stringify({id:'a',status})})}
+    close(){this.closed=true}
+  }
+  t.after(()=>{globalThis.EventSource=original})
+  t.mock.timers.enable({apis:['setTimeout']})
+  t.mock.method(globalThis,'fetch',async (url,opts)=>{
+    assert.equal(url,'/api/projects/a')
+    assert.equal(opts.method,'GET')
+    const read=reads.shift(); return {ok:true,json:async()=>read()}
+  })
+  const stop=watchProject('a',job=>states.push(job.status),lost=>alerts.push(lost))
+  t.after(stop)
+  return {streams,states,alerts,reads,stop}
+}
+
+test('recovery is live for arbitrarily long waits; search-only does not promise independent validation', t=>{
+  const {streams,states}=setup(t)
+  assert.equal(live({status:'recovering'}),true)
+  assert.equal(live({status:'completed'}),false)
+  assert.match(outcomes.search_only,/최종 독립 평가는 진행하지 않았어요/)
+  streams[0].send('recovering')
+  t.mock.timers.tick(16000)
+  assert.ok(!streams[0].closed)
+  streams[0].send('running')
+  streams[0].send('completed')
+  assert.deepEqual(states,['recovering','running','completed'])
+  assert.ok(streams[0].closed)
+})
+
+test('lost stream closes, retries GET with backoff, restores a running job and observes its end', async t=>{
+  const {streams,states,alerts,reads}=setup(t)
+  reads.push(()=>{throw Error('offline')},()=>({id:'a',status:'recovering'}))
+  streams[0].onerror()
+  streams[0].onerror()
+  assert.ok(streams[0].closed)
+  assert.deepEqual(alerts,[true])
+  t.mock.timers.tick(1000)
+  await new Promise(setImmediate)
+  t.mock.timers.tick(2000)
+  await new Promise(setImmediate)
+  assert.deepEqual(alerts,[true,true,false])
+  assert.equal(streams.length,2)
+  streams[0].send('failed')
+  streams[1].send('completed')
+  assert.deepEqual(states,['recovering','completed'])
+  assert.ok(streams[1].closed)
+})
+
+test('terminal snapshot received after loss does not open another stream', async t=>{
+  const {streams,states,reads}=setup(t)
+  reads.push(()=>({id:'a',status:'completed'}))
+  streams[0].onerror()
+  t.mock.timers.tick(1000)
+  await new Promise(setImmediate)
+  assert.deepEqual(states,['completed'])
+  assert.equal(streams.length,1)
+})
+
+test('leaving the project while a read is pending discards its late result',async t=>{
+  const {streams,states,reads,stop}=setup(t)
+  const {promise,resolve}=Promise.withResolvers()
+  reads.push(()=>promise)
+  streams[0].onerror()
+  t.mock.timers.tick(1000)
+  await new Promise(setImmediate)
+  stop()
+  resolve({id:'a',status:'running'})
+  await new Promise(setImmediate)
+  assert.deepEqual(states,[])
+  assert.equal(streams.length,1)
+})

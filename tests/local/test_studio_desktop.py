@@ -386,3 +386,24 @@ def test_advisor_only_receives_development_aggregates(tmp_path):
 
     session = SimpleNamespace(meta={"message": "predict sales"}, send=respond)
     assert studio_large._advice(session, cfg, train) == "checked"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows Store runtime discovery")
+def test_browser_and_desktop_prefer_bundled_codex_but_respect_explicit_cli(tmp_path, monkeypatch):
+    from harness import studio_desktop as runtime
+    monkeypatch.delenv("AUTOML_DESKTOP", raising=False)
+    monkeypatch.delenv("AUTOML_PROVIDER", raising=False)
+    monkeypatch.delenv("CODEX_APP_RUNTIME_CLI_PATH", raising=False)
+    cli = tmp_path / "app" / "resources" / "codex.exe"
+    cli.parent.mkdir(parents=True)
+    cli.touch()
+    monkeypatch.setattr(runtime, "_command", lambda _: str(tmp_path))
+    monkeypatch.setattr(runtime.shutil, "which", lambda path: path)
+    runtime.configure_desktop()
+    assert runtime.os.environ["CODEX_APP_RUNTIME_CLI_PATH"] == str(cli)
+    assert "AUTOML_PROVIDER" not in runtime.os.environ
+    monkeypatch.setenv("CODEX_APP_RUNTIME_CLI_PATH", "explicit-cli")
+    monkeypatch.setenv("AUTOML_DESKTOP", "1")
+    runtime.configure_desktop()
+    assert runtime.os.environ["CODEX_APP_RUNTIME_CLI_PATH"] == "explicit-cli"
+    assert runtime.os.environ["AUTOML_PROVIDER"] == "codex-cli"

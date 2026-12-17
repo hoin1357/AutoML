@@ -1041,8 +1041,9 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None)
 
 def main():
     import uvicorn
-    if os.getenv("AUTOML_DESKTOP") == "1":
-        desktop.configure_desktop()
+    # The source launcher also needs the current Codex runtime. A legacy PATH
+    # binary may not support app-server --stdio or the selected reasoning effort.
+    desktop.configure_desktop()
     root = project_root()
     storage = Path(os.getenv("AUTOML_STUDIO_DIR") or Path.home() / ".harness" / "studio" / "projects").resolve()
     with socket.socket() as sock:

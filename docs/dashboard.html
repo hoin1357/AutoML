@@ -751,7 +751,7 @@ const data = {
     ['로컬 전용','웹 서버나 외부 API 연결이 필요 없습니다. 고객 대화와 원본 행은 현황판에 포함하지 않습니다. HTML은 저장소의 docs 폴더에 두고 사용하세요.']
   ])+`<button class="filebutton" id="refresh">지금 갱신</button>`];
   showSection(selected);
-  Object.assign(statuses,{hold_needs_data_or_enrichment:'추가 자료 필요',evaluation_criteria_unresolved:'평가 조건 미확정',confirmation_failed:'확인 검증 미통과',confirmation_interrupted:'확인 검증 중단',runtime_exhausted:'시간 소진',token_budget_exhausted:'토큰 예산 소진',no_qualified_candidate:'적격 후보 없음'});
+  Object.assign(statuses,{search_only:'개발 실험 완료 · 독립 평가 안 함',pending_operations:'운영 확인 대기',hold_needs_data_or_enrichment:'추가 자료 필요',evaluation_criteria_unresolved:'평가 조건 미확정',confirmation_failed:'확인 검증 미통과',confirmation_interrupted:'확인 검증 중단',runtime_exhausted:'시간 소진',token_budget_exhausted:'토큰 예산 소진',no_qualified_candidate:'적격 후보 없음'});
   const iconLabels=['자료 분리','상담·합의','입력 구성','평가 설계','자료 탐색','모델 연구','독립 평가','보고서'];
   const progressOf=run=>Object.entries(stageLabels).map(([k,label],i)=>{
     const step=run?.stages?.[k];
