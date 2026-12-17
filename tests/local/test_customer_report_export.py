@@ -613,6 +613,103 @@ def test_summary_uses_agreed_unit_and_actual_rules_for_overall_and_critical_slic
         assert not any(item in summary for item in ("feature:", "model_raw_id", "실제값 단위"))
 
 
+def _named_rule_report(tmp_path, *, named="feature:count", record=True, final=True, match=True):
+    from harness.contracts.common import canonical_sha256
+
+    policy = {"comparison_rule_id": named, "allowed_fallback_rule_ids": None}
+    agreement_sha256 = canonical_sha256({"receipt": "synthetic test"})
+    choice = {"primary_metric": "mae", "comparison_rule_id": named, "comparison_search_score": 7.4,
+              "policy_sha256": canonical_sha256(policy), "agreement_sha256": agreement_sha256 if match else "0" * 64}
+    _write_json(tmp_path, "design_package.json", {
+        "agreement_sha256": agreement_sha256,
+        "decision_terms": {"rule_policy": policy, "prediction_target": "측정값(MPa)"},
+        "ontology": {"entities": [{"properties": [{"name": "count", "meaning": "요청 건수"}]}]},
+    })
+    _write_json(tmp_path, "recipe.json", {"task": "regression", "target_col": "y"})
+    _write_json(tmp_path, "report.json", {
+        "primary_metric": "mae", "deployed_rule": "constant_mean", "strongest_baseline": "constant_median",
+        "rule_choice": choice if record else None, "pre_holdout_recommendation": "deploy_rule",
+    })
+    if final:
+        _write_json(tmp_path, "holdout.json", {
+            "status": "OFFICIAL_HOLDOUT_SCORED", "pre_holdout_recommendation": "deploy_rule",
+            "deployment_recommendation": "deploy_rule", "primary_metric": "mae",
+            "deployed_rule": "constant_mean", "strongest_baseline": "constant_median",
+            "metrics": {"mae": 3.1}, "strongest_baseline_result": {"metrics": {"mae": 2.4}},
+            "registered_baseline_metrics": {"feature:count": {"mae": 6.2}},
+        })
+    return build_report_from_run(tmp_path)
+
+
+def test_report_distinguishes_agreed_comparison_executed_rule_and_scoring_benchmark(tmp_path):
+    report = CustomerFeedbackReport.model_validate_json(_named_rule_report(tmp_path).model_dump_json())
+    assert report.holdout_scored
+    assert report.deployment_recommendation == "deploy_rule"
+    assert "전체 평균" in report.official_model_name
+    assert "전체 중앙값" in report.strongest_rule_name
+    assert report.comparisons[0].model_value == 3.1 and report.comparisons[0].baseline_value == 2.4
+    assert report.agreed_rule_measurement.rule_id == "feature:count"
+    assert report.agreed_rule_measurement.phase == "holdout" and report.agreed_rule_measurement.score == 6.2
+    for render in (render_customer_report_markdown, render_customer_report_html):
+        body = render(report)
+        assert "합의한 비교 규칙 · 독립 평가" in body and "요청 건수" in body and "6.2MPa" in body
+        assert "7.4MPa" not in body and "feature:count" not in body
+
+
+@pytest.mark.parametrize("named,record,match", [(None, False, True), ("feature:unmeasured", False, True),
+                                                ("feature:unmeasured", True, False)])
+def test_report_does_not_turn_unmeasured_or_disagreed_comparator_into_named_score(tmp_path, named, record, match):
+    report = _named_rule_report(tmp_path, named=named, record=record, match=match)
+    assert report.agreed_rule_measurement is None
+    assert "agreed_rule_measurement" not in report.model_dump(mode="json")
+    assert "합의한 비교 규칙" not in render_customer_report_markdown(report)
+    assert report.comparisons[0].baseline_value == 2.4
+
+
+def test_receipted_agreed_search_score_is_not_an_official_score_or_prediction_permission(tmp_path):
+    report = _named_rule_report(tmp_path, final=False)
+    assert report.holdout_scored is False and report.prediction_template is None
+    assert report.agreed_rule_measurement.phase == "search"
+    assert report.agreed_rule_measurement.score == 7.4
+    for render in (render_customer_report_markdown, render_customer_report_html):
+        body = render(report)
+        assert "합의한 비교 규칙 · 개발 탐색" in body and "7.4MPa" in body
+        assert "이 규칙의 독립 평가 점수는 확인되지 않았습니다." in body
+        assert "합의한 비교 규칙 · 독립 평가" not in body
+
+
+def test_post_assessment_advice_is_labelled_separately_from_evidence_and_prediction(tmp_path):
+    run = tmp_path / "07_design_run"
+    run.mkdir()
+    report = _named_rule_report(run)
+    official = report.comparisons
+    template = report.prediction_template
+    report.study_decision = {"status": "completed", "decision": {
+        "action": "close_current_study", "reason": "기록한 근거를 보존합니다.",
+    }}
+    brief = _brief(report)
+    assert brief.approved and brief.reuse
+    assert report.comparisons == official and report.prediction_template == template
+    assert "기술 검증 통과" in brief.status and "3.1MPa" in brief.headline
+    assert brief.action.startswith("AI 검토 제안: 이 연구는 여기서 마치는 것을 제안합니다.")
+    assert "자동으로 시작하지 않았습니다" in brief.action
+
+
+def test_failed_official_score_still_reports_named_comparison_but_never_offers_prediction(tmp_path):
+    run = tmp_path / "07_design_run"
+    run.mkdir()
+    _named_rule_report(run)
+    receipt = json.loads((run / "holdout.json").read_text(encoding="utf-8"))
+    _write_json(run, "holdout.json", {
+        **receipt, "deployment_recommendation": "hold_needs_data_or_enrichment",
+        "official_gate_results": {"max_mean": False},
+    })
+    report = build_report_from_run(run)
+    assert report.holdout_scored and report.agreed_rule_measurement.phase == "holdout"
+    assert "합의한 비교 규칙 · 독립 평가" in render_customer_report_markdown(report)
+    assert not _brief(report).approved and report.prediction_template is None
+
+
 def test_secondary_reference_stays_on_its_own_evaluation_and_never_changes_the_decision(tmp_path):
     _write_json(tmp_path, "recipe.json", {"task": "regression", "target_col": "y"})
     _write_json(tmp_path, "design_package.json", {"decision_terms": {"prediction_target": "측정값(MPa)"}})

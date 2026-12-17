@@ -19,6 +19,7 @@ from .release import canonical_json
 TransportStatus = Literal[
     "completed", "refusal", "incomplete", "missing_output", "unsupported",
     "not_configured", "timeout", "rate_limited", "quota_exceeded", "unavailable", "rejected",
+    "usage_unconfirmed",
 ]
 TRANSPORT_STATUSES = frozenset(get_args(TransportStatus))
 TRANSIENT_TRANSPORT_STATUSES = frozenset({"timeout", "rate_limited", "unavailable"})
@@ -156,6 +157,11 @@ def send_attempt(transport: APITransport, context: RoleContext) -> TransportResu
         except OSError:
             response = TransportResult("unavailable")
         result = normalize_transport_result(response)
+        if (context.role == "model_design" and transport.live and result.status == "completed"
+                and None in (result.input_tokens, result.output_tokens)):
+            # A delivered answer is not authorization to execute. Withhold the
+            # action, but preserve known usage and the provider receipt for the audit.
+            result = replace(result, status="usage_unconfirmed", output=None)
         return result
     finally:
         _wire_sizes.reset(token)

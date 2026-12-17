@@ -40,6 +40,7 @@ RECOMMENDATION_LABELS: dict[str, tuple[str, str]] = {
     "failed": ("모델 설계 실행 실패", "amber"),
     "deploy_ml": ("AI 모델 시범 사용 권고", "emerald"),
     "deploy_rule": ("단순 규칙 시범 사용 권고", "blue"),
+    "holdout_deferred": ("최종 독립 평가 하지 않음", "slate"),
     "pending_operations": ("독립 평가 통과 · 업무 적용 전 확인 필요", "amber"),
     "ready_for_holdout": ("공식 평가 대기", "blue"),
     "search_only": ("개발 자료 비교 완료", "blue"),
@@ -265,6 +266,15 @@ class MetricComparisonItem(Contract):
     is_primary: bool = False
 
 
+class AgreedRuleMeasurement(Contract):
+    rule_id: Text
+    label: Text
+    phase: Literal["search", "holdout"]
+    metric_id: Text
+    score: float
+    unit: str = ""
+
+
 class SafetyGateItem(Contract):
     name: Text
     passed: bool
@@ -461,6 +471,7 @@ class CustomerFeedbackReport(Contract):
     feature_importance: list[FeatureImportancePartition] = Field(default_factory=list)
     executive_points: list[Text] = Field(default_factory=list)
     comparisons: list[MetricComparisonItem] = Field(default_factory=list)
+    agreed_rule_measurement: AgreedRuleMeasurement | None = Field(default=None, exclude_if=lambda value: value is None)
     additional_references: list[MetricComparisonItem] = Field(default_factory=list, exclude_if=lambda values: not values)
     references_development_only: bool = Field(default=False, exclude_if=lambda value: not value)
     alternative_results: list[AlternativeComparison] = Field(default_factory=list, exclude_if=lambda values: not values)
@@ -1150,7 +1161,7 @@ def _binary_counts(result: dict[str, Any]) -> tuple[int, int, int, int] | None:
 
 
 def _additional_references(
-    evaluation: dict, development: dict, primary: str | None, unit: str,
+    evaluation: dict, development: dict, primary: str | None, unit: str, *, exclude_rule: str | None = None,
 ) -> tuple[list[MetricComparisonItem], bool]:
     """Pair each extra reference with the model score from the same evidence."""
     if primary not in {"mae", "rmse"} or evaluation.get("status") != "OFFICIAL_HOLDOUT_SCORED":
@@ -1167,11 +1178,39 @@ def _additional_references(
         return [], False
     rows = []
     for name, values in references.items():
-        if name == evaluation.get("strongest_baseline") or not isinstance(values, dict):
+        if name in {evaluation.get("strongest_baseline"), exclude_rule} or not isinstance(values, dict):
             continue
         if (value := _finite(values.get(primary))) is not None:
             rows.append(MetricComparisonItem(label=name, model_value=score, baseline_value=value, unit=unit))
     return rows, bool(rows) and development_only
+
+
+def _agreed_rule_score(terms, agreement_sha256, rule_choice, evaluation, primary):
+    """Read an exact named, measured reference without supplying a replacement."""
+    policy = terms.get("rule_policy")
+    ident = policy.get("comparison_rule_id") if isinstance(policy, dict) else None
+    if (not isinstance(ident, str) or not 0 < len(ident) <= 180 or not ident.isprintable()
+            or ident.strip() != ident or primary not in METRIC_REGISTRY):
+        return None
+    if (evaluation.get("status") == "OFFICIAL_HOLDOUT_SCORED"
+            and evaluation.get("primary_metric") == primary):
+        if ident == evaluation.get("deployed_rule"):
+            values = evaluation.get("metrics")
+        elif ident == evaluation.get("strongest_baseline"):
+            values = (evaluation.get("strongest_baseline_result") or {}).get("metrics")
+        else:
+            values = (evaluation.get("registered_baseline_metrics") or {}).get(ident)
+        if isinstance(values, dict) and (score := _finite(values.get(primary))) is not None:
+            return ident, "holdout", score
+    # Without an official measurement, show a Search score only if we have
+    # the exact recorded policy/research choice; never borrow an unrelated CV score.
+    if (isinstance(rule_choice, dict) and isinstance(agreement_sha256, str)
+            and rule_choice.get("agreement_sha256") == agreement_sha256
+            and rule_choice.get("policy_sha256") == canonical_sha256(policy)
+            and rule_choice.get("comparison_rule_id") == ident and rule_choice.get("primary_metric") == primary
+            and (score := _finite(rule_choice.get("comparison_search_score"))) is not None):
+        return ident, "search", score
+    return None
 
 
 def build_report_from_run(
@@ -1289,6 +1328,8 @@ def build_report_from_run(
             rec_code = "hold_needs_data_or_enrichment"
         elif deployment_conditions and rec_code in {"deploy_ml", "deploy_rule"}:
             rec_code = "pending_operations"
+    elif pipeline.get("holdout") == {"status": "skipped", "reason": "pre_holdout_decision_deferred"}:
+        rec_code = "holdout_deferred"
     elif status == "search_only":
         rec_code = status
     elif status in {"ready_for_holdout", "deploy_rule"} or (not status and pre_holdout in {"deploy_ml", "deploy_rule"}):
@@ -1433,6 +1474,16 @@ def build_report_from_run(
             limitations.append(assumption)
     assess = _optional_json(Path(customer_assessment_path) if customer_assessment_path else None)
     limitations.extend(item for item in assess.get("unknown_items", []) if item not in limitations)
+    if rec_code == "holdout_deferred":
+        choice = (pipeline.get("pre_holdout_decision") or {}).get("decision") or {}
+        if choice.get("action") == "separate_study":
+            limitations.append("별도 연구를 제안했으며, 이번 실행에서 새 연구를 시작하지 않았습니다.")
+        elif choice.get("action") == "hold":
+            limitations.append("연구 AI가 최종 평가를 보류했습니다.")
+        elif choice.get("action") == "report":
+            limitations.append("연구 AI가 최종 평가 대신 현재까지의 결과를 보고하기로 했습니다.")
+        else:
+            limitations.append("최종 평가를 시작할 수 있는 결정이 확인되지 않았습니다.")
     if rec_code == "research_budget_exhausted":
         limit = "토큰" if status == "token_budget_exhausted" else "시간"
         limitations.append(f"모델 설계 {limit} 한도에 도달해 공식 검증을 마치지 못했습니다.")
@@ -1526,8 +1577,20 @@ def build_report_from_run(
     importance = _feature_importance(report if "feature_importance" in report else chosen, primary, target_unit)
     if not rule_scores:
         decision.input_examples = _input_examples(importance, meanings)
-    references, development_only = ([], False) if rule_scores else _additional_references(evaluation, report, primary, unit)
+    named = _agreed_rule_score(terms, package.get("agreement_sha256"), report.get("rule_choice") or state.get("rule_choice"),
+                              evaluation, primary)
+    named_measurement = None
+    if named:
+        ident, phase, score = named
+        named_measurement = AgreedRuleMeasurement(
+            rule_id=ident, label=humanize_rule(ident, meanings, temporal_rules=temporal_rules),
+            phase=phase, metric_id=primary, score=score, unit=unit,
+        )
+    references, development_only = ([], False) if rule_scores else _additional_references(
+        evaluation, report, primary, unit, exclude_rule=named_measurement.rule_id if named_measurement else None,
+    )
     customer_report = CustomerFeedbackReport(
+        agreed_rule_measurement=named_measurement,
         additional_references=references, references_development_only=development_only,
         report_title=resolved_title, service_name=resolved_service,
         recommendation_code=rec_code, recommendation_headline=f"{headline} · {official_label}" if approved else headline,
@@ -1924,6 +1987,9 @@ def _brief(report: CustomerFeedbackReport) -> _Brief:
         status, headline = "개발 자료 비교 완료", "개발 자료로만 비교했습니다"
         warning = "독립 평가를 실시하지 않아 실제 업무에서의 성능은 확인되지 않았습니다."
         action = "개발 결과를 검토하고 기존 업무 절차를 유지하세요."
+    elif code == "holdout_deferred" and not scored:
+        status, headline = "최종 평가 보류", "최종 독립 평가는 진행하지 않았습니다"
+        action = "기존 업무 절차를 유지하세요. 새 자료 예측은 제공하지 않습니다."
     elif code in {"ready_for_holdout", "deploy_ml", "deploy_rule"} and not scored:
         status, headline = "평가 대기", "최종 평가가 남았습니다"
         action = "별도로 남겨 둔 자료에서 결과를 확인할 때까지 기존 절차를 유지하세요."
@@ -1968,7 +2034,7 @@ def _brief(report: CustomerFeedbackReport) -> _Brief:
                 "recommend_scoped_use": "이미 합의한 범위 안에서 결과 활용을 제안합니다." if approved else None,
             }.get(choice.get("action"))
             if lead and isinstance(choice.get("reason"), str):
-                action = f"{lead} {choice['reason']} 실제 적용이나 새 연구는 자동으로 시작하지 않았습니다."
+                action = f"AI 검토 제안: {lead} {choice['reason']} 실제 적용이나 새 연구는 자동으로 시작하지 않았습니다."
 
     if report.deployment_conditions:
         prior_warning = [warning] if warning and warning not in report.deployment_conditions else []
@@ -2094,6 +2160,13 @@ def _brief(report: CustomerFeedbackReport) -> _Brief:
         label = _short(report.primary_slice_id, 32)
         population = f"‘{label}’ 구간만 평가" if label else "미리 정한 대상만 평가"
         scope = population + (f" · {scope}" if scope else "")
+    if named := report.agreed_rule_measurement:
+        stage = "독립 평가" if named.phase == "holdout" else "개발 탐색"
+        label, _ = humanize_metric(named.metric_id)
+        detail = f"{_reference(named.label)} · {label} {_amount(named.score, named.unit, named.metric_id)}"
+        if named.phase == "search":
+            detail += " (이 규칙의 독립 평가 점수는 확인되지 않았습니다.)"
+        facts.append((f"합의한 비교 규칙 · {stage}", detail))
     reference_metric = _metric_id(report.primary_metric_name)
     for item in report.additional_references:
         stage = "개발 자료에서만 비교" if report.references_development_only else "독립 평가 추가 비교"

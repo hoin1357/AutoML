@@ -81,6 +81,34 @@ def removed_exclusions(previous, current):
     return _scope_keys(previous.get("excluded_inputs") or []) - _scope_keys(current.get("excluded_inputs") or [])
 
 
+class UnconfirmedRetiredOutcome(ValueError):
+    """An old target has not been excluded or freshly approved as a known input."""
+
+
+def _retired_outcome_permission(before, after, exclusions, turns):
+    current_outcomes = _refs(after, "outcome_columns")
+    if not current_outcomes:
+        return set()  # A non-modeling scope has no newly selected outcome.
+    retired = _refs(before, "outcome_columns") - current_outcomes
+    if not retired:
+        return set()
+    signals = _refs(after, "signal_columns")
+    excluded = _scope_keys(exclusions or ())
+    latest = turns[-1]  # The caller has already checked that this is a real customer turn.
+    timed = {
+        (item["table_id"], item["column"])
+        for item in after.get("input_timing") or ()
+        if item["customer_turn_id"] == latest["turn_id"]
+        and item["decision_time"] == after["decision_time"]
+        and item["quote"].strip() == item["quote"] and item["quote"] in latest["text"]
+        and not LATE_BASIS.search(item["quote"]) and not LATE_BASIS.search(item["known_at"])
+    }
+    usable = {ref for ref in retired & signals & timed if not (_keys(ref) & excluded)}
+    if any(ref not in usable and not (_keys(ref) & excluded) for ref in retired):
+        raise UnconfirmedRetiredOutcome("An old target needs a new input-time receipt or exclusion.")
+    return usable
+
+
 def validate_edit(previous, current, document, turns):
     """Require current-turn evidence, exact restored fields and intact prior denials.
 
@@ -103,8 +131,9 @@ def validate_edit(previous, current, document, turns):
             raise ValueError("A revision cannot relax a prior source or operating restriction.")
     prior = _refs(before, "signal_columns")
     proposed = _refs(after, "signal_columns")
-    protected = set().union(*(_refs(terms, field) for terms in (before, after)
-                              for field in ("grain_columns", "outcome_columns")))
+    newly_usable = _retired_outcome_permission(before, after, current.get("excluded_inputs"), turns)
+    protected = (_refs(before, "grain_columns") | _refs(after, "grain_columns")
+                 | (_refs(before, "outcome_columns") - newly_usable) | _refs(after, "outcome_columns"))
     if (proposed - prior) & protected:
         raise ValueError("An identity or result cannot be added as a current predictor.")
     restored = {(ref.table_id, ref.column) for ref in proof.restored_inputs}

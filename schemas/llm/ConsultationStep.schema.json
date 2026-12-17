@@ -434,6 +434,17 @@
         "comparison": {
           "type": "string"
         },
+        "rule_policy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RulePolicy"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "고객이 비교 규칙을 특정하거나 대체 규칙을 제한한 경우만 해당 조건을 기록합니다. 일반적인 실험·검증은 합의한 범위에서 진행하고 이 항목을 위해 따로 질문하거나 승인을 받지 않습니다. 아니면 null."
+        },
         "grain_columns": {
           "items": {
             "$ref": "#/$defs/DecisionColumn"
@@ -687,6 +698,7 @@
         "outcome_columns",
         "accepted_external_tables",
         "rejected_external_tables",
+        "rule_policy",
         "input_scope",
         "input_timing",
         "alternative_outcomes",
@@ -706,6 +718,47 @@
         "critical_slices"
       ],
       "type": "object"
+    },
+    "RulePolicy": {
+      "additionalProperties": false,
+      "description": "Optional user-declared comparison and restrictions, not a research approval gate.",
+      "properties": {
+        "comparison_rule_id": {
+          "anyOf": [
+            {
+              "maxLength": 180,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "고객이 특정 비교 규칙을 명시했을 때의 정확한 ID. 아니면 null."
+        },
+        "allowed_fallback_rule_ids": {
+          "anyOf": [
+            {
+              "items": {
+                "maxLength": 180,
+                "minLength": 1,
+                "type": "string"
+              },
+              "maxItems": 32,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "고객이 직접 제한한 경우만 허용 ID 목록을 적습니다. 대체 규칙을 금지했으면 [], 추가 제한이 없으면 null입니다."
+        }
+      },
+      "type": "object",
+      "required": [
+        "comparison_rule_id",
+        "allowed_fallback_rule_ids"
+      ]
     },
     "ConsultationQuestions": {
       "type": "object",

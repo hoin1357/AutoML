@@ -323,6 +323,7 @@ def _error_message(error, project):
         return {
             "not_configured": "AI 인증에 실패했습니다. 연결 설정과 모델 권한을 확인해 주세요.",
             "quota_exceeded": "API 사용 한도나 잔액을 확인해 주세요.",
+            "usage_unconfirmed": "AI 응답은 받았지만 사용량을 확인할 수 없어 해당 연구 작업을 실행하지 않았어요.",
             "rate_limited": "AI 요청이 일시적으로 제한됐습니다. 잠시 후 다시 시도해 주세요.",
             "timeout": "AI 응답 대기 시간이 초과됐습니다. 연결 상태를 확인해 주세요.",
             "unsupported": "현재 환경에서 선택한 모델이나 연결 방식을 사용할 수 없습니다.",
@@ -483,7 +484,7 @@ def run(project, settings, *, prior_intake=None):
                 data=data, output_dir=project / "run", config=meta.get("config"),
                 customer_client=session.answer, service_client=session,
                 design_budget=session.design_budget, no_public_data=not public_research,
-                evaluate_holdout=not meta.get("search_only", False),
+                evaluate_holdout=not meta.get("search_only", False), llm_owned_research=True,
                 ontology_options={"public_research": public_research},
                 intake_attempts=intake_attempts, max_consultation_turns=None,
             )

@@ -76,6 +76,8 @@ export function evaluationGateNote(job:Pick<Project,'progress'|'status'|'can_pre
   // Give the holdout claim only when the app recorded that no evaluation was run.
   if(live(job)||job.can_predict||job.can_review_prediction)return ''
   if(job.progress.holdout?.status!=='skipped'&&job.progress.stages?.holdout?.evaluation_status!=='skipped')return ''
+  if(job.progress.status==='holdout_deferred')
+    return '최종 독립 평가는 진행하지 않았고 새 예측도 제공하지 않았어요.'
   if(job.progress.status==='confirmation_failed')
     return '확인 검증을 통과하지 못해 최종 독립 평가는 하지 않았고 새 예측도 제공하지 않았어요.'
   if(job.progress.stages?.study_decision?.status==='completed'&&job.progress.status!=='search_only')
@@ -88,6 +90,7 @@ export const stageNames:Record<string,string>={
   reserve_data:'평가 자료 분리',intake:'상담 및 데이터 이해',build_package:'분석 자료 구성',
   design_splits:'검증 기준 확정',search_eda:'데이터 탐색',design_run:'모델 학습과 비교',
   study_decision:'확인 결과 검토',
+  pre_holdout_decision:'최종 평가 여부 검토',
   holdout:'최종 독립 평가',customer_report:'보고서 작성'
 }
 export const outcomes:Record<string,string>={
@@ -100,6 +103,7 @@ export const outcomes:Record<string,string>={
   search_only:'개발 자료에서 모델 비교를 마쳤어요. 최종 독립 평가는 진행하지 않았어요.',
   transport_failed:'AI 연결이 끊겨 연구를 멈췄어요.',
   confirmation_interrupted:'후보 확인 검증이 중단됐어요.',
+  holdout_deferred:'최종 독립 평가 없이 연구를 마쳤어요.',
   deploy_ml:'예측 모델이 독립 평가를 통과했어요.',deploy_rule:'검증을 통과한 규칙을 사용할 수 있어요.',
   pending_operations:'독립 평가를 통과했어요. 업무에 적용하기 전 보고서의 확인 사항을 점검하세요.',
   no_qualified_candidate:'검증을 통과한 후보가 없어요.',hold_needs_data_or_enrichment:'검증 결과에 따라 사용을 보류했어요.'

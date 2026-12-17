@@ -264,7 +264,7 @@ $runOutput = 'var/benchmark-uci-bank'
 & $labPython -m harness run-pipeline `
     --data $dataFile --customer-card $customerCard --config $pipelineConfig `
     --output-dir $runOutput --provider codex-cli --model gpt-6.2-sol --reasoning-effort ultra `
-    --customer-provider codex-cli --customer-model gpt-6.1-terra --customer-reasoning-effort max --no-public-data
+    --customer-provider codex-cli --customer-model gpt-6.1-terra --customer-reasoning-effort max --no-public-data --skip-holdout
 
 & $labPython -m harness customer-report `
     --input "$runOutput/08_report/customer_report.json" `
@@ -273,7 +273,7 @@ $runOutput = 'var/benchmark-uci-bank'
 
 - 실제 고객은 [AutoML.cmd](../AutoML.cmd) 또는 `--interactive`로 시작한다. 원래 상담 영수증·대화를 포함한 고객 합의에는 `--agreement`를 쓴다. 다중 원천은 `--sources` JSON과 `--primary-table`을 사용한다. 벤치마크는 `--no-public-data`로 실행한다. `--offline`은 원격 LLM도 막아 로컬 모의 응답으로만 검증할 수 있다.
 - OpenAI API로 실행하려면 두 provider를 `openai`로 바꾼다. Codex CLI 실행 파일은 PATH에서 자동으로 찾는다. Windows에서는 `Get-Command codex.exe`로 위치를 확인할 수 있다. PATH에 없으면 설치한 실행 파일의 절대경로를 `--codex-executable`에 전달한다. [Codex 전송 코드](../src/harness/broker/codex_transport.py)
-- 봉인 자료가 이미 있으면 `--data`에 개발 자료를, `--holdout`에 보류 CSV를 전달한다. 등록된 SHA-256이나 시간순 경계가 있으면 `--holdout-sha256`, `--holdout-start`를 전달한다. 개발 검토까지만 필요하면 `--skip-holdout`을 쓴다. 평가자는 확정된 `ready_for_holdout.json`의 `run_dir`로 `model-lab referee-evaluate --run-dir ... --holdout ...`을 실행할 수 있다. 규칙 평가는 단계별 CLI에서 `--approve-rule`이 필요하다.
+- 봉인 자료가 이미 있으면 `--data`에 개발 자료를, `--holdout`에 보류 CSV를 전달한다. 등록된 SHA-256이나 시간순 경계가 있으면 `--holdout-sha256`, `--holdout-start`를 전달한다. 실제 LLM을 사용하는 공식 최종평가는 Studio로 실행한다. 통합 CLI는 개발 검증 전용으로 `--skip-holdout`을 지정한다. 별도 단계별 도구를 쓰는 운영자는 확정된 `ready_for_holdout.json`의 `run_dir`로 `model-lab referee-evaluate --run-dir ... --holdout ...`을 실행할 수 있다. 규칙 평가는 단계별 CLI에서 `--approve-rule`이 필요하다.
 - 단계별로 이어갈 때 `model-lab build-package`, `model-lab design-splits`, `ontology explore-search`, `model-lab design-run`을 쓴다. 설계 재개는 동일 입력·출력에 `--resume`을 붙인다. `--timeout-seconds`는 LLM 요청 제한이다. 후보 학습 제한은 실행 계약의 `timeout`이다. [개별 실행 예시](../README.md#단계별-실행) · [Model Lab 명령](model-lab.md)
 
 ### 다음 비교 실행

@@ -18,6 +18,11 @@ from .paths import project_root
 from .report_recovery import apply_receipt, assessment_phase, report_digest, report_inputs
 
 
+LIVE_FINAL_EVALUATION_REQUIRES_STUDIO = (
+    "실제 LLM을 사용하는 공식 최종평가는 Studio에서 실행하세요. CLI에서 개발만 검증하려면 --skip-holdout을 쓰세요."
+)
+
+
 def _config_object(config):
     if config is None:
         return {}
@@ -271,6 +276,121 @@ def _stage(summary, name, directory, *, prior_attempts=()):
         _dashboard.update()
 
 
+def _bound_holdout_candidate(run_dir, candidate_id, contract_id, holdout_sha256, *, verify_confirmation=False):
+    """Verify the frozen run without opening official assessment data."""
+    ready = read_json(run_dir / "ready_for_holdout.json")
+    if (ready["contract_id"] != contract_id or ready["holdout_sha256"] != holdout_sha256
+            or ready["bundle_id"] != candidate_id):
+        raise ValueError("Ready-for-holdout receipt differs from the locked pipeline inputs.")
+    if not verify_confirmation:
+        return None
+    from .contracts.common import canonical_sha256
+    from .model_lab import referee
+
+    folder = run_dir / "confirmation"
+    files, manifest_sha256 = referee._open_run(folder, check_engine=True)
+    report = json.loads(referee._snapshot(folder, files, "report.json"))
+    recipe = json.loads(referee._snapshot(folder, files, "recipe.json"))
+    confirmed = report.get("confirmation") or {}
+    if (ready["source_sha256"] != files.get("candidate_pipeline.py")
+            or recipe["contract_id"] != contract_id or recipe["holdout_sha256"] != holdout_sha256
+            or report.get("stage") != "confirmation" or report.get("status") != "QUALIFIED"
+            or report.get("deployment_recommendation") != "deploy_ml"
+            or confirmed.get("passed") is not True or confirmed.get("evaluated") is not True):
+        raise ValueError("Pre-assessment choice requires the exact verified Confirmation result.")
+    return canonical_sha256({"ready": ready, "manifest_sha256": manifest_sha256})
+
+
+def _pre_holdout_choice(output, summary, service_client, candidate_id, binding_sha256):
+    from .broker.pre_holdout_decision import PreHoldoutContext, request_pre_holdout_decision
+
+    # A distinct pending stage records that the scorer has not started even if
+    # the process dies while the LLM turn is in flight. Report recovery never replays it.
+    summary["stages"]["holdout"] = {"status": "pending", "directory": "07_design_run", "llm_usage": _empty_usage()}
+    audit = summary["pre_holdout_decision"] = {
+        "schema_version": "studio-pre-holdout-receipt.v1", "status": "pending",
+        "candidate_id": candidate_id, "binding_sha256": binding_sha256,
+    }
+    with _stage(summary, "pre_holdout_decision", output / "07_design_run") as step:
+        if summary["llm_usage"]["total"]["unknown_usage_calls"]:
+            audit["status"] = step["outcome"] = "usage_unconfirmed"
+            return False
+        packet = PreHoldoutContext(candidate_id=candidate_id, confirmation_passed=True)
+        try:
+            decision, status = request_pre_holdout_decision(service_client, packet)
+            if decision is not None and status == "completed" and decision["action"] == "evaluate_frozen":
+                service_client.remaining()
+        except RuntimeError as error:
+            if not getattr(error, "host_stop", False):
+                raise
+            service_client.check_cancel()  # An explicitly canceled project stays canceled.
+            decision, status = None, getattr(error, "budget_status", None) or "not_available"
+        if step["llm_usage"]["unknown_usage_calls"]:
+            decision, status = None, "usage_unconfirmed"
+        audit["status"] = step["outcome"] = status
+        if decision is not None and status == "completed":
+            audit["decision"] = decision
+            return decision["action"] == "evaluate_frozen"
+        return False
+
+
+def _run_holdout(output, summary, service_client, run_dir, design, contract, partition, *,
+                 evaluate_holdout, llm_owned_research, recipe_path, development_path, package):
+    """Apply the app's chosen research policy, not a flag supplied by its wire transport."""
+    from .model_lab import referee
+
+    status = design["status"]
+    pre_holdout_recommendation = "deploy_ml" if status == "ready_for_holdout" else status
+    if (evaluate_holdout and status in {"ready_for_holdout", "deploy_rule"}
+            and not llm_owned_research and getattr(service_client, "live", False)):
+        raise ValueError(LIVE_FINAL_EVALUATION_REQUIRES_STUDIO)
+    choice_required = evaluate_holdout and status == "ready_for_holdout" and llm_owned_research
+    if choice_required:
+        bound = _bound_holdout_candidate(run_dir, design["selected_bundle_id"], contract.contract_id,
+                                         partition.holdout_sha256, verify_confirmation=True)
+        may_score = _pre_holdout_choice(output, summary, service_client, design["selected_bundle_id"], bound)
+    else:
+        may_score = True
+
+    with _stage(summary, "holdout", run_dir) as step:
+        if choice_required and not may_score:
+            status = "holdout_deferred"
+            receipt = {"status": "skipped", "reason": "pre_holdout_decision_deferred"}
+        elif evaluate_holdout and status == "ready_for_holdout":
+            current = _bound_holdout_candidate(run_dir, design["selected_bundle_id"], contract.contract_id,
+                                               partition.holdout_sha256, verify_confirmation=choice_required)
+            if choice_required:
+                if current != bound:
+                    raise ValueError("Frozen candidate changed after the pre-assessment choice.")
+                service_client.remaining()
+            receipt = referee.freeze_and_evaluate_holdout(run_dir / "confirmation", partition.holdout_path)
+            step["receipt"] = "07_design_run/confirmation/holdout.json"
+        elif evaluate_holdout and status == "deploy_rule":
+            from .model_lab.orchestration import rule_selection
+
+            rule_run = run_dir / "rule_evaluation"
+            if llm_owned_research:
+                service_client.remaining()
+                # No fallback to the legacy implicit strongest rule on an absent or stale decision.
+                rule_selection.freeze(recipe_path, development_path, rule_run, package, design["rule_choice"])
+                summary["rule_choice"] = design["rule_choice"]
+                service_client.remaining()
+            else:
+                rule_selection.require_legacy_fallback_unrestricted((package.decision_terms or {}).get("rule_policy"))
+                referee.freeze_search_rule(
+                    recipe_path, development_path, rule_run, expected_recommendation=design["rule_recommendation"],
+                )
+            receipt = referee.freeze_and_evaluate_holdout(rule_run, partition.holdout_path, approve_rule=True)
+            step["receipt"] = "07_design_run/rule_evaluation/holdout.json"
+        else:
+            receipt = {"status": "skipped", "reason": "disabled" if not evaluate_holdout else design["status"]}
+            if status == "deploy_rule":
+                status = "ready_for_holdout"
+        status = apply_receipt(summary, step, receipt, status, pre_holdout_recommendation)
+
+    return status, choice_required
+
+
 def _review_study_assessment(output, summary, service_client, phase):
     """One advisory decision after the immutable gate, never a model selection."""
     from .report_recovery import assessment_packet, assessment_receipt
@@ -459,6 +579,7 @@ def run_pipeline(
     holdout_start=None, holdout_sha256=None, offline=False, no_public_data=False, pdf=False, evaluate_holdout=True,
     ontology_options=None, design_budget=None, max_attempts=3, intake_max_attempts=4, search_eda_max_turns=None,
     split_min_train_rows=20, split_min_val_rows=5, root=None, intake_attempts=(), max_consultation_turns=8,
+    llm_owned_research: bool = False,
 ) -> dict:
     """Run one new forecast case and return the persisted JSON summary.
 
@@ -466,6 +587,7 @@ def run_pipeline(
     transport. The service implements APITransport. Config may be an execution
     settings dict or JSON path. A new run directory is required so earlier stage
     receipts and one-time evaluation claims can't be replaced by a retry.
+    Studio explicitly opts into the app-owned metered research policy.
     """
     from ._pipeline_intake import (IntakeConclusion, _blocking_conditions, _prepared_agreement, _validate_consultation_source,
                                    attach_modeling_tables, resolve_sources, run_intake)
@@ -477,6 +599,8 @@ def run_pipeline(
     from .reporting.customer_report import build_consultation_report, build_report_from_run
     from .service_ontology.search_eda import explore_search
 
+    if type(llm_owned_research) is not bool:
+        raise ValueError("The app research policy must be a boolean.")
     config = _config_object(config)
     from .studio_composite_contract import reject_unapproved_composite_options
     # Preserve the existing, explicit duplicate-row constraint. It is not the new opt-in route.
@@ -508,6 +632,8 @@ def run_pipeline(
     summary = {"schema_version": "pipeline-summary.v1", "status": "running",
                "llm_usage": {"total": _empty_usage(), "by_schema": {}},
                "output_dir": str(output), "stages": {}}
+    if llm_owned_research:
+        summary["research_execution_policy"] = "llm-owned-v1"
     summary_path = output / "pipeline_summary.json"
     # Claim this output directory once, including when two backend requests arrive together.
     try:
@@ -700,7 +826,8 @@ def run_pipeline(
             if prior.get("retry_initial_transport"):
                 step["transport_resumed"] = True
         def controller(budget):
-            return IterativeDesignController(service_client, prompts_dir=root / "prompts", budget=budget)
+            return IterativeDesignController(service_client, prompts_dir=root / "prompts", budget=budget,
+                                             llm_owned_research=llm_owned_research)
 
         design = controller(design_budget).run(
             package_path, contract_path, development_path, run_dir, search_eda_dir=eda_path.parent, resume=resume,
@@ -719,28 +846,11 @@ def run_pipeline(
 
         step["report_inputs"] = report_inputs(output, summary)
 
-    with _stage(summary, "holdout", run_dir) as step:
-        status = design["status"]
-        pre_holdout_recommendation = "deploy_ml" if status == "ready_for_holdout" else status
-        if evaluate_holdout and status == "ready_for_holdout":
-            ready = read_json(run_dir / "ready_for_holdout.json")
-            if (ready["contract_id"] != contract.contract_id or ready["holdout_sha256"] != partition.holdout_sha256
-                    or ready["bundle_id"] != design["selected_bundle_id"]):
-                raise ValueError("Ready-for-holdout receipt differs from the locked pipeline inputs.")
-            receipt = referee.freeze_and_evaluate_holdout(run_dir / "confirmation", partition.holdout_path)
-            step["receipt"] = "07_design_run/confirmation/holdout.json"
-        elif evaluate_holdout and status == "deploy_rule":
-            rule_run = run_dir / "rule_evaluation"
-            referee.freeze_search_rule(
-                recipe_path, development_path, rule_run, expected_recommendation=design["rule_recommendation"],
-            )
-            receipt = referee.freeze_and_evaluate_holdout(rule_run, partition.holdout_path, approve_rule=True)
-            step["receipt"] = "07_design_run/rule_evaluation/holdout.json"
-        else:
-            receipt = {"status": "skipped", "reason": "disabled" if not evaluate_holdout else design["status"]}
-            if status == "deploy_rule":
-                status = "ready_for_holdout"
-        status = apply_receipt(summary, step, receipt, status, pre_holdout_recommendation)
+    status, choice_required = _run_holdout(
+        output, summary, service_client, run_dir, design, contract, partition,
+        evaluate_holdout=evaluate_holdout, llm_owned_research=llm_owned_research,
+        recipe_path=recipe_path, development_path=development_path, package=package,
+    )
 
     review_phase = assessment_phase(summary)
     if review_phase:
@@ -768,5 +878,5 @@ def run_pipeline(
         run_dir, design_package_path=package_path, ontology_path=eda_path,
         operator_requests_path=intake.operator_requests_path,
     ), pdf, service_client=service_client, prompts_dir=root / "prompts",
-        supplement=(supplement if not review_phase
+        supplement=(supplement if not review_phase and not choice_required
                     and (package.decision_terms or {}).get("alternative_outcomes") else None))

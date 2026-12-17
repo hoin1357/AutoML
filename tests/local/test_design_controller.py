@@ -263,6 +263,24 @@ def test_researcher_can_stop_early_without_a_second_request(inputs):
     assert [call["evaluate_confirmation"] for call in evaluator.calls] == [False, True]
 
 
+@pytest.mark.parametrize("studio", [False, True])
+def test_studio_search_executes_only_submitted_feature_design(inputs, studio):
+    package, contract, development, output = inputs
+    transport = Transport([turn(contract), turn(contract, "stop_and_promote")])
+    # The transport neither turns on nor disables the app's study policy.
+    transport.requires_explicit_rule_choice = not studio
+    evaluator = Evaluator()
+    result = IterativeDesignController(transport, prompts_dir=PROMPTS, evaluator=evaluator,
+                                       llm_owned_research=studio).run(
+        package, contract, development, output)
+    assert result["status"] == "ready_for_holdout"
+    search, confirmation = evaluator.calls
+    assert search.get("shared_features_only", False) is studio
+    assert search["candidate"] == confirmation["candidate"]
+    assert search["output"] == confirmation["search_run_dir"]
+
+
+
 def test_repeated_derived_inputs_receive_one_specific_repair_and_can_recover(inputs):
     contract = inputs[1]
     batch = turn(contract, "screen_candidate", experiment={
@@ -542,8 +560,12 @@ def test_near_limit_sends_decision_summary_instead_of_losing_final_turn(inputs, 
         return view
 
     monkeypatch.setattr(controller, "compact_model_design_context", large_view)
-    transport = Transport([TransportResult("completed", json.dumps(turn(inputs[1])), input_tokens=1500, output_tokens=300),
-                           turn(inputs[1], "stop_and_promote")])
+    submitted = turn(inputs[1])
+    candidate = assemble_candidate(CandidateDesignTurn.model_validate(submitted), inputs[1])
+    promote = turn(inputs[1], "stop_and_promote", recommended_bundle_id=candidate.bundle_id)
+    transport = Transport([TransportResult("completed", json.dumps(submitted), input_tokens=1500, output_tokens=300),
+                           TransportResult("completed", json.dumps(promote),
+                                           input_tokens=1500, output_tokens=100)])
     transport.live = True
     result = IterativeDesignController(transport, prompts_dir=PROMPTS, evaluator=Evaluator(),
         budget=DesignBudget(max_tokens=100_000, challenge_early_promote=True)).run(*inputs)
@@ -559,8 +581,13 @@ def test_optional_recall_yields_to_current_results_near_token_limit(inputs, monk
 
     monkeypatch.setattr(controller, "recent_research_memory", lambda *args: {"candidate": {
         "bundle_id": "too-large", "source_code": "x" * 100_000}})
-    transport = Transport([TransportResult("completed", json.dumps(turn(inputs[1])), input_tokens=1500,
-                                           output_tokens=300), turn(inputs[1], "stop_and_promote")])
+    submitted = turn(inputs[1])
+    candidate = assemble_candidate(CandidateDesignTurn.model_validate(submitted), inputs[1])
+    promote = turn(inputs[1], "stop_and_promote", recommended_bundle_id=candidate.bundle_id)
+    transport = Transport([TransportResult("completed", json.dumps(submitted), input_tokens=1500,
+                                           output_tokens=300),
+                           TransportResult("completed", json.dumps(promote),
+                                           input_tokens=1500, output_tokens=100)])
     transport.live = True
     result = IterativeDesignController(transport, prompts_dir=PROMPTS, evaluator=Evaluator(),
         budget=DesignBudget(max_tokens=100_000, challenge_early_promote=False)).run(*inputs)
@@ -586,7 +613,9 @@ def test_final_decision_keeps_best_screen_for_full_search(inputs, monkeypatch):
     batch = turn(contract, "screen_candidate", experiment={"experiments": [
         first["experiment"], {"estimator_id": "linear_regularized"}]})
     transport = Transport([TransportResult("completed", json.dumps(batch), input_tokens=1500, output_tokens=300),
-                           turn(contract, experiment={"parent_bundle_id": best.bundle_id})])
+                           TransportResult("completed",
+                                           json.dumps(turn(contract, experiment={"parent_bundle_id": best.bundle_id})),
+                                           input_tokens=1500, output_tokens=100)])
     transport.live = True
     scores = iter([.2, .6])
     result = IterativeDesignController(transport, prompts_dir=PROMPTS, evaluator=Evaluator(),
@@ -597,6 +626,43 @@ def test_final_decision_keeps_best_screen_for_full_search(inputs, monkeypatch):
     last = transport.contexts[1]
     assert last["budget_signal"]["decision_summary_only"]
     assert last["screened_candidates"] == [{"bundle_id": best.bundle_id, "quick_screen": {"primary_score": .2}}]
+
+
+def test_studio_decision_summary_returns_multiple_screen_measurements(inputs, monkeypatch):
+    from harness.model_lab.orchestration import controller
+    build = controller.compact_model_design_context
+
+    def large_view(context):
+        view = build(context)
+        if view["screened_candidates"]:
+            view["optional_details"] = "x" * 120_000
+        return view
+
+    monkeypatch.setattr(controller, "compact_model_design_context", large_view)
+    contract = inputs[1]
+    second = turn(contract, "screen_candidate", experiment={"estimator_id": "linear_regularized"})
+    selected = assemble_candidate(CandidateDesignTurn.model_validate(second), contract)
+    batch = turn(contract, "screen_candidate", experiment={"experiments": [
+        {"estimator_id": "hist_gbdt"}, second["experiment"]]})
+    submit = turn(contract, experiment={"parent_bundle_id": selected.bundle_id})
+    transport = Transport([TransportResult("completed", json.dumps(raw), input_tokens=1500, output_tokens=300)
+                           for raw in (batch, submit)])
+    transport.live = True
+    scores = iter([.2, .6])
+    evaluator = Evaluator()
+    result = IterativeDesignController(transport, prompts_dir=PROMPTS, evaluator=evaluator,
+        screener=lambda *a, **kw: {**screen_report(), "primary_score": next(scores)},
+        budget=DesignBudget(max_tokens=100_000, max_turns=2), llm_owned_research=True).run(*inputs)
+    assert result["candidate_attempts"] == 1 and result["confirmation_attempts"] == 0
+    last = transport.contexts[-1]
+    assert last["budget_signal"]["decision_summary_only"]
+    assert "optional_details" not in last and "screened_candidates" not in last
+    facts = last["search_evidence"]
+    assert facts["phase"] == "search"
+    assert [row["primary_score"] for row in facts["screen_measurements"]] == [.2, .6]
+    assert facts["screen_measurements"][1]["bundle_id"] == selected.bundle_id
+    assert "raw_row_secret" not in json.dumps(facts)
+    assert evaluator.calls[0]["evaluate_confirmation"] is False
 
 
 @pytest.mark.parametrize("output_tokens,overrun", [(45_000, 0), (90_000, 15_000)])
@@ -1354,6 +1420,79 @@ def test_unexpected_evaluation_failure_and_duplicate_request_prompt_a_new_approa
     assert transport.contexts[1]["repair"]["stage"] == "search"
     assert "different estimator" in transport.contexts[2]["repair"]["hint"]
     assert len(evaluator.calls) == 3
+
+
+@pytest.mark.parametrize(("action", "phase", "stage"), [
+    ("submit_candidate", "official_fit", "search"), ("screen_candidate", "anchor_fit", "quick_screen"),
+])
+def test_studio_retains_factual_attempt_diagnostics_past_recent_feedback(inputs, action, phase, stage):
+    from harness.model_lab.kitchen import KitchenExecutionError
+
+    contract = inputs[1]
+    first = turn(contract, action, experiment={"estimator_id": "hist_gbdt"})
+    duplicate = {**first, "hypothesis": "Another hypothesis, identical generated source"}
+    initial, requested = [assemble_candidate(CandidateDesignTurn.model_validate(raw), contract)
+                          for raw in (first, duplicate)]
+    assert initial.bundle_id != requested.bundle_id and initial.source_sha256 == requested.source_sha256
+    inspect = turn(contract, "inspect_candidate", bundle_ids=[initial.bundle_id])
+    stop = turn(contract, "needs_enrichment", reason="Pause and collect a different signal.", missing_signals=["time"])
+    transport = Transport([first, *([inspect] * 10), duplicate, stop])
+    evaluations = []
+
+    def fail(*args, **kwargs):
+        evaluations.append(kwargs)
+        with referee._timed_phase(phase, "fold-1"):
+            raise KitchenExecutionError(
+                "private-row-token C:/secret/report.csv", candidate_error_type="ValueError", worker_mode="fit",
+                reason_code="kitchen_timeout", diagnostic_stage=stage,
+            )
+
+    result = IterativeDesignController(transport, prompts_dir=PROMPTS, evaluator=fail, screener=fail,
+                                       budget=DesignBudget(search_only=True), llm_owned_research=True).run(*inputs)
+    expected = {"code": "candidate_execution_failed", "stage": stage, "phase": phase,
+                "fold_id": "fold-1", "error_type": "ValueError", "candidate_error_type": "ValueError",
+                "reason_code": "kitchen_timeout", "worker_mode": "fit"}
+    assert len(evaluations) == 1  # No silent retry or substitute.
+    assert result["status"] == "needs_enrichment" and result["confirmation_attempts"] == 0
+    assert result["selected_bundle_id"] is None and result["failed_attempts"] == 1
+    assert transport.contexts[1]["repair"] == {**expected, "action": action, "bundle_id": initial.bundle_id}
+    late = transport.contexts[-2]
+    assert all(item["code"] != "candidate_execution_failed" for item in late["feedback"])
+    assert late["inspected_candidates"][0]["failure"] == expected
+    assert late["inspected_candidates"][0]["evaluation_status"] == "failed"
+    final = transport.contexts[-1]
+    item = final["feedback"][-1]
+    assert item["requested_bundle_id"] == requested.bundle_id and item["bundle_id"] == initial.bundle_id
+    assert item["evaluation_status"] == "failed" and item["failure"] == expected
+    assert json.loads(item["message"])["primary_score"] is None
+    assert final["repair"] == transport.contexts[1]["repair"]
+    encoded = json.dumps(transport.contexts)
+    assert "private-row-token" not in encoded and "secret/report.csv" not in encoded
+    assert "Switch to" not in encoded
+
+
+def test_studio_reports_measured_safety_check_result_without_substitution(inputs):
+    contract = inputs[1]
+    first = turn(contract)
+    stop = turn(contract, "needs_enrichment", reason="Hold after the failed safety check.", missing_signals=["time"])
+    transport = Transport([first, stop])
+    checked = search_report(.24)
+    checked["leakage_check"]["passed"] = False
+    calls = []
+
+    def evaluate(*args, **kwargs):
+        calls.append(kwargs)
+        return checked
+
+    result = IterativeDesignController(transport, prompts_dir=PROMPTS, evaluator=evaluate,
+                                       budget=DesignBudget(search_only=True), llm_owned_research=True).run(*inputs)
+    last = transport.contexts[-1]
+    assert len(calls) == 1 and calls[0]["evaluate_confirmation"] is False
+    assert result["selected_bundle_id"] is None and result["confirmation_attempts"] == 0
+    assert not last["previous_candidates"][0]["search"]["search_qualified"]
+    assert last["previous_candidates"][0]["search"]["metrics"]["mae"] == .24
+    assert last["repair"]["leakage_passed"] is False and last["repair"]["reproducibility_passed"] is True
+    assert "hint" not in last["repair"]
 
 
 @pytest.mark.parametrize("cancelled", [False, True])

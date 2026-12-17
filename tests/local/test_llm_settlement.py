@@ -234,3 +234,66 @@ def test_validator_accepts_an_evidenced_rule_and_rejects_substitution(tmp_path, 
     worker.atomic_json(result_path, design)
     with pytest.raises(ValueError, match="qualified rule"):
         checks.check_study(run, case, dict(errors=[]), tmp_path)
+
+
+def test_rule_audit_preserves_legacy_identical_receipts_and_rejects_drift(tmp_path):
+    legacy = {"eligible_rule": "constant_median", "primary_metric": "mae", "primary_score": 1.5,
+              "metrics": {"mae": 1.5}, "development_sha256": "d" * 64}
+    args = (tmp_path, None, {}, {}, {}, legacy)
+    assert checks._committed_rule_matches(*args, dict(legacy))
+    for changed in ({"eligible_rule": "constant_mean"}, {"development_sha256": "c" * 64}):
+        assert not checks._committed_rule_matches(*args, {**legacy, **changed})
+
+
+def test_named_rule_audit_checks_both_role_choice_and_frozen_measurements_without_a_score(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    policy = {"comparison_rule_id": "constant_mean", "allowed_fallback_rule_ids": ["constant_median"]}
+    agreement_sha256 = "a" * 64
+    development_sha256 = "d" * 64
+    monkeypatch.setattr(checks, "load_design_package", lambda _: SimpleNamespace(
+        decision_terms={"rule_policy": policy}, agreement_sha256=agreement_sha256,
+    ))
+    accepted = {"version": "studio-explicit-rule.v2", "comparison_rule_id": "constant_mean",
+                "recommended_rule_id": "constant_median", "strongest_baseline": "constant_mean",
+                "agreement_sha256": agreement_sha256, "policy_sha256": checks.canonical_sha256(policy),
+                "development_sha256": development_sha256, "primary_metric": "mae",
+                "comparison_search_score": 1.25, "selected_search_score": 1.5, "reason": "Verified Search."}
+    measurements = {
+        "eligible_rule": "constant_median", "comparison_rule_id": "constant_mean", "primary_metric": "mae",
+        "primary_score": 1.5, "strongest_baseline": "constant_mean", "strongest_baseline_score": 1.25,
+        "strongest_baseline_metrics": {"mae": 1.25}, "development_sha256": development_sha256,
+    }
+    proposed = {**measurements, "metrics": {"mae": 1.5}, "choice_evidence": {
+        "version": "studio-explicit-rule.v2", "agreement_sha256": agreement_sha256,
+        "policy_sha256": checks.canonical_sha256(policy), "comparison_rule_id": "constant_mean",
+        "comparison_score": 1.25, "eligible_rules": {"constant_median": 1.5}, "primary_metric": "mae",
+    }}
+    frozen = {**measurements, "rule_choice": accepted, "metrics": {"mae": 1.5, "rmse": 2.0}}
+    state = {"rule_choice": accepted, "research": {"decision": {"action": "deploy_rule", "source": "researcher"}}}
+    result = {"rule_choice": accepted, "stop_rationale": accepted["reason"]}
+    summary = {"rule_choice": accepted}
+    args = (tmp_path, SimpleNamespace(task="regression"), summary, state, result, proposed)
+    assert checks._committed_rule_matches(*args, frozen)
+    assert checks._committed_rule_matches(tmp_path, args[1], {}, state, result, proposed, frozen)
+    assert not checks._committed_rule_matches(
+        tmp_path, args[1], {"rule_choice": None}, state, result, proposed, frozen,
+    )
+    for changed in (
+        {"rule_choice": {**accepted, "recommended_rule_id": "unapproved"}},
+        {"rule_choice": {**accepted, "agreement_sha256": "b" * 64}},
+        {"rule_choice": {**accepted, "comparison_search_score": 2.5}},
+        {"development_sha256": "c" * 64},
+        {"strongest_baseline": "constant_median"},
+        {"metrics": {"rmse": 2.0}},
+        {"metrics": {"mae": 4.0}},
+    ):
+        assert not checks._committed_rule_matches(*args, {**frozen, **changed})
+    # Agreement binding is not established merely by repeating the same fake hash
+    # in every published choice field and its Search envelope.
+    altered = {**accepted, "agreement_sha256": "b" * 64}
+    stale = {**proposed, "choice_evidence": {**proposed["choice_evidence"], "agreement_sha256": "b" * 64}}
+    assert not checks._committed_rule_matches(
+        tmp_path, args[1], {"rule_choice": altered}, {**state, "rule_choice": altered},
+        {**result, "rule_choice": altered}, stale, {**frozen, "rule_choice": altered},
+    )

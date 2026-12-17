@@ -50,6 +50,11 @@ _VALIDATION_REASONS = {
         "invalid_pinned_contract": "이번 요청에 지정된 스키마의 필수 필드를 채우고 등록된 필드만 사용하세요.",
     },
     "LLM_SEMANTIC_INVALID": {
+        "unconfirmed_retired_outcome_input": (
+            "예측 대상을 바꾸면 이전 결과 열을 입력에서 제외하세요. "
+            "새 시점에도 사용한다면 그 열을 signal_columns에 명시하고, 고객이 새 시점 전에 알 수 있다고 "
+            "확인한 최신 발언과 일치하는 input_timing을 적으세요."
+        ),
         "invalid_consultation_intent": "연결된 최신 고객 발언의 ID와 맞는 원문을 인용하세요. 철회한 입력과 변경 목록을 맞추고, "
                                        "기존 금지 조건을 보존하세요. 뜻이 분명하지 않으면 짧게 질문하세요.",
         "missing_decision_columns": "예측 제안에는 대상과 단위에 맞는 실제 결과 열(outcome_columns)과 "

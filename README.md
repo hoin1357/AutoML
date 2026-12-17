@@ -102,15 +102,17 @@ $serviceModel = 'gpt-6.2-sol' # 연결한 계정에서 사용할 수 있는 모�
 
 ### 전체 흐름 실행
 
+실제 LLM을 사용하는 공식 최종평가는 **Studio**에서 진행합니다. 아래 CLI 명령은 상담·모델 개발의 흐름을 점검하지만 공식 성적을 만들지 않습니다.
+
 직접 상담은 `--interactive`로 시작합니다. 결과 폴더의 `pipeline_summary.json`에서 단계별 진행 상황과 LLM 사용량을 확인합니다. [실험과 사용량 해석](docs/model-lab.md)
 
 ```powershell
 & $labPython -m harness run-pipeline --interactive --data decisions.csv `
     --config pipeline-config.json --output-dir var/my-run `
-    --provider codex-cli --model $serviceModel --no-public-data
+    --provider codex-cli --model $serviceModel --no-public-data --skip-holdout
 
-# 공식 평가를 통과한 뒤 input_template.csv 형식으로 만든 새 파일에 적용
-& $labPython -m harness predict --run-dir var/my-run --data next.csv --output predictions.csv
+# 이미 Studio의 공식 평가를 통과한 실행의 입력 양식으로 새 파일에 적용
+& $labPython -m harness predict --run-dir var/previous-studio-run --data next.csv --output predictions.csv
 ```
 
 예측 결과는 입력 순서대로 기록합니다. `row_number`는 원본 행 순서, `row_id`는 설정한 식별자입니다. `prediction`은 회귀 예측값, 이진 분류의 양성 확률, 다중 분류의 선택된 범주 또는 순위 점수입니다. 이진 분류와 순위 문제의 `priority`는 검토 순서이고 `action=1`은 합의한 기준에 따라 선별된 대상입니다. 시간순 이력에는 기존 개발 자료에서 확정·공개된 기록만 사용합니다.
@@ -124,7 +126,7 @@ $serviceModel = 'gpt-6.2-sol' # 연결한 계정에서 사용할 수 있는 모�
     --data decisions.csv --customer-card customer-card.json `
     --config pipeline-config.json --output-dir var/pipeline-run `
     --provider codex-cli --model gpt-6.2-sol --reasoning-effort ultra `
-    --customer-provider codex-cli --customer-model gpt-6.1-terra --customer-reasoning-effort max --no-public-data
+    --customer-provider codex-cli --customer-model gpt-6.1-terra --customer-reasoning-effort max --no-public-data --skip-holdout
 ```
 
 기존 합의로 시작하려면 원래 상담 영수증과 대화가 포함된 `--agreement agreement.json`을 전달하고 `--customer-*` 옵션을 뺍니다. 여러 원천은 `--sources`에 표 ID와 CSV 경로를 매핑한 JSON으로 전달하고 모델링 기준 표를 `--primary-table`로 지정합니다.

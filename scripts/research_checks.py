@@ -109,6 +109,44 @@ def _alternatives(run, summary, terms, report):
     return expected
 
 
+def _committed_rule_matches(run, contract, summary, state, result, proposed, frozen):
+    """Bind the Search recommendation and freeze receipt without scoring or refitting."""
+    choice = result.get("rule_choice")
+    if choice is None and "choice_evidence" not in proposed:
+        # Older rule receipts used the same payload at both stages.
+        return frozen == proposed and state.get("rule_choice") is None and summary.get("rule_choice") is None
+    if not isinstance(choice, dict) or not isinstance(frozen, dict):
+        return False
+    from harness.model_lab.orchestration import rule_selection
+
+    proposed_without_metadata = {k: v for k, v in proposed.items() if k not in {"choice_evidence", "metrics"}}
+    frozen_without_metadata = {k: v for k, v in frozen.items() if k not in {"rule_choice", "metrics"}}
+    # Report-only recovery may find the official receipt before the summary
+    # write committed. Its optional copy must still agree if it exists.
+    if (choice != state.get("rule_choice")
+            or ("rule_choice" in summary and choice != summary["rule_choice"])
+            or choice != frozen.get("rule_choice")
+            or proposed_without_metadata != frozen_without_metadata
+            or not isinstance(frozen.get("metrics"), dict)
+            or frozen["metrics"].get(proposed["primary_metric"]) != proposed["primary_score"]):
+        return False
+    package = load_design_package(run / "04_package/design_package.json")
+    policy = (package.decision_terms or {}).get("rule_policy")
+    allowed = (policy or {}).get("allowed_fallback_rule_ids")
+    selected = proposed["eligible_rule"]
+    try:
+        bound = rule_selection.bind(proposed, selected, choice.get("reason"), contract.task)
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return False
+    return (bound is not None and bound == choice
+            and choice["agreement_sha256"] == package.agreement_sha256
+            and choice["policy_sha256"] == canonical_sha256(policy)
+            and choice["comparison_rule_id"] == (policy or {}).get("comparison_rule_id")
+            and choice["reason"] == result.get("stop_rationale")
+            and state["research"]["decision"] == {"action": "deploy_rule", "source": "researcher"}
+            and (allowed is None or selected in allowed))
+
+
 def _scores(run, contract, summary, state, result, report, item):
     directory = run / "07_design_run"
     metric = contract.prediction_spec.primary_metric
@@ -145,7 +183,8 @@ def _scores(run, contract, summary, state, result, report, item):
         seal = official["seal"]
         if selected is None:
             require(path == directory / "rule_evaluation/holdout.json"
-                    and read_json(path.with_name("rule_recommendation.json")) == rule
+                    and _committed_rule_matches(run, contract, summary, state, result, rule,
+                                                read_json(path.with_name("rule_recommendation.json")))
                     and official["pre_holdout_recommendation"] == "deploy_rule"
                     and official["deployed_rule"] == rule["eligible_rule"], "Unexpected evaluated rule.")
         else:

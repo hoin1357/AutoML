@@ -288,8 +288,11 @@ def execute(args, root):
 def _run_pipeline(args, root):
     from .model_lab.cli import _make_transport
     from .model_lab.orchestration import DesignBudget
-    from .pipeline import run_pipeline
+    from .pipeline import LIVE_FINAL_EVALUATION_REQUIRES_STUDIO, run_pipeline
 
+    # Explicit offline mode cannot use a live transport and preserves local fixtures.
+    if not args.skip_holdout and not args.offline:
+        raise ValueError(LIVE_FINAL_EVALUATION_REQUIRES_STUDIO)
     topic = None
     if args.domain_topic is not None:
         from .service_ontology.domain_research import validate_domain_topic

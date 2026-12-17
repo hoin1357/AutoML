@@ -129,7 +129,7 @@ _FEEDBACK_FIELDS = (
     "action", "status", "code", "error_type", "phase", "fold_id", "candidate_error_type",
     "worker_mode", "candidate_error_message", "candidate_traceback", "traceback", "contract_field",
     "reason_code", "line", "allowed_modules", "blocked_module", "blocked_symbol", "blocked_attribute",
-    "message", "recommended_bundle_id", "bundle_id", "batch_index",
+    "message", "recommended_bundle_id", "bundle_id", "requested_bundle_id", "evaluation_status", "batch_index",
 )
 
 PROMOTE_REVIEW_FIELDS = (
@@ -327,8 +327,40 @@ def safe_error(error: Exception) -> str:
     return "invalid_request_or_execution_failed"
 
 
-def repair_request(feedback, history):
-    """Give the same designer a concrete next action, without forwarding exception text."""
+_ATTEMPT_FAILURE_CODES = frozenset({
+    "candidate_execution_failed", "candidate_evaluation_failed", "search_safety_check_failed",
+    "invalid_python_syntax", "output_policy_blocked", "security_policy_denied",
+})
+
+
+def search_failure_facts(value):
+    """Retain bounded failure facts, not raw diagnostics or a proposed experiment."""
+    if not isinstance(value, dict):
+        return {}
+    code = value.get("code")
+    if type(code) is not str or code not in _ATTEMPT_FAILURE_CODES:
+        return {}
+    facts = {"code": code}
+    labels = {
+        "stage": ("search", "quick_screen"), "phase": _SEARCH_ERROR_PHASES, "reason_code": SANDBOX_ERROR_MESSAGES,
+        "worker_mode": ("fit", "predict"), "error_type": TRACEBACK_ERROR_TYPES,
+        "candidate_error_type": TRACEBACK_ERROR_TYPES,
+    }
+    for field, allowed in labels.items():
+        if type(item := value.get(field)) is str and item in allowed:
+            facts[field] = item
+    if type(fold := value.get("fold_id")) is str and re.fullmatch(r"fold-[1-9][0-9]{0,5}", fold):
+        facts["fold_id"] = fold
+    if type(line := value.get("line")) is int and 0 < line <= 131072:
+        facts["line"] = line
+    for field in ("leakage_passed", "reproducibility_passed"):
+        if type(flag := value.get(field)) is bool:
+            facts[field] = flag
+    return facts
+
+
+def repair_request(feedback, history, *, factual_only=False):
+    """Describe the last issue. Studio chooses its own next research action."""
     if not feedback:
         return None
     last = feedback[-1]
@@ -336,6 +368,9 @@ def repair_request(feedback, history):
     if action == "explore_workspace" and last.get("code") in {
         "workspace_execution_failed", "workspace_summary_too_large", "invalid_request_or_execution_failed",
     }:
+        if factual_only:
+            return {"action": action, "stage": "workspace",
+                    **_pick(last, ("code", "reason_code", "line", "cause"))}
         if last["code"] == "workspace_summary_too_large":
             return {"action": action, "stage": "workspace",
                     "hint": "The CSV summary was too large. Use run_python and emit only the aggregates needed."}
@@ -345,15 +380,27 @@ def repair_request(feedback, history):
         return None
     duplicate = last.get("code") == "candidate_already_reserved_or_evaluated"
     if duplicate:
-        # A duplicate failed candidate cannot be evaluated again. Recover its actual diagnosis.
+        # No new work occurred. For Studio, only report facts from the actual
+        # matching attempt, which may have rolled out of the recent event window.
         failed_id = last.get("bundle_id")
-        last = next((item for item in reversed(feedback[:-1]) if item.get("action") == action
-                     and item.get("bundle_id") == failed_id and item.get("status") == "rejected"), {})
+        if factual_only:
+            stored = search_failure_facts(last.get("failure"))
+            if not stored:
+                return None
+            last = {**stored, "bundle_id": failed_id, "status": "rejected"}
+        else:
+            last = next((item for item in reversed(feedback[:-1]) if item.get("action") == action
+                         and item.get("bundle_id") == failed_id and item.get("status") == "rejected"), {})
     if last.get("status") != "rejected" or last.get("code") in {"output_policy_blocked", "security_policy_denied"}:
         return None
     stage = "quick_screen" if action == "screen_candidate" else "search"
     if not last.get("bundle_id"):
         stage = "assembly"
+    if factual_only:
+        return {**search_failure_facts(last.get("failure")), "action": action, "stage": stage,
+                **_pick(last, ("code", "bundle_id", "error_type", "candidate_error_type", "phase",
+                               "fold_id", "line", "reason_code", "worker_mode", "contract_field",
+                               "leakage_passed", "reproducibility_passed"))}
     kind = last.get("candidate_error_type") or last.get("error_type")
     if last.get("code") == "search_safety_check_failed" and last.get("reason_code") in _PROBE_TIMEOUTS:
         hint = ("A safety probe exceeded its time or resource limit. That probe is inconclusive. "
@@ -689,6 +736,8 @@ def _candidate_context(candidate, *, include_source=False):
         summary["design_summary"] = _pick(design, ("pipeline_spec", "reason"))
         if isinstance(design.get("patches"), list):
             summary["design_summary"]["patches"] = [_pick(patch, ("slot",)) for patch in design["patches"]]
+    if failure := search_failure_facts(candidate.get("failure")):
+        summary["failure"] = failure
     if include_source and isinstance(candidate.get("source_code"), str):
         summary["source_code"] = candidate["source_code"]
     return summary
@@ -808,6 +857,8 @@ def recent_research_memory(context, workspace_results, inspected_candidates):
 
 def _feedback_context(feedback):
     entry = _pick(feedback, _FEEDBACK_FIELDS)
+    if failure := search_failure_facts(feedback.get("failure")):
+        entry["failure"] = failure
     if feedback.get("cause") in ("text_numeric_mismatch", "invalid_metric_type"):
         entry["cause"] = feedback["cause"]
     transport_status = feedback.get("transport_status")

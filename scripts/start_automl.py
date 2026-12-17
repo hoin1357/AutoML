@@ -17,7 +17,8 @@ def new_request(dialog, root):
     if provider not in {"openai", "codex-cli"} or not model:
         print("운영자에게 AI 설정을 요청하세요. AUTOML_PROVIDER와 AUTOML_MODEL이 필요합니다.")
         return 1
-    args = ["run-pipeline", "--interactive", "--no-public-data", "--provider", provider, "--model", model]
+    args = ["run-pipeline", "--interactive", "--no-public-data", "--skip-holdout",
+            "--provider", provider, "--model", model]
     if config := settings.get("AUTOML_CONFIG"):
         path = root / config
         if not path.is_file():
@@ -25,6 +26,7 @@ def new_request(dialog, root):
             return 1
         args.extend(["--config", str(path)])
 
+    print("이 메뉴는 개발 검증까지만 진행합니다. 공식 최종평가는 Studio에서 진행하세요.")
     print(f"새 의뢰에는 {provider}의 {model}을 사용하며 비용이 발생할 수 있습니다.")
     print("상담 내용과 데이터 일부가 AI 제공자에게 전송될 수 있습니다.")
     print("개인정보를 제거하고 전송이 허용된 UTF-8 CSV만 선택하세요.")

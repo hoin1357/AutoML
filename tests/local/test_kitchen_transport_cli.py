@@ -151,7 +151,12 @@ def test_pipeline_research_options(tmp_path, monkeypatch):
     parser = create_parser()
     command = ["run-pipeline", "--data", "data.csv", "--agreement", "agreement.json",
                "--model", "mock-model", "--output-dir", str(tmp_path)]
+    with pytest.raises(ValueError, match="Studio.*--skip-holdout"):
+        _run_pipeline(parser.parse_args(command), tmp_path)
+    assert not received
+    command.append("--skip-holdout")
     _run_pipeline(parser.parse_args(command), tmp_path)
+    assert received["evaluate_holdout"] is False
     assert received["design_budget"].research_mode == "guided"
     assert received["ontology_options"] == {}
     _run_pipeline(parser.parse_args(command + ["--research-mode", "team", "--max-tokens", "600000",

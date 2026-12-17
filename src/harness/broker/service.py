@@ -1629,6 +1629,8 @@ def _validate_scope_terms(payload, inputs, turns, pending, action, revision_vers
                 raise BrokerError("LLM_SEMANTIC_INVALID", reason="invalid_consultation_intent")
             try:
                 consultation_intent.validate_edit(original, current, intent, turns[pending.prefix_size + 1:])
+            except consultation_intent.UnconfirmedRetiredOutcome:
+                raise BrokerError("LLM_SEMANTIC_INVALID", reason="unconfirmed_retired_outcome_input") from None
             except ValueError:
                 raise BrokerError("LLM_SEMANTIC_INVALID", reason="invalid_consultation_intent") from None
             if reply[1] == "keep_original" and intent["restored_inputs"]:

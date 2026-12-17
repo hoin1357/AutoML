@@ -96,6 +96,35 @@ def assessment_packet(output, summary, phase):
     return StudyDecisionInput.model_validate({"phase": phase, "evidence": evidence})
 
 
+def _prescore_disposition(output, summary, stage, design_result):
+    """Recover only a committed skip or a stage that had not entered the scorer."""
+    from .broker.pre_holdout_decision import PreHoldoutContext, validate_pre_holdout_decision
+    from .pipeline import _bound_holdout_candidate
+
+    audit = summary.get("pre_holdout_decision")
+    if audit is None or design_result.get("status") != "ready_for_holdout":
+        return None
+    candidate_id = design_result["selected_bundle_id"]
+    contract = read_json(output / "05_splits/execution_contract.json")
+    binding = _bound_holdout_candidate(output / "07_design_run", candidate_id,
+                                       contract["contract_id"], contract["holdout_sha256"],
+                                       verify_confirmation=True)
+    if (audit.get("schema_version") != "studio-pre-holdout-receipt.v1" or audit.get("candidate_id") != candidate_id
+            or audit.get("binding_sha256") != binding):
+        raise ValueError("Recovered pre-assessment choice differs from the frozen candidate.")
+    decision = None
+    if audit["status"] == "completed":
+        decision = validate_pre_holdout_decision(
+            PreHoldoutContext(candidate_id=candidate_id, confirmation_passed=True), audit["decision"])
+    if not stage.get("receipt") and (stage["status"] == "pending" or (
+            stage["status"] == "completed" and stage.get("evaluation_status") == "skipped"
+            and summary.get("holdout") == {"status": "skipped", "reason": "pre_holdout_decision_deferred"})):
+        return "deferred"
+    if decision is not None and decision["action"] == "evaluate_frozen":
+        return "authorized"
+    raise ValueError("Official assessment has no matching pre-assessment choice.")
+
+
 def recover_report(output: Path, tokens: int, *, search_only=False, unsettled_advice=False):
     """Consume a verified receipt, not the holdout. No provider credentials or raw data needed."""
     from .model_lab import referee
@@ -112,7 +141,17 @@ def recover_report(output: Path, tokens: int, *, search_only=False, unsettled_ad
             or not stage or design.get("status") != "completed" or not design.get("report_inputs")
             or design["report_inputs"] != report_inputs(output, summary)):
         return None
-    if unsettled_advice:
+    run = output / "07_design_run"
+    design_result = read_json(run / "design_result.json")
+    outcome = design_result["status"]
+    if outcome != design["outcome"]:
+        return None
+    disposition = _prescore_disposition(output, summary, stage, design_result)
+    audit = summary.get("pre_holdout_decision") or {}
+    if unsettled_advice and disposition == "deferred":
+        if audit.get("status") not in {"pending", "usage_unconfirmed"}:
+            return None
+    elif unsettled_advice:
         phase = assessment_phase(summary)
         advice = summary.get("study_decision", {})
         if (not phase or advice.get("phase") != phase
@@ -121,12 +160,17 @@ def recover_report(output: Path, tokens: int, *, search_only=False, unsettled_ad
             return None
     else:
         _check_usage(output, summary, tokens)
-    run = output / "07_design_run"
-    outcome = read_json(run / "design_result.json")["status"]
-    if outcome != design["outcome"]:
-        return None
     pre = "deploy_ml" if outcome == "ready_for_holdout" else outcome
-    if not search_only and outcome in ("ready_for_holdout", "deploy_rule"):
+    if disposition == "deferred":
+        receipt = {"status": "skipped", "reason": "pre_holdout_decision_deferred"}
+        outcome = "holdout_deferred"
+        if audit["status"] == "pending":
+            decision_step = steps.get("pre_holdout_decision")
+            if decision_step is None:
+                return None
+            audit["status"] = "usage_unconfirmed" if unsettled_advice else "interrupted"
+            decision_step.update(status="failed", outcome=audit["status"])
+    elif not search_only and outcome in ("ready_for_holdout", "deploy_rule"):
         rule = outcome == "deploy_rule"
         directory = run / ("rule_evaluation" if rule else "confirmation")
         require_plain(directory)
