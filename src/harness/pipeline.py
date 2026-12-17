@@ -12,7 +12,7 @@ from time import monotonic
 from . import _dashboard
 from ._artifact_io import read_json, require_plain
 from .broker import BrokerError
-from .broker.transport import TransportFailure, observe_attempts
+from .broker.transport import TRANSIENT_TRANSPORT_STATUSES, TransportFailure, observe_attempts
 from .model_lab.orchestration.journal import atomic_json
 from .paths import project_root
 from .report_recovery import apply_receipt, report_digest, report_inputs
@@ -319,13 +319,25 @@ def _finish_pipeline(output, summary, status, build_report, pdf, *, service_clie
     return summary
 
 
+def retryable_initial_transport(state):
+    """An explicit retry may reopen only a settled transport stop before model work."""
+    return (state.get("phase") == "STOPPED" and state.get("status") == "transport_failed"
+            and state.get("stop_reason") == "transport_retry_exhausted"
+            and state.get("transport_status") in TRANSIENT_TRANSPORT_STATUSES
+            and state.get("confirmation") is None and state.get("selected_bundle_id") is None
+            and state.get("candidate_attempts") == state.get("screen_attempts") == 0
+            and state.get("candidates") == state.get("screened_candidates") == []
+            and not state.get("pending_experiments") and state.get("research", {}).get("proposals") == []
+            and not state.get("research", {}).get("comparisons"))
+
+
 def _restore_search(output, prior, package, contract, development_sha256, *, prompts_dir):
     """Copy only verified Search artifacts into a new run after an interruption."""
     import re
     import shutil
     from .contracts.common import canonical_sha256
     from .model_lab import referee
-    from .model_lab.orchestration.journal import read_design_journal
+    from .model_lab.orchestration.journal import DesignJournal, read_design_journal
     from .service_ontology.search_eda import load_search_eda
 
     name = prior["design_archive"]
@@ -339,6 +351,7 @@ def _restore_search(output, prior, package, contract, development_sha256, *, pro
     saved, _ = read_design_journal(source / "design_journal.jsonl")
     if (not saved or canonical_sha256(saved) != prior["resume_design"]
             or saved["confirmation"] is not None or saved["selected_bundle_id"] is not None
+            or (prior.get("retry_initial_transport") and not retryable_initial_transport(saved))
             or saved["binding"]["development"] != development_sha256
             or saved["binding"]["contract"] != canonical_sha256(contract.model_dump(mode="json"))):
         raise ValueError("Interrupted design does not match this study.")
@@ -378,6 +391,15 @@ def _restore_search(output, prior, package, contract, development_sha256, *, pro
                 if Path(filename).name != filename:
                     raise ValueError("Invalid archived Search file.")
                 referee._snapshot(dest / search, files, filename)
+    if prior.get("retry_initial_transport"):
+        # Append to the restored journal, never erase failure evidence or refund the
+        # original turns, time or usage. The controller revalidates the exact binding.
+        journal = DesignJournal(dest)
+        with journal.exclusive():
+            saved.update(phase="PREPARE_CONTEXT", status="running",
+                         consecutive_transport_failures=0, checkpoint_inactive=True)
+            saved.pop("stop_reason")
+            journal.record(saved, "initial_transport_retry")
     receipt = read_json(target / "search_eda.json")
     return {"search_rows": receipt["search_rows"], "observations_added": len(receipt["observations"]),
             "ontology": target / "ontology.json", "receipt": target / "search_eda.json"}, saved["budget"]
@@ -623,6 +645,8 @@ def run_pipeline(
                 k: saved_budget[k] for k in ("max_tokens", "max_runtime_seconds")
             })
             step["resumed"] = True
+            if prior.get("retry_initial_transport"):
+                step["transport_resumed"] = True
         def controller(budget):
             return IterativeDesignController(service_client, prompts_dir=root / "prompts", budget=budget)
 

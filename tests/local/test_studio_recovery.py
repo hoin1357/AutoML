@@ -16,7 +16,7 @@ import pytest
 from harness import studio, studio_lifecycle as lifecycle, studio_parquet, studio_worker
 from harness._artifact_io import read_json
 from harness.model_lab import referee
-from test_studio import ORIGIN, _unlock
+from test_studio import ORIGIN, _unlock, browser, prepared
 from test_studio_worker import _project, _research_service, design_context
 
 
@@ -225,6 +225,111 @@ def test_storage_failure_is_not_an_ontology_retry(tmp_path, monkeypatch, exc, ex
     with pytest.raises(studio_parquet.TableResourceError, match=expected) as error:
         session.select_tables()
     assert "private input" not in str(error.value) and len(calls) == 1
+
+
+def test_settled_initial_model_timeout_resumes_locked_project_once(browser, prepared, tmp_path, monkeypatch):
+    from harness.broker import TransportResult
+    from harness._llm_usage import settled_usage
+
+    body, launched = prepared
+    job = browser.post("/api/projects", json=body).json()
+    url = "/api/projects/" + job["id"]
+    folder, settings = launched[0]
+    monkeypatch.setenv("HARNESS_REFEREE_LEDGER", str(tmp_path / "ledger"))
+    monkeypatch.setattr(design_context, "_runtime_context", lambda: ({}, [], "unavailable"))
+    service = _research_service("2025-03-06", preview=True)
+    monkeypatch.setattr(studio_worker, "_transport", lambda _: service)
+    send = service.send
+    user_turns = []
+    timed_out = []
+
+    def answer(_):
+        detail = browser.get(url).json()
+        user_turns.append(detail["turn"])
+        reply = "수락" if detail["offer"] else "아침 7시에 최대 3건을 점검합니다."
+        assert browser.post(url + "/reply", json={"turn": detail["turn"], "text": reply}).is_success
+
+    def timeout(context):
+        if context.role == "model_design":
+            timed_out.append(context)
+            return TransportResult("timeout", input_tokens=2, output_tokens=1)
+        return send(context)
+
+    monkeypatch.setattr(studio_worker, "sleep", answer)
+    monkeypatch.setattr(service, "send", timeout)
+    assert studio_worker.run(folder, settings) == 1
+    lifecycle.save(folder / "worker.json", {})
+    run = folder / "run"
+    summary = read_json(run / "pipeline_summary.json")
+    assert len(timed_out) == 4 and summary["status"] == "transport_failed"
+    assert summary["holdout"] == {"status": "skipped", "reason": "transport_failed"}
+
+    contract_path = run / "05_splits/execution_contract.json"
+    agreement_path = run / "02_consultation/design_agreement.json"
+    eda_path = run / "06_search_eda/search_eda/search_eda.json"
+    original_contract = contract_path.read_bytes()
+    expected = {path: read_json(path) for path in (contract_path, agreement_path, eda_path)}
+    original = read_json(folder / "state.json")
+    attempts = list(map(json.loads, (run / "llm_attempts.jsonl").read_bytes().splitlines()))
+    assert settled_usage(original, attempts)
+    assert browser.get(url).json()["resume_design"]
+
+    # Same failure code with unmetered usage is never enough for a retry.
+    lifecycle.save(folder / "state.json", dict(original, usage_missing=True))
+    assert browser.post(url + "/resume", json={}).status_code == 409
+    lifecycle.save(folder / "state.json", original)
+    ledger_path = run / "llm_attempts.jsonl"
+    ledger_bytes = ledger_path.read_bytes()
+    attempts[-1]["output_tokens"] = None
+    ledger_path.write_text("".join(json.dumps(row) + "\n" for row in attempts), encoding="utf8")
+    assert browser.post(url + "/resume", json={}).status_code == 409
+    ledger_path.write_bytes(ledger_bytes)
+    with pytest.raises(ValueError):
+        studio._resume_project(folder, settings, automatic=True)
+    with pytest.raises(ValueError):
+        studio._resume_project(folder, dict(settings, model="different"))
+
+    # Either a prior Confirmation claim or an official Holdout claim blocks retry.
+    recipe = read_json(run / "05_splits/recipe.json")
+    for stage in ("confirmations", "holdouts"):
+        claim, = referee._holdout_ledger_paths(stage, [recipe["holdout_sha256"]])
+        claim.parent.mkdir(parents=True)
+        claim.write_bytes(b"{}")
+        assert browser.post(url + "/resume", json={}).status_code == 409
+        claim.unlink()
+
+    # Change an immutable plan receipt, then restore the test fixture for the success case.
+    lifecycle.save(contract_path, {**expected[contract_path], "contract_id": "changed"})
+    assert browser.post(url + "/resume", json={}).status_code == 409
+    lifecycle.save(contract_path, expected[contract_path])
+    # The pipeline protects the exact original plan and report-input bytes as well.
+    assert not browser.get(url).json()["can_resume"]
+    contract_path.write_bytes(original_contract)
+
+    scored = []
+    score = referee._score_holdout
+    def score_once(*args, **kwargs):
+        scored.append(1)
+        return score(*args, **kwargs)
+    monkeypatch.setattr(referee, "_score_holdout", score_once)
+    monkeypatch.setattr(service, "send", send)
+    resumed = browser.post(url + "/resume", json={})
+    assert resumed.is_success and resumed.json()["id"] == job["id"]
+    assert browser.post(url + "/resume", json={}).status_code == 409
+    next_settings = launched[-1][1]
+    assert studio_worker.run(folder, next_settings, prior_intake=next_settings["prior_intake"]) == 0
+    assert user_turns == [1, 2]
+    assert {path: read_json(path) for path in expected} == expected
+    final = read_json(run / "pipeline_summary.json")
+    assert final["stages"]["search_eda"]["restored"] and final["stages"]["design_run"]["transport_resumed"]
+    assert final["holdout"]["status"] == "OFFICIAL_HOLDOUT_SCORED"
+    assert final["llm_usage"]["previous_runs"]["known_tokens"] == original["tokens"]
+    assert browser.get(url).json()["can_predict"] and browser.post(url + "/resume", json={}).status_code == 409
+    state = read_json(run / "07_design_run/orchestration_state.json")
+    assert state["transport_failures"] == 4 and state["turns"] == 5
+    archive, = folder.glob("interrupted-*")
+    assert (archive / "llm_attempts.jsonl").read_bytes() == ledger_bytes
+    assert scored == [1]
 
 
 if __name__ == "__main__":
