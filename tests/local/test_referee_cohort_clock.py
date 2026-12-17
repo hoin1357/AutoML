@@ -58,9 +58,9 @@ def development():
         ("train_edge", 3, 4, 6, 3, 1),
         ("search_edge", 7, 10, 11, 8, 0),
         ("overlong", 6, 10, 11, 6, None),
-        ("search_same_day", 11, 11, 12, 11, 1),
+        ("search_same_day", 11, 11, 11, 11, 1),
         ("confirm_edge", 12, 15, 16, 12, 1),
-        ("confirm_same_day", 16, 16, 17, 16, 0),
+        ("confirm_same_day", 16, 16, 16, 16, 0),
         ("unmatured", 18, 19, 20, 18, None),
     ])
 
@@ -79,7 +79,7 @@ def test_cohort_clock_partitions_while_decision_clock_controls_feature_visibilit
 
     confirmation, = make_confirmation_folds(prepared, recipe)
     assert confirmation.evaluation["row_id"].tolist() == ["confirm_edge", "confirm_same_day"]
-    assert confirmation.train["row_id"].tolist() == ["early", "late_outcome", "train_edge", "search_edge"]
+    assert confirmation.train["row_id"].tolist() == ["early", "late_outcome", "train_edge", "search_edge", "search_same_day"]
 
     features = all_feature_subsets(prepared, recipe)["all_features"]
     assert "cohort_on" not in features
@@ -171,3 +171,28 @@ def test_refuses_holdout_crossing_and_negative_cohort_lead(document, development
     unpartitioned = parse_recipe({key: value for key, value in document.items()
                                  if not key.startswith("cohort_") and key != "confirmation_folds"})
     assert "confirm_same_day" in final_training(prepared, unpartitioned)["row_id"].tolist()
+
+
+@pytest.mark.parametrize("with_confirmation", [True, False])
+def test_scoring_uses_labels_strictly_before_the_next_decision(tmp_path, document, development, with_confirmation):
+    if not with_confirmation:
+        document.pop("confirmation_folds")
+    recipe = parse_recipe(document)
+    extra = _source([
+        ("search_on_boundary", 10, 11, 12 if with_confirmation else 17, 10, 1),
+        ("confirm_on_boundary", 15, 16, 17, 15, 1),
+    ])
+    rows = pd.concat([development, extra], ignore_index=True)
+    path = tmp_path / "clock.csv"
+    rows.to_csv(path, index=False)
+    prepared = prepare_frame(rows, recipe)
+    for subset in (_search_development(prepared, recipe), prepare_frame(path, recipe, search_only=True),
+                   prepare_frame(rows, recipe, search_only=True)):
+        assert "search_on_boundary" not in set(subset.row_id)
+        assert "search_same_day" in set(subset.row_id)
+        assert subset.outcome_on.max() < recipe.search_label_end
+    search, = make_folds(prepared, recipe)
+    assert set(search.evaluation.row_id) == {"search_edge", "search_same_day"}
+    if with_confirmation:
+        confirmation, = make_confirmation_folds(prepared, recipe)
+        assert set(confirmation.evaluation.row_id) == {"confirm_edge", "confirm_same_day"}

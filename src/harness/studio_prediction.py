@@ -24,10 +24,13 @@ from .studio_parquet import _quote, prepare_parquet
 _BATCH_ROWS = 32_768
 
 
-def _observed_history(source, recipe, development):
+def _observed_history(source, recipe, development, *, search_only=False):
     """After scoring, use the customer's dated observations as history, never as new training data."""
     require_plain(source)
-    columns = [*prediction._columns(recipe, recipe.feature_cols), recipe.target_col]
+    features = prediction.all_feature_subsets(development, recipe)["all_features"]
+    columns = [*prediction._columns(recipe, features), recipe.target_col]
+    if recipe.target_maturity_days is None:
+        columns.append(recipe.target_on_col)
     receipt = source.parent / "run/05_splits/data_partition.json"
     calendar = read_json(receipt).get("calendar_inputs", {}) if receipt.is_file() else {}
     physical = [name for name in columns if name not in calendar]
@@ -52,14 +55,38 @@ def _observed_history(source, recipe, development):
                 raise ValueError("Unknown calendar input.")
             # Indexed CSV fields are read as int64. pandas date components can be int32.
             frame[name] = values[calendar[name]].astype("int64")
-    frame[recipe.target_col] = pd.to_numeric(frame[recipe.target_col], errors="raise")
-    if not np.isfinite(frame[recipe.target_col]).all() or recipe.target_maturity_days not in (0, "month_end"):
-        raise ValueError("Complete settled observations are required.")
-    frame[recipe.target_on_col] = _target_maturity_times(frame[recipe.origin_col], recipe.target_maturity_days)
-    past = frame.loc[frame[recipe.origin_col] < recipe.holdout_start, columns]
-    if not past.reset_index(drop=True).equals(development[columns].reset_index(drop=True)):
-        raise ValueError("Observed history differs from the frozen development input.")
-    return frame
+    if recipe.target_maturity_days is not None:
+        frame[recipe.target_on_col] = _target_maturity_times(frame[recipe.origin_col], recipe.target_maturity_days)
+        columns.append(recipe.target_on_col)
+    if frame[recipe.target_on_col].lt(frame[recipe.origin_col]).any():
+        raise ValueError("Observed outcomes cannot precede their decision.")
+    if recipe.cohort_on_col:
+        lead = frame[recipe.cohort_column] - frame[recipe.origin_col]
+        if lead.lt(pd.Timedelta(0)).any():
+            raise ValueError("Observed cohorts cannot precede their decision.")
+        frame = frame.loc[lead.le(pd.Timedelta(days=recipe.cohort_max_lead_days))].copy()
+
+    # Reproduce the reservation purge. Search-only rules did not see Confirmation;
+    # don't silently add it to their history at prediction time.
+    later = frame[recipe.cohort_column].ge(recipe.holdout_start)
+    past = frame.loc[~later & frame[recipe.target_on_col].lt(recipe.holdout_start)]
+    if search_only:
+        past = prediction.referee._search_development(past, recipe)
+    try:
+        pd.testing.assert_frame_equal(past[columns].reset_index(drop=True),
+                                      development[columns].reset_index(drop=True),
+                                      check_dtype=False, check_exact=True)
+    except AssertionError:
+        raise ValueError("Observed history differs from the frozen development input.") from None
+    recent = frame.loc[later, columns].copy()
+    if recipe.task in {"regression", "ranking"}:
+        target = pd.to_numeric(recent[recipe.target_col], errors="raise")
+        if not np.isfinite(target).all() or (recipe.task == "ranking" and target.lt(0).any()):
+            raise ValueError("Complete settled observations are required.")
+        recent[recipe.target_col] = target
+    elif not recent[recipe.target_col].isin(recipe.classes).all():
+        raise ValueError("Observed labels differ from the approved classes.")
+    return pd.concat([development[columns], recent], ignore_index=True)
 
 
 def forecast_next_period(run_dir, source, output):
@@ -223,7 +250,7 @@ def predict_new_data(run_dir, data, output, *, observed_source=None):
     study = read_json(Path(run_dir) / "pipeline_summary.json")
     reference = study.get("status") == "pending_operations"
     if Path(data).suffix.lower() != ".parquet":
-        if not reference:
+        if not reference and observed_source is None:
             return prediction.predict_new_data(run_dir, data, output)
         with TemporaryDirectory() as tmp:
             source = Path(tmp) / "input.parquet"
@@ -234,17 +261,16 @@ def predict_new_data(run_dir, data, output, *, observed_source=None):
     policy = pickle.loads(run.read("policy.pkl"))
     recipe = prediction.referee._frozen_recipe(run.recipe, policy, development)
     subsets = prediction.all_feature_subsets(development, recipe)
-    # Irregular observations require uploaded dates, but the approved history
-    # policy still applies. _predict filters settled events before each origin.
-    if (reference and observed_source and recipe.task == "regression"
-            and recipe.history_policy == "rolling_observed" and recipe.target_maturity_days in (0, "month_end")
-            and not (recipe.cohort_on_col or recipe.available_on_col or recipe.feature_available_on)):
-        development = _observed_history(observed_source, recipe, development)
+    # Both reviewed and deployed predictions use the same observed prefix.
+    # The frozen predictor filters settlement and publication strictly per origin.
+    if observed_source is not None and recipe.history_policy == "rolling_observed":
+        development = _observed_history(Path(observed_source), recipe, development,
+                                        search_only="rule_recommendation.json" in run.files)
     source, target = Path(data).resolve(strict=True), Path(output).absolute()
     target.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=target.parent) as tmp:
         dest = Path(tmp) / "predictions.csv"
-        memory_mb = plan_resources(0, len(recipe.feature_cols)).memory_mb
+        memory_mb = plan_resources(0, len(subsets["all_features"])).memory_mb
         config = dict(threads=1, memory_limit=f"{memory_mb}MB", temp_directory=tmp,
                       autoload_known_extensions=False, autoinstall_known_extensions=False)
         with duckdb.connect(config=config) as db:

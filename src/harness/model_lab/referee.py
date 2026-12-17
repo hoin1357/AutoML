@@ -919,7 +919,7 @@ def _search_development(development, recipe):
     if recipe.confirmation_fraction is not None:
         train, _ = static_confirmation_indices(development, recipe)
         return development.iloc[train]
-    if not recipe.confirmation_folds:
+    if not (recipe.confirmation_folds or recipe.cohort_on_col):
         return development
     return development.loc[_chronological_search_mask(development, recipe)]
 

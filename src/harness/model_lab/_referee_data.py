@@ -159,8 +159,15 @@ class Recipe:
 
     @property
     def search_end(self) -> pd.Timestamp | None:
-        """Exclusive boundary for both Search cohorts and their settled labels."""
+        """Exclusive cohort boundary; a decision may precede its cohort."""
         return self.confirmation_folds[0].validation_start if self.confirmation_folds else self.holdout_start
+
+    @property
+    def search_label_end(self) -> pd.Timestamp | None:
+        """First possible unseen decision, not the later confirmation cohort date."""
+        if self.cohort_max_lead_days is None:
+            return self.search_end
+        return self.search_end - pd.Timedelta(days=self.cohort_max_lead_days)
 
     @property
     def deployment_start(self) -> pd.Timestamp | None:
@@ -650,7 +657,7 @@ def _read_csv_frame(stream, recipe, search_only, preserve_source_rows, allow_chr
             if row:
                 yield row
 
-    chrono_search = search_only and recipe.confirmation_folds and recipe.cohort_column in headings
+    chrono_search = search_only and (recipe.confirmation_folds or recipe.cohort_on_col) and recipe.cohort_column in headings
     grouped_confirmation = recipe.confirmation_fraction is not None and recipe.split_mode == "group_kfold"
     split_column = recipe.group_col if grouped_confirmation else recipe.target_col
     static_search = search_only and recipe.confirmation_fraction is not None and split_column in headings
@@ -808,7 +815,7 @@ def _chronological_search_mask(frame, recipe, *, allow_holdout_rows=False):
     else:
         origins = _timestamp_series(frame.loc[selected, recipe.origin_col], nullable=False)
         settled = _target_maturity_times(origins, recipe.target_maturity_days)
-    return selected & settled.lt(recipe.search_end).reindex(frame.index, fill_value=False)
+    return selected & settled.lt(recipe.search_label_end).reindex(frame.index, fill_value=False)
 
 
 def _normalize_input_types(frame: pd.DataFrame, recipe: Recipe) -> None:
@@ -885,7 +892,7 @@ def prepare_frame(
         if recipe.confirmation_fraction is not None:
             train, _ = static_confirmation_indices(frame, recipe)
             frame = frame.iloc[train].copy()
-        elif recipe.confirmation_folds:
+        elif recipe.confirmation_folds or recipe.cohort_on_col:
             selected = _chronological_search_mask(
                 frame, recipe, allow_holdout_rows=allow_chronological_holdout_rows,
             )
@@ -1128,7 +1135,7 @@ def _make_time_folds(frame, recipe, windows, *, allow_empty=False):
             window.fold_id,
             _train_before(frame, recipe, window.train_end, strict=False),
             frame.loc[cohorts.between(window.validation_start, window.validation_end)
-                      & (outcomes < (recipe.search_end if window in recipe.folds else recipe.holdout_start))],
+                      & (outcomes < (recipe.search_label_end if window in recipe.folds else recipe.deployment_start))],
             window.train_end,
         )
         for window in windows

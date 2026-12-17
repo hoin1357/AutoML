@@ -221,3 +221,52 @@ def test_prediction_rejects_mixed_and_out_of_scope_rows_before_actions(tmp_path,
     future.write_text("phase,risk\n1,0.2\n1,0.9\n")
     result = predict_new_data(tmp_path, future, output)
     assert result["actions"] == 1 and result["rows"] == 2
+
+
+@pytest.mark.parametrize("explicit_clock", [False, True])
+def test_approved_rolling_predictions_use_only_prior_settled_and_published_observations(tmp_path, monkeypatch, explicit_clock):
+    from harness._pipeline_partition import partition_dataset
+
+    monkeypatch.setenv("HARNESS_REFEREE_LEDGER", str(tmp_path / "ledger"))
+    monkeypatch.setattr(studio_prediction, "_BATCH_ROWS", 1)
+    root, source = tmp_path / "run", tmp_path / "input.csv"
+    with source.open("w", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(["day", "published", "x", "y"] + (["settled"] if explicit_clock else []))
+        for i in range(1, 21):
+            published = 20 if i == 18 else i
+            writer.writerow([f"2025-01-{i:02}", f"2025-01-{published:02}", 0, i]
+                            + ([f"2025-01-{i+1:02}"] if explicit_clock else []))
+    clock = {"target_on_column": "settled"} if explicit_clock else {"target_maturity_days": 1}
+    split = partition_dataset(source, root, target="y", time_column="day", holdout_start="2025-01-17", **clock)
+    recipe = dict(
+        task="regression", split_mode="chronological", origin_col="day", target_col="y", feature_cols=["x"],
+        available_on_col="published", history_policy="rolling_observed",
+        temporal_rule_baselines={"recent": {"operation": "trailing_mean", "periods": 1}},
+        folds=[dict(train_end="2025-01-07", validation_start="2025-01-08", validation_end="2025-01-10")],
+        confirmation_folds=[dict(train_end="2025-01-11", validation_start="2025-01-12", validation_end="2025-01-14")],
+        holdout_start=split.holdout_start, holdout_sha256=split.holdout_sha256,
+        **({"target_on_col": "settled"} if explicit_clock else clock),
+    )
+    run = root / "07_design_run/rule_evaluation"
+    recommendation = referee.evaluate_search_rules(recipe, split.development_path)
+    referee.freeze_search_rule(recipe, split.development_path, run, expected_recommendation=recommendation)
+    receipt = referee.freeze_and_evaluate_holdout(run, split.holdout_path, approve_rule=True)
+    assert receipt["deployment_recommendation"] == "deploy_rule"
+    original = (run / "holdout.json").read_bytes()
+    (root / "pipeline_summary.json").write_text(json.dumps(dict(status="deploy_rule", deployment_recommendation="deploy_rule")))
+    split.holdout_path.unlink()
+    future = tmp_path / "new.csv"
+    future.write_text("day,published,x\n2025-01-20,2025-01-20,0\n2025-01-22,2025-01-22,0\n2025-01-17,2025-01-17,0\n")
+    for kind in ("csv", "parquet"):
+        observed, data = source.with_suffix("." + kind), future.with_suffix("." + kind)
+        if kind == "parquet":
+            prepare_parquet([source], observed)
+            prepare_parquet([future], data)
+        dest = tmp_path / f"result_{kind}.csv"
+        studio_prediction.predict_new_data(root, data, dest, observed_source=observed)
+        # 18 published on 20; 19 settled on 20; neither is known before 20.
+        # At the first decision use only Search history, not Confirmation.
+        rows = list(csv.DictReader(dest.read_text(encoding="utf-8-sig").splitlines()))
+        assert [float(row["prediction"]) for row in rows] == [17, 20, 10]
+    assert (run / "holdout.json").read_bytes() == original
