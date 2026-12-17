@@ -32,6 +32,21 @@ with “나머지 조건은 그대로입니다” passes. Match the “remaining
 reference independently from the requested edit, without confusing “keep
 the inputs unchanged” or a refusal with permission.
 
+## Withdrawing an input exclusion is not cancelling the study
+
+In the fixed assisted Balance run, the customer explicitly cancelled only
+the earlier condition excluding two inputs. The stop predicate treated
+that sentence as cancelling work; the next linked clarification lost the
+revision schema. An otherwise matching full counteroffer was also rejected,
+and QA stopped that run during intake. That recorded candidate remains
+unchanged and did not reach modeling.
+
+The follow-up interprets a cancellation of an explicit exclusion condition
+only as non-stopping. A new offer still needs the existing exact input set
+or named evidence, retained exclusions, unmodified unrelated terms, and
+separate final acceptance. A bare or project-level cancellation, incomplete
+scope, a negated cancellation, and post-cutoff inputs still fail.
+
 ## Independent equivalence regression
 
 The interactive intake test uses two synthetic transcripts and test-only

@@ -176,7 +176,7 @@ class _ScopeAdjustment:
         # edit. It cannot accept a proposal or override an intervening refusal.
         original = self.displayed_reply(turns, latest=False)
         if (original and original[1] == "revise" and all(
-                not turn.get("scope_response") and not _STOP.search(_normalize(turn["text"]))
+                not turn.get("scope_response") and not _stops_work(turn["text"])
                 and not _explicit_decline(turn["text"]) for turn in turns[self.prefix_size + 3::2])):
             return customer["turn_id"], "revise"
         return customer["turn_id"], None
@@ -816,7 +816,7 @@ def _revision_sentences(message):
 
 def _revision_clauses(message):
     """Find active clauses in a native revision, or None for a stop."""
-    if _STOP.search(_LIFT_INPUT_LIMIT.sub("", _normalize(message))):
+    if _stops_work(message):
         return None
     active, held = [], False
     for sentence in _revision_sentences(message):
@@ -1126,14 +1126,21 @@ def _removed_scope_values(previous, current, group):
 _INPUT_TOTAL = re.compile(rf"(?:총|합계|모두)\s*(\d+)\s*개(?:\s*{_INPUT_ATTRIBUTES})?")
 _INPUT_BINDING = re.compile(r'''[“"‘']([^“”"'‘’()\n]{2,60})[”"’']\s*\(([^()\n]+)\)''')
 _INPUT_EXCLUSION_RELEASE = re.compile(
-    r"(?<!\w)제외\s*(?:조건|제한)(?:을|를|은|는)?\s+"
-    r"(?:철회|해제)(?:합니다|할게요|하겠습니다|해\s*주세요)$"
+    r"(?<!\w)(?:제외(?:해\s*달라는)?|빼\s*달라는)\s*(?:조건|제한)(?:을|를|은|는)?\s+"
+    r"(?:철회|해제|취소)(?:합니다|할게요|하겠습니다|해\s*주세요)$"
 )
 _SMALL_KOREAN_COUNTS = dict(zip("한 두 세 네 다섯 여섯 일곱 여덟 아홉 열".split(), range(1, 11), strict=True))
 _CONFIRM_WHOLE_INPUT_SET = re.compile(
     r"(?:(\d{1,6}|" + "|".join(_SMALL_KOREAN_COUNTS) + r")\s*(?:가지|개)\s+)?"
     r"(?:모두|전부|다)\s+(.+)"
 )
+
+
+def _stops_work(message):
+    # A cancellation with an explicit exclusion as its object is not a
+    # cancellation of the study. This alone never authorizes a particular input.
+    return any(_STOP.search(_INPUT_EXCLUSION_RELEASE.sub("", _LIFT_INPUT_LIMIT.sub("", clause)))
+               for clause in _revision_sentences(message))
 
 
 def _confirmed_input_set(previous, current, latest_clauses):
@@ -1241,7 +1248,7 @@ def _valid_exclusion_revision(previous, current, turns):
         return False
     clauses = [clause for turn in turns if turn["role"] == "customer" for clause in _input_clauses(turn["text"])]
     latest = _normalize(turns[-1]["text"])
-    if _STOP.search(_LIFT_INPUT_LIMIT.sub("", latest)) or _conditional_input_request(latest):
+    if _stops_work(latest) or _conditional_input_request(latest):
         return False
     latest_clauses = _input_clauses(turns[-1]["text"])
     requests = [clause for clause in latest_clauses
@@ -1294,7 +1301,7 @@ def _recorded_revision(payload, pending, turns, old, restored_inputs):
             if response["choice"] != "revise" or response["proposal_turn_id"] != proposal_id:
                 return None
             break
-        if _STOP.search(_normalize(turn["text"])):
+        if _stops_work(turn["text"]):
             return False
         if _explicit_decline(turn["text"]):
             return None
@@ -1362,7 +1369,8 @@ def _recorded_revision(payload, pending, turns, old, restored_inputs):
     ))
     # Keeping the other terms is compatible with withdrawing a named input.
     # It does not authorize changes to the target, cost or comparison rule.
-    if keep_original and (not explicit_veto or any(
+    confirmed_inputs = bool(restored_inputs and _confirmed_input_set(old, current_scope, _input_clauses(messages[-1])))
+    if keep_original and (not (explicit_veto or confirmed_inputs) or any(
             terms.get(key) != value for key, value in old["decision_terms"].items() if key != "signal_columns"
     )):
         return None
@@ -1441,8 +1449,7 @@ def _recorded_revision(payload, pending, turns, old, restored_inputs):
             condition = _request_words(clause)
             if condition and len(condition & change_words) < min(2, len(condition)):
                 return False
-    if (len(messages) > 1 and not _plain_acceptance(messages[-1], turns[-2]["text"])
-            and not (restored_inputs and _confirmed_input_set(old, current_scope, _input_clauses(messages[-1])))):
+    if len(messages) > 1 and not confirmed_inputs and not _plain_acceptance(messages[-1], turns[-2]["text"]):
         current = focus(clauses[-1])
         answer = _normalize(messages[-1]).rstrip(".!? ")
         if (not current or (not _REQUEST.search(answer) and answer not in direction
