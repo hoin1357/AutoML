@@ -15,7 +15,7 @@ from .objectives import _binary_threshold, _label_indices, _normalize_prediction
 from .pipeline import ModularPipeline, _fold_context, _split_config, predict_modular_pipeline
 from .postprocessing import apply_postprocessor, fit_postprocessor
 from .tuning import (
-    _aggregate_selection, _selection_contract, _selection_costs, _selection_fold,
+    _aggregate_selection, _eligible_calibration_folds, _selection_contract, _selection_costs, _selection_fold,
     _selection_threshold_policy, _validation_mask, inner_splits,
 )
 
@@ -106,10 +106,10 @@ def _calibration_oof(train, target_col, specs, classes, context, *, seed, n_spli
         n_splits=context.get('n_splits', n_splits), seed=context.get('seed', seed),
         calibration_fraction=context.get('calibration_fraction', 0.3), **clock_options,
     )
-    positions = _validation_folds(train, [(fold.train.index, fold.evaluation.index) for fold in folds], context)
-    if not positions:
+    folds = _eligible_calibration_folds(folds, _validation_mask(train, context))
+    if not folds:
         return None
-    partitions = [(train.iloc[fit], train.iloc[held]) for fit, held in positions]
+    partitions = [(train.iloc[fold.train.index], train.iloc[fold.evaluation.index]) for fold in folds]
     labels = np.concatenate([held[target_col].to_numpy() for _, held in partitions])
     predictions = [np.concatenate([_fit_predict(train, fit, held, target_col, spec, context)
                                    for fit, held in partitions]) for spec in specs]

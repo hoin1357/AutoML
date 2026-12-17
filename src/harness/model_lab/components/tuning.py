@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 from copy import deepcopy
+from dataclasses import replace
 
 import numpy as np
 import pandas as pd
@@ -211,6 +212,23 @@ def _validation_mask(frame, context, *, origin_col=None, available_on_col=None):
                      *_context_value(context, 'auxiliary_target_cols', ())),
     ))
     return primary_slice_mask(visible, spec)
+
+
+def _eligible_calibration_folds(folds, eligible):
+    """Use the same held rows for predictions, labels, tie-break IDs and capacity.
+
+    Fold geometry carries positional indices into the unfiltered split source.
+    Keep training wide; if every held slice is empty, use the Bayes fallback.
+    """
+    if eligible is None:
+        return folds
+    selected = []
+    for fold in folds:
+        held = fold.evaluation
+        rows = held.iloc[eligible[held.index.to_numpy()]]
+        if not rows.empty:
+            selected.append(replace(fold, evaluation=rows))
+    return selected
 
 
 _LEGACY_REGRESSION_METRICS = {'mse', 'huber', 'quantile'}
@@ -515,14 +533,11 @@ def tune_estimator(frame, y, *, estimator_id='hist_gbdt', task='regression', obj
                 calibration_fraction=_context_value(context, 'calibration_fraction', 0.3),
                 **geometry_options,
             )
+            calibration_sets = _eligible_calibration_folds(calibration_sets, eligible)
             limits = calibration_capacity(calibration_sets, capacity, geometry_options.get('origin_col'),
                                           'row_id' if row_ids is not None else None)
             for fold in calibration_sets:
-                held = fold.evaluation.index.to_numpy()
-                if eligible is not None:
-                    held = held[eligible[held]]
-                if len(held):
-                    calibration.append(prepare(fold.train.index.to_numpy(), held))
+                calibration.append(prepare(fold.train.index.to_numpy(), fold.evaluation.index.to_numpy()))
         prepared.append((train, valid, prepare(train, valid), calibration, limits))
     if not prepared:
         if eligible is not None:
