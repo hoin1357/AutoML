@@ -110,7 +110,7 @@ class _Session:
         return DesignBudget(research_mode=self.meta.get("research_mode", "guided"),
                             max_tokens=tokens, max_runtime_seconds=seconds, allow_library_install=False,
                             reserve_finalization=not self.meta.get("search_only", False),
-                            search_only=self.meta.get("search_only", False), challenge_early_promote=True)
+                            search_only=self.meta.get("search_only", False))
 
     def eda_turns_left(self, remaining):
         """Keep roughly half the post-split budget for design, using observed costs."""
