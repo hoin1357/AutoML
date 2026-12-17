@@ -232,12 +232,26 @@ def _confirmation_is_claimed(recipe):
     return any(path.exists() for path in _holdout_ledger_paths("confirmations", recipe.holdout_digests))
 
 
+@contextmanager
+def _assessment_lock(digests):
+    """Serialize assessments for the same aliases without creating a score directory."""
+    with ExitStack() as locks:
+        for path in _holdout_ledger_paths("assessment-locks", digests):
+            locks.enter_context(ledger_lock(path))
+        yield
+
+
 def _claim_confirmation(recipe, **binding):
     paths = _holdout_ledger_paths("confirmations", recipe.holdout_digests)
-    try:
-        _write_holdout_bindings(paths, binding)
-    except FileExistsError:
-        raise ValueError("This holdout already has a winner claimed for Hidden Confirmation.") from None
+    # A pre-existing rule evaluation cannot be followed by another assessment.
+    with _assessment_lock(recipe.holdout_digests):
+        holdouts = _holdout_ledger_paths("holdouts", recipe.holdout_digests)
+        if any(path.exists() for path in holdouts):
+            raise ValueError("This holdout has already been claimed for its one-time official evaluation.")
+        try:
+            _write_holdout_bindings(paths, binding)
+        except FileExistsError:
+            raise ValueError("This holdout already has a winner claimed for Hidden Confirmation.") from None
     return _ledger() / "confirmations" / f"{recipe.holdout_sha256}.json"
 
 
@@ -272,7 +286,9 @@ class HoldoutTicket:
 
     @contextmanager
     def locked(self):
-        with ExitStack() as locks:
+        # Retain the legacy claim locks in addition to serializing against
+        # Confirmation; established ledgers keep their original lock names.
+        with _assessment_lock((self.holdout_sha256, self.holdout_identity_sha256)), ExitStack() as locks:
             for path in self.claim_paths:
                 locks.enter_context(ledger_lock(path))
             yield
@@ -1149,6 +1165,8 @@ def evaluate_search_rules(recipe, development, *, allow_chronological_holdout_ro
 def freeze_search_rule(recipe, development, output_dir, *, expected_recommendation):
     """Freeze the qualified Search rule for official Holdout scoring."""
     recipe_bytes, document, recipe = _read_recipe(recipe)
+    if _confirmation_is_claimed(recipe):
+        raise ValueError("A Search rule cannot replace a candidate after independent Confirmation has started.")
     development, _ = _development_input(development, legacy_dataframe=True)
     search, digest = _prepare_development(document, recipe, development, search_only=True, register=False)
     recipe = resolve_classes(recipe, search)
@@ -1564,7 +1582,8 @@ def run_development(
     if search_run_dir is not None:
         development, content = _development_input(development)
         report, search_manifest = _confirmation_search(search_run_dir, source_bytes, document, _digest(content), recipe)
-        claim = _claim_confirmation(recipe, search_manifest_sha256=search_manifest)
+        claim = _claim_confirmation(recipe, search_manifest_sha256=search_manifest,
+                                    recipe_sha256=_digest(recipe_bytes))
         if recipe.task in {"binary", "multiclass"} and not recipe.classes:
             recipe = resolve_classes(recipe, prepare_frame(development, recipe, search_only=True))
         frame = prepare_frame(development, recipe)
@@ -1633,7 +1652,7 @@ def run_development(
                         snapshots["search_oof_cache.json"] = cache.to_bytes()
                         report["oof_cache_status"] = "available"
             report["search_qualified"] = search_qualified
-            report["development_sha256"] = development_digest
+        report["development_sha256"] = development_digest
     if stage is not None:
         report["stage"] = stage
     if family_id is not None:
@@ -1763,6 +1782,57 @@ def _save_holdout_result(ticket, result, rows):
         publish_staged_directory(staged, checkpoint)
 
 
+def _confirmed_result(recipe, files, report):
+    """Authenticate the report's completed assessment against the private one-shot ledger."""
+    assessment = report.get("confirmation")
+    if not isinstance(assessment, dict) or assessment.get("evaluated") is not True:
+        raise ValueError("No completed independent Confirmation was recorded for this run.")
+    paths = _holdout_ledger_paths("confirmations", recipe.holdout_digests)
+    primary = _ledger() / "confirmations" / f"{recipe.holdout_sha256}.json"
+    claim_bytes = read_artifact_bytes(primary)
+    claim = json.loads(claim_bytes)
+    if any(read_artifact_bytes(path) != claim_bytes for path in paths):
+        raise ValueError("Independent Confirmation alias bindings do not match.")
+    if report.get("stage") == "confirmation":
+        # Match the prior Search run already authenticated when the claim was
+        # issued. Do not open any Search or Confirmation input data here.
+        search_digest = claim.get("search_manifest_sha256", "") if isinstance(claim, dict) else ""
+        if not isinstance(search_digest, str) or not re.fullmatch("[0-9a-f]{64}", search_digest):
+            raise ValueError("Independent Confirmation has no matching Search claim.")
+        encoded = read_artifact_bytes(_ledger() / "runs" / f"{search_digest}.json")
+        if _digest(encoded) != search_digest:
+            raise ValueError("Independent Confirmation Search claim is invalid.")
+        search_files = json.loads(encoded)["files"]
+        bound_recipe = claim.get("recipe_sha256", search_files.get("recipe.json"))
+        if (search_files.get("candidate_pipeline.py") != files.get("candidate_pipeline.py")
+                or bound_recipe != files.get("recipe.json")):
+            raise ValueError("Independent Confirmation was claimed for a different candidate or recipe.")
+    elif claim != {"candidate_sha256": files.get("candidate_pipeline.py"),
+                  "development_sha256": report.get("development_sha256")}:
+        raise ValueError("Independent Confirmation was claimed for a different candidate or development input.")
+    if read_artifact_bytes(primary.with_suffix(".result.json")) != _json_bytes(assessment):
+        raise ValueError("Independent Confirmation report differs from its trusted result.")
+    return assessment
+
+
+def _probe_passed(record):
+    if not isinstance(record, dict):
+        return False
+    error = record.get("max_error")
+    return record.get("passed") is True and type(error) in (int, float) and 0 <= error <= TOLERANCE
+
+
+def _confirmation_eligible(recipe, assessment, report):
+    scores = assessment.get("metrics") or {}
+    return (assessment.get("passed") is True and report["status"] == "QUALIFIED"
+            and report.get("pre_holdout_recommendation", report.get("deployment_recommendation")) == "deploy_ml"
+            and _passes(recipe, scores) and _passes_gain(recipe, scores)
+            and _probe_passed(assessment.get("leakage_check"))
+            and _probe_passed(assessment.get("reproducibility"))
+            and _probe_passed(report.get("leakage_checks", report.get("leakage_check")))
+            and _probe_passed(report.get("reproducibility")))
+
+
 def _verified_holdout_run(run_dir, approve_rule):
     files, manifest_digest = _open_run(run_dir, check_engine=True)
     _restore_modules(run_dir, manifest_digest=manifest_digest)
@@ -1822,6 +1892,14 @@ def freeze_and_evaluate_holdout(run_dir, holdout_path, *, approve_rule=False, _f
             return _publish_holdout(run_dir, ticket, state, _forward_binding, verify_files=files)
         if any((run_dir / name).exists() for name in ("holdout.json", "evaluation.json", "holdout_rows.csv")):
             raise ValueError("An official Holdout artifact already exists without its trusted result.")
+        if _confirmation_is_claimed(recipe) and decision != "deploy_ml":
+            raise ValueError("A Search rule cannot replace a candidate after independent Confirmation has started.")
+        if decision == "deploy_ml" and (
+            recipe.confirmation_folds or recipe.confirmation_fraction is not None or _confirmation_is_claimed(recipe)
+        ):
+            assessment = _confirmed_result(recipe, files, report)
+            if not _confirmation_eligible(recipe, assessment, report):
+                raise ValueError("Official Holdout scoring requires passing the registered independent Confirmation gates.")
         source = (_snapshot(run_dir, files, "candidate_pipeline.py").decode("utf-8-sig")
                   if "candidate_pipeline.py" in files else None)
         development = pickle.loads(_snapshot(run_dir, files, "development.pkl"))
@@ -1928,6 +2006,9 @@ def _score_holdout(recipe, development, policy, report, decision, source, model_
     result = {
         "status": "OFFICIAL_HOLDOUT_SCORED", "task": recipe.task,
         "pre_holdout_recommendation": decision, "deployment_recommendation": verdict,
+        # This is statistical eligibility under the registered criteria;
+        # a task-specific interpretation is not a scorer decision.
+        "assessment_eligible": all(gate_results.values()),
         "official_gate_results": gate_results,
         "seal": seal, "strongest_baseline": best_rule, "deployed_rule": report["deployed_rule"], "metrics": official,
         "delivery_disclosure": delivery_disclosure(recipe),
@@ -1989,6 +2070,83 @@ def _score_holdout(recipe, development, policy, report, decision, source, model_
             "file": "holdout_rows.csv", "sha256": _digest(rows_content), "row_count": len(scored),
         }
     return result, rows_content
+
+
+def study_decision_evidence(run_dir, *, phase):
+    """Return finite aggregates for the dedicated post-assessment role only.
+
+    Does not evaluate, recover, publish, choose a candidate or read any input
+    rows. Neither a model nor a plan may be revised using these assessments.
+    """
+    if phase not in {"confirmation", "holdout"}:
+        raise ValueError("Only an independent assessment has post-study evidence.")
+    run_dir = Path(run_dir)
+    files, manifest = _open_run(run_dir)
+    recipe = parse_recipe(json.loads(_snapshot(run_dir, files, "recipe.json")))
+    report = json.loads(_snapshot(run_dir, files, "report.json"))
+    primary = _primary_metric(recipe)
+    if phase == "confirmation":
+        assessed = _confirmed_result(recipe, files, report)
+        scores, baseline = assessed.get("metrics") or {}, assessed.get("strongest_baseline_metrics") or {}
+        passed = _confirmation_eligible(recipe, assessed, report)
+    else:
+        decision = report.get("pre_holdout_recommendation", report.get("deployment_recommendation"))
+        if decision not in {"deploy_ml", "deploy_rule"} or report["status"] != "QUALIFIED":
+            raise ValueError("No authorized official Holdout run was recorded.")
+        ticket = HoldoutTicket(
+            manifest, recipe.holdout_sha256, files.get("candidate_pipeline.py"), files["recipe.json"],
+            files["model.joblib" if decision == "deploy_ml" else "policy.pkl"], recipe.holdout_identity_sha256,
+        )
+        # The normal Studio assessment has no forward comparison binding. An
+        # interrupted or pending ledger is not a completed decision packet.
+        state = ticket.state(None)
+        encoded = read_artifact_bytes(run_dir / "holdout.json")
+        assessed = json.loads(encoded)
+        gates = assessed.get("official_gate_results")
+        if (not state or state["status"] != "committed" or state.get("result_sha256") != _digest(encoded)
+                or read_artifact_bytes(run_dir / "evaluation.json") != encoded
+                or read_artifact_bytes(ticket.checkpoint / "holdout.json") != encoded
+                or assessed.get("seal") != ticket.seal or assessed.get("status") != "OFFICIAL_HOLDOUT_SCORED"
+                or assessed.get("primary_metric") != primary or not isinstance(gates, dict) or not gates
+                or any(type(value) is not bool for value in gates.values())):
+            raise ValueError("No matching committed official Holdout assessment is available.")
+        scores = assessed["metrics"]
+        baseline = assessed["strongest_baseline_result"]["metrics"]
+        passed = all(gates.values())
+        if (assessed.get("assessment_eligible", passed) is not passed
+                or assessed.get("deployment_recommendation") != (decision if passed else "hold_needs_data_or_enrichment")):
+            raise ValueError("The official Holdout outcome is inconsistent with its recorded gates.")
+
+    evidence = []
+
+    def add(kind, code, value):
+        evidence.append({"evidence_id": f"{phase}.{code}", "kind": kind, "code": code, "value": value})
+
+    def metric(code, value, low=-1e12, high=1e12):
+        if type(value) in (int, float) and low <= value <= high:
+            add("metric_summary", code, value)
+
+    current, reference, gain = scores.get(primary), baseline.get(primary), scores.get("baseline_gain")
+    add("study_status", "assessment_completed", bool(scores))
+    add("study_status", "assessment_passed", bool(passed))
+    add("diagnostic", "primary_metric_available", type(current) in (int, float) and -1e12 <= current <= 1e12)
+    if type(gain) in (int, float) and -1e12 <= gain <= 1e12:
+        add("diagnostic", "baseline_improvement_observed", gain > 0)
+    if phase == "confirmation" and "leakage_check" in assessed:
+        add("diagnostic", "leakage_checks_passed",
+            _probe_passed(report.get("leakage_checks", report.get("leakage_check"))))
+    if phase == "confirmation" and "reproducibility" in assessed:
+        add("diagnostic", "reproducibility_passed", _probe_passed(report.get("reproducibility")))
+    metric("candidate_primary_score", current)
+    metric("baseline_primary_score", reference)
+    metric("baseline_gain", gain)
+    if recipe.task == "binary":
+        recall = scores.get("recall")
+        if type(recall) in (int, float) and 0 <= recall <= 1:
+            metric("recall", recall, 0, 1)
+            metric("miss_rate", 1 - recall, 0, 1)
+        metric("false_alarm_rate", scores.get("false_alarm_rate"), 0, 1)
+    return evidence
 
 
 def build_referee_feedback(run_dir, *, search_only=False):
