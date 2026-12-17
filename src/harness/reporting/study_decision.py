@@ -137,6 +137,58 @@ class StudyDecision(Contract):
         return values
 
 
+# Model-selected references can choose a grounded explanation; they cannot
+# insert instructions, a threshold change, or a new measured claim.
+_REASON_FACTS = {
+    "baseline_improvement_observed": (
+        "기존 비교 기준보다 개선됐다는 근거를 확인하지 못했습니다.",
+        "기존 비교 기준보다 개선된 점은 확인했습니다.",
+    ),
+    "primary_metric_available": (
+        "합의한 주요 지표의 결과가 확인되지 않았습니다.",
+        "합의한 주요 지표의 결과는 확인했습니다.",
+    ),
+    "leakage_checks_passed": (
+        "정보 사용 조건 검사에서 해결할 점이 남았습니다.",
+        "정보 사용 조건 검사는 통과했습니다.",
+    ),
+    "reproducibility_passed": (
+        "결과가 다시 나오는지 확인하지 못했습니다.",
+        "결과가 다시 나오는지는 확인했습니다.",
+    ),
+    "data_coverage_incomplete": (
+        "자료 범위에 부족이 있다는 결과는 기록되지 않았습니다.",
+        "필요한 범위에 자료가 부족하다는 점을 확인했습니다.",
+    ),
+    "required_inputs_unavailable": (
+        "필수 입력이 빠졌다고 확인되지 않았습니다.",
+        "필요한 입력을 확보하지 못했습니다.",
+    ),
+}
+
+
+def _unapproved_reason(packet: StudyDecisionInput, decision: StudyDecision) -> str:
+    facts = packet.facts()
+    if packet.phase == "input_review":
+        lead = "현재 입력 조건으로는 이 연구의 모형을 업무에 사용하도록 권하지 않습니다."
+    elif not facts.get("assessment_completed"):
+        lead = "평가를 마치지 못해 이 연구의 모형을 업무에 사용할 근거가 없습니다."
+    elif not facts.get("assessment_passed"):
+        assessment = "확인 평가" if packet.phase == "confirmation" else "독립 평가"
+        lead = f"{assessment} 기준을 충족하지 못해 이 연구의 모형을 업무에 사용하도록 권하지 않습니다."
+    elif facts.get("operational_conditions_pending") is True:
+        lead = "독립 평가 기준은 충족했지만 운영 조건이 남아 이 연구의 모형을 업무에 사용하도록 권하지 않습니다."
+    else:
+        lead = "운영 조건 충족 여부를 확인하지 못해 이 연구의 모형을 업무에 사용하도록 권하지 않습니다."
+
+    by_id = {item.evidence_id: item for item in packet.evidence}
+    for reference in decision.evidence_refs:
+        item = by_id[reference]
+        if item.code in _REASON_FACTS:
+            return f"{lead} {_REASON_FACTS[item.code][int(item.value)]}"
+    return lead
+
+
 def validate_study_decision(packet: StudyDecisionInput, decision_dict: dict) -> StudyDecision:
     """Revalidate a saved selection against its exact evidence without contacting a model."""
     packet = StudyDecisionInput.model_validate(packet.model_dump(mode="json"))
@@ -150,6 +202,12 @@ def validate_study_decision(packet: StudyDecisionInput, decision_dict: dict) -> 
     if packet.facts().get("assessment_passed") is not True and _ASSESSMENT_PASS.search(decision.reason):
         raise ValueError("Decision asserts an assessment result that was not verified.")
     validate_output(decision.model_dump(), _INSTRUCTION)
+    if not packet.can_recommend_use():
+        # This validated result is what both the live report builder and the
+        # saved-advice recovery path publish. Raw proposal prose stays out.
+        decision = StudyDecision.model_validate({
+            **decision.model_dump(), "reason": _unapproved_reason(packet, decision),
+        })
     return decision
 
 

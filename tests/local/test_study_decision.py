@@ -52,7 +52,9 @@ def test_failed_confirmation_asks_once_with_only_allowlisted_facts_and_reference
     packet = assessment()
     transport = Capture(choice())
     result, status = request_study_decision(transport, packet)
-    assert status == "completed" and result == choice()
+    assert status == "completed"
+    assert result["action"] == choice()["action"] and result["evidence_refs"] == choice()["evidence_refs"]
+    assert "확인 평가 기준" in result["reason"] and result["reason"] != choice()["reason"]
     context, = transport.contexts
     assert context.role == "study_decision" and context.schema_name == "StudyDecision"
     assert context.timeout_seconds == 90 and not context.brief
@@ -99,6 +101,58 @@ def test_saved_advice_uses_currently_sealed_packet_and_no_transport():
         validate_study_decision(assessment("holdout", True, True), value)
     with pytest.raises(ValueError, match="unknown evidence"):
         validate_study_decision(assessment(), value)
+
+
+@pytest.mark.parametrize(("phase", "passed", "pending", "state", "expected"), [
+    ("confirmation", False, None, "confirmation_failed", "확인 평가 기준을 충족하지 못해"),
+    ("holdout", False, False, "hold_needs_data_or_enrichment", "독립 평가 기준을 충족하지 못해"),
+    ("holdout", True, True, "pending_operations", "운영 조건이 남아"),
+    ("holdout", True, None, "pending_operations", "운영 조건 충족 여부를 확인하지 못해"),
+])
+def test_unapproved_advice_cannot_publish_indirect_use_in_json_or_report(phase, passed, pending, state, expected):
+    from harness.reporting.customer_report import (
+        CustomerFeedbackReport, render_customer_report_html, render_customer_report_markdown,
+    )
+
+    packet = assessment(phase, passed, pending)
+    raw_reason = "현재 모형을 업무에 우선 써 주세요."
+    proposal = choice("request_new_information", f"{phase}.baseline_improvement_observed", raw_reason)
+    transport = Capture(proposal)
+    choice_for_report, status = request_study_decision(transport, packet)
+    assert status == "completed" and len(transport.contexts) == 1
+    assert choice_for_report["action"] == proposal["action"]
+    assert choice_for_report["evidence_refs"] == proposal["evidence_refs"]
+    reason = choice_for_report["reason"]
+    assert expected in reason and "업무에 사용하도록 권하지 않습니다." in reason
+    assert "기존 비교 기준보다 개선됐다는 근거를 확인하지 못했습니다." in reason
+    # A stored raw proposal is reprojected by the same validator during recovery.
+    assert validate_study_decision(packet, proposal).model_dump() == choice_for_report
+    assert validate_study_decision(packet, choice_for_report).model_dump() == choice_for_report
+
+    report = CustomerFeedbackReport(
+        report_title="업무 연구", service_name="테스트", recommendation_code=state,
+        recommendation_headline="결과 확인", official_model_name="모형", strongest_rule_name="기존 방식",
+        primary_metric_name="오차", evaluation_window_summary="검증 구간", timestamp_notice="기록 시점",
+        holdout_scored=phase == "holdout", deployment_conditions=["추가 운영 점검"] if pending else [],
+        study_decision={"status":status, "phase":phase, "decision":choice_for_report},
+    )
+    for rendered in (report.model_dump_json(), render_customer_report_markdown(report), render_customer_report_html(report)):
+        assert raw_reason not in rendered and reason in rendered
+
+
+def test_unfinished_and_input_review_advice_neither_approve_use_nor_invent_gates():
+    cases = (
+        (StudyDecisionInput(phase="holdout", evidence=[fact("holdout", "assessment_completed", False)]),
+         "holdout.assessment_completed", "평가를 마치지 못해"),
+        (StudyDecisionInput(phase="input_review", evidence=[
+            fact("input_review", "required_inputs_unavailable", True, "data_coverage")
+        ]), "input_review.required_inputs_unavailable", "현재 입력 조건으로는"),
+    )
+    for packet, evidence, expected in cases:
+        original = choice("request_new_information", evidence, "기존 흐름에서 바로 모형을 이용해 주세요.")
+        result = validate_study_decision(packet, original)
+        assert expected in result.reason and result.reason != original["reason"]
+        assert result.evidence_refs == [evidence]
 
 
 def test_advice_never_retries_a_provider_or_treats_missing_scope_as_evidence():
