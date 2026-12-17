@@ -394,6 +394,21 @@
           },
           "type": "array"
         },
+        "input_scope": {
+          "anyOf": [
+            {
+              "enum": [
+                "only_listed",
+                "eligible_discretion"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "합의한 열로 제한하면 only_listed, 다른 적격 입력을 검토할 수 있으면 eligible_discretion. 미정이면 null."
+        },
         "outcome_columns": {
           "items": {
             "$ref": "#/$defs/DecisionColumn"
@@ -605,6 +620,7 @@
         "outcome_columns",
         "accepted_external_tables",
         "rejected_external_tables",
+        "input_scope",
         "alternative_outcomes",
         "approved_public_sources",
         "capacity",

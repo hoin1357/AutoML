@@ -38,6 +38,9 @@ class DecisionTerms(Contract):
     comparison: str
     grain_columns: list[DecisionColumn]
     signal_columns: list[DecisionColumn]
+    input_scope: Literal["only_listed", "eligible_discretion"] | None = Field(
+        default=None, description="합의한 열로 제한하면 only_listed, 다른 적격 입력을 검토할 수 있으면 eligible_discretion. 미정이면 null.",
+    )
     outcome_columns: list[DecisionColumn]
     alternative_outcomes: list[DecisionColumn] | None = Field(
         default=None, description="고객이 별도 개발 연구를 허용한 수치 결과만 지정합니다. outcome_columns에도 포함하고 주결과 한 개를 남깁니다. 없으면 null입니다.",
@@ -279,6 +282,10 @@ def render_consultation_offer(payload: dict, *, legacy_label: bool = False) -> s
     if all(terms.get(key) is None for key in ("miss_cost", "false_alarm_cost", "under_cost", "over_cost")):
         lines.append("오차별 비용 수치 — 정하지 않음")
     lines.append("처음 요청 유지" if terms["keep_original"] else "처음 요청의 범위를 조정")
+    if terms.get("input_scope") == "only_listed":
+        lines.append("입력 범위 — 여기 명시한 입력만 사용")
+    elif terms.get("input_scope") == "eligible_discretion":
+        lines.append("입력 범위 — 제외 조건을 지키며 다른 사전 입력도 검토")
     for key, label in (("grain_columns", "단위를 구분할 열"), ("signal_columns", "입력"), ("outcome_columns", "결과")):
         if terms[key]:
             lines.append(f"{label} — " + ", ".join(f"{item['table_id']}.{item['column']}" for item in terms[key]))

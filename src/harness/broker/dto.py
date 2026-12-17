@@ -527,3 +527,27 @@ def consultation_revision_schema(schema: dict) -> dict:
             "payload": {"anyOf": [revised, {"$ref": "#/$defs/ConsultationQuestions"}]},
         },
     }
+
+def interactive_consultation_schema(schema: dict, *, revision: bool) -> dict:
+    """Add evidence to a meaning-based counteroffer without changing archived schemas."""
+    from .consultation_intent import Evidence, RevisionEvidence
+
+    properties = schema["properties"]
+    definitions = schema["$defs"]
+    payload = properties["payload"]
+    options = list(payload.get("anyOf", [payload]))
+    definitions["ConsultationEndEvidence"] = Evidence.model_json_schema()
+    if revision and "properties" in options[0]:
+        proof = RevisionEvidence.model_json_schema()
+        for name, definition in proof.pop("$defs", {}).items():
+            definitions.setdefault(name, definition)
+        definitions["ConsultationRevisionEvidence"] = proof
+        edit = options[0]
+        edit["required"].append("intent")
+        edit["properties"]["intent"] = {"$ref": "#/$defs/ConsultationRevisionEvidence"}
+        # The role may add a denial but cannot remove it. The host sets source permissions.
+        fields = edit["properties"]["changes"]["items"]["properties"]["field"]["enum"]
+        fields.remove("decision_terms.approved_public_sources")
+    properties["action"]["enum"].append("end_consultation")
+    properties["payload"] = {"anyOf": [*options, {"$ref": "#/$defs/ConsultationEndEvidence"}]}
+    return schema

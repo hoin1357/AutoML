@@ -13,7 +13,7 @@ from pydantic import ValidationError
 from harness import _llm_json
 from harness.contracts.consultation import _scope_keys, explicit_acceptance, render_consultation_offer, validate_consultation_scope
 
-from . import injection_guard
+from . import consultation_intent, injection_guard
 from .capabilities import DATA_KINDS
 from .column_eligibility import column_input_exclusion
 from .context import ContextBuilder, RoleArtifact, RoleContext, RoleScope
@@ -82,6 +82,10 @@ _SCOPE_FIELDS = (
 _LEGACY_CONSULTATION_FIELDS = {"questions", "customer_brief", "ready_for_ontology", "ready_for_training", "open_questions"}
 
 _REVISION_CONTEXTS = {"5": "5", "6": "6", UNTRUSTED_DATA_CONTEXT_VERSION: "6"}
+
+
+def _semantic_consultation(state) -> bool:
+    return state.get("awaiting_offer") is True and state.get("semantic_consultation") is True
 
 
 def _scope_signature(payload: dict) -> str:
@@ -156,9 +160,11 @@ class _ScopeAdjustment:
             choice = "accept" if _plain_acceptance(reply["text"], offered["text"]) else None
         return reply["turn_id"], choice
 
-    def latest_revision_reply(self, turns):
+    def latest_revision_reply(self, turns, *, semantic_proposals=False):
         immediate = self.displayed_reply(turns)
         if immediate is not None or self.clarification is None:
+            if immediate and semantic_proposals and not turns[-1].get("scope_response"):
+                return immediate[0], None
             return immediate
         size, prefix_hash, questions = self.clarification
         if len(turns) != size + 2 or digest(turns[:size]) != prefix_hash:
@@ -175,9 +181,11 @@ class _ScopeAdjustment:
         # A reply to a linked clarification continues the customer's explicit
         # edit. It cannot accept a proposal or override an intervening refusal.
         original = self.displayed_reply(turns, latest=False)
+        stopped = consultation_intent.stop_command if semantic_proposals else _stops_work
         if (original and original[1] == "revise" and all(
-                not turn.get("scope_response") and not _stops_work(turn["text"])
-                and not _explicit_decline(turn["text"]) for turn in turns[self.prefix_size + 3::2])):
+                not turn.get("scope_response") and not stopped(turn["text"])
+                and (semantic_proposals or not _explicit_decline(turn["text"]))
+                for turn in turns[self.prefix_size + 3::2])):
             return customer["turn_id"], "revise"
         return customer["turn_id"], None
 
@@ -266,13 +274,15 @@ class AutoMessageBroker:
                 context = context.for_consultation(proposal_turn_id=state["proposal_turn_id"])
             if scope.actor == "consultation" and state.get("awaiting_offer"):
                 turns = _consultation_turns(json.loads(context.messages[1][1])["artifacts"])
-                reply = pending.latest_revision_reply(turns) if pending else None
+                semantic = _semantic_consultation(state)
+                reply = pending.latest_revision_reply(turns, semantic_proposals=semantic) if pending else None
                 context = context.for_consultation(
                     revision=bool(reply and reply[1] in {"revise", "keep_original"}),
                     proposal_turn_id=turns[pending.prefix_size]["turn_id"] if pending and reply else None,
                     revision_scope=json.loads(pending.scope_signature) if pending and reply and pending.scope_signature else None,
                     visuals=json.loads(self.release.model_config_json).get("consultation_visuals", False),
                     public_research=state.get("public_research"),
+                    semantic_proposals=semantic,
                 )
             if scope.actor == "ontology" and "public_research" in state:
                 context = context.for_research(state["public_research"])
@@ -345,7 +355,8 @@ class AutoMessageBroker:
                 "action": "submit_consultation_handoff", "payload": payload,
             })
             _validate_meaning(handoff, context, pending, require_terms=True, extended_consultation=True,
-                              strict_question_fields=True, injection_risks=json.loads(context.input_risks_json))
+                              strict_question_fields=True, injection_risks=json.loads(context.input_risks_json),
+                              semantic_proposals=offer.get("consultation_policy") == consultation_intent.POLICY)
             del self._pending_directions[scope]
             return {"actor": scope.actor, "episode_id": scope.episode_id, "artifact_scope": offer["artifact_scope"],
                     "source": "accepted_offer", "offer_request_id": pending.request_id,
@@ -386,7 +397,9 @@ class AutoMessageBroker:
                     pending = self._pending_directions.get(request.scope)
                     if pending is not None and pending.scope_signature:
                         turns = _consultation_turns(json.loads(request.validation_context.messages[1][1])["artifacts"])
-                        if pending.latest_revision_reply(turns) is not None:
+                        if pending.latest_revision_reply(
+                            turns, semantic_proposals=_semantic_consultation(current_state)
+                        ) is not None:
                             self._pending_directions[request.scope] = replace(
                                 pending, clarification=(len(turns), digest(turns), tuple(payload["questions"])),
                             )
@@ -408,6 +421,8 @@ class AutoMessageBroker:
         if result.status != "completed":
             raise BrokerError(STATUS_ERRORS[result.status], transport_status=result.status)
         actor = request.scope.actor
+        semantic = actor == "consultation" and _semantic_consultation(current_state)
+        intent = None
         guard_enabled = (self.release.context_builder_version == UNTRUSTED_DATA_CONTEXT_VERSION
                          and actor in {"consultation", "ontology"})
         risks = json.loads(request.context.input_risks_json)
@@ -418,6 +433,8 @@ class AutoMessageBroker:
         try:
             if guard_enabled:
                 injection_guard.validate_output(data, request.context.messages[0][1], risk_present=bool(risks))
+            if semantic and isinstance(data, dict) and data.get("action") == "end_consultation":
+                return _validated_end(request, data, risks)
             if (actor == "consultation" and isinstance(data, dict) and isinstance(data.get("payload"), dict)
                     and ("changes" in data["payload"] or (current_state.get("awaiting_offer")
                          and data.get("action") == "propose_scope_adjustment"
@@ -426,7 +443,10 @@ class AutoMessageBroker:
                 if not pending or not pending.request_id or not current_state.get("awaiting_offer"):
                     raise ValueError("A change requires a pending consultation offer.")
                 previous = json.loads(self._receipts[pending.request_id][1])["payload"]
-                data = _merge_revision(data, previous, pending, request)
+                if semantic:
+                    intent = data["payload"].get("intent")
+                    consultation_intent.RevisionEvidence.model_validate(intent)
+                data = _merge_revision(data, previous, pending, request, semantic_proposals=semantic)
             if (actor == "consultation" and "public_research" in current_state and isinstance(data, dict)
                     and data.get("action") == "propose_scope_adjustment" and isinstance(data.get("payload"), dict)):
                 _bind_public_permission(data["payload"], current_state["public_research"])
@@ -475,7 +495,7 @@ class AutoMessageBroker:
                 for field in _SCOPE_FIELDS:
                     if getattr(payload, field) == []:
                         setattr(payload, field, None)
-            elif proposal.action == "propose_scope_adjustment":
+            elif proposal.action == "propose_scope_adjustment" and not semantic:
                 _defer_input_selection(payload, request.validation_context)
         _validate_meaning(
             proposal, request.validation_context, self._pending_directions.get(request.scope),
@@ -484,13 +504,15 @@ class AutoMessageBroker:
             extended_ontology="decision_grain" in allowed_payload_fields,
             extended_consultation=extended_consultation,
             strict_question_fields=guard_enabled,
-            injection_risks=risks if guard_enabled else [],
+            injection_risks=risks if guard_enabled else [], semantic_proposals=semantic, intent=intent,
         )
         if actor == "customer_simulator" and current_state.get("proposal_turn_id") is not None:
             response = proposal.payload.scope_response
             if response is None or response.proposal_turn_id != current_state["proposal_turn_id"]:
                 raise BrokerError("LLM_SEMANTIC_INVALID", reason="invalid_customer_scope_response")
         return {
+            **({"consultation_policy": consultation_intent.POLICY} if semantic else {}),
+            **({"revision_intent": intent} if intent is not None else {}),
             "schema_version": "2.2",
             "artifact_scope": request.artifact_scope,
             "request_id": request.request_id,
@@ -528,15 +550,27 @@ def _consultation_turns(inputs):
     return [turn for item in inputs if item["kind"] == "transcript" for turn in item["content"]["turns"]]
 
 
-def _merge_revision(data, previous, pending, request):
+def _validated_end(request, data, risks):
     turns = _consultation_turns(json.loads(request.validation_context.messages[1][1])["artifacts"])
-    reply = pending.latest_revision_reply(turns)
+    tainted = {turn_id for risk in risks for turn_id in risk["customer_turn_ids"]}
+    if (set(data) != {"action", "payload"} or not consultation_intent.authored_stop(data["payload"], turns)
+            or turns[-1]["turn_id"] in tainted):
+        raise BrokerError("LLM_SEMANTIC_INVALID", reason="invalid_consultation_intent")
+    return {"actor": "consultation", "episode_id": request.scope.episode_id, "request_id": request.request_id,
+            "artifact_scope": request.artifact_scope, "consultation_policy": consultation_intent.POLICY,
+            "action": "end_consultation", "payload": {"source_turn_ids": [turns[-1]["turn_id"]]}}
+
+
+def _merge_revision(data, previous, pending, request, *, semantic_proposals=False):
+    turns = _consultation_turns(json.loads(request.validation_context.messages[1][1])["artifacts"])
+    reply = pending.latest_revision_reply(turns, semantic_proposals=semantic_proposals)
     edit = data["payload"]
     options = json.loads(request.context.schema_json)["properties"]["payload"].get("anyOf", [])
     if not options:
         raise ValueError("A clarification cannot revise the displayed scope.")
     schema = options[0]
-    if (not reply or reply[1] not in {"revise", "keep_original"} or "properties" not in schema
+    if (set(data) != {"action", "payload"} or not reply or reply[1] not in {"revise", "keep_original"}
+            or "properties" not in schema
             or data.get("action") != "propose_scope_adjustment" or set(edit) != set(schema["required"])
             or not isinstance(edit["changes"], list) or not edit["changes"]):
         raise ValueError("Expected changes to the displayed offer.")
@@ -1517,7 +1551,7 @@ def _requested_revision(payload, pending, turns, revision_version, restored_inpu
 
 
 def _validate_scope_terms(payload, inputs, turns, pending, action, revision_version, *, extended_consultation,
-                          check_input_eligibility):
+                          check_input_eligibility, semantic_proposals=False, intent=None, tainted=()):
     terms, reason, missing = payload.decision_terms, payload.adjustment_reason, payload.unobserved_signals
     if (terms is None or not payload.data_evidence_ids
             or not extended_consultation and (reason is None or missing is None)):
@@ -1552,7 +1586,8 @@ def _validate_scope_terms(payload, inputs, turns, pending, action, revision_vers
                 not terms.keep_original or gaps or payload.recommended_track == "blocked_needs_data"
                 or not terms.grain_columns or not (terms.signal_columns or terms.outcome_columns))
             or reason == "feasibility_limit" and (not gaps or not (missing or payload.required_additional_data))
-            or _claims_missing_observed_column([*gaps, *(payload.data_limitations or [])], visible)):
+            or (not semantic_proposals and
+                _claims_missing_observed_column([*gaps, *(payload.data_limitations or [])], visible))):
         raise BrokerError("LLM_SEMANTIC_INVALID", reason="inconsistent_scope_reason")
     if extended_consultation:
         try:
@@ -1562,9 +1597,12 @@ def _validate_scope_terms(payload, inputs, turns, pending, action, revision_vers
         except ValueError:
             raise BrokerError("LLM_SEMANTIC_INVALID", reason="invalid_scope_terms") from None
     restored_inputs = set()
+    if (semantic_proposals and action == "propose_scope_adjustment" and reason == "customer_revision"
+            and (pending is None or intent is None)):
+        raise BrokerError("LLM_SEMANTIC_INVALID", reason="invalid_consultation_intent")
     if action == "propose_scope_adjustment" and pending is not None and pending.scope_signature:
-        reply = (pending.latest_revision_reply(turns) if revision_version and reason == "customer_revision"
-                 else pending.displayed_reply(turns, latest=False))
+        reply = (pending.latest_revision_reply(turns, semantic_proposals=semantic_proposals)
+                 if revision_version and reason == "customer_revision" else pending.displayed_reply(turns, latest=False))
         original = json.loads(pending.scope_signature)
         if (reply is not None
                 and _normalize(terms.original_option) != _normalize(original["decision_terms"]["original_option"])):
@@ -1576,7 +1614,18 @@ def _validate_scope_terms(payload, inputs, turns, pending, action, revision_vers
                 or (reply[1] == "keep_original" and not terms.keep_original)):
             raise BrokerError("LLM_SEMANTIC_INVALID", reason="invalid_scope_revision",
                               detail_code="invalid_scope_revision_displayed_reply")
-        if extended_consultation:
+        if semantic_proposals:
+            current = _payload_dump(payload)
+            if (reason != "customer_revision" or reply[1] not in {"revise", "keep_original"}
+                    or any(item["turn_id"] in tainted for item in intent["evidence"])):
+                raise BrokerError("LLM_SEMANTIC_INVALID", reason="invalid_consultation_intent")
+            try:
+                consultation_intent.validate_edit(original, current, intent, turns[pending.prefix_size + 1:])
+            except ValueError:
+                raise BrokerError("LLM_SEMANTIC_INVALID", reason="invalid_consultation_intent") from None
+            if reply[1] == "keep_original" and intent["restored_inputs"]:
+                raise BrokerError("LLM_SEMANTIC_INVALID", reason="invalid_consultation_intent")
+        elif extended_consultation:
             current = _payload_dump(payload)
             restored_inputs = _removed_scope_values(original, current, "excluded_inputs")
             if (_removed_scope_values(original, current, "rejected_external_tables")
@@ -1588,7 +1637,7 @@ def _validate_scope_terms(payload, inputs, turns, pending, action, revision_vers
                                     or not _valid_exclusion_revision(original, current, turns)):
                 raise BrokerError("LLM_SEMANTIC_INVALID", reason="invalid_scope_revision",
                                   detail_code="invalid_scope_revision_excluded_restore")
-    if (revision_version and action == "propose_scope_adjustment" and reason == "customer_revision"
+    if (not semantic_proposals and revision_version and action == "propose_scope_adjustment" and reason == "customer_revision"
             and not _requested_revision(payload, pending, turns, revision_version, restored_inputs)):
         raise BrokerError("LLM_SEMANTIC_INVALID", reason="invalid_scope_revision",
                           detail_code="invalid_scope_revision_unmatched")
@@ -1596,7 +1645,8 @@ def _validate_scope_terms(payload, inputs, turns, pending, action, revision_vers
 
 
 def _validate_consultation(action, payload, inputs, pending, require_terms, revision_version, *,
-                           extended_consultation=False, strict_question_fields=False):
+                           extended_consultation=False, strict_question_fields=False, semantic_proposals=False,
+                           intent=None, tainted=()):
     turns = _consultation_turns(inputs)
     customers = {turn["turn_id"] for turn in turns if turn["role"] == "customer"}
     refs = set(payload.source_turn_ids)
@@ -1619,7 +1669,8 @@ def _validate_consultation(action, payload, inputs, pending, require_terms, revi
         else:
             _validate_scope_terms(payload, inputs, turns, pending, action, revision_version,
                                   extended_consultation=extended_consultation,
-                                  check_input_eligibility=strict_question_fields)
+                                  check_input_eligibility=strict_question_fields, semantic_proposals=semantic_proposals,
+                                  intent=intent, tainted=tainted)
     track = payload.recommended_track
     direction = (payload.proposed_direction or "").strip()
     suggestions = payload.enrichment_suggestions
@@ -1696,7 +1747,7 @@ def _validate_consultation(action, payload, inputs, pending, require_terms, revi
 
 def _validate_meaning(proposal, context: RoleContext, pending=None, *, require_terms=False, revision_version=None,
                       extended_ontology=False, extended_consultation=False, strict_question_fields=False,
-                      injection_risks=()) -> None:
+                      injection_risks=(), semantic_proposals=False, intent=None) -> None:
     inputs = json.loads(context.messages[1][1])["artifacts"]
     input_ids = {item["artifact_id"] for item in inputs}
     actor = context.role
@@ -1711,7 +1762,9 @@ def _validate_meaning(proposal, context: RoleContext, pending=None, *, require_t
             except injection_guard.InjectionBlocked:
                 raise BrokerError("LLM_PROMPT_INJECTION_BLOCKED") from None
         _validate_consultation(proposal.action, payload, inputs, pending, require_terms, revision_version,
-                               extended_consultation=extended_consultation, strict_question_fields=strict_question_fields)
+                               extended_consultation=extended_consultation, strict_question_fields=strict_question_fields,
+                               semantic_proposals=semantic_proposals, intent=intent,
+                               tainted={turn_id for risk in injection_risks for turn_id in risk["customer_turn_ids"]})
     elif actor == "customer_simulator":
         if not payload.utterance.strip():
             raise BrokerError("LLM_SEMANTIC_INVALID", reason="empty_customer_utterance")

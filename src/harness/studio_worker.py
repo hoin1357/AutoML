@@ -55,6 +55,7 @@ class _Session:
     """Adapt pipeline text prompts to the UI and meter every model attempt."""
 
     derive_observation_fields = True
+    semantic_consultation = True
 
     def __init__(self, project, meta, transport, state, *, allow_brief_effort=True):
         self.project, self.meta, self.state = project, meta, state

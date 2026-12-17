@@ -360,8 +360,9 @@ def _compile_package_fields(catalog, agreement, *, include_verified_public=False
             raise ValueError("An accepted input was excluded or remains an open hypothesis.")
     # Approval follows the physical source columns through aliases/derived properties.
     allowed_refs = set().union(*(lineage[key] for key in allowed)) if allowed else set()
+    restricted_inputs = terms.get("input_scope") == "only_listed"
     first_party_tables, grain_refs = set(), set()
-    if receipt_bound and include_first_party_inputs and pinned_inputs is None:
+    if receipt_bound and include_first_party_inputs and pinned_inputs is None and not restricted_inputs:
         first_party_tables = {
             name for name, table in tables.items()
             if table.external_reference_id is None and table.kind == "table" and table.status == "profiled"
@@ -424,7 +425,10 @@ def _compile_package_fields(catalog, agreement, *, include_verified_public=False
             explicitly_excluded_refs.update(direct_refs)
     if receipt_bound and allowed_refs & explicitly_excluded_refs:
         raise ValueError("An accepted signal uses an excluded input through its source lineage.")
-    allowed_refs.update(public_refs)
+    if restricted_inputs:
+        public_refs.intersection_update(allowed_refs)
+    else:
+        allowed_refs.update(public_refs)
     approved, history_only, late_history_ok, public_inputs = set(), set(), set(), set()
     name_counts = {}
     for key, prop in properties.items():

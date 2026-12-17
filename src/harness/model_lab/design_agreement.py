@@ -69,14 +69,16 @@ def _checked_envelope(call, actor):
     return envelope
 
 
-def _recorded_exclusion_revision(calls, previous_index, current_index, turns, indices):
+def _recorded_exclusion_revision(calls, previous_index, current_index, turns, indices, *, interactive=False):
     """Replay the broker's restoration checks against the verified customer turn."""
+    from harness.broker import consultation_intent
     from harness.broker.dto import ConsultationPayload
     from harness.broker.service import (
         _ScopeAdjustment, _recorded_revision, _removed_scope_values, _valid_exclusion_revision,
     )
 
     previous_call, current_call = calls[previous_index], calls[current_index]
+    semantic = interactive and current_call["envelope"].get("consultation_policy") == consultation_intent.POLICY
     previous, current = (call["envelope"]["payload"] for call in (previous_call, current_call))
     previous_id, current_id = (call.get("consultation_turn_id") for call in (previous_call, current_call))
     if (current.get("adjustment_reason") != "customer_revision"
@@ -134,17 +136,26 @@ def _recorded_exclusion_revision(calls, previous_index, current_index, turns, in
         if position == start:
             pending = _ScopeAdjustment.from_offer(previous, turns[:start])
         elif not offer:
-            if pending.latest_revision_reply(turns[:position]) is None:
+            if pending.latest_revision_reply(turns[:position], semantic_proposals=semantic) is None:
                 return False
             pending = replace(pending, clarification=(position, canonical_sha256(turns[:position]), tuple(questions)))
     restored_inputs = _removed_scope_values(previous, current, "excluded_inputs")
-    return (bool(restored_inputs)
-            and pending.latest_revision_reply(prefix) == (prefix[-1]["turn_id"], "revise")
-            and _valid_exclusion_revision(previous, current, prefix)
+    if not restored_inputs or pending.latest_revision_reply(prefix, semantic_proposals=semantic) != (
+        prefix[-1]["turn_id"], "revise"
+    ):
+        return False
+    if semantic:
+        try:
+            consultation_intent.validate_edit(previous, current, current_call["envelope"].get("revision_intent"),
+                                              prefix[start + 1:])
+        except ValueError:
+            return False
+        return True
+    return (_valid_exclusion_revision(previous, current, prefix)
             and _recorded_revision(revised, pending, prefix, previous, restored_inputs) is True)
 
 
-def _check_rejected_scope(calls, offer_indices, scope_fields, *, turns, indices, verified_customers):
+def _check_rejected_scope(calls, offer_indices, scope_fields, *, turns, indices, verified_customers, interactive=False):
     offers = [calls[i]["envelope"]["payload"] for i in offer_indices]
     if not any(offer.get(name) is not None for offer in offers for name in scope_fields):
         return
@@ -160,7 +171,7 @@ def _check_rejected_scope(calls, offer_indices, scope_fields, *, turns, indices,
                 values = [*values, *terms.rejected_external_tables]
             current = _scope_keys(values)
             _require(previous <= current or (name == "excluded_inputs" and verified_customers and previous_index is not None
-                     and _recorded_exclusion_revision(calls, previous_index, index, turns, indices)),
+                     and _recorded_exclusion_revision(calls, previous_index, index, turns, indices, interactive=interactive)),
                      "An offer cannot restore a previously rejected source, term or input.")
             previous, previous_index = current, index
 
@@ -333,7 +344,7 @@ def bind_customer_decision(handoff, *, consultation_receipt, transcript):
     _require(all(isinstance(envelopes[i].get("payload"), dict) for i in offer_indices),
              "Supply the recorded consultation offers.")
     _check_rejected_scope(calls, offer_indices, _SCOPE_DETAIL_FIELDS, turns=turns, indices=indices,
-                          verified_customers=interactive or customer_calls is not None)
+                          verified_customers=interactive or customer_calls is not None, interactive=interactive)
     offer = envelopes[offer_indices[-1]]["payload"]
     if final.get("source") == "accepted_offer":
         _require(index == len(turns) - 1 and offer_indices[-1] == len(envelopes) - 2
