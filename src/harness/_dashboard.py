@@ -20,7 +20,7 @@ _SCHEMAS = ("CustomerTurn", "ConsultationStep", "OntologyProposal", "SplitPlanPr
             "SearchEDATurn", "CandidateDesignTurn", "StudyDecision")
 _VERDICTS = ("deploy_ml", "deploy_rule", "hold_needs_data_or_enrichment")
 _OUTCOMES = (*_VERDICTS, "running", "failed", "declined", "rule_first", "blocked_needs_data", "pending_operations", "search_only",
-             "evaluation_criteria_unresolved", "needs_enrichment", "ready_for_holdout",
+             "grouped_preview_only", "evaluation_criteria_unresolved", "needs_enrichment", "ready_for_holdout",
              "confirmation_failed", "confirmation_interrupted", "runtime_exhausted",
              "token_budget_exhausted", "no_qualified_candidate", "transport_failed")
 _OFFICIAL = "OFFICIAL_HOLDOUT_SCORED"
@@ -37,6 +37,11 @@ def _usage(source):
 
 
 def _add_results(snapshot, summary, output):
+    if snapshot["status"] == "grouped_preview_only":
+        snapshot["grouped_preview"] = _counts(summary.get("grouped_preview", {}),
+                                              ("row_count", "unit_count", "repeated_row_count"))
+        snapshot["holdout"] = {"status": "skipped", "reason": "grouped_source_freshness_unverified"}
+        return
     run = output / "07_design_run"
     if stage := snapshot["stages"].get("design_run"):
         file = "design_result.json" if stage["status"] == "completed" else "orchestration_state.json"

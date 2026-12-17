@@ -315,6 +315,9 @@ def _write_profile(rows, dest, warnings):
 
 def build_config(profile: dict, options: dict) -> dict:
     """Register partition keys only. The consultation determines the target and task."""
+    from .studio_composite_contract import reject_unapproved_composite_options
+
+    reject_unapproved_composite_options(options)
     if not isinstance(options, dict):
         raise ValueError("자료 분석 설정을 확인하세요.")
     columns = profile["columns"]

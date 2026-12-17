@@ -91,6 +91,7 @@ export const stageNames:Record<string,string>={
   holdout:'최종 독립 평가',customer_report:'보고서 작성'
 }
 export const outcomes:Record<string,string>={
+  grouped_preview_only:'복합 단위 미리보기만 마쳤어요. 학습이나 독립평가는 진행하지 않았어요.',
   declined:'제안을 거절해 상담을 마쳤어요.',blocked_needs_data:'문제를 해결하려면 추가 자료가 필요해요.',
   rule_first:'먼저 적용해 볼 수 있는 규칙을 제안했어요.', confirmation_failed:'별도 검증을 통과하지 못해 사용을 보류했어요.',
   evaluation_criteria_unresolved:'합의한 평가 조건을 적용할 수 없었어요.',needs_enrichment:'자료를 보강한 후 다시 검토하세요.',

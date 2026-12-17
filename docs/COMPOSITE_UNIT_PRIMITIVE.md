@@ -1,0 +1,7 @@
+# Static composite units (aggregate preview)
+
+A role proposes a physical target, an ordered tuple of at least two available physical fields, and a justification. The user must approve the exact preview plan. The application validates the agreed structure. It does not choose meaningful fields, infer equivalence, or substitute another split.
+
+* **Meaning of equality:** the same exact staged text strings in the same tuple positions. Strings are UTF-8 length-framed and domain-separated, then hashed. For example, `01`, `1`, and `1.0` differ. Case, punctuation, and Unicode spelling are preserved; null, blank, or surrounding whitespace is rejected. This is not evidence about unseen physical lots or equivalent numeric measurements.
+* **Preview:** `preview_group_geometry(source, columns, target=..., row_id_column=..., excluded=...)` scans one approved, unsealed source. Parquet scanning projects tuple fields. It returns only row/unit/repeated-row counts and the encoding version. SQLite counts opaque unit digests in temporary storage. It assigns no cohorts and does not return values or keys.
+* **Excluded from this milestone:** no composite holdout reservation, development grouping, Search/Confirmation assignment, training, or scoring is enabled. The ordinary partitioner and evaluator are unchanged. Future enablement requires bound approval, source provenance, split geometry and referee review, including a compatibility plan for previously frozen evaluations.

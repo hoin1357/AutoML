@@ -478,6 +478,11 @@ def run_pipeline(
     from .service_ontology.search_eda import explore_search
 
     config = _config_object(config)
+    from .studio_composite_contract import reject_unapproved_composite_options
+    # Preserve the existing, explicit duplicate-row constraint. It is not the new opt-in route.
+    reject_unapproved_composite_options({k: v for k, v in config.items() if k != "duplicate_group_columns"})
+    if isinstance(config.get("group_col"), (tuple, list, dict)):
+        raise ValueError("Explicit composite evaluation is available only through the Studio development preview.")
     if offline:
         if any(getattr(client, "live", False) for client in (service_client, customer_client)):
             raise ValueError("Offline runs require local scripted transports. Use --no-public-data for remote LLMs.")

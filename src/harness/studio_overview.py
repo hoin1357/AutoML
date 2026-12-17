@@ -17,6 +17,8 @@ from .broker.injection_guard import validate_output
 from .broker.release import canonical_json
 from .broker.transport import TransportFailure, send_attempt
 from .contracts.common import canonical_sha256
+from .studio_composite_contract import (CompositeContractError, CompositeProposal, composite_offer,
+                                      has_composite_intent, reject_unapproved_composite_options)
 from .studio_data import build_config
 from .studio_desktop import input_name, prepare_selected, source_name
 
@@ -51,12 +53,13 @@ class OntologyOverview(BaseModel):
     strategy: Literal["single", "append", "join", "clarify"]
     suggested: list[StrictInt]
     roles: list[Literal["main", "lookup", "part", "duplicate", "predict", "submission", "other"]]
-    mode: Literal["static", "group", "time"]
+    mode: Literal["static", "group", "time", "composite"]
     origin: str
     settled: str
     lag: StrictInt | Literal["month_end"] | None
     group: str
     id: str
+    composite: CompositeProposal | None = None
     join_keys: list[LookupKey] = Field(default_factory=list, max_length=32)
 
 
@@ -150,9 +153,18 @@ def review_tables(session, tables, feedback="", *, confirmed_history=False):
     if len(tables) > 1:
         instruction += "\n" + _JOIN_INSTRUCTION
         schema["required"].append("join_keys")
+        schema["properties"].pop("composite")
+        schema["$defs"].pop("CompositeProposal")
+        schema["properties"]["mode"]["enum"].remove("composite")
     else:
         schema["properties"].pop("join_keys")
-        schema.pop("$defs", None)
+        schema["$defs"].pop("LookupKey")
+        schema["required"].append("composite")
+        schema["properties"]["composite"].pop("default", None)
+        instruction += ("\n한 정적 표에서 정확히 일치하는 여러 열의 새 조합을 평가하려는 경우에만 mode=composite를 제안한다. "
+                        "composite에 순서 있는 실물 열 이름(group_fields), 별도 결과 열(target), 새 조합의 의미(unseen_unit), "
+                        "그룹에 쓸 수 없는 다른 결과·사후 열(excluded_fields)을 명시한다. 행 번호·시계·사후 정보는 조합에 넣지 않는다. "
+                        "다른 모드면 composite=null. 근거가 모호하면 clarify로 묻는다.")
     context = RoleContext(
         (("system", instruction), ("user", canonical_json(request))),
         "ontology_preview", "OntologyOverview", canonical_json(schema),
@@ -161,17 +173,29 @@ def review_tables(session, tables, feedback="", *, confirmed_history=False):
     result = send_attempt(session, context)
     if result.status != "completed":
         raise TransportFailure("ontology_preview", result.status)
+    explicit_composite = False
     try:
-        review = OntologyOverview.model_validate(_llm_json.loads(result.output))
+        payload = _llm_json.loads(result.output)
+        explicit_composite = has_composite_intent(payload, nullable_role_composite=True)
+        review = OntologyOverview.model_validate(payload)
         validate_output(review.model_dump(), instruction)
     except ValueError:
+        if explicit_composite:
+            raise CompositeContractError("조합 평가 조건을 안전하게 해석할 수 없습니다.") from None
         return None
+    if explicit_composite and (
+        review.mode != "composite" or review.composite is None or review.roles != ["main"]
+        or len(tables) != 1 or hints[0] in {"predict", "submission"} or review.question
+    ):
+        raise CompositeContractError("조합 평가는 한 개의 과거 기록 표만 지원합니다.")
     indices = [i - 1 for i in review.suggested]
     if (len(review.roles) != len(request["tables"]) or len(indices) != len(set(indices))
             or any(i < 0 or i >= len(review.roles) for i in indices)
             or review.strategy == "single" and len(indices) != 1
             or review.strategy in {"append", "join"} and len(indices) < 2
             or review.strategy == "clarify" and (indices or not review.question)):
+        if explicit_composite:
+            raise CompositeContractError("조합 평가 자료 선택을 확인하세요.")
         return None
     for i, item in enumerate(request["tables"]):
         if item["hint"] in ("predict", "submission"):
@@ -185,6 +209,9 @@ def review_tables(session, tables, feedback="", *, confirmed_history=False):
                   options=options, roles=[_ROLES[r] for r in review.roles])
     if review.join_keys:
         chosen["join_keys"] = [key.model_dump() for key in review.join_keys]
+    if explicit_composite:
+        chosen["composite"] = review.composite.model_dump()
+        composite_offer(chosen, source)  # validate before a generic review retry could degrade the unit
     return chosen
 
 
@@ -192,6 +219,10 @@ def prepare_choice(project, meta, reply):
     """Check an ontology proposal locally and materialize only a valid analytical table."""
     source = meta.get("source_profile") or meta["profile"]
     options = reply["options"]
+    # The typed role schema emits an explicit null for the ordinary modes.
+    reject_unapproved_composite_options(options, nullable_role_composite=True)
+    reject_unapproved_composite_options(reply, nullable_role_composite=True)
+    reject_unapproved_composite_options(meta.get("config"))
     indices = reply["indices"]
     tables = source.get("tables") or [source]
     if (not indices or any(type(i) is not int or not 0 <= i < len(tables) for i in indices)
@@ -206,7 +237,8 @@ def prepare_choice(project, meta, reply):
     if options.get("id") not in base["ids"]:
         options = {**options, "id": ""}
     if not source.get("tables"):
-        return source, meta.get("config") or build_config(source, options)
+        legacy = {k: v for k, v in options.items() if k != "composite"}
+        return source, meta.get("config") or build_config(source, legacy)
     if len(indices) > 1 and not keys:
         columns = set(base["columns"])
         for index in indices[1:]:
@@ -230,7 +262,7 @@ def prepare_choice(project, meta, reply):
             info = prepare_selected(files, work, desktop=meta["desktop"], join_keys=pairs)
         if options.get("id") not in info["ids"]:
             options = {**options, "id": ""}
-        config = build_config(info, options)
+        config = build_config(info, {k: v for k, v in options.items() if k != "composite"})
         data = input_name(info)
         if keys:
             if [_file_stamp(file) for file in files] != stamps:

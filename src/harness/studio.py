@@ -46,6 +46,7 @@ class Settings(BaseModel):
 
 
 class Start(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     draft: str
     name: str = Field(min_length=1, max_length=80)
     message: str = Field(min_length=1)
@@ -240,6 +241,9 @@ def _registered_study(folder, prefix):
 
 def _consultation_checkpoint(folder, meta, state):
     """Resume a verified interview or restart accepted research before confirmation."""
+    from .studio_grouped_preview import INTENT, BOUND, FROZEN
+    if any((folder / marker).exists() for marker in (INTENT, BOUND, FROZEN)):
+        return None
     if meta.get("resume_contract") != lifecycle.resume_contract():
         return None
     cancelled = state["status"] == "cancelled"
@@ -917,6 +921,9 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None)
             draft = _checked(drafts, body.draft)
             profile = read_json(draft / "profile.json")
             try:
+                from .studio_composite_contract import reject_unapproved_composite_options
+
+                reject_unapproved_composite_options(body.options)
                 cfg = {} if body.options is None or profile.get("tables") else build_config(profile, body.options)
                 settings = conn.settings()
                 _input_files(draft, profile)

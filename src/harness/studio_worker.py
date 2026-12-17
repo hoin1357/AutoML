@@ -21,6 +21,7 @@ from .model_lab.orchestration.journal import atomic_json
 from .model_lab.referee import screen_training_limit
 from .model_lab.runtime.common import worker_thread_budget
 from .pipeline import _finish_pipeline, run_pipeline
+from . import studio_grouped_preview as grouped_preview
 from .studio_desktop import input_name
 from .studio_parquet import TableResourceError
 from .studio_overview import prepare_choice, review_tables, single_file_role
@@ -241,6 +242,11 @@ class _Session:
         required_join = False
         while True:
             review = self.overview(tables, feedback, confirmed_history=confirmed)
+            if review and (review.get("options", {}).get("mode") == "composite" or "composite" in review):
+                if repairing or required_join:
+                    raise _Stopped("기존 선택을 복합 단위로 바꾸지 않았어요. 별도 프로젝트에서 다시 확인해 주세요.")
+                grouped_preview.ask_for_approval(self, review, source)
+                return
             if review and review["strategy"] == "clarify":
                 messages.append({"role": "assistant", "text": review["direction"] + "\n" + review["question"]})
                 text = self.wait_for_reply(review={"roles": review["roles"]})["text"]
@@ -309,6 +315,9 @@ class _Session:
 def _error_message(error, project):
     if isinstance(error, (_Stopped, TableResourceError)):
         return str(error)
+    if (project / grouped_preview.INTENT).exists() or type(error).__name__ == "CompositeContractError":
+        return ("복합 단위의 승인 내용, 원본 또는 기존 등록이 일치하지 않아 미리보기를 중단했어요. "
+                "다른 기준으로 나누거나 점수를 내지 않았어요.")
     status = getattr(error, "transport_status", None)
     if status:
         return {
@@ -438,6 +447,10 @@ def run(project, settings, *, prior_intake=None):
         session.check_cancel()
         # Classify before partitioning and include these calls in the intake budget.
         intake_attempts = []
+        # A previously selected composite study cannot enter legacy resume or run a new overview.
+        # An interrupted consent can never be inferred from an old conversation or generic 'yes'.
+        if any((project / marker).exists() for marker in (grouped_preview.INTENT, grouped_preview.BOUND, grouped_preview.FROZEN)):
+            raise _Stopped("이 미리보기의 승인 기록은 보존돼 있어요. 새 분할이나 평가로 재개하지 않아요.")
         if prior_intake:
             if session.live:
                 state["llm_calls"] = len(prior_intake["attempts"])
@@ -451,6 +464,10 @@ def run(project, settings, *, prior_intake=None):
             with observe_attempts(lambda *attempt: intake_attempts.append(attempt)):
                 session.select_tables()
             session.remaining()
+        if (project / grouped_preview.INTENT).exists():
+            grouped_preview.complete_preview(session, intake_attempts)
+            session.publish(status="completed", ended=time(), offer=False)
+            return 0
         profile = meta.get("profile", {})
         data = project / input_name(profile)
         plan = plan_resources(profile.get("rows", 0), len(profile.get("columns", ())),
@@ -493,7 +510,7 @@ def run(project, settings, *, prior_intake=None):
         cancelled = (project / "cancel").exists()
         state.update(status="cancelled" if cancelled else "failed",
                      error="" if cancelled else _error_message(error, project))
-        if not cancelled:
+        if not cancelled and not (project / grouped_preview.INTENT).exists():
             try:
                 _report_interruption(project, state, error)
             except Exception as report_error:
