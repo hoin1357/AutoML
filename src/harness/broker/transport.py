@@ -88,6 +88,14 @@ _attempt_observer = ContextVar("attempt_observer", default=None)
 _wire_sizes = ContextVar("wire_sizes", default=None)
 
 
+def note_studio_codex(project_id: str, model: str, effort: str | None):
+    """Bind the native CLI dispatch to this Studio project, outside LLM prompts."""
+    sizes = _wire_sizes.get()
+    if sizes is not None and re.fullmatch(r"[0-9a-f]{32}", project_id) and _PROVIDER_ID.fullmatch(model):
+        sizes["dispatch"] = dict(project_id=project_id, provider="codex-cli",
+                                 requested_model=model, requested_effort=effort)
+
+
 def wire_schema_json(context: RoleContext, request: str | list) -> str:
     """Omit redundant schema labels on the wire only. Never traverse instance values."""
     def compact(node, label=None):
@@ -136,10 +144,12 @@ def send_attempt(transport: APITransport, context: RoleContext) -> TransportResu
         try:
             response = transport.send(context)
         except RuntimeError as error:
-            # A host budget refusal happened before a provider request. Do not log
-            # a phantom failed call with unknown usage.
-            if getattr(error, "budget_status", None) in {"token_budget_exhausted", "runtime_exhausted"}:
-                record = None
+            # Distinguish rejected admission from a host stop after a metered
+            # response. The latter still owes the pipeline its exact receipt.
+            if getattr(error, "host_stop", False) or getattr(error, "budget_status", None):
+                result = getattr(error, "settled_result", None)
+                if result is None:
+                    record = None
             raise
         except TimeoutError:
             response = TransportResult("timeout")
@@ -149,7 +159,8 @@ def send_attempt(transport: APITransport, context: RoleContext) -> TransportResu
         return result
     finally:
         _wire_sizes.reset(token)
-        if record:
+        # A scripted interruption before an offline response made no provider call.
+        if record and (result is not None or transport.live):
             record(context, result, monotonic() - started, sizes)
 
 
