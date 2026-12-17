@@ -23,7 +23,7 @@ def predict(eval_df, model_state, context):
 '''
 
 
-def test_team_compares_grouped_binary_models_before_single_confirmation(tmp_path, monkeypatch):
+def test_team_rotates_perspectives_on_shared_grouped_search_before_one_confirmation(tmp_path, monkeypatch):
     monkeypatch.setenv("HARNESS_REFEREE_LEDGER", str(tmp_path / "ledger"))
     monkeypatch.setenv("HARNESS_WORKER_THREADS", "1")
     package = build_design_package(ontology=ontology(), design_agreement=agreement())
@@ -53,22 +53,25 @@ def test_team_compares_grouped_binary_models_before_single_confirmation(tmp_path
     state = DesignJournal(output).restore()
     assert result["status"] == "ready_for_holdout", (state.get("error"), result, state["feedback"])
     assert result["confirmation_attempts"] == 1
-    assert result["candidate_attempts"] == 6 and result["failed_attempts"] == 0
+    assert result["candidate_attempts"] == 3 and result["failed_attempts"] == 0
+    assert result["turns"] == len(transport.contexts) == 4
     research = result["research"]
-    assert research["mode"] == "team" and len(research["proposals"]) == 3
-    assert all(not view["feedback"] and not view["previous_candidates"] for view in transport.contexts[:3])
-    assert transport.contexts[3]["research_plan"]["peer_proposals"] == research["proposals"]
-    trials = research["comparisons"]
-    assert len(trials) == 3 and all(trial["status"] == "completed" and trial["eligible"] for trial in trials)
-    assert {(len(spec["members"]), spec.get("calibration", "none"))
-            for spec in (trial["experiment"] for trial in trials)} == {
-        (2, "none"), (1, "sigmoid"), (2, "sigmoid"),
-    }
+    assert research["mode"] == "team" and "comparisons" not in research
+    assert [view["research_plan"]["researcher"] for view in transport.contexts] == [
+        "domain", "statistics", "machine_learning", "domain",
+    ]
+    for i, view in enumerate(transport.contexts):
+        assert [candidate["bundle_id"] for candidate in view["exploration_status"]["recent_official_scores"]] == [
+            candidate["bundle_id"] for candidate in state["candidates"][:i]
+        ]
+    assert research["search_evidence"]["measured_candidates"] == 3
+    assert all(candidate.get("composition") is None for candidate in state["candidates"])
     folds = [tuple(f["fold_id"] for f in candidate["search"]["folds"]) for candidate in state["candidates"]]
     assert len(set(folds)) == 1 and len(folds[0]) == 2
     ready = json.loads((output / "ready_for_holdout.json").read_text(encoding="utf-8"))
-    best = min([*research["proposals"], *trials], key=lambda row: row["primary_score"])
-    assert ready["bundle_id"] == result["selected_bundle_id"] == best["bundle_id"]
+    selected = transport.contexts[-1]["exploration_status"]["best_bundle_id"]
+    assert research["decision"] == {"action": "stop_and_promote", "source": "researcher", "bundle_id": selected}
+    assert ready["bundle_id"] == result["selected_bundle_id"] == selected
     receipt = referee.freeze_and_evaluate_holdout(output / "confirmation", holdout)
     assert receipt["deployment_recommendation"] == "deploy_ml"
     summary = {"status": "deploy_ml", "deployment_recommendation": "deploy_ml"}
