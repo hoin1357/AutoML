@@ -3,7 +3,7 @@ import {createRoot} from 'react-dom/client'
 import {Activity,ArrowDownToLine,ArrowUpRight,Check,ChevronRight,CircleHelp,FileCheck2,FileDown,
   Table2,KeyRound,LoaderCircle,MessageSquare,PanelLeft,Plus,Settings2,Square,Trash2,TriangleAlert,X,ChartNoAxesCombined,FolderOpen,Paperclip} from 'lucide-react'
 import {api,effortName,live,watchProject,usageNote,modelName,isAssistedProject,providerLabel,evaluationGateNote,modes,nice,outcomes,researchModes,sample,stageNames,upload,type Connection,type Profile,type Project,type ResearchMode,type Summary,type Desktop} from './api'
-import {Budget,Composer,FileInfo,FilePicker,Help,Intake,Modal,Settings} from './controls'
+import {Budget,Composer,FileInfo,FilePicker,Help,Intake,Modal,ProjectEntry,Settings} from './controls'
 import {dropped,FolderPicker,importProfile,picked,tables,UploadProgress,useNativePicker,type TableFile,type NativeSelection} from './folder'
 import {Elapsed,Hardware,LegacyProgress} from './large'
 import {FileChart,Turn} from './consultation'
@@ -304,6 +304,7 @@ function App(){
   const [sidebar,toggle]=useState(innerWidth>800)
   const [message,write]=useState('')
   const [profile,attach]=useState<Profile>()
+  const inspectionOnly=!!profile?.local_parquet_inspection
   const [items,review]=useState<TableFile[]>([])
   const [percent,setPercent]=useState<number>()
   const [device,detect]=useState<Desktop>()
@@ -420,13 +421,14 @@ function App(){
     }catch(e){setError(e)}finally{wait(false)}
   }
   function submit(){
+    if(inspectionOnly)return
     fail('')
     if(!profile){fail('분석할 파일이나 폴더를 첨부하세요. 예시 데이터로 시작할 수도 있어요.');return}
     if(!message.trim())write('상담시작')
     settings(true)
   }
   async function start(name:string,research_mode:ResearchMode,prices:number[],public_research:boolean){
-    if(!profile)return
+    if(!profile||inspectionOnly)return
     wait(true);fail('')
     try{
       const project=await api<Project>('projects',{name,research_mode,public_research,draft:profile.id,message,max_tokens:tokens,max_seconds:mins==null?null:mins*60,consent:true,input_price:prices[0],output_price:prices[1]})
@@ -497,22 +499,25 @@ function App(){
         onDrop={e=>{e.preventDefault();hover(false);if(!device)drop(e.dataTransfer)}}>
         <div className="welcome">
           <Trace/>
-          <h1>무엇을 예측하고 싶으세요?</h1>
-          <p>파일이나 폴더를 첨부하면 상담에서 AI가 표를 자동으로 분류해요.</p>
-          {percent!==undefined?<UploadProgress percent={percent}/>:profile&&<FileInfo profile={profile} remove={discard}/>}
-          <Composer text={message} change={write} disabled={busy||picker.busy||!conn} submit={submit}
-            placeholder={profile?'바로 보내도 돼요. 원하는 분석이 있다면 적어주세요.':'어떤 결정을 내리는 데 도움이 필요하세요?'}>
-            {busy||picker.busy||!conn?<LoaderCircle className="spin"/>:device?<><button className="soft" onClick={()=>picker.pick('files')}><Paperclip/>{profile?'파일 변경':'파일 첨부'}</button>
-              <button className="soft" onClick={()=>picker.pick('folder')}><FolderOpen/>{picker.canAdd?'폴더 추가':'폴더 첨부'}</button></>:<>
-              <FilePicker multiple choose={files=>inspect(picked(files))} label={profile?'파일 변경':'파일 첨부'}/>
-              <FolderPicker add={!!items.length} select={files=>inspect(picked(files),true)}/></>}
-            <Budget tokens={tokens} mins={mins} set={(t,m)=>{budget(t);duration(m)}}/>
-          </Composer>
-          <div className="hints"><span>{device?'CSV, XLSX, TSV, Parquet, JSON, JSONL, CSV.GZ, ZIP · 끌어놓기 지원':'CSV, XLSX · 합계 70MB까지'}</span>
-            <button disabled={busy||picker.busy} onClick={()=>choose()}><Table2/>예시 자료로 시작<ChevronRight/></button></div>
+          <ProjectEntry profile={profile} replace={()=>picker.pick('files')} remove={discard} busy={busy||picker.busy}>
+            <h1>무엇을 예측하고 싶으세요?</h1>
+            <p>파일이나 폴더를 첨부하면 상담에서 AI가 표를 자동으로 분류해요.</p>
+            {percent!==undefined?<UploadProgress percent={percent}/>:profile&&<FileInfo profile={profile} remove={discard}/>}
+            <Composer text={message} change={write} disabled={busy||picker.busy||!conn} submit={submit}
+              placeholder={profile?'바로 보내도 돼요. 원하는 분석이 있다면 적어주세요.':'어떤 결정을 내리는 데 도움이 필요하세요?'}>
+              {busy||picker.busy||!conn?<LoaderCircle className="spin"/>:device?<><button className="soft" onClick={()=>picker.pick('files')}><Paperclip/>{profile?'파일 변경':'파일 첨부'}</button>
+                <button className="soft" onClick={()=>picker.pick('folder')}><FolderOpen/>{picker.canAdd?'폴더 추가':'폴더 첨부'}</button>
+                <button type="button" className="soft" onClick={()=>picker.pick('inspect_parquet')}><FileCheck2/>큰 Parquet 확인만</button></>:<>
+                <FilePicker multiple choose={files=>inspect(picked(files))} label={profile?'파일 변경':'파일 첨부'}/>
+                <FolderPicker add={!!items.length} select={files=>inspect(picked(files),true)}/></>}
+              <Budget tokens={tokens} mins={mins} set={(t,m)=>{budget(t);duration(m)}}/>
+            </Composer>
+            <div className="hints"><span>{device?'CSV, XLSX, TSV, Parquet, JSON, JSONL, CSV.GZ, ZIP · 끌어놓기 지원':'CSV, XLSX · 합계 70MB까지'}</span>
+              <button disabled={busy||picker.busy} onClick={()=>choose()}><Table2/>예시 자료로 시작<ChevronRight/></button></div>
+          </ProjectEntry>
           {(drag||picker.drag)&&<div className="drop">파일이나 폴더를 여기에 놓으세요</div>}
         </div>
-        <div className="hintbottom">이 PC에 프로젝트가 저장되고, 상담과 연구에 연결한 AI 계정이 사용돼요.</div>
+        {!inspectionOnly&&<div className="hintbottom">이 PC에 프로젝트가 저장되고, 상담과 연구에 연결한 AI 계정이 사용돼요.</div>}
       </section>}
     </main>
     {modal==='help'&&<Help close={close} desktop={!!device}/>}
@@ -532,9 +537,9 @@ function App(){
       </>}
     </Modal>}
     {modal==='settings'&&conn&&<Settings conn={conn} close={close} update={c=>{
-      configure(c);close();if(continueSetup&&c.ready)open('intake');else notify(c.note||'연결을 해제했어요.')
+      configure(c);close();if(continueSetup&&c.ready&&!inspectionOnly)open('intake');else notify(c.note||'연결을 해제했어요.')
     }}/>}
-    {modal==='intake'&&conn&&profile&&
+    {modal==='intake'&&conn&&profile&&!inspectionOnly&&
       <Intake profile={profile} settings={conn} start={start} close={close} message={message} tokens={tokens}
         minutes={mins} busy={busy} error={error}/>}
   </div>

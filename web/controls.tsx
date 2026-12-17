@@ -154,6 +154,22 @@ export function FileInfo({profile,remove}:{profile:Profile,remove?:()=>void}){
     {remove&&<button className="icon" aria-label="첨부 삭제" onClick={remove}><X/></button>}</div>
 }
 
+export function ProjectEntry({profile,children,replace,remove,busy}:{profile:Profile|undefined,children:ReactNode,
+  replace:()=>void,remove:()=>void,busy:boolean}){
+  const inspection=profile?.local_parquet_inspection
+  if(!profile||!inspection)return <>{children}</>
+  return <>
+    <h1>파일 확인만 완료</h1>
+    <p role="status">파일의 크기와 형식만 확인했어요. 행 값은 읽지 않았고, 이 파일로 상담·연구·최종평가를 시작할 수 없어요.</p>
+    <div className="attachment"><FileSpreadsheet/><div><strong>{profile.filename}</strong>
+      <small>파일 크기 {nice(inspection.source_bytes)} 바이트</small>
+      <small>파일에 기록된 행·열: {nice(profile.rows)}행 · {nice(profile.columns.length)}열</small>
+      <details><summary>열 이름 확인</summary><small>{profile.columns.join(', ')}</small></details>
+    </div><button type="button" className="icon" aria-label="첨부 삭제" onClick={remove} disabled={busy}><X/></button></div>
+    <button type="button" className="soft" onClick={replace} disabled={busy}><Paperclip/>다른 파일 선택</button>
+  </>
+}
+
 export function Intake({profile,settings,start,close,tokens,minutes,busy,error,message}:{profile:Profile,settings:Connection,
   start:(name:string,mode:ResearchMode,prices:number[],publicResearch:boolean)=>void,close:()=>void,tokens:number|null,minutes:number|null,busy:boolean,error:string,message:string}){
   const [name,rename]=useState(profile.filename.replace(/\.[^.]+$/,'').slice(0,80))

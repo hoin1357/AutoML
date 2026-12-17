@@ -20,7 +20,7 @@ export async function importProfile(path:'desktop/import'|'upload'|'upload?demo=
   let timer=window.setTimeout(poll,150)
   try{
     const result=await api<Profile>(path+(path.includes('?')?'&':'?')+'progress='+id,data)
-    progress(100)
+    progress(result.local_parquet_inspection?undefined:100)
     return result
   }catch(e){progress(undefined);throw e}
   finally{pending=false;window.clearTimeout(timer)}
@@ -48,11 +48,11 @@ export function useNativePicker(enabled:boolean,fail:(error:string)=>void,submit
   const [drag,hover]=useState(false)
   const [error,setError]=useState('')
   function close(){review([]);authorize('');setError('');hover(false)}
-  async function pick(mode:'files'|'folder'|'drop',drop_id?:string){
-    if(!enabled||busy)return
+  async function pick(mode:'files'|'folder'|'drop'|'inspect_parquet',drop_id?:string){
+    if(!enabled||busy||(prediction&&mode==='inspect_parquet'))return
     wait(true);fail('');setError('')
     try{
-      const previous=mode==='files'?'':ticket
+      const previous=mode==='files'||mode==='inspect_parquet'?'':ticket
       const result=await api<Selection>('desktop/pick',{mode,ticket:previous,drop_id})
       if(!result.ticket){authorize('');return}
       if(result.ticket===previous)return
@@ -62,7 +62,7 @@ export function useNativePicker(enabled:boolean,fail:(error:string)=>void,submit
       if(!next.length)throw Error('폴더나 ZIP에 읽을 수 있는 표 파일이 없어요.')
       if(prediction)review(next)
       else await submit({ticket:result.ticket,indices:indices(next)})
-      authorize(result.ticket)
+      authorize(mode==='inspect_parquet'?'':result.ticket)
     }catch(e){
       if(!prediction)authorize('')
       if(items.length)setError((e as Error).message)

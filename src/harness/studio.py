@@ -852,10 +852,13 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None)
     def import_selection(request, folder, *, prediction=False):
         if not picker:
             raise HTTPException(403, "설치형 앱에서만 사용할 수 있습니다.")
-        sources = picker.resolve(request)
+        sources = picker.resolve(request, allow_inspection=not prediction)
         try:
-            paths = desktop.unpack_selected(sources, folder)
-            info = desktop.prepare_selected(paths, folder) if prediction else desktop.prepare_upload(paths, folder)
+            if not prediction and isinstance(sources[0], desktop.ApprovedParquet):
+                info = desktop.inspect_selected(sources[0], folder)
+            else:
+                paths = desktop.unpack_selected(sources, folder)
+                info = desktop.prepare_selected(paths, folder) if prediction else desktop.prepare_upload(paths, folder)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from None
         except OSError:
@@ -921,6 +924,10 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None)
         with lock:
             draft = _checked(drafts, body.draft)
             profile = read_json(draft / "profile.json")
+            if "local_parquet_inspection" in profile:
+                from .studio_native_parquet import _CHECK_MESSAGE
+
+                raise HTTPException(400, _CHECK_MESSAGE)
             try:
                 from .studio_composite_contract import reject_unapproved_composite_options
 
