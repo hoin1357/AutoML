@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from time import monotonic
 import time
 from typing import Literal, NamedTuple
 from zipfile import BadZipFile, ZipFile, ZipInfo
@@ -22,11 +23,12 @@ import zlib
 
 from fastapi import HTTPException
 import psutil
-from pydantic import BaseModel, Field, StrictInt
+from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
 from . import studio_data
 from ._artifact_io import ArtifactIntegrityError, require_plain
 from ._resources import plan_resources
+from .studio_native_parquet import ApprovedParquet, selected_file_identity
 from .studio_progress import current_upload, watch_rows
 
 
@@ -34,12 +36,13 @@ SUPPORTED_TABLES = (".csv", ".xlsx", ".tsv", ".csv.gz", ".parquet", ".json", ".j
 
 
 class Pick(BaseModel):
-    mode: Literal["files", "folder", "drop"]
+    mode: Literal["files", "folder", "drop", "inspect_parquet"]
     ticket: str = Field(default="", max_length=64)
     drop_id: str = Field(default="", max_length=64)
 
 
 class Selection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     ticket: str = Field(min_length=1, max_length=64)
     indices: list[StrictInt] = Field(min_length=1)
 
@@ -152,6 +155,10 @@ def _dialog(mode):
         if mode == "folder":
             folder = filedialog.askdirectory(parent=root, title="분석할 폴더 선택", mustexist=True)
             return [folder] if folder else []
+        if mode == "inspect_parquet":
+            path = filedialog.askopenfilename(parent=root, title="크기·형식만 확인할 Parquet 파일 한 개 선택 (상담·연구 없음)",
+                                              filetypes=[("Parquet 파일", "*.parquet")])
+            return [path] if path else []
         patterns = " ".join("*" + ext for ext in (*SUPPORTED_TABLES, ".zip"))
         return list(filedialog.askopenfilenames(parent=root, title="분석할 파일 선택",
                                                filetypes=[("데이터 파일", patterns)]))
@@ -345,10 +352,15 @@ class Picker:
         self.ticket = ""
         self.items = []
         self.root_names = {}
+        self.inspection_ticket = None
         self.lock = threading.Lock()
 
     def pick(self, mode, ticket="", drop_id=""):
         with self.lock:
+            if mode == "inspect_parquet":
+                if ticket or drop_id:
+                    raise HTTPException(400, "Parquet 확인 전용 창에서 파일 하나를 새로 선택하세요.")
+                return self._pick_inspection()
             if ticket and (mode not in ("folder", "drop") or ticket != self.ticket):
                 raise HTTPException(400, "파일 목록이 바뀌었습니다. 다시 선택하세요.")
             items = self.items.copy() if ticket else []
@@ -386,9 +398,38 @@ class Picker:
                        for source, size, _, folder in items]
             return dict(ticket=self.ticket, entries=entries)
 
-    def resolve(self, selection):
+    def _pick_inspection(self):
+        self.inspection_ticket = None
+        paths = _choose("inspect_parquet")
+        if not paths:
+            return {"ticket": "", "entries": []}
+        if len(paths) != 1 or (path := Path(paths[0])).suffix.lower() != ".parquet":
+            raise HTTPException(400, "확인 전용으로 압축하지 않은 로컬 Parquet 파일 하나를 선택하세요.")
+        try:
+            source = ApprovedParquet(path, selected_file_identity(path))
+        except (OSError, ArtifactIntegrityError, studio_data._DataError):
+            raise HTTPException(400, "선택한 로컬 Parquet에 접근할 수 없어요. 파일을 다시 선택하세요.") from None
+        ticket = secrets.token_hex(24)
+        self.inspection_ticket = (ticket, monotonic() + 300, source)
+        return {"ticket": ticket, "entries": [{"name": path.name, "size": source.identity[2], "folder": ""}]}
+
+    def resolve(self, selection, *, allow_inspection=False):
         with self.lock:
             indices = selection.indices
+            pending = self.inspection_ticket
+            if pending and selection.ticket == pending[0]:
+                _, expires, source = pending
+                if not allow_inspection:
+                    raise HTTPException(400, "이 선택은 크기·형식 확인 전용이라 예측에 사용할 수 없어요.")
+                self.inspection_ticket = None
+                if indices != [0] or monotonic() >= expires:
+                    raise HTTPException(400, "확인 전용 파일 선택이 만료됐거나 바뀌었어요. 파일을 다시 선택하세요.")
+                try:
+                    if selected_file_identity(source.path) != source.identity:
+                        raise OSError
+                except (OSError, ArtifactIntegrityError, studio_data._DataError):
+                    raise HTTPException(400, "파일이 바뀌었거나 접근할 수 없어요. 다시 선택하세요.") from None
+                return [source]
             if (not self.ticket or selection.ticket != self.ticket or len(indices) != len(set(indices))
                     or any(i < 0 or i >= len(self.items) for i in indices)):
                 raise HTTPException(400, "파일 목록이 바뀌었습니다. 다시 선택하세요.")
@@ -455,6 +496,15 @@ def input_name(profile):
 
 def source_name(index, table):
     return f"{index}{Path(input_name(table)).suffix}"
+
+
+def inspect_selected(source, folder):
+    """Only a fresh capability issued by the inspection picker may reach this path."""
+    from . import studio_native_parquet as native
+
+    with native.inspection() as deadline, native.open_approved(source, deadline) as (handle, size):
+        meta = native.inspect_metadata(source, handle, size, deadline)
+        return native.copy_for_inspection(source, handle, size, meta, folder, deadline)
 
 
 def prepare_upload(paths, folder, *, desktop=True):

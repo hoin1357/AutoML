@@ -1,0 +1,92 @@
+name: Windows native Parquet QA
+'on':
+  push:
+    branches: ['qa/native-parquet-*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-native-parquet-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-native:
+    name: Native Parquet on Windows x64 CPython ${{ matrix.python }}
+    runs-on: windows-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Standalone Windows distributions used by uv; check both exact archive digests before extraction.
+          - python: '3.11.14'
+            release: '20251014'
+            sha256: '80022423ca581c88d5bb7beb889f10c12d3d8d2e5cc6422fd2b060b52e45aa05'
+          - python: '3.12.16'
+            release: '20261211'
+            sha256: 'f9dad5bbd14035202bf9598e2032ac15d3036b6ab3e1acaaa13d3f9986168b82'
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      PYTHONUTF8: '1'
+      OPENAI_API_KEY: ''
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      NUMEXPR_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Prepare exact Windows x64 Python
+        env:
+          EXACT_PYTHON: ${{ matrix.python }}
+          PYTHON_RELEASE: ${{ matrix.release }}
+          EXPECTED_SHA256: ${{ matrix.sha256 }}
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'pq-runtime'
+          New-Item -ItemType Directory -Path $root -ErrorAction Stop | Out-Null
+          $archive = Join-Path $root 'python.tar.gz'
+          $url = 'https://github.com/astral-sh/python-build-standalone/releases/download/{0}/cpython-{1}+{0}-x86_64-pc-windows-msvc-install_only.tar.gz' -f $env:PYTHON_RELEASE,$env:EXACT_PYTHON
+          Invoke-WebRequest -Uri $url -OutFile $archive -ErrorAction Stop
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash.ToLowerInvariant() -ne $env:EXPECTED_SHA256) {
+            throw 'Standalone Python archive does not match its pinned digest.'
+          }
+          tar.exe -xf $archive -C $root
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $python = Join-Path $root 'python/python.exe'
+          & $python -I -c 'import os,platform,struct; assert platform.python_version()==os.environ["EXACT_PYTHON"] and platform.system()=="Windows" and struct.calcsize("P")==8; print(platform.python_version(),platform.machine())'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $python -I -m venv (Join-Path $root 'venv')
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Install only local test dependencies
+        run: |
+          $python = Join-Path $env:RUNNER_TEMP 'pq-runtime/venv/Scripts/python.exe'
+          & $python -I -m pip install -c scripts/desktop-requirements.txt -e '.[dev,api,model-lab,studio]'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Check approved Parquet, denied paths and legacy intake on NTFS
+        run: |
+          $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($env:RUNNER_TEMP))
+          if ($drive.DriveFormat -ne 'NTFS') { throw 'Native approval tests require a local NTFS temp directory.' }
+          $python = Join-Path $env:RUNNER_TEMP 'pq-runtime/venv/Scripts/python.exe'
+          $temp = Join-Path $env:RUNNER_TEMP 'pq'
+          $report = Join-Path $env:RUNNER_TEMP 'pq-result.xml'
+          & $python -I -m pytest -q -p no:cacheprovider tests/local/test_studio_native_parquet.py "--basetemp=$temp" "--junitxml=$report"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          [xml]$result = Get-Content -Raw -LiteralPath $report
+          foreach ($case in @(
+            'test_windows_native_picker_and_open_file_share_exact_ntfs_identity',
+            'test_windows_modified_same_file_with_original_size_and_write_time_is_rejected',
+            'test_windows_failed_identity_lookup_rejects_and_keeps_original',
+            'test_native_path_identity_replacement_is_rejected_even_with_same_size_and_mtime',
+            'test_ordinary_large_typed_and_mixed_table_intake_do_not_enter_preview',
+            'test_explicit_approval_inspects_a_real_over_70mb_file_with_no_decoder_or_worker'
+          )) {
+            $hit = @($result.SelectNodes("//testcase[@name='$case']"))
+            if ($hit.Count -ne 1 -or $hit[0].SelectSingleNode('skipped|failure|error')) {
+              throw "Required native approval test did not pass: $case"
+            }
+          }

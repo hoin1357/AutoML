@@ -11,7 +11,10 @@ export const effortName=(value:string)=>value?effortLabels[value]||value:'자동
 export type Desktop = {enabled:boolean,cpu_threads:number,ram_gb:number,gpu:string|null}
 export type Selection = {ticket:string,entries:{name:string,folder:string,size:number}[]}
 export type TableProfile = {rows:number,columns:string[],dates:string[],ids:string[],warnings:string[]}
-export type Profile = TableProfile & {id:string,filename:string,files?:string[],tables?:TableProfile[]}
+export type Profile = TableProfile & {
+  id:string,filename:string,files?:string[],tables?:TableProfile[],
+  local_parquet_inspection?:{status:'metadata_only',source_bytes:number}
+}
 export const researchModes={
   guided:{name:'단계별 연구',when:'처음 분석하거나 기준이 필요할 때',hint:'AI가 근거를 보고 다음 실험이나 마무리를 제안해요. 앱은 합의한 검증 기준을 지켜요.'},
   team:{name:'세 관점 검토',when:'여러 요인이 얽혀 방법을 고르기 어려울 때',hint:'한 연구 기록을 공유하면서 현장·통계·머신러닝 관점을 차례로 검토해요.'},
