@@ -88,7 +88,7 @@ def group_development_copies(partition: ReservedDataset) -> ReservedDataset:
     from array import array
 
     columns = partition.metadata.get("duplicate_group_columns")
-    if not columns or not partition.metadata.get("observation_key"):
+    if not columns or partition.metadata.get("duplicate_unit_col"):
         return partition
     source = partition.development_path
     with source.open("rb") as raw:
@@ -330,11 +330,11 @@ def partition_dataset(
     elif target_on_column is not None or maturity_days is not None:
         raise ValueError("An outcome settlement timestamp or maturity lag requires chronological partitioning.")
 
-    if (target is None and strategy == "kfold" and not holdout_supplied
-            and row_id_column is None and group_column is None):
-        # Before intake there is no agreed target. Group exact source records
-        # without guessing which fields are predictors or discarding any rows.
-        duplicate_group_columns = list(header)
+    if target is None and strategy == "kfold" and not holdout_supplied and group_column is None:
+        # Before intake there is no agreed target. A declared row identifier
+        # distinguishes rows, not independent units. Keep exact non-ID copies
+        # together without guessing predictors or discarding observations.
+        duplicate_group_columns = [name for name in header if name != row_id_column and name not in auxiliary] or None
 
     if parquet:
         return partition_parquet(

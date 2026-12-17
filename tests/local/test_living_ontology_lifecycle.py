@@ -143,14 +143,20 @@ def test_holdout_validates_the_frozen_shape_before_reading_or_reserving(frozen_r
     assert not list((referee._ledger() / "holdouts").glob("*.json"))
 
 
-def test_holdout_recovers_only_the_exact_pending_claim_and_reuses_saved_scores(frozen_runs, monkeypatch, tmp_path):
+def test_incomplete_holdout_claim_never_permits_a_second_scoring_attempt(frozen_runs, monkeypatch, tmp_path):
     run, held, _ = frozen_runs("frozen", 20, bias=1)
     other_model, _, _ = frozen_runs("other-model", 20, bias=2)
     other_recipe, _, _ = frozen_runs("other-recipe", 20, bias=1, minimum_gain=1)
     monkeypatch.setattr(kitchen, "predict_frozen_batches", _frozen_predictions)
     claim_path = referee._ledger() / "holdouts" / f"{hashlib.sha256(held.read_bytes()).hexdigest()}.json"
-    save = referee._save_holdout_result
-    commit = referee.HoldoutTicket.commit
+    score = referee._score_holdout
+    calls = []
+
+    def count_score(*args, **kwargs):
+        calls.append(True)
+        return score(*args, **kwargs)
+
+    monkeypatch.setattr(referee, "_score_holdout", count_score)
 
     def fail(*args, **kwargs):
         raise OSError("simulated crash")
@@ -164,7 +170,25 @@ def test_holdout_recovers_only_the_exact_pending_claim_and_reuses_saved_scores(f
         with pytest.raises(ValueError, match="already been claimed"):
             referee.freeze_and_evaluate_holdout(other, tmp_path / "holdout-must-not-be-read")
 
-    monkeypatch.setattr(referee, "_save_holdout_result", save)
+    monkeypatch.setattr(kitchen, "predict_frozen_batches", fail)
+    with pytest.raises(ValueError, match="outcome is unknown"):
+        referee.freeze_and_evaluate_holdout(run, tmp_path / "holdout-must-not-be-read")
+    with pytest.raises(ValueError, match="outcome is unknown"):
+        referee.recover_holdout_receipt(run)
+    assert len(calls) == 1
+
+
+def test_report_only_recovery_never_reopens_or_rescores_the_holdout(frozen_runs, monkeypatch, tmp_path):
+    run, held, _ = frozen_runs("frozen", 20, bias=1)
+    claim_path = referee._ledger() / "holdouts" / f"{hashlib.sha256(held.read_bytes()).hexdigest()}.json"
+    monkeypatch.setattr(kitchen, "predict_frozen_batches", _frozen_predictions)
+    commit = referee.HoldoutTicket.commit
+
+    def fail(*args, **kwargs):
+        raise OSError("simulated crash")
+
+    with pytest.raises(ValueError, match="no matching claim"):
+        referee.recover_holdout_receipt(run)
     monkeypatch.setattr(referee.HoldoutTicket, "commit", fail)
     with pytest.raises(OSError, match="simulated crash"):
         referee.freeze_and_evaluate_holdout(run, held)
@@ -173,11 +197,48 @@ def test_holdout_recovers_only_the_exact_pending_claim_and_reuses_saved_scores(f
 
     monkeypatch.setattr(referee.HoldoutTicket, "commit", commit)
     monkeypatch.setattr(kitchen, "predict_frozen_batches", fail)
-    assert referee.freeze_and_evaluate_holdout(run, tmp_path / "holdout-must-not-be-read") == json.loads(saved)
+    monkeypatch.setattr(referee, "_score_holdout", fail)
+    held.unlink()
+    (run / "holdout.json").unlink()
+    assert referee.recover_holdout_receipt(run) == json.loads(saved)
+    assert (run / "holdout.json").read_bytes() == saved
     assert json.loads(claim_path.read_bytes())["status"] == "committed"
+    assert referee.recover_holdout_receipt(run) == json.loads(saved)
     assert saved == (run / "evaluation.json").read_bytes()
     with pytest.raises(ValueError, match="one-time official evaluation"):
         referee.freeze_and_evaluate_holdout(run, held)
+
+
+def test_preflight_mismatch_is_rejected_without_consuming_any_ticket(frozen_runs, monkeypatch, tmp_path):
+    malformed = _data().iloc[20:25].assign(unregistered="unexpected")
+    data = malformed.to_csv(index=False, lineterminator="\n").encode()
+    run, held, _ = frozen_runs("extra", 20, bias=1, recipe_overrides={
+        "holdout_sha256": hashlib.sha256(data).hexdigest(), "holdout_identity_sha256": "e" * 64,
+    })
+    held.write_bytes(data)
+    monkeypatch.setattr(kitchen, "predict_frozen_batches", _frozen_predictions)
+    with pytest.raises(ValueError, match="development columns"):
+        referee.freeze_and_evaluate_holdout(run, held)
+    assert not list((referee._ledger() / "holdouts").glob("*.json"))
+
+
+def test_pending_checkpoint_cannot_change_an_official_score(frozen_runs, monkeypatch):
+    run, held, _ = frozen_runs("pending", 20, bias=1)
+    monkeypatch.setattr(kitchen, "predict_frozen_batches", _frozen_predictions)
+
+    def fail(*args, **kwargs):
+        raise OSError("simulated publication crash")
+
+    with monkeypatch.context() as m:
+        m.setattr(referee, "_holdout_artifacts", fail)
+        with pytest.raises(OSError, match="publication crash"):
+            referee.freeze_and_evaluate_holdout(run, held)
+    digest = hashlib.sha256(held.read_bytes()).hexdigest()
+    saved = referee._ledger() / "holdouts/results" / digest / "holdout.json"
+    saved.write_bytes(saved.read_bytes() + b" ")
+    with pytest.raises(ValueError, match="no matching official receipt"):
+        referee.recover_holdout_receipt(run)
+    assert not (run / "holdout.json").exists()
 
 
 def test_lifecycle_frozen_repredictions_use_each_runs_own_allowlist(frozen_runs, monkeypatch, tmp_path):

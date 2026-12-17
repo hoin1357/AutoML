@@ -17,7 +17,9 @@ from typing import Literal
 
 import numpy as np
 import pandas as pd
-from sklearn.model_selection import GroupKFold, GroupShuffleSplit, KFold, ShuffleSplit, StratifiedKFold, StratifiedShuffleSplit
+from sklearn.model_selection import (
+    GroupKFold, GroupShuffleSplit, KFold, ShuffleSplit, StratifiedGroupKFold, StratifiedKFold, StratifiedShuffleSplit,
+)
 
 from harness.contracts.modeling import FinalFitScope, ObjectiveSpec, TaskType
 
@@ -661,6 +663,8 @@ def _read_csv_frame(stream, recipe, search_only, preserve_source_rows, allow_chr
         text_columns.add(recipe.group_col)
     if recipe.row_id_col:
         text_columns.add(recipe.row_id_col)
+    if recipe.duplicate_unit_col:
+        text_columns.add(recipe.duplicate_unit_col)
     # Preserve lexical identifiers (including 'NA') while leaving pandas'
     # customary missing-value handling intact for untyped columns.
     converters = dict.fromkeys(text_columns, _lexical_value)
@@ -981,15 +985,43 @@ def _split_units(frame, recipe):
         raise ValueError("Duplicate units require a complete development key.")
     codes, _ = pd.factorize(frame[column], sort=False)
     units = frame.loc[~frame[column].duplicated()]
-    if recipe.split_mode == "stratified_kfold":
-        labels = frame[recipe.target_col].to_numpy()
-        if not np.array_equal(labels, units[recipe.target_col].to_numpy()[codes]):
-            raise ValueError("Copies must share a class for stratified splitting.")
 
     def expand(indices):
         return np.flatnonzero(np.isin(codes, indices))
 
     return units, expand
+
+
+def _mixed_units(frame, recipe):
+    """A registered input vector may legitimately have different outcomes."""
+    key = recipe.duplicate_unit_col
+    if not key or recipe.split_mode != "stratified_kfold":
+        return False
+    return frame.groupby(key, sort=False)[recipe.target_col].nunique().gt(1).any()
+
+
+def _stratified_group_confirmation(frame, recipe):
+    # As with StratifiedShuffleSplit, use class support only, never a score.
+    # Keep the registered fraction of *groups*, including mixed-label groups.
+    groups = frame[recipe.duplicate_unit_col]
+    labels, _ = pd.factorize(frame[recipe.target_col], sort=False)
+    if (labels < 0).any():
+        raise ValueError("Stratified confirmation requires complete labels.")
+    counts = np.bincount(labels)
+    splitter = GroupShuffleSplit(n_splits=16, test_size=recipe.confirmation_fraction, random_state=recipe.seed)
+    best, discrepancy = None, math.inf
+    for train, held in splitter.split(frame, groups=groups):
+        support = np.bincount(labels[held], minlength=len(counts))
+        if (support == 0).any() or (support == counts).any():
+            continue
+        delta = np.max(np.abs(support / counts - recipe.confirmation_fraction))
+        if delta < discrepancy:
+            best, discrepancy = (np.sort(train), np.sort(held)), delta
+        if delta == 0:
+            break
+    if best is None:
+        raise ValueError("confirmation_fraction cannot produce a group-disjoint stratified confirmation split.")
+    return best
 
 
 def make_folds(frame: pd.DataFrame, recipe: Recipe, *, fold_id: str | None = None) -> list[Fold]:
@@ -1001,7 +1033,15 @@ def make_folds(frame: pd.DataFrame, recipe: Recipe, *, fold_id: str | None = Non
                 raise ValueError("The requested fold is not a registered Search fold.")
         return _make_time_folds(frame, recipe, windows)
     units, expand = _split_units(frame, recipe)
-    if recipe.split_mode == "stratified_kfold":
+    if _mixed_units(frame, recipe):
+        groups, labels = frame[recipe.duplicate_unit_col], frame[recipe.target_col]
+        support = groups.groupby(labels).nunique().reindex(recipe.classes or labels.unique(), fill_value=0)
+        if support.empty or support.min() < recipe.n_splits:
+            raise ValueError("Every class needs at least n_splits independent units for stratified_kfold.")
+        splitter = StratifiedGroupKFold(n_splits=recipe.n_splits, shuffle=True, random_state=recipe.seed)
+        indices = splitter.split(frame, labels, groups)
+        expand = np.asarray  # The grouped splitter already returns row indices.
+    elif recipe.split_mode == "stratified_kfold":
         labels = units[recipe.target_col]
         counts = labels.value_counts().reindex(recipe.classes or labels.unique(), fill_value=0)
         if counts.empty or counts.min() < recipe.n_splits:
@@ -1039,6 +1079,8 @@ def make_folds(frame: pd.DataFrame, recipe: Recipe, *, fold_id: str | None = Non
 
 def static_confirmation_indices(frame: pd.DataFrame, recipe: Recipe) -> tuple[np.ndarray, np.ndarray]:
     units, expand = _split_units(frame, recipe)
+    if _mixed_units(frame, recipe):
+        return _stratified_group_confirmation(frame, recipe)
     if recipe.split_mode == "kfold":
         splitter = ShuffleSplit(n_splits=1, test_size=recipe.confirmation_fraction, random_state=recipe.seed)
         train, evaluation = next(splitter.split(units))
