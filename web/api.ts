@@ -13,9 +13,9 @@ export type Selection = {ticket:string,entries:{name:string,folder:string,size:n
 export type TableProfile = {rows:number,columns:string[],dates:string[],ids:string[],warnings:string[]}
 export type Profile = TableProfile & {id:string,filename:string,files?:string[],tables?:TableProfile[]}
 export const researchModes={
-  guided:{name:'단계별 연구',when:'처음 분석하거나 기준이 필요할 때',hint:'한 AI가 기본 모델부터 시험하고 오차가 큰 부분을 차례로 개선해요.'},
-  team:{name:'세 관점 비교',when:'여러 요인이 얽혀 방법을 고르기 어려울 때',hint:'같은 AI가 현장·통계·머신러닝 관점에서 각각 제안한 뒤 비교해요.'},
-  legacy:{name:'기존 자율 연구',when:'이전 자율 연구와 결과를 비교할 때',hint:'한 AI가 실험 방법과 순서를 자유롭게 정해요. 자동 추가 비교는 생략해요.'}
+  guided:{name:'단계별 연구',when:'처음 분석하거나 기준이 필요할 때',hint:'AI가 근거를 보고 다음 실험이나 마무리를 제안해요. 앱은 합의한 검증 기준을 지켜요.'},
+  team:{name:'세 관점 검토',when:'여러 요인이 얽혀 방법을 고르기 어려울 때',hint:'한 연구 기록을 공유하면서 현장·통계·머신러닝 관점을 차례로 검토해요.'},
+  legacy:{name:'기존 자율 연구',when:'이전 자율 연구와 결과를 비교할 때',hint:'AI가 실험 방법과 순서를 제안해요. 사전에 합의한 평가 조건은 바꾸지 않아요.'}
 }
 export type ResearchMode = keyof typeof researchModes
 export type Summary = {id:string, name:string, created:number, status:string}
