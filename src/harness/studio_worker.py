@@ -61,7 +61,13 @@ class _Session:
     def __init__(self, project, meta, transport, state, *, allow_brief_effort=True):
         self.project, self.meta, self.state = project, meta, state
         self.transport = transport
-        self.allow_brief_effort = allow_brief_effort
+        self.effort_policy = meta.get("reasoning_effort_policy")
+        if "reasoning_effort_policy" in meta and self.effort_policy not in ("adaptive", "as_selected"):
+            raise ValueError("Invalid project reasoning effort policy.")
+        # Older projects did not record this decision. Keep their behavior,
+        # but do not infer that a newly selected connection was their original policy.
+        self.allow_brief_effort = (allow_brief_effort if self.effort_policy is None
+                                   else self.effort_policy == "adaptive")
         self.live = transport is not None and transport.live
         self.deadline = None if meta["max_seconds"] is None else monotonic() + meta["max_seconds"]
         self.eda_costs = []
@@ -73,7 +79,7 @@ class _Session:
     def run_spec(self):
         return {**self.transport.run_spec(), "brief_roles": ["ontology_preview", "consultation", "ontology_prediction"]
                 if self.allow_brief_effort else [],
-                "consultation_visuals": True}
+                "reasoning_effort_policy": self.effort_policy, "consultation_visuals": True}
 
     def publish(self, **changes):
         self.state.update(changes)

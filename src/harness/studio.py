@@ -575,6 +575,7 @@ def _details(folder):
             checkpoint = _consultation_checkpoint(folder, meta, state)
     can_resume = checkpoint is not None
     return {**meta, **state, "progress": snapshot, "report": report, "can_predict": can_predict,
+            "reasoning_effort_policy": meta.get("reasoning_effort_policy"),
             "can_review_prediction": bool(pending and not review and not state.get("usage_missing")
                                           and not state.get("llm_in_flight")),
             "prediction_guidance": review.get("reason") if review else None,
@@ -941,7 +942,9 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None)
                     "research_mode": body.research_mode, "max_tokens": body.max_tokens, "max_seconds": body.max_seconds,
                     "input_price": body.input_price, "output_price": body.output_price,
                     "public_research": body.public_research, "search_only": body.search_only,
-                    "model": settings["model"], "provider": settings["provider"], "effort": settings.get("effort", "")}
+                    "model": settings["model"], "provider": settings["provider"], "effort": settings.get("effort", ""),
+                    "reasoning_effort_policy": ("adaptive" if settings.get("allow_brief_effort", True)
+                                                else "as_selected")}
             if profile.get("tables"):
                 meta.update(source_profile=profile, desktop=native)
             data = _draft_data(profile)

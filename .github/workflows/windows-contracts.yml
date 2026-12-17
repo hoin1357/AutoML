@@ -55,6 +55,7 @@ jobs:
           tests/local/test_studio.py
           tests/local/test_studio_worker.py
           tests/local/test_studio_connection.py
+          tests/local/test_studio_reasoning_policy.py
           tests/local/test_kitchen_transport_cli.py
           tests/local/test_ontology_search_eda.py
           tests/local/test_studio_data.py
