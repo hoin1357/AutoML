@@ -270,8 +270,19 @@ def _consultation_checkpoint(folder, meta, state):
             and not holdout.get("receipt"))) or (design.exists() and not restarting):
         return None
     ended = state.get("ended")
+    design_step = summary["stages"].get("design_run", {})
+    retry_initial_transport = (
+        not cancelled and bool(ended) and state["status"] == "failed"
+        and summary["status"] == "transport_failed" and design_step.get("status") == "completed"
+        and design_step.get("outcome") == "transport_failed"
+        and holdout is not None
+        and summary.get("holdout") == {"status": "skipped",
+                                       "reason": "disabled" if meta.get("search_only") else "transport_failed"}
+        and "alternative_research" not in summary["stages"]
+        and bool(meta.get("model")) and meta["model"] != "codex-default"
+    )
     if restarting:
-        if (summary["status"] not in {"running", "failed"}
+        if ((summary["status"] not in {"running", "failed"} and not retry_initial_transport)
                 or (summary.get("holdout") or {}).get("status") not in (None, "skipped")):
             return None
         if design.exists():
@@ -280,10 +291,10 @@ def _consultation_checkpoint(folder, meta, state):
             if (journal["confirmation"] is not None or journal["selected_bundle_id"] is not None
                     or journal["phase"] in {"CONFIRM_ONCE", "FREEZE"}
                     or any((design / name).exists() for name in (
-                        "confirmation", "rule_evaluation", "ready_for_holdout.json", "design_result.json"))):
+                        "confirmation", "rule_evaluation", "ready_for_holdout.json"))
+                    or (design / "design_result.json").exists() != retry_initial_transport):
                 return None
-            design_step = summary["stages"].get("design_run", {})
-            if ((not ended and summary["status"] == "running" and design_step.get("status") == "running")
+            if (retry_initial_transport or (not ended and summary["status"] == "running" and design_step.get("status") == "running")
                     or design_step.get("error_type") == "MemoryError"):
                 from .model_lab import referee
                 from .model_lab.orchestration.journal import read_design_journal
@@ -292,8 +303,25 @@ def _consultation_checkpoint(folder, meta, state):
                 require_plain(events)
                 saved, _ = read_design_journal(events)
                 if (not saved or saved.get("confirmation") is not None or saved.get("selected_bundle_id")
-                        or saved["phase"] in {"CONFIRM_ONCE", "FREEZE", "FAILED", "DONE", "STOPPED"}):
+                        or (not retry_initial_transport
+                            and saved["phase"] in {"CONFIRM_ONCE", "FREEZE", "FAILED", "DONE", "STOPPED"})):
                     return None
+                if retry_initial_transport:
+                    from hashlib import sha256
+
+                    from .broker.release import autonomous_model_design_instruction
+                    from .pipeline import retryable_initial_transport
+                    from .report_recovery import report_inputs
+
+                    result = read_json(design / "design_result.json")
+                    instruction = autonomous_model_design_instruction(project_root() / "prompts")
+                    if (sha256(instruction.encode()).hexdigest() != saved["binding"]["instruction"]
+                            or saved != journal or not retryable_initial_transport(saved)
+                            or result.get("status") != "transport_failed"
+                            or result.get("transport_status") != saved["transport_status"]
+                            or design_step.get("transport_status") != saved["transport_status"]
+                            or design_step.get("report_inputs") != report_inputs(run, summary)):
+                        return None
                 resume_design = saved["binding"]["engine"] == referee._engine_digest()
         if not ended:
             ended = require_plain(folder / ("cancel" if cancelled else "state.json")).st_mtime
@@ -354,6 +382,8 @@ def _consultation_checkpoint(folder, meta, state):
                     or turn["text"] != "\n".join(envelope["payload"]["questions"])):
                 return None
         prefix.update(turns=turns, calls=calls)
+    if retry_initial_transport and not prefix.get("resume_design"):
+        return None  # No matching current registration and validated checkpoint.
     from ._llm_usage import settled_usage
 
     attempts = [json.loads(line) for line in read_artifact_bytes(run / "llm_attempts.jsonl").splitlines()]
@@ -361,6 +391,14 @@ def _consultation_checkpoint(folder, meta, state):
     if ((not restarting and len(attempts) != step["llm_usage"]["calls"])
             or any(a["stage"] not in allowed for a in attempts) or not settled_usage(state, attempts)):
         return None
+    if retry_initial_transport:
+        spent = max(0., ended - state["started"] - state["waited_seconds"])
+        if (not attempts or attempts[-1]["stage"] != "design_run" or attempts[-1]["role"] != "model_design"
+                or attempts[-1]["transport_status"] != saved["transport_status"]
+                or (meta.get("max_seconds") is not None and spent >= meta["max_seconds"])
+                or (meta.get("max_tokens") is not None and state["tokens"] >= meta["max_tokens"])):
+            return None
+        prefix["retry_initial_transport"] = True
     progress = {k: state[k] for k in ("turn", "messages", "started", "tokens", "waited_seconds", "review",
                                        "recoveries", "worker_recoveries") if k in state}
     progress["waited_seconds"] += max(0, time.time() - ended)
