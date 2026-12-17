@@ -121,6 +121,28 @@ def _child(folder, boundary):
         return receipt
 
     referee.freeze_and_evaluate_holdout = after_commit
+    if boundary in {"advice", "advice_saved"}:
+        from harness import pipeline
+
+        def interrupt_advice(output, summary, session, phase):
+            assert phase == "holdout"
+            summary["study_decision"] = {"phase": phase, "status": "pending"}
+            with pipeline._stage(summary, "study_decision", output / "07_design_run"):
+                if boundary == "advice":
+                    session.publish(llm_in_flight=True)
+                    _pause(folder)
+                from harness.contracts.common import canonical_sha256
+                from harness.report_recovery import assessment_packet, assessment_receipt
+
+                packet = assessment_packet(output, summary, phase)
+                summary["study_decision"] = dict(
+                    assessment_receipt(phase, "completed"), evidence_sha256=canonical_sha256(packet.model_dump(mode="json")),
+                    decision={"action": "close_current_study", "reason": "현재 범위의 검토를 마칩니다.",
+                              "evidence_refs": ["holdout.assessment_passed"]},
+                )
+            _pause(folder)
+
+        pipeline._review_study_assessment = interrupt_advice
     save = studio_worker.atomic_json
 
     def before_snapshot(path, payload):
@@ -164,7 +186,7 @@ def test_restart_after_host_kill_restores_previous_run_and_cancel_marker(tmp_pat
     assert read_json(folder / "state.json") == {"status": "cancelled", "tokens": 413}
 
 
-@pytest.mark.parametrize("boundary", ["unknown", "receipt", "snapshot"])
+@pytest.mark.parametrize("boundary", ["unknown", "receipt", "snapshot", "advice", "advice_saved"])
 def test_real_worker_kill_never_repeats_scoring_and_sse_stays_open(tmp_path, monkeypatch, boundary):
     folder = _folder(tmp_path)
     monkeypatch.setenv("HARNESS_REFEREE_LEDGER", str(tmp_path / "ledger"))
@@ -200,6 +222,14 @@ def test_real_worker_kill_never_repeats_scoring_and_sse_stays_open(tmp_path, mon
             assert all(event["status"] != "failed" for event in events)
         assert last["status"] == "completed" and last["report_recovered"] and last["can_predict"]
         assert last["progress"]["holdout"]["status"] == "OFFICIAL_HOLDOUT_SCORED"
+        if boundary == "advice":
+            report = read_json(path.with_suffix(".json"))
+            assert report["study_decision"]["status"] == "usage_unconfirmed"
+            assert "decision" not in report["study_decision"]
+            assert last["llm_in_flight"] and not last["can_resume"] and last["cost"] is None
+        if boundary == "advice_saved":
+            report = read_json(path.with_suffix(".json"))
+            assert report["study_decision"]["decision"]["action"] == "close_current_study"
         if before:
             assert path.read_bytes() == before
         assert client.get(url + "/files/template").is_success

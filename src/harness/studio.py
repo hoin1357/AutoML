@@ -554,6 +554,7 @@ def _details(folder):
     usage = (summary or {}).get("llm_usage", {}).get("total", {})
     cost = None
     if (meta.get("input_price") is not None and meta.get("output_price") is not None
+            and not (state.get("llm_in_flight") or state.get("usage_missing"))
             and usage.get("unknown_usage_calls") == 0 and usage.get("known_tokens") == state.get("tokens")):
         cost = (usage["input_tokens"] * meta["input_price"] + usage["output_tokens"] * meta["output_price"]) / 1e6
     coverage = None
@@ -569,7 +570,8 @@ def _details(folder):
             checkpoint = _consultation_checkpoint(folder, meta, state)
     can_resume = checkpoint is not None
     return {**meta, **state, "progress": snapshot, "report": report, "can_predict": can_predict,
-            "can_review_prediction": bool(pending and not review),
+            "can_review_prediction": bool(pending and not review and not state.get("usage_missing")
+                                          and not state.get("llm_in_flight")),
             "prediction_guidance": review.get("reason") if review else None,
             "reference_only": reference, "can_forecast": bool(can_predict and automatic),
             "public_research_summary": research, "can_resume": can_resume,
@@ -589,14 +591,15 @@ def _finish_interrupted_report(folder):
     state = _get(folder / "state.json", {})
     if (meta.get("resume_contract") != lifecycle.resume_contract()
             or state.get("status") not in {"running", "failed"}
-            or state.get("llm_in_flight") or state.get("usage_missing") or (folder / "cancel").exists()):
+            or (folder / "cancel").exists()):
         return False
     output = folder / "run"
     if "holdout" not in _get(output / "pipeline_summary.json", {}).get("stages", {}):
         return False
     from .report_recovery import recover_report
 
-    summary = recover_report(output, state["tokens"], search_only=meta.get("search_only", False))
+    summary = recover_report(output, state["tokens"], search_only=meta.get("search_only", False),
+                             unsettled_advice=bool(state.get("llm_in_flight") or state.get("usage_missing")))
     if summary is None:
         return False
     state.update(status="completed", ended=time.time(), offer=False, error="", report_recovered=True)

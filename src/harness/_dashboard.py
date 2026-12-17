@@ -15,9 +15,9 @@ from ._artifact_io import json_bytes, read_artifact_bytes, read_json, write_atom
 
 _PREFIX = b"window.AutoMLRun = "
 _STAGES = ("reserve_data", "intake", "build_package", "design_splits", "search_eda",
-           "design_run", "holdout", "customer_report")
+           "design_run", "holdout", "study_decision", "customer_report")
 _SCHEMAS = ("CustomerTurn", "ConsultationStep", "OntologyProposal", "SplitPlanProposal",
-            "SearchEDATurn", "CandidateDesignTurn")
+            "SearchEDATurn", "CandidateDesignTurn", "StudyDecision")
 _VERDICTS = ("deploy_ml", "deploy_rule", "hold_needs_data_or_enrichment")
 _OUTCOMES = (*_VERDICTS, "running", "failed", "declined", "rule_first", "blocked_needs_data", "pending_operations", "search_only",
              "evaluation_criteria_unresolved", "needs_enrichment", "ready_for_holdout",
