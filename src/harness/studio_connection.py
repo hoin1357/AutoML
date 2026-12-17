@@ -297,7 +297,9 @@ class Connection:
                 if self._codex_effort_selection and effort not in (options or []):
                     raise ValueError("모델의 지원 옵션이 바뀌었어요. 추론 강도를 다시 선택해 주세요.")
                 settings = dict(provider=self.provider, model=model, effort=effort, key="")
-                if options is not None and "low" not in options:
+                # A deliberately selected Ultra setting is a choice for this run,
+                # not a default to replace silently in brief roles.
+                if self._codex_effort_selection == "ultra" or (options is not None and "low" not in options):
                     settings["allow_brief_effort"] = False
                 return settings
             return dict(provider=self.provider, model=self.api_model, effort=self.api_effort, key=self._key)
