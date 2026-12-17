@@ -1131,7 +1131,7 @@ _INPUT_EXCLUSION_RELEASE = re.compile(
 )
 _SMALL_KOREAN_COUNTS = dict(zip("한 두 세 네 다섯 여섯 일곱 여덟 아홉 열".split(), range(1, 11), strict=True))
 _CONFIRM_WHOLE_INPUT_SET = re.compile(
-    r"(?:(\d{1,6}|" + "|".join(_SMALL_KOREAN_COUNTS) + r")\s*(?:가지|개)\s+)?"
+    r"(?:(\d{1,6}|" + "|".join(_SMALL_KOREAN_COUNTS) + r")\s*(?:가지|개)(?:을|를)?\s+)?"
     r"(?:모두|전부|다)\s+(.+)"
 )
 
@@ -1170,6 +1170,11 @@ def _confirmed_input_set(previous, current, latest_clauses):
         if len(prefix) != 2 or _INPUT_NEGATION.search(prefix[1]):
             continue
         names = re.split(r"\s*[,·]\s*|\s+(?:및|와|과|and)\s+", prefix[0])
+        # A natural label can carry the exact physical name in parentheses.
+        # Do not harvest a best-effort match from quoted or nested prose.
+        names = [binding[1].strip() if (binding := re.fullmatch(
+            r"""[^()'"“”‘’<>:]+\(([^()'"“”‘’<>:]+)\)(?:은|는|을|를|도)?""", name
+        )) else name for name in names]
         # Ambiguous names do not stand in for a qualified column reference.
         if len(names) == len(labels) and len(set(names)) == len(names) and not competing.intersection(names) and (
                 all(sum(name in keys for name in names) == 1 for keys in labels)

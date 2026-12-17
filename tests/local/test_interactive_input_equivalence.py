@@ -54,8 +54,8 @@ def test_input_withdrawal_and_same_selection_from_start_produce_equivalent_terms
     yes = "수락합니다."
     all_start = [original_text + " quantity를 사용해 주세요. age를 사용해 주세요. size를 사용해 주세요. "
                  "weight를 사용해 주세요." + late_explanation, yes]
-    full_permission = ("네 가지 모두 사용해 주세요. quantity, age, size, weight 모두 접수 직후 알 수 있습니다. "
-                       "이전의 크기와 무게 제외 조건을 취소합니다.")
+    full_permission = ("네 가지를 모두 사용해 주세요. 수량(quantity), 경과 기간(age), 크기(size), 무게(weight)를 "
+                       "전부 씁니다. 이전의 크기와 무게 제외 조건을 취소합니다.")
     change_start = [original_text + " quantity를 사용해 주세요. age를 사용해 주세요. "
                     " size와 weight는 처음에는 빼 주세요." + late_explanation,
                     "기존에 제외한 크기와 무게도 포함하고 나머지는 유지해 주세요. "
@@ -97,6 +97,11 @@ def test_input_withdrawal_and_same_selection_from_start_produce_equivalent_terms
         "아까 조건은 취소합니다. 네 가지 모두 알아요.",
         "두 항목을 빼 달라는 조건은 취소합니다. 네 가지 모두 사용해 주세요.",
         "두 항목을 빼 달라는 조건은 취소하지 않겠습니다. 네 가지 모두 사용해 주세요.",
+        full_permission.replace("크기(size)", "크기(항목(size))"),
+        full_permission.replace("크기(size)", "“크기(size)”"),
+        full_permission.replace("크기(size)", "크기(weight)"),
+        full_permission.replace("전부 씁니다", "전부 쓰지 않겠습니다"),
+        full_permission.replace("네 가지를", "세 가지를"),
     )):
         with pytest.raises(BrokerError):
             finish(f"not-accepted-{index}", [*change_start[:2], blocked_answer, yes],
@@ -105,7 +110,8 @@ def test_input_withdrawal_and_same_selection_from_start_produce_equivalent_terms
     invalid = deepcopy(revised)
     invalid["payload"]["excluded_inputs"].remove("ledger.review_score")
     invalid["payload"]["decision_terms"]["signal_columns"].append(ref("review_score"))
-    five = full_permission.replace("네 가지", "다섯 가지").replace("weight 모두", "weight, review_score 모두")
+    five = (full_permission.replace("네 가지를", "다섯 가지를")
+            .replace("무게(weight)를", "무게(weight), 사후검토(review_score)를"))
     with pytest.raises(BrokerError, match="^LLM_SEMANTIC_INVALID$") as error:
         finish("cutoff-violation", [*change_start[:2], five, yes], [initial, clarify, revision_wire(invalid)])
     assert error.value.reason == "invalid_scope_columns"

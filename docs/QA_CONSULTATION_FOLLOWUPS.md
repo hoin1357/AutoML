@@ -47,6 +47,19 @@ or named evidence, retained exclusions, unmodified unrelated terms, and
 separate final acceptance. A bare or project-level cancellation, incomplete
 scope, a negated cancellation, and post-cutoff inputs still fail.
 
+## Exact field names inside spoken labels
+
+A separately confirmed set can include both a friendly label and the schema
+name, e.g. “무게(weight)” after “네 가지를 모두 사용해 주세요.”
+The actual third assisted Balance transcript used that spelling. The frozen
+candidate rejected it; the isolated follow-up accepts its exact field set
+without adding dataset names or stripping arbitrary chat text. The same
+transcript and an equivalent constructed proposal were replayed against both
+candidates: scope and receipt checks rejected the old spelling path and
+accepted the new one. A new offer still needs separate consent. Quoted or
+nested labels, duplicate or inadequate names, inconsistent counts and
+negative permission are not equivalent to exact confirmation.
+
 ## Independent equivalence regression
 
 The interactive intake test uses two synthetic transcripts and test-only
