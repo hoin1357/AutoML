@@ -1489,12 +1489,13 @@ def test_offline_attachment_keeps_the_original_holdout_identity(tmp_path):
 
 
 def test_openai_responses_interactive_research_to_report(tmp_path, monkeypatch):
-    """Use the real SDK encoder and parser with an in-memory replacement for HTTPS."""
+    """Exercise strict SDK wire serialization and development reporting without Studio."""
     openai = pytest.importorskip("openai")
     import httpx
     from jsonschema import Draft202012Validator
     from harness.broker import OpenAIResponsesTransport
     from harness.broker.dto import ConsultationStep, OntologyProposal
+    from harness.model_lab import referee
     from harness.pipeline import run_pipeline
 
     data, output = tmp_path / "events.csv", tmp_path / "run"
@@ -1508,14 +1509,16 @@ def test_openai_responses_interactive_research_to_report(tmp_path, monkeypatch):
     ontology = _ontology_response()
     offer["payload"]["proposed_grain"] = ontology["payload"]["decision_grain"]
     ontology["payload"]["excluded_inputs"] = offer["payload"]["excluded_inputs"]
+    wire_offer = ConsultationStep.model_validate(offer).model_dump(mode="json")
+    # Stored receipts omit an unused policy, but the strict provider schema
+    # requires the reply to carry the nullable key explicitly.
+    wire_offer["payload"]["decision_terms"]["rule_policy"] = None
     responses = iter([
-        ConsultationStep.model_validate(offer).model_dump(mode="json"),
+        wire_offer,
         OntologyProposal.model_validate(ontology).model_dump(mode="json"),
         _split_response(), eda_turn("read_file", path="search_data.csv", end_line=3), eda_turn("finish"),
         {"action": "submit_candidate", "source_code": CANDIDATE},
         {"action": "stop_and_promote", "reason": "Checked the linear candidate.", "recommended_bundle_id": "host-selects"},
-        {"action": "recommend_scoped_use", "reason": "합의한 점검 범위 안에서 확인 결과를 참고할 수 있습니다.",
-         "evidence_refs": ["holdout.assessment_passed"]},
     ])
     calls = []
 
@@ -1538,9 +1541,6 @@ def test_openai_responses_interactive_research_to_report(tmp_path, monkeypatch):
                 payload = {**payload, "recommended_bundle_id":
                            json.loads(body["input"][1]["content"])["exploration_status"]["best_bundle_id"]}
             payload = dict.fromkeys(schema["properties"]) | payload
-        if form["name"] == "StudyDecision":
-            assert b"holdout.assessment_passed" in request.content
-            assert b"holdout.operational_conditions_pending" in request.content
         errors = list(Draft202012Validator(schema).iter_errors(payload))
         if errors:
             pytest.fail(errors[0].message)
@@ -1557,6 +1557,11 @@ def test_openai_responses_interactive_research_to_report(tmp_path, monkeypatch):
     monkeypatch.setenv("HARNESS_REFEREE_LEDGER", str(tmp_path / "ledger"))
     monkeypatch.setattr(design_context, "_runtime_context", lambda: ({}, [], "unavailable"))
     monkeypatch.setattr(kitchen, "_request", _worker)
+
+    def unexpected_scoring(*args, **kwargs):
+        pytest.fail("Only Studio may run an official evaluation with a live transport")
+
+    monkeypatch.setattr(referee, "freeze_and_evaluate_holdout", unexpected_scoring)
     with httpx.Client(transport=httpx.MockTransport(respond)) as http:
         transport = OpenAIResponsesTransport(
             "fixture-model", api_key="local-fixture", max_output_tokens=16000, reasoning_effort="high",
@@ -1565,23 +1570,21 @@ def test_openai_responses_interactive_research_to_report(tmp_path, monkeypatch):
         summary = run_pipeline(
             data=data, config=config, output_dir=output, service_client=transport,
             customer_client=lambda _: next(replies), no_public_data=True, max_attempts=1, intake_max_attempts=1,
-            search_eda_max_turns=2,
+            search_eda_max_turns=2, evaluate_holdout=False,
             design_budget=DesignBudget(max_turns=2, allow_library_install=False),
         )
     assert calls == ["ConsultationStep", "OntologyProposal", "SplitPlanProposal", "SearchEDATurn", "SearchEDATurn",
-                     "CandidateDesignTurn", "CandidateDesignTurn", "StudyDecision"]
-    assert summary["stages"]["customer_report"]["narrative"] == "study_decision"
-    assert summary["study_decision"]["status"] == "completed"
-    assert summary["study_decision"]["decision"]["action"] == "recommend_scoped_use"
-    assert summary["stages"]["study_decision"]["llm_usage"]["calls"] == 1
+                     "CandidateDesignTurn", "CandidateDesignTurn"]
+    assert summary["status"] == "ready_for_holdout"
+    assert summary["holdout"] == {"status": "skipped", "reason": "disabled"}
+    assert summary["deployment_recommendation"] is None
+    assert "receipt" not in summary["stages"]["holdout"]
+    assert "study_decision" not in summary and "study_decision" not in summary["stages"]
+    assert summary["stages"]["customer_report"]["narrative"] == "not_approved"
     for ext in ("json", "md", "html"):
-        report = (output / f"08_report/customer_report.{ext}").read_text(encoding="utf-8")
-        assert "합의한 점검 범위 안에서 확인 결과를 참고할 수 있습니다." in report
+        assert (output / f"08_report/customer_report.{ext}").is_file()
     assert summary["llm_usage"]["total"]["tokens"] == 100 * len(calls)
-    assert summary["holdout"]["status"] == "OFFICIAL_HOLDOUT_SCORED"
-    assert summary["status"] == "deploy_ml"
     assert summary["llm_usage"]["total"]["cached_input_tokens"] == 30 * len(calls)
     assert summary["llm_usage"]["total"]["reasoning_output_tokens"] == 5 * len(calls)
-    assert (output / "08_report/customer_report.html").is_file()
-    assert (output / "08_report/input_template.csv").is_file()
+    assert not (output / "08_report/input_template.csv").exists()
     assert "local-fixture" not in json.dumps(summary)
