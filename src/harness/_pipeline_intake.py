@@ -215,7 +215,7 @@ def _dispatch(broker, scope, artifacts, *, audit_dir, max_attempts, convert=None
                 if delay is None or attempt == max_attempts:
                     raise
                 if delay:
-                    sleep(delay)
+                    getattr(broker.transport, "wait_before_retry", sleep)(delay)
                 continue
             if error.code not in _VALIDATION_REASONS:
                 raise

@@ -726,7 +726,7 @@ def design_splits_with_llm(
             payload["transport_status"] = result.status
             validate_output({"transport_status": result.status}, instruction)
             if delay:
-                sleep(delay)
+                getattr(transport, "wait_before_retry", sleep)(delay)
             continue
         transport_failures = 0
         payload.pop("transport_status", None)

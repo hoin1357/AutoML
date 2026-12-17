@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import csv
+from hashlib import sha256
 import json
 from pathlib import Path
 from time import monotonic
@@ -228,6 +229,11 @@ def _stage(summary, name, directory, *, prior_attempts=()):
             "schema_bytes": wire_sizes.get("schema_bytes", original_bytes),
             **{field: getattr(result, field, None) for field in _TOKEN_FIELDS},
         }
+        if "dispatch" in wire_sizes:
+            attempt["dispatch"] = wire_sizes["dispatch"]
+        if result is not None and result.provider_request_id:
+            # Correlate a CLI session or provider call without copying its raw identifier.
+            attempt["provider_request_sha256"] = sha256(result.provider_request_id.encode()).hexdigest()
         save_attempt(attempt)
 
     def save_attempt(attempt):

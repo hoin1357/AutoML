@@ -392,7 +392,7 @@ def _run_agent(transport, instruction, workspace, ontology, decision_summary, co
             if delay is None or attempt == max_turns:
                 raise TransportFailure("Search EDA", transport_status)
             if delay:
-                sleep(delay)
+                getattr(transport, "wait_before_retry", sleep)(delay)
             continue
         transport_status = None
         transport_failures = 0

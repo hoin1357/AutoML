@@ -11,7 +11,10 @@ from ._artifact_io import read_json
 from ._resources import plan_resources
 from .broker import BrokerError
 from .broker.codex_transport import CodexCLITransport
-from .broker.transport import OpenAIResponsesTransport, TransportFailure, observe_attempts
+from .broker.transport import (
+    OpenAIResponsesTransport, TransportFailure, TransportResult, normalize_transport_result, note_studio_codex,
+    observe_attempts,
+)
 from .model_lab.kitchen import worker_deadline
 from .model_lab.orchestration import DesignBudget
 from .model_lab.orchestration.journal import atomic_json
@@ -87,9 +90,20 @@ class _Session:
             raise _BudgetExhausted("runtime_exhausted")
         if tokens is not None and tokens <= 0:
             raise _BudgetExhausted("token_budget_exhausted")
-        if self.state.get("usage_missing"):
-            raise _Stopped("AI 제공자가 사용량을 보내지 않아 예산 확인을 위해 추가 호출을 중단했습니다.")
+        if self.state.get("usage_missing") or self.state.get("llm_in_flight"):
+            raise _Stopped("AI 제공자의 사용량을 확인하지 못해 중복 호출을 막았습니다.")
         return seconds, tokens
+
+    def wait_before_retry(self, delay):
+        """Never sleep through cancellation or knowingly exceed the host deadline."""
+        seconds, _ = self.remaining()
+        if seconds is not None and delay >= seconds:
+            raise _BudgetExhausted("runtime_exhausted")
+        while delay > 0:
+            interval = min(0.2, delay)
+            sleep(interval)
+            delay -= interval
+            self.remaining()
 
     def design_budget(self):
         seconds, tokens = self.remaining()
@@ -130,15 +144,29 @@ class _Session:
         timeout = context.timeout_seconds
         if seconds is not None:
             timeout = min(seconds, timeout or seconds)
+        request = replace(context, timeout_seconds=timeout, max_output_tokens=output_tokens,
+                          brief=self.allow_brief_effort and (context.brief or context.role == "consultation"))
         if self.live:
-            self.publish(llm_in_flight=True)
-        result = self.transport.send(replace(
-            context, timeout_seconds=timeout,
-            max_output_tokens=output_tokens,
-            brief=self.allow_brief_effort and (context.brief or context.role == "consultation"),
-        ))
-        if self.live and result.status == "completed" and None in (result.input_tokens, result.output_tokens):
-            self.state["usage_missing"] = True
+            # One worker owns this state. A kill between reservation and settlement
+            # leaves an unequivocal no-resume marker, including during preview.
+            self.publish(llm_in_flight=True, llm_calls=self.state.get("llm_calls", 0) + 1,
+                         llm_receipt={"role": context.role, "schema": context.schema_name,
+                                      "transport_status": "pending"})
+        if type(self.transport) is CodexCLITransport and self.meta.get("id") == self.project.name:
+            spec = self.transport.run_spec()
+            note_studio_codex(self.project.name, spec["model"],
+                              request.reasoning_effort(spec["reasoning_effort"], cli=True))
+        try:
+            result = normalize_transport_result(self.transport.send(request))
+        except TimeoutError:
+            result = TransportResult("timeout")
+        except OSError:
+            result = TransportResult("unavailable")
+        if self.live:
+            self.state["llm_receipt"] = dict(self.state["llm_receipt"], transport_status=result.status,
+                                             input_tokens=result.input_tokens, output_tokens=result.output_tokens)
+            if None in (result.input_tokens, result.output_tokens):
+                self.state["usage_missing"] = True
         if self.live and tokens is not None and result.input_tokens is not None:
             # The CLI adds a sizable system prompt not present in RoleContext.
             # Learn its cost from this session, including cached input tokens.
@@ -148,7 +176,17 @@ class _Session:
         if context.role == "ontology_search_eda":
             self.eda_costs.append((monotonic() - started, used))
         self.publish(tokens=self.state["tokens"] + used, llm_in_flight=False)
-        self.check_cancel()
+        try:
+            self.check_cancel()
+            # Do not let a retry loop convert an uncertain charge to zero.
+            # Completed-but-unmetered replies cannot authorize a subsequent call.
+            if (self.state.get("usage_missing") and result.status != "completed"
+                    and context.role not in {"customer_report", "ontology_prediction"}):
+                explanation = _error_message(TransportFailure(context.role, result.status), self.project)
+                raise _Stopped(explanation + " 사용량을 확인할 수 없어 추가 호출을 중단했습니다.")
+        except _Stopped as error:
+            error.settled_result = result
+            raise
         return result
 
     def wait_for_reply(self, **changes):
@@ -334,7 +372,8 @@ def _report_interruption(project, state, error):
 def review_completed_prediction(project, settings):
     """Review an older report without reopening training, confirmation or scoring."""
     from tempfile import TemporaryDirectory
-    from ._artifact_io import require_plain
+    from ._artifact_io import read_artifact_bytes, require_plain
+    from ._llm_usage import settled_usage
     from .pipeline import _stage
     from .reporting.customer_report import CustomerFeedbackReport, render_and_export_customer_report
     from .service_ontology.prediction_review import review_prediction
@@ -350,6 +389,11 @@ def review_completed_prediction(project, settings):
             or summary.get("prediction_review") or settings["provider"] != meta["provider"]
             or settings["model"] != meta["model"] or summary["llm_usage"]["total"]["known_tokens"] != state["tokens"]):
         raise ValueError("This project cannot be reviewed.")
+    ledger = output / "llm_attempts.jsonl"
+    attempts = [json.loads(line) for line in read_artifact_bytes(ledger).splitlines()] if ledger.exists() else []
+    if not settled_usage(state, attempts) or len(attempts) != summary["llm_usage"]["total"]["calls"]:
+        raise ValueError("Cannot review with unconfirmed AI usage.")
+    state["llm_calls"] = len(attempts)
     report = CustomerFeedbackReport.model_validate(read_json(directory / "customer_report.json"))
     session = _Session(project, meta, _transport({**settings, "effort": meta.get("effort", "")}), state,
                        allow_brief_effort=settings.get("allow_brief_effort", True))
@@ -390,6 +434,8 @@ def run(project, settings, *, prior_intake=None):
         # Classify before partitioning and include these calls in the intake budget.
         intake_attempts = []
         if prior_intake:
+            if session.live:
+                state["llm_calls"] = len(prior_intake["attempts"])
             session.consultation_prefix = prior_intake["prefix"]
             session.first_message = None
             intake_attempts = prior_intake["attempts"]

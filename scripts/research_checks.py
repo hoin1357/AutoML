@@ -7,14 +7,15 @@ import json
 from math import isfinite
 from pathlib import Path
 
-from harness._artifact_io import read_json
+from harness._artifact_io import read_artifact_bytes, read_json
+from harness._llm_usage import settled_usage
 from harness.contracts.common import canonical_sha256
 from harness.model_lab.alternatives import verified_comparison
 from harness.model_lab.design_agreement import bind_customer_decision
 from harness.model_lab.design_package import (
     ExecutionContract, build_execution_contract, execution_contract_to_referee_recipe, load_design_package,
 )
-from harness.reporting.customer_report import CustomerFeedbackReport, _amount, _brief
+from harness.reporting.customer_report import CustomerFeedbackReport, _amount, _brief, _ontology_feature_meanings
 
 
 CONSULTATION_ONLY = {"blocked_needs_data", "rule_first", "evaluation_criteria_unresolved"}
@@ -48,7 +49,14 @@ def _agreement(run, case, report):
     overview = report.decision_overview
     for key in ("action", "decision_time", "capacity", "prediction_horizon", "prediction_target"):
         name = "target" if key == "prediction_target" else key
-        require(overview and getattr(overview, name) == terms.get(key), f"Report changed agreed {key}.")
+        expected = terms.get(key)
+        if key == "prediction_horizon" and expected is None:
+            expected = ""  # DecisionOverview represents an unspecified horizon as empty text.
+        if key == "prediction_target":
+            expected = expected or read_json(run / "05_splits/execution_contract.json")["target_col"]
+            meanings = _ontology_feature_meanings(read_json(run / "06_search_eda/search_eda/ontology.json"))
+            expected = meanings.get(expected, expected)
+        require(overview and getattr(overview, name) == expected, f"Report changed agreed {key}.")
     return agreement, terms
 
 
@@ -105,14 +113,28 @@ def _scores(run, contract, summary, state, result, report, item):
     directory = run / "07_design_run"
     metric = contract.prediction_spec.primary_metric
     selected = result["selected_bundle_id"]
-    require(selected and selected == state["selected_bundle_id"], "Missing or inconsistent selected candidate.")
-    comparison = verified_comparison(state, selected, metric)
-    chosen, = [c for c in state["candidates"] if c["bundle_id"] == selected]
-    search = (directory / chosen["search_run"]).resolve()
-    require(search.parent == (directory / "search").resolve(), "Invalid candidate evidence path.")
-    record = read_json(search / "report.json")
-    require(all(record[k] == chosen["search"][k] for k in ("metrics", "baselines", "strongest_baseline")),
-            "Search result differs from candidate receipt.")
+    require(selected == state["selected_bundle_id"], "Inconsistent selected candidate.")
+    if selected is None:
+        # A qualified rule is selected directly, not via model Confirmation.
+        rule = result.get("rule_recommendation") or {}
+        require(rule.get("eligible_rule") and rule == state.get("rule_recommendation")
+                and rule["development_sha256"] == state["binding"]["development"]
+                and result["status"] == ("search_only" if item["search_only"] else "deploy_rule")
+                and not result["confirmation_attempts"] and not state["confirmation"]
+                and report.design_summary and report.design_summary.recommended_rule == rule["eligible_rule"]
+                and rule["primary_metric"] == metric and rule["primary_score"] == rule["metrics"][metric]
+                and rule["strongest_baseline_score"] == rule["strongest_baseline_metrics"][metric],
+                "Missing or inconsistent qualified rule.")
+        comparison = dict(score=rule["primary_score"], baseline=rule["strongest_baseline_score"])
+        item["selected_rule"] = rule["eligible_rule"]
+    else:
+        comparison = verified_comparison(state, selected, metric)
+        chosen, = [c for c in state["candidates"] if c["bundle_id"] == selected]
+        search = (directory / chosen["search_run"]).resolve()
+        require(search.parent == (directory / "search").resolve(), "Invalid candidate evidence path.")
+        record = read_json(search / "report.json")
+        require(all(record[k] == chosen["search"][k] for k in ("metrics", "baselines", "strongest_baseline")),
+                "Search result differs from candidate receipt.")
     certificates = list(directory.glob("*/holdout.json"))
     require(len(certificates) == int(report.holdout_scored)
             and report.holdout_scored == (summary["holdout"]["status"] == "OFFICIAL_HOLDOUT_SCORED"),
@@ -121,7 +143,15 @@ def _scores(run, contract, summary, state, result, report, item):
         path, = certificates
         official = read_json(path)
         seal = official["seal"]
-        require(not item["search_only"] and result["confirmation_attempts"] == 1
+        if selected is None:
+            require(path == directory / "rule_evaluation/holdout.json"
+                    and read_json(path.with_name("rule_recommendation.json")) == rule
+                    and official["pre_holdout_recommendation"] == "deploy_rule"
+                    and official["deployed_rule"] == rule["eligible_rule"], "Unexpected evaluated rule.")
+        else:
+            require(path == directory / "confirmation/holdout.json"
+                    and official["pre_holdout_recommendation"] == "deploy_ml", "Unexpected evaluated candidate.")
+        require(not item["search_only"] and result["confirmation_attempts"] == int(selected is not None)
                 and official["status"] == summary["holdout"]["status"] and official["primary_metric"] == metric
                 and official["deployment_recommendation"] == summary["holdout"]["deployment_recommendation"]
                 and official["official_gate_results"] == summary["holdout"]["official_gate_results"]
@@ -130,7 +160,7 @@ def _scores(run, contract, summary, state, result, report, item):
                 and seal["recipe_sha256"] == digest(path.with_name("recipe.json"))
                 and read_json(path.with_name("recipe.json")) == execution_contract_to_referee_recipe(contract),
                 "Independent evaluation does not match the approved recipe.")
-        if item["status"] in {"deploy_ml", "pending_operations"}:
+        if item["status"] in {"deploy_ml", "deploy_rule", "pending_operations"}:
             require(all(official["official_gate_results"].values()) and all(g.passed for g in report.safety_gates),
                     "Recommendation contradicted a failed gate.")
         partition = run / "05_splits/modeling_partition.json"
@@ -184,17 +214,44 @@ def check_expected(expected, item):
             require(key in item and item[key] == value, f"Mismatch for {key}, expected {value!r}.")
 
 
-def _check_usage(run, studio, item):
-    attempts = [json.loads(line) for line in (run / "llm_attempts.jsonl").read_bytes().splitlines()]
+def _attempts(run, item):
+    attempts = [json.loads(line) for line in read_artifact_bytes(run / "llm_attempts.jsonl").splitlines()]
     item["unmetered_calls"] = [
         {key: attempt[key] for key in ("call", "stage", "schema", "transport_status")}
         for attempt in attempts if None in (attempt["input_tokens"], attempt["output_tokens"])
     ]
-    known = sum((row["input_tokens"] or 0) + (row["output_tokens"] or 0) for row in attempts)
-    if not attempts or item["calls"] != len(attempts) or known != item["tokens"] or (
-        item["unknown_usage"] or item["unmetered_calls"] or studio.get("usage_missing")
-    ):
+    item["correlated_calls"] = sum(bool(a.get("provider_request_sha256")) for a in attempts)
+    return attempts
+
+
+def _check_dispatch(attempts, project_id, model):
+    # New live suites must prove the app dispatched each role. Old published
+    # projects can still be inspected, but are not fresh live evidence.
+    for row in attempts:
+        sent = row.get("dispatch") or {}
+        require(sent.get("project_id") == project_id and sent.get("provider") == "codex-cli"
+                and sent.get("requested_model") == model and row.get("provider_request_sha256")
+                and row.get("role"), "Missing or inconsistent Studio Codex dispatch receipt.")
+
+
+def _check_usage(run, studio, item):
+    attempts = _attempts(run, item)
+    if (not attempts or not settled_usage(studio, attempts) or item["calls"] != len(attempts)
+            or studio.get("tokens") != item["tokens"] or item["unknown_usage"] or item["unmetered_calls"]):
         item["errors"].append("Incomplete LLM usage evidence.")
+    if item.get("source") == "live":
+        _check_dispatch(attempts, run.parent.name, item["model"])
+
+
+def _research_mode(state, result, item):
+    research = state["research"]
+    mode = item["mode"]
+    item.update(effective_mode=research["mode"], mode_fallback=research.get("fallback"))
+    require(mode == state["budget"]["research_mode"] == research["requested_mode"]
+            and research == result["research"] and (
+                (research["mode"] == mode and not research.get("fallback")) or
+                (mode == "team" and research["mode"] == "guided" and research.get("fallback") == "opening_budget")
+            ), "Unverified change of research mode.")
 
 
 def record_failure(run, item):
@@ -204,6 +261,14 @@ def record_failure(run, item):
         state = read_json(state_path)
         item.update(studio_status=state["status"], recoveries=state.get("recoveries", 0),
                     worker_recoveries=state.get("worker_recoveries", 0), studio_tokens=state.get("tokens"))
+        item["llm_in_flight"] = bool(state.get("llm_in_flight"))
+        item["usage_missing"] = bool(state.get("usage_missing"))
+        # Include only sanitized metadata, even when a crash predates pipeline creation.
+        if receipt := state.get("llm_receipt"):
+            item["last_llm_call"] = {k: receipt.get(k) for k in (
+                "role", "schema", "transport_status", "input_tokens", "output_tokens")}
+    if (run / "llm_attempts.jsonl").is_file():
+        _attempts(run, item)
     summary_path = run / "pipeline_summary.json"
     if summary_path.is_file():
         stages = read_json(summary_path)["stages"]
@@ -230,6 +295,9 @@ def check_study(run: Path, case, item, base: Path):
     require(studio["status"] == "completed" and item["status"] == report.recommendation_code,
             "Studio completion and report verdict do not agree.")
     _check_usage(run, studio, item)
+    if (usage["tokens"] != studio["tokens"] or usage["unknown_usage_calls"]
+            or usage["input_tokens"] + usage["output_tokens"] != studio["tokens"]):
+        item["errors"].append("Summary does not match Studio usage.")
     if meta["max_tokens"] and max(item["tokens"], studio["tokens"]) > meta["max_tokens"]:
         item["errors"].append("Token budget exceeded.")
     require(not case.mode or item["mode"] == case.mode, "Wrong research mode.")
@@ -269,7 +337,8 @@ def check_study(run: Path, case, item, base: Path):
         item["errors"].append("Early promotion without a reason.")
     require(item["trials"] == sum(c["evaluation_status"] == "completed" for c in state["candidates"]),
             "Full trial count does not match completed evaluations.")
-    require(state["research"]["mode"] == item["mode"] and not budget["allow_library_install"]
+    _research_mode(state, result, item)
+    require(not budget["allow_library_install"]
             and bool(budget.get("search_only")) == item["search_only"], "Execution permissions changed.")
     require(item["confirmations"] <= 1 and (not item["search_only"] or
             (not item["confirmations"] and not state["confirmation"])), "Unexpected confirmation.")

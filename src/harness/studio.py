@@ -354,11 +354,12 @@ def _consultation_checkpoint(folder, meta, state):
                     or turn["text"] != "\n".join(envelope["payload"]["questions"])):
                 return None
         prefix.update(turns=turns, calls=calls)
+    from ._llm_usage import settled_usage
+
     attempts = [json.loads(line) for line in read_artifact_bytes(run / "llm_attempts.jsonl").splitlines()]
     allowed = {"intake", "design_splits", "search_eda", "design_run"} if restarting else {"intake"}
-    if ((not restarting and len(attempts) != step["llm_usage"]["calls"]) or state.get("usage_missing")
-            or any(a["stage"] not in allowed or a["call"] != i for i, a in enumerate(attempts, 1))
-            or state["tokens"] != sum((a["input_tokens"] or 0) + (a["output_tokens"] or 0) for a in attempts)):
+    if ((not restarting and len(attempts) != step["llm_usage"]["calls"])
+            or any(a["stage"] not in allowed for a in attempts) or not settled_usage(state, attempts)):
         return None
     progress = {k: state[k] for k in ("turn", "messages", "started", "tokens", "waited_seconds", "review",
                                        "recoveries", "worker_recoveries") if k in state}

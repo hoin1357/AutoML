@@ -107,17 +107,24 @@ class CodexEphemeralTransport:
                     check=False,
                     cwd=workspace,
                 )
-            except subprocess.TimeoutExpired:
-                return TransportResult("timeout")
+            except subprocess.TimeoutExpired as error:
+                # A completed turn can precede a hung CLI shutdown. Preserve
+                # reported usage, never accept a partial response as success.
+                partial = error.stdout or ""
+                if isinstance(partial, bytes):
+                    partial = partial.decode("utf-8", errors="replace")
+                metadata, _, _ = self._events(partial)
+                return TransportResult("timeout", **metadata)
             except OSError:
                 return TransportResult("unavailable")
             return self._result(process, final_message)
 
-    def _result(self, process: subprocess.CompletedProcess, final_message: Path) -> TransportResult:
+    @staticmethod
+    def _events(stdout: str):
         request_id, usage = None, None
         failed = False
         errors = []
-        for line in process.stdout.splitlines():
+        for line in stdout.splitlines():
             try:
                 event = json.loads(line)
             except json.JSONDecodeError:
@@ -137,11 +144,15 @@ class CodexEphemeralTransport:
                         cached_input_tokens=(usage or {}).get("cached_input_tokens"),
                         reasoning_output_tokens=(usage or {}).get("reasoning_output_tokens"),
                         output_tokens=(usage or {}).get("output_tokens"))
+        return metadata, usage is not None, (failed, errors)
+
+    def _result(self, process: subprocess.CompletedProcess, final_message: Path) -> TransportResult:
+        metadata, completed, (failed, errors) = self._events(process.stdout)
         if process.returncode or failed:
             status = _failure_status("\n".join([*errors, process.stderr]))
             return TransportResult(status, **metadata)
-        if usage is None:
-            return TransportResult("incomplete", provider_request_id=request_id)
+        if not completed:
+            return TransportResult("incomplete", **metadata)
         try:
             output = final_message.read_text(encoding="utf-8").strip()
         except (FileNotFoundError, UnicodeError):
