@@ -41,7 +41,7 @@ def research_brief(research, context, turn):
              "researcher": PERSPECTIVES[turn % len(PERSPECTIVES)] if reviewing else "generalist"}
     if proposals:
         brief["peer_proposals"] = proposals
-    if status["completed_official_count"] >= 2 and len(status["distinct_families_tried"]) < 2:
+    if status["measured_search_count"] >= 2 and len(status["distinct_families_tried"]) < 2:
         brief["priority"] = "alternative_hypothesis"
     elif status["completed_official_count"]:
         brief["priority"] = "counterexamples_and_complementary_errors"

@@ -194,6 +194,63 @@ def test_direct_temporal_tuning_projects_inputs_and_purges_calibration_clocks(mo
     assert transformed[-1].loc[7, 'late_feature'] == 7
 
 
+@pytest.mark.parametrize('temporal', [False, True])
+def test_calibration_capacity_uses_exact_same_visible_slice_in_tuning_and_blending(temporal, monkeypatch):
+    from harness.model_lab.components import ensembles, tuning
+
+    # Non-unique DataFrame indices are not row IDs. Ties at one decision instant
+    # must be broken using IDs of exactly the scored rows after slice filtering.
+    frame = pd.DataFrame({
+        'p': [.3, .3, .1, .4] * 4,
+        'target': [0, 1] * 8,
+        'id': [f'R{15 - i:02}' for i in range(16)],
+        'phase': [0, 1, 1, 0, 1, 1, 0, 0, 1, 1, 1, 0, 1, 1, 0, 0],
+    }, index=[9] * 16)
+    context = dict(threshold_policy='empirical_calibration', capacity=1, target_col='target', row_id_col='id',
+                   n_splits=3, seed=42, primary_slice=dict(column='phase', op='eq', value=1, slice_id='decision'))
+    if temporal:
+        frame['origin'] = pd.date_range('2025-01-01', periods=8, tz='UTC').repeat(2)
+        context['origin_col'] = 'origin'
+
+    class Classifier:
+        classes_ = np.array([0, 1])
+
+        def fit(self, features, y):
+            return self
+
+        def predict_proba(self, features):
+            return np.column_stack((1 - features[:, 0], features[:, 0]))
+
+    threshold = tuning._binary_threshold
+    captured = []
+
+    def record(*args, **kwargs):
+        captured.append(kwargs)
+        return threshold(*args, **kwargs)
+
+    monkeypatch.setattr(tuning, '_binary_threshold', record)
+    result = tune_estimator(frame[['p']], frame.target, task='binary', split=(np.arange(12), np.arange(12, 16)),
+                            selection_metric='avg_decision_cost', context=context, split_frame=frame,
+                            estimator_factory=lambda *_a, **_k: Classifier())
+    assert result['validation_indices'].tolist() == [12, 13]
+    call, = captured
+    monkeypatch.setattr(ensembles, '_fit_predict', lambda frame, fit, held, *a: held.p.to_numpy())
+    truth, estimates, limits = ensembles._calibration_oof(
+        frame.iloc[:12], 'target', [{}, {}], [0, 1], context, seed=42, n_splits=3)
+    expected = frame.iloc[[8, 9, 10] if temporal else [1, 2, 4, 5, 8, 9, 10]].set_index('id')
+    assert sorted(limits['row_ids']) == sorted(expected.index)
+    assert limits['capacity'] == call['capacity'] == 1
+    ordered = expected.loc[limits['row_ids']]
+    np.testing.assert_array_equal(call['row_ids'], limits['row_ids'])
+    np.testing.assert_array_equal(call['labels'], truth)
+    np.testing.assert_array_equal(truth, ordered.target)
+    np.testing.assert_array_equal(call['origins'], limits['origins'])
+    if temporal:
+        np.testing.assert_array_equal(limits['origins'], ordered.origin)
+    for values in [call['predictions'], *estimates]:
+        np.testing.assert_allclose(values, ordered.p)
+
+
 def test_tuning_matches_referee_with_unequal_fold_sizes():
     from harness.model_lab._referee_metrics import aggregate_folds, score_fold
 

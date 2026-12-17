@@ -412,7 +412,8 @@ class IterativeDesignController:
                         "baseline_gain": screen.get("gain", metrics.get("baseline_gain")),
                         "eligible": search.get("search_qualified", False)}
 
-            def feedback(action, status, code, *, charge_failure=False, transport_status=None, candidate=None, **details):
+            def feedback(action, status, code, *, charge_failure=False, transport_status=None, candidate=None,
+                         next_phase="RETURN_FEEDBACK", **details):
                 item = {"action": action, "status": status, "code": code, **details}
                 if candidate:
                     item["bundle_id"] = candidate["bundle_id"]
@@ -436,7 +437,7 @@ class IterativeDesignController:
                     elif status != "review_requested":
                         state["consecutive_failures"] += 1
                 state["feedback"].append(item)
-                checkpoint("RETURN_FEEDBACK")
+                checkpoint(next_phase)
 
             def reject_structure(action, code, error=None):
                 details = safe_error_fields(error) if error is not None else {}
@@ -809,30 +810,46 @@ class IterativeDesignController:
                             state["transport_failures"] += 1
                             state["consecutive_transport_failures"] += 1
                             delay = transport_retry_delay(response.status, state["consecutive_transport_failures"])
-                            feedback(action, "rejected", f"transport_{response.status}", transport_status=response.status)
                             retry_budget = remaining()
+                            runtime_left = retry_budget["runtime_seconds"]
+                            transient = response.status in TRANSIENT_TRANSPORT_STATUSES
+                            unknown = self.transport.live and None in (response.input_tokens, response.output_tokens)
+                            exhausted = delay is None or retry_budget["turns"] == 0
+                            # An ambiguous live charge or a permanent refusal is not a
+                            # reason to spend again, nor permission to start Confirmation.
+                            if unknown or not transient or exhausted:
+                                reason = ("transport_usage_unknown" if unknown else
+                                          "transport_failed" if not transient else
+                                          "turns" if delay is not None else "transport_retry_exhausted")
+                                # Persist the decision with the failure, before any
+                                # possible restart. Only already qualified full trials
+                                # can close locally; screens never promote themselves.
+                                recover = (transient and not unknown
+                                           and qualified_search_candidates(state["candidates"], parsed_recipe))
+                                state["stop_reason"] = reason
+                                if recover:
+                                    research["comparison_skipped"] = "transport_exhausted"
+                                else:
+                                    state["status"] = "transport_failed"
+                                feedback(action, "rejected", f"transport_{response.status}",
+                                         transport_status=response.status, next_phase="SELECT_FINAL" if recover else "STOPPED")
+                                if recover:
+                                    break
+                                return self._result(state, output_dir)
+                            feedback(action, "rejected", f"transport_{response.status}", transport_status=response.status)
                             if retry_budget["runtime_seconds"] == 0:
                                 state["stop_reason"] = "runtime_seconds"
                                 break
                             if retry_budget["tokens"] == 0:
                                 state["stop_reason"] = "tokens"
                                 break
-                            if delay is None or retry_budget["turns"] == 0:
-                                state["status"] = "transport_failed"
-                                state["stop_reason"] = (
-                                    "turns" if retry_budget["turns"] == 0 and delay is not None else
-                                    "transport_retry_exhausted" if response.status in TRANSIENT_TRANSPORT_STATUSES else
-                                    "transport_failed"
-                                )
-                                checkpoint("STOPPED")
-                                return self._result(state, output_dir)
-                            runtime_left = retry_budget["runtime_seconds"]
-                            if reserve_seconds and runtime_left is not None and runtime_left <= reserve_seconds + delay:
+                            if (runtime_left is not None and runtime_left <= reserve_seconds + delay
+                                    and (reserve_seconds or qualified_search_candidates(state["candidates"], parsed_recipe))):
                                 state["stop_reason"] = "finalization_reserve"
                                 break
                             wait = delay if runtime_left is None else min(delay, runtime_left)
                             if wait:
-                                self.sleep(wait)
+                                getattr(self.transport, "wait_before_retry", self.sleep)(wait)
                             if runtime_left is not None and wait >= runtime_left:
                                 state.update(status="runtime_exhausted", stop_reason="runtime_seconds")
                                 checkpoint("STOPPED")
@@ -1008,14 +1025,17 @@ class IterativeDesignController:
                                              message="Run submit_candidate first. A screen alone cannot qualify a model.")
                                     continue
                             challenges = state.get("promote_challenges", 0)
-                            if (self.budget.challenge_early_promote and not signal["likely_last_turn"]
-                                    and (action_budget["turns"] is None or action_budget["turns"] >= 2)
-                                    and (action_budget["candidates"] is None or action_budget["candidates"] >= 1)
-                                    and (runtime_left is None or runtime_left > next_experiment_seconds("submit_candidate"))
-                                    and (len(exploration["distinct_families_tried"]) <= 1
-                                         or exploration["stale_rounds_since_best"] == 0)
-                                    and ("promote_reviewed_best" not in state
-                                         or state["promote_reviewed_best"] != exploration["best_bundle_id"])):
+                            can_compare = (
+                                self.budget.challenge_early_promote and not signal["likely_last_turn"]
+                                and (action_budget["turns"] is None or action_budget["turns"] >= 2)
+                                and action_budget["candidates"] != 0
+                                and (runtime_left is None or
+                                     runtime_left > reserve_seconds + next_experiment_seconds("submit_candidate"))
+                            )
+                            reviewed = ("promote_reviewed_best" in state
+                                        and state["promote_reviewed_best"] == exploration["best_bundle_id"])
+                            if (can_compare and not reviewed and (len(exploration["distinct_families_tried"]) <= 1
+                                                                   or exploration["stale_rounds_since_best"] == 0)):
                                 state["promote_reviewed_best"] = exploration["best_bundle_id"]
                                 state["promote_challenges"] = challenges + 1
                                 feedback(
@@ -1028,6 +1048,13 @@ class IterativeDesignController:
                                              "개선 여지가 있으면 다른 접근을 검증하세요. 충분하면 비교한 결과와 약점, 추가 이득이 작은 근거를 reason에 담아 승격을 요청하세요."),
                                 )
                                 continue
+                            if reviewed and exploration["best_bundle_id"]:
+                                # The researcher owns the stopping decision. Record
+                                # measured alternatives, not a repeated request as evidence.
+                                research["promotion_review"] = {
+                                    "measured_alternatives": exploration["measured_search_count"] - 1,
+                                    "trials_since_leader": exploration["stale_rounds_since_best"],
+                                }
                             state["llm_recommended_bundle_id"] = bundle_id
                             state.update(stop_reason=action, stop_rationale=turn.reason)
                             break
@@ -1103,6 +1130,9 @@ class IterativeDesignController:
                                      **safe_error_fields(error))
                         finally:
                             active_trial = None
+                check_cancel = getattr(self.transport, "check_cancel", None)
+                if check_cancel:
+                    check_cancel()
                 checkpoint("SELECT_FINAL")
                 selected, state["selection_audit"] = select_final_candidate(
                     state["candidates"], parsed_recipe, recommended_bundle_id=state.get("llm_recommended_bundle_id"),
@@ -1137,6 +1167,8 @@ class IterativeDesignController:
                     checkpoint("DONE", "development_comparison")
                     return self._result(state, output_dir)
                 bundle = load_bundle(output_dir / "bundles" / selected["bundle_id"])
+                if check_cancel:
+                    check_cancel()
                 state["selected_bundle_id"] = selected["bundle_id"]
                 state["confirmation"] = {"bundle_id": selected["bundle_id"], "status": "reserved"}
                 checkpoint("CONFIRM_ONCE", "confirmation_reserved")

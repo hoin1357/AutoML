@@ -157,7 +157,7 @@ def test_exploration_status_tracks_only_qualified_official_search_rounds(
     result = context.build_model_design_context(package, contract, candidates=iter(official),
                                                 screened_candidates=iter(screens))
     assert result["exploration_status"] == {
-        "primary_metric": metric, "direction": direction, "completed_official_count": 4,
+        "primary_metric": metric, "direction": direction, "completed_official_count": 4, "measured_search_count": 4,
         "completed_screen_count": 4, "distinct_families_tried": ["linear", "tree", "spline"],
         "first_official_score": first, "best_official_score": best, "best_bundle_id": "best",
         "gain_since_first_official": pytest.approx(gain), "best_worst_fold_gap": pytest.approx(gap),

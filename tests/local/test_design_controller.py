@@ -809,9 +809,33 @@ def test_early_stop_requests_review_and_accepts_same_bundle_next_turn(inputs):
     assert transport.contexts[2]["remaining_budget"]["consecutive_failures"] == 1
     assert result["status"] == "ready_for_holdout" and result["selected_bundle_id"] == bundle.bundle_id
     assert result["turns"] == 3 and result["candidate_attempts"] == 1
+    assert result["research"]["promotion_review"] == {"measured_alternatives": 0, "trials_since_leader": 0}
     assert result["failed_attempts"] == result["consecutive_failures"] == 0
     assert result["confirmation_attempts"] == 1
     assert [call["evaluate_confirmation"] for call in evaluator.calls] == [False, True]
+
+
+def test_promotion_counts_a_measured_alternative_without_requiring_a_second_winner(inputs):
+    class WeakerChallenger(Evaluator):
+        def __call__(self, *a, **kw):
+            report = super().__call__(*a, **kw)
+            if len(self.calls) == 2:
+                report["metrics"]["baseline_gain"] = -.2
+                report["search_qualified"] = False
+            return report
+
+    contract = inputs[1]
+    stop = turn(contract, "stop_and_promote")
+    challenger = turn(contract, implementation_kind="compose", compose={"estimator_id": "hist_gbdt"})
+    result, transport, evaluator = run(
+        inputs, [turn(contract), stop, challenger, stop], evaluator=WeakerChallenger(search_scores=(.5, .9)),
+        budget=DesignBudget(challenge_early_promote=True))
+    assert result["research"]["promotion_review"] == {"measured_alternatives": 1, "trials_since_leader": 1}
+    status = transport.contexts[3]["exploration_status"]
+    assert status["measured_search_count"] == len(status["distinct_families_tried"]) == 2
+    assert status["completed_official_count"] == 1 and status["stale_rounds_since_best"] == 1
+    assert result["status"] == "ready_for_holdout" and result["selected_bundle_id"] == status["best_bundle_id"]
+    assert [call["evaluate_confirmation"] for call in evaluator.calls] == [False, False, True]
 
 
 def test_early_stop_review_runs_more_search_before_promoting_best(inputs):
@@ -2105,6 +2129,72 @@ def test_transient_transport_retry_has_separate_limit_and_safe_feedback(inputs):
     ]
     assert "provider_secret" not in json.dumps(state)
     assert "private_request" not in json.dumps(transport.contexts)
+
+
+@pytest.mark.parametrize('development', [True, False])
+@pytest.mark.parametrize('limited', [True, False])
+def test_known_transient_exhaustion_reuses_only_passed_full_search(inputs, development, limited):
+    budget = DesignBudget(search_only=development, max_turns=2 if limited else None)
+    first = TransportResult("completed", json.dumps(turn(inputs[1])), input_tokens=100, output_tokens=7)
+    errors = [TransportResult("unavailable", input_tokens=17, output_tokens=1)] * (1 if limited else 4)
+    transport = Transport([first, *errors])
+    transport.live = True
+    waits = []
+    transport.wait_before_retry = waits.append
+    evaluator = Evaluator()
+    controller = IterativeDesignController(transport, prompts_dir=PROMPTS, budget=budget, evaluator=evaluator)
+    result = controller.run(*inputs)
+    assert result["status"] == ("search_only" if development else "ready_for_holdout")
+    assert result["transport_status"] == "unavailable" and result["transport_failures"] == len(errors)
+    assert result["stop_reason"] == ("turns" if limited else "transport_retry_exhausted")
+    assert result["tokens_used"] == 107 + 18 * len(errors)
+    assert result["research"]["comparison_skipped"] == "transport_exhausted"
+    assert result["selection_audit"]["selected_bundle_id"] == result["selected_bundle_id"]
+    assert result["selected_bundle_id"] and controller.run(*inputs, resume=True) == result
+    assert waits == ([] if limited else [15, 30, 60])
+    assert [call["evaluate_confirmation"] for call in evaluator.calls] == ([False] if development else [False, True])
+
+
+@pytest.mark.parametrize('status,usage', [('timeout', None), ('unavailable', None), ('refusal', 1), ('quota_exceeded', 0)])
+def test_unresolved_usage_and_permanent_failures_cannot_release_a_candidate(inputs, status, usage):
+    transport = Transport([
+        TransportResult("completed", json.dumps(turn(inputs[1])), input_tokens=50, output_tokens=30),
+        TransportResult(status, input_tokens=usage, output_tokens=usage),
+    ])
+    transport.live = True
+    evaluator = Evaluator()
+    result = IterativeDesignController(transport, prompts_dir=PROMPTS, evaluator=evaluator,
+                                       sleep=lambda _: pytest.fail("unexpected retry")).run(*inputs)
+    assert result["status"] == "transport_failed" and not result["selected_bundle_id"]
+    assert result["stop_reason"] == ("transport_usage_unknown" if usage is None else "transport_failed")
+    assert result["confirmation_attempts"] == 0 and len(evaluator.calls) == 1
+
+
+def test_transport_exhaustion_does_not_override_a_guard_or_promote_a_screen(inputs):
+    class Unsafe(Evaluator):
+        def __call__(self, *args, **kwargs):
+            return {**super().__call__(*args, **kwargs), "leakage_check": {"passed": False}}
+
+    result, _, evaluator = run(
+        inputs, [turn(inputs[1]), turn(inputs[1], "screen_candidate"), TransportResult("timeout")],
+        evaluator=Unsafe(), screener=lambda *a, **k: screen_report(), budget=DesignBudget(max_turns=3),
+    )
+    assert result["status"] == "transport_failed" and result["confirmation_attempts"] == 0
+    assert result["screen_attempts"] == 1 and len(evaluator.calls) == 1
+
+
+def test_cancellation_during_retry_never_starts_confirmation(inputs):
+    from concurrent.futures import CancelledError
+
+    def cancel(_):
+        raise CancelledError()
+
+    transport = Transport([turn(inputs[1]), TransportResult("rate_limited")])
+    transport.wait_before_retry = cancel
+    evaluator = Evaluator()
+    result = IterativeDesignController(transport, prompts_dir=PROMPTS, evaluator=evaluator).run(*inputs)
+    assert result["status"] == "failed" and result["confirmation_attempts"] == 0
+    assert result["selected_bundle_id"] is None and len(evaluator.calls) == 1
 
 
 def test_transport_retry_sleep_is_clamped_to_runtime_budget(inputs, monkeypatch):
