@@ -27,13 +27,14 @@ export type Project = Summary & {
   large_result?:{score:number,baseline_score:number,metric:string,device:string,train_rows:number,holdout_rows:number,model:string,target:string},
   research_mode?:ResearchMode,
   public_research?:boolean, public_research_summary?:{status:string,papers:number,joined:number,blocked:number}|null,
+  llm_in_flight?:boolean, usage_missing?:boolean,
   cost?:number, experiments?:{number:number, family:string, metric:string, score:number,qualified:boolean,selected:boolean,incomplete_check?:boolean}[],
   profile:Profile, message:string, filename:string, model:string, provider:string, effort?:string, max_tokens:number|null, max_seconds:number|null,
   source_profile?:Profile, selected_indices?:number[], reviewing?:boolean,
   review?:{roles?:string[]}|null,
   coverage?:{rows:number,columns:number,missing:{name:string,rate:number}[]}|null,
   started?:number, ended?:number, waiting_since?:number, waited_seconds?:number, tokens:number, error?:string, offer:boolean, turn:number, recoveries?:number,
-  messages:{role:string,text:string}[], progress:{status?:string,researching?:boolean,rechecking?:boolean,stages?:Record<string,Stage>,holdout?:Result,deployment_recommendation?:string},
+  messages:{role:string,text:string}[], progress:{llm_usage?:{total?:{unknown_usage_calls?:number}},status?:string,researching?:boolean,rechecking?:boolean,stages?:Record<string,Stage>,holdout?:Result,deployment_recommendation?:string},
   report:boolean,can_predict:boolean,can_resume?:boolean,resume_research?:boolean,resume_design?:boolean,can_skip_comparisons?:boolean,
   can_review_prediction?:boolean,can_forecast?:boolean,reference_only?:boolean,prediction_guidance?:string|null,
   predictions:{id:string,created:number}[]
@@ -57,6 +58,11 @@ export function upload(...files:File[]){
 }
 export const nice=(value:number)=>value.toLocaleString('ko-KR',{maximumFractionDigits:Math.abs(value)<1?5:2})
 export const live=(j:Summary)=>j.status==='running'||j.status==='recovering'||j.status==='waiting'
+export function usageNote(job:Project){
+  if(job.usage_missing||job.progress.llm_usage?.total?.unknown_usage_calls||(job.llm_in_flight&&!live(job)))
+    return '사용량을 확인하지 못한 요청이 있어요. 최종 합계는 미확정이에요.'
+  return job.llm_in_flight?'현재 요청은 응답 후에 반영돼요.':''
+}
 export const sample='이 자료로 어떤 일을 개선할 수 있을까요? 실제로 확인할 수 있는 결과를 기준으로 추천해 주세요.'
 export const modes=[{name:'시간 제한 없음',mins:null},{name:'빠른 연구',mins:30},{name:'표준 연구',mins:180},{name:'심층 연구',mins:1440}]
 export const stageNames:Record<string,string>={
