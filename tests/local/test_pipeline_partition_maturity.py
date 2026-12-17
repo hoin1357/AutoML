@@ -144,3 +144,54 @@ def test_referee_rejects_untrusted_legacy_settlement_clock():
         prepare_frame(b"origin,y,_harness_target_on\n2025-01-03,99,2025-01-03\n", recipe)
     prepared = prepare_frame(b"origin,y\n2025-01-03,99\n", recipe)
     assert prepared["y"].isna().all()
+
+
+@pytest.mark.parametrize("file_type", ["csv", "parquet"])
+@pytest.mark.parametrize("declared", [False, True])
+def test_supplied_row_ids_do_not_split_duplicate_units_or_break_official_scoring(
+    tmp_path, monkeypatch, file_type, declared,
+):
+    from harness._pipeline_partition import group_development_copies
+    from harness.model_lab import referee
+    from harness.studio_parquet import prepare_parquet
+
+    monkeypatch.setenv("HARNESS_REFEREE_LEDGER", str(tmp_path / "ledger"))
+    source = tmp_path / "data.csv"
+    source.write_text("key,x,y\n" + "".join(
+        f"{i:04}-{copy},{i},{(copy if declared else i) % 2}\n"
+        for i in range(48) for copy in range(3)
+    ))
+    if file_type == "parquet":
+        disk = tmp_path / "data.parquet"
+        prepare_parquet([source], disk)
+        source = disk
+    options = dict(target="y", duplicate_group_columns=["x"]) if declared else {}
+    part = partition_dataset(source, tmp_path / "run", row_id_column="key", split_mode="kfold", **options)
+    grouped = group_development_copies(part)
+    unit = grouped.metadata["duplicate_unit_col"]
+    assert grouped.metadata["development_duplicate_rows"] > 0
+    document = dict(task="binary", classes=[0, 1], target_col="y", feature_cols=["x"], row_id_col="key",
+                    split_mode="stratified_kfold", confirmation_fraction=.2, n_splits=3,
+                    duplicate_unit_col=unit, holdout_sha256=grouped.holdout_sha256)
+    recipe = parse_recipe(document)
+    development = prepare_frame(grouped.development_path, recipe)
+    sealed = prepare_frame(grouped.holdout_path, recipe, holdout=True)
+    assert unit not in sealed
+    assert set(development.x).isdisjoint(sealed.x)
+    confirmation, = referee.make_confirmation_folds(development, recipe)
+    search = prepare_frame(grouped.development_path, recipe, search_only=True, preserve_source_rows=True)
+    assert search.equals(confirmation.train)
+    calibration = referee._calibration_folds(search, recipe)
+    assert calibration
+    for fold in [confirmation, *referee.make_folds(search, recipe), *calibration]:
+        assert set(fold.train.x).isdisjoint(fold.evaluation.x)
+        assert unit not in referee.candidate_train(fold.train, recipe, ("x",))
+        assert set(fold.train.y) == {0, 1}
+    run = tmp_path / "rule"
+    recommendation = referee.evaluate_search_rules(document, grouped.development_path)
+    referee.freeze_search_rule(document, grouped.development_path, run, expected_recommendation=recommendation)
+    receipt = referee.freeze_and_evaluate_holdout(run, grouped.holdout_path, approve_rule=True)
+    assert receipt["status"] == "OFFICIAL_HOLDOUT_SCORED"
+    with pytest.raises(ValueError, match="explicitly approved"):
+        referee.recover_holdout_receipt(run)
+    assert referee.recover_holdout_receipt(run, approve_rule=True) == receipt

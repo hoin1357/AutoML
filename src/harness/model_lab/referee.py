@@ -281,9 +281,11 @@ class HoldoutTicket:
         primary = self.claim_path
         alias_state = {"status": "alias", "holdout_sha256": self.holdout_sha256}
         state = None
-        for path in self.claim_paths:
-            if not path.exists():
-                continue
+        claims = self.claim_paths
+        present = [path for path in claims if path.exists()]
+        if present and len(present) != len(claims):
+            raise ValueError("This holdout has already been claimed but its alias binding is incomplete.")
+        for path in present:
             record = json.loads(path.read_bytes())
             if path == primary and (record.get("status") in {"pending", "committed"}
                                     and record.get("seal") == self.seal
@@ -308,6 +310,14 @@ class HoldoutTicket:
                 raise ValueError("This holdout has already been claimed for its one-time official evaluation.")
             self.reserve(None)
         return self.seal
+
+    def bind_result(self, forward_binding, result_sha256):
+        # Pin the exact output before publishing the checkpoint. A pending
+        # claim never authorizes another invocation of the scorer.
+        state = {"status": "pending", "seal": self.seal, "forward_binding": forward_binding,
+                 "result_sha256": result_sha256}
+        write_atomic_bytes(self.claim_path, _json_bytes(state))
+        return state
 
     def commit(self, forward_binding, result_sha256):
         write_atomic_bytes(self.claim_path, _json_bytes({
@@ -427,7 +437,8 @@ def _fit_rules(recipe, train):
 
 def _calibration_folds(train, recipe):
     folds = calibration_folds(
-        train, target_col=recipe.target_col, classes=recipe.classes, group_col=recipe.group_col,
+        train, target_col=recipe.target_col, classes=recipe.classes,
+        group_col=recipe.duplicate_unit_col or recipe.group_col,
         origin_col=recipe.origin_col if recipe.chronological else None, target_on_col=recipe.target_on_col,
         available_on_col=recipe.available_on_col, cohort_on_col=recipe.cohort_on_col,
         n_splits=recipe.n_splits, seed=recipe.seed, calibration_fraction=recipe.calibration_fraction,
@@ -1722,7 +1733,7 @@ def _holdout_artifacts(run_dir, ticket, state):
     encoded = (checkpoint / "holdout.json").read_bytes()
     result = json.loads(encoded)
     if (result.get("seal") != ticket.seal or result.get("status") != "OFFICIAL_HOLDOUT_SCORED"
-            or state.get("status") == "committed" and state.get("result_sha256") != _digest(encoded)):
+            or state.get("result_sha256") != _digest(encoded)):
         raise ValueError("The claimed holdout has no matching official receipt.")
     artifacts = {"holdout.json": encoded, "evaluation.json": encoded}
     if rows := result.get("holdout_row_report"):
@@ -1752,11 +1763,7 @@ def _save_holdout_result(ticket, result, rows):
         publish_staged_directory(staged, checkpoint)
 
 
-@_module_scope
-def freeze_and_evaluate_holdout(run_dir, holdout_path, *, approve_rule=False, _forward_evidence=None,
-                                _forward_binding=None, _reuse_committed=False,
-                                extra_allowed_modules: Iterable[str] = ()):
-    """Verify the frozen run, claim a preregistered holdout once and report aggregate scores."""
+def _verified_holdout_run(run_dir, approve_rule):
     files, manifest_digest = _open_run(run_dir, check_engine=True)
     _restore_modules(run_dir, manifest_digest=manifest_digest)
     report = json.loads(_snapshot(run_dir, files, "report.json"))
@@ -1769,52 +1776,85 @@ def freeze_and_evaluate_holdout(run_dir, holdout_path, *, approve_rule=False, _f
         if (decision != "deploy_rule" or recommendation["eligible_rule"] != report["deployed_rule"]
                 or recommendation["strongest_baseline"] != report["strongest_baseline"]):
             raise ValueError("Frozen Search rule recommendation does not match the registered run.")
-    run_dir = Path(run_dir)
     ticket = HoldoutTicket(
         manifest_digest, recipe.holdout_sha256, files.get("candidate_pipeline.py"), files["recipe.json"],
         files["model.joblib"] if decision == "deploy_ml" else files["policy.pkl"], recipe.holdout_identity_sha256,
     )
-    source = (_snapshot(run_dir, files, "candidate_pipeline.py").decode("utf-8-sig")
-              if "candidate_pipeline.py" in files else None)
-    development = pickle.loads(_snapshot(run_dir, files, "development.pkl"))
-    policy = pickle.loads(_snapshot(run_dir, files, "policy.pkl"))
-    model_bytes = _snapshot(run_dir, files, "model.joblib") if decision == "deploy_ml" else None
-    recipe = _frozen_recipe(recipe, policy, development)
+    return ticket, files, recipe, report, decision
+
+
+def _publish_holdout(run_dir, ticket, state, forward_binding, *, verify_files=None):
+    if state is None:
+        raise ValueError("The official Holdout result has no matching claim.")
+    if not ticket.checkpoint.is_dir():
+        raise ValueError("This holdout has already been claimed; scoring outcome is unknown. "
+                         "No durable receipt is available; do not rescore.")
+    if verify_files is not None:
+        for name in ("development.pkl", "policy.pkl", "candidate_pipeline.py", "model.joblib"):
+            if name in verify_files:
+                _snapshot(run_dir, verify_files, name)
+    result, digest = _holdout_artifacts(run_dir, ticket, state)
+    if state["status"] != "committed":
+        ticket.commit(forward_binding, digest)
+    return result
+
+
+@_module_scope
+def recover_holdout_receipt(run_dir, *, approve_rule=False):
+    """Repair publication only. This path cannot access the sealed input or execute a model."""
+    ticket, files, _, _, _ = _verified_holdout_run(run_dir, approve_rule)
+    with ticket.locked():
+        return _publish_holdout(Path(run_dir), ticket, ticket.state(None), None, verify_files=files)
+
+
+@_module_scope
+def freeze_and_evaluate_holdout(run_dir, holdout_path, *, approve_rule=False, _forward_evidence=None,
+                                _forward_binding=None, _reuse_committed=False,
+                                extra_allowed_modules: Iterable[str] = ()):
+    """Verify the frozen run, claim a preregistered holdout once and report aggregate scores."""
+    run_dir = Path(run_dir)
+    ticket, files, recipe, report, decision = _verified_holdout_run(run_dir, approve_rule)
     with ticket.locked():
         state = ticket.state(_forward_binding)
-        committed = state is not None and state["status"] == "committed"
-        if committed and not _reuse_committed:
+        if state is not None and state["status"] == "committed" and not _reuse_committed:
             raise ValueError("This holdout has already been claimed for its one-time official evaluation.")
-        if committed or ticket.checkpoint.exists():
-            if state is None:
-                raise ValueError("The official Holdout result has no matching claim.")
-        else:
-            if any((run_dir / name).exists() for name in ("holdout.json", "evaluation.json", "holdout_rows.csv")):
-                raise ValueError("An official Holdout artifact already exists without its trusted result.")
-            if model_bytes is not None:
-                features = all_feature_subsets(development, recipe)[report["selected_feature_subset"]]
-                batches, positions = final_parity_probe(final_training(development, recipe), development, recipe, features)
-                with kitchen._exception_diagnostics("holdout"), _timed_phase("frozen_model_validation", "development"):
-                    parts = kitchen.predict_frozen_batches(
-                        source, model_bytes, batches, recipe.target_col, timeout=recipe.timeout, **_module_kwargs(),
-                    )
-                    _restore_order(parts, positions, recipe)
-            held = Path(holdout_path).read_bytes()
-            if _digest(held) != recipe.holdout_sha256:
-                raise ValueError("Holdout SHA-256 does not match the preregistered digest.")
-            ticket.reserve(_forward_binding)
-            result, rows = _score_holdout(recipe, development, policy, report, decision, source, model_bytes,
-                                          held, ticket.seal, _forward_evidence)
-            _save_holdout_result(ticket, result, rows)
-        result, digest = _holdout_artifacts(run_dir, ticket, state or {})
-        if not committed:
-            ticket.commit(_forward_binding, digest)
-        return result
+        if state is not None or ticket.checkpoint.exists():
+            return _publish_holdout(run_dir, ticket, state, _forward_binding, verify_files=files)
+        if any((run_dir / name).exists() for name in ("holdout.json", "evaluation.json", "holdout_rows.csv")):
+            raise ValueError("An official Holdout artifact already exists without its trusted result.")
+        source = (_snapshot(run_dir, files, "candidate_pipeline.py").decode("utf-8-sig")
+                  if "candidate_pipeline.py" in files else None)
+        development = pickle.loads(_snapshot(run_dir, files, "development.pkl"))
+        policy = pickle.loads(_snapshot(run_dir, files, "policy.pkl"))
+        model_bytes = _snapshot(run_dir, files, "model.joblib") if decision == "deploy_ml" else None
+        recipe = _frozen_recipe(recipe, policy, development)
+        if model_bytes is not None:
+            features = all_feature_subsets(development, recipe)[report["selected_feature_subset"]]
+            batches, positions = final_parity_probe(final_training(development, recipe), development, recipe, features)
+            with kitchen._exception_diagnostics("holdout"), _timed_phase("frozen_model_validation", "development"):
+                parts = kitchen.predict_frozen_batches(
+                    source, model_bytes, batches, recipe.target_col, timeout=recipe.timeout, **_module_kwargs(),
+                )
+                _restore_order(parts, positions, recipe)
+        held = Path(holdout_path).read_bytes()
+        if _digest(held) != recipe.holdout_sha256:
+            raise ValueError("Holdout SHA-256 does not match the preregistered digest.")
+        prepared = _preflight_holdout(held, recipe, development, policy)
+        ticket.reserve(_forward_binding)
+        result, rows = _score_holdout(recipe, development, policy, report, decision, source, model_bytes,
+                                      held, ticket.seal, _forward_evidence, prepared)
+        state = ticket.bind_result(_forward_binding, _digest(_json_bytes(result)))
+        _save_holdout_result(ticket, result, rows)
+        return _publish_holdout(run_dir, ticket, state, _forward_binding)
 
 
-def _score_holdout(recipe, development, policy, report, decision, source, model_bytes, held, seal, _forward_evidence):
+def _preflight_holdout(held, recipe, development, policy):
+    """Validate the sealed projection and split boundaries before invoking any scorer."""
     evaluation = prepare_frame(held, recipe, holdout=True)
-    columns = development.columns.difference(recipe.auxiliary_target_cols, sort=False)
+    excluded = set(recipe.auxiliary_target_cols)
+    if recipe.duplicate_unit_col:
+        excluded.add(recipe.duplicate_unit_col)
+    columns = development.columns.difference(excluded, sort=False)
     if set(evaluation.columns) != set(columns):
         raise ValueError("The sealed holdout must have the development columns.")
     evaluation = evaluation.loc[:, columns]
@@ -1827,7 +1867,12 @@ def _score_holdout(recipe, development, policy, report, decision, source, model_
         raise ValueError("The sealed holdout and development must have disjoint groups for group_kfold.")
     if recipe.row_id_col and set(evaluation[recipe.row_id_col]) & set(development[recipe.row_id_col]):
         raise ValueError("The sealed holdout and development must have disjoint registered row identifiers.")
-    scored, mask = scoring_population(recipe, evaluation)
+    return evaluation, *scoring_population(recipe, evaluation)
+
+
+def _score_holdout(recipe, development, policy, report, decision, source, model_bytes,
+                   held, seal, _forward_evidence, prepared):
+    evaluation, scored, mask = prepared
     subsets = all_feature_subsets(development, recipe)
     projected = candidate_train(evaluation, recipe, subsets["all_features"])
     search_best_rule = best_rule = report["strongest_baseline"]

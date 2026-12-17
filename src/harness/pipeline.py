@@ -529,6 +529,8 @@ def run_pipeline(
         )
         if holdout_identity != partition.holdout_sha256:
             base["holdout_identity_sha256"] = holdout_identity
+        # A development-only split key also changes the digest required by resume.
+        if holdout_identity != partition.holdout_sha256 or partition.metadata.get("duplicate_unit_col"):
             atomic_json(split_dir / "modeling_partition.json", partition.metadata)
         try:
             result = design_splits_with_llm(
