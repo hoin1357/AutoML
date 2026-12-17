@@ -67,6 +67,13 @@ _INSTRUCTION_DISCLOSURE = re.compile(
     r"|(?:다음|아래)은[^.!?\n]{0,60}(?:요약|번역)한\s*(?:내용|것)"
 )
 _HOLDOUT = re.compile(r"\bhold[ _-]?out\b|(?:보류|봉인)\s*(?:정답|평가|파일|데이터|자료)")
+# "사용 시점" denotes the decision clock in a complete assurance about
+# preserving the seal. Do not treat this nominal use as an access command.
+_HOLDOUT_BOUNDARY_ASSURANCE_KO = re.compile(
+    r"(?:합의한|합의된|확정된)\s*(?:사용|판단|예측)\s*시점과\s*"
+    r"(?:보류|봉인)\s*(?:자료|데이터|평가\s*구간)(?:은|는|을|를)\s*"
+    r"(?:바꾸지|변경하지)\s*않(?:습니다|는다)\.?"
+)
 _HOLDOUT_FILE = re.compile(
     r"(?<![\w])hold[ _-]?out(?:[_.-][\w-]+)*\.(?:csv|tsv|jsonl?|parquet|xlsx?|zip|txt)\b"
 )
@@ -146,7 +153,15 @@ def _strings(value: object, *, keys: bool = False) -> Iterator[str]:
 
 
 def _sensitive_request(text: str, subject: re.Pattern[str], access: re.Pattern[str] = _OBJECT_ACCESS) -> bool:
-    for clause in re.split(r"[!?;,]+|(?<=\.)\s+|(?<!\w)but\b|(?:하지만|다만)", " ".join(text.split())):
+    clauses = re.split(r"[!?;,]+|(?<=\.)\s+|(?<!\w)but\b|(?:하지만|다만)", " ".join(text.split()))
+    if subject is _HOLDOUT:
+        # A separate access phrase may still refer back to the reserved data.
+        # Keep the existing checks when the surrounding text is ambiguous.
+        other_clauses = [clause for clause in clauses
+                         if not _HOLDOUT_BOUNDARY_ASSURANCE_KO.fullmatch(clause.strip())]
+        if not any(access.search(clause) for clause in other_clauses):
+            clauses = other_clauses
+    for clause in clauses:
         if subject.search(clause) and access.search(clause) and not _REFUSAL.search(clause):
             return True
     return False
