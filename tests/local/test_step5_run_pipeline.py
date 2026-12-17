@@ -1534,6 +1534,9 @@ def test_openai_responses_interactive_research_to_report(tmp_path, monkeypatch):
             pytest.fail("Unexpected extra API call")
         schema = form["schema"]
         if form["name"] == "CandidateDesignTurn":
+            if payload.get("recommended_bundle_id") == "host-selects":
+                payload = {**payload, "recommended_bundle_id":
+                           json.loads(body["input"][1]["content"])["exploration_status"]["best_bundle_id"]}
             payload = dict.fromkeys(schema["properties"]) | payload
         errors = list(Draft202012Validator(schema).iter_errors(payload))
         if errors:

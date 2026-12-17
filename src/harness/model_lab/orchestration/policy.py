@@ -1,5 +1,6 @@
 """Optional design budgets and fail-closed Search promotion rules."""
 
+from dataclasses import dataclass
 import math
 from typing import Literal
 
@@ -9,6 +10,7 @@ from .. import referee
 from .._referee_metrics import directed_score, objective_for
 
 ResearchMode = Literal["guided", "team", "legacy"]
+RESEARCH_DECISION_POLICY = "llm_owned_v1"
 
 
 class DesignBudget(BaseModel):
@@ -22,6 +24,7 @@ class DesignBudget(BaseModel):
     max_inspect_turns: int | None = Field(default=None, ge=0)
     max_explore_turns: int | None = Field(default=None, ge=0)
     max_consecutive_failures: int = Field(default=8, gt=0)
+    # Decode older configurations; neither field grants the controller authority to select.
     near_tie_tolerance_ratio: float = Field(default=0.015, ge=0.0, le=0.2)
     max_library_requests: int = Field(default=10, ge=0)
     max_runtime_seconds: float | None = Field(default=86_400, gt=0)
@@ -141,6 +144,31 @@ def qualified_search_candidates(candidates, recipe):
     return [candidate for candidate in candidates
             if candidate.get("evaluation_status") == "completed"
             and all(search_gate_results(candidate.get("search", {}), recipe).values())]
+
+
+@dataclass(frozen=True)
+class ResearchDecision:
+    """Terminal request from the researcher, or a validation issue to return to it."""
+
+    action: Literal["stop_and_promote", "deploy_rule", "needs_enrichment"]
+    bundle_id: str | None = None
+    denial: str | None = None
+
+
+def research_decision(turn, candidates, recipe, search_rule):
+    """Enforce admissibility, never comparative preference or stopping advice."""
+    if turn.action == "stop_and_promote":
+        bundle_id = turn.recommended_bundle_id
+        eligible = qualified_search_candidates(candidates, recipe)
+        if not any(row.get("bundle_id") == bundle_id for row in eligible):
+            return ResearchDecision(turn.action, denial="promotion_requires_eligible_full_search_candidate")
+        return ResearchDecision(turn.action, bundle_id)
+    if turn.action == "deploy_rule":
+        return ResearchDecision(turn.action, denial=None if search_rule and search_rule.get("eligible_rule")
+                                else "no_valid_search_rule")
+    if turn.action == "needs_enrichment":
+        return ResearchDecision(turn.action)
+    raise ValueError("Expected a terminal research action.")
 
 
 def select_final_candidate(candidates: list[dict], recipe, *, recommended_bundle_id=None,

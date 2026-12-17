@@ -211,6 +211,12 @@ class Transport:
             raise reply
         if isinstance(reply, TransportResult):
             return reply
+        if isinstance(reply, dict) and reply.get("recommended_bundle_id") == "host-selects":
+            # Fixture convenience: this scripted researcher explicitly chooses the
+            # current leader. The production controller never resolves a sentinel.
+            leader = self.contexts[-1].get("exploration_status", {}).get("best_bundle_id")
+            if leader is not None:
+                reply = {**reply, "recommended_bundle_id": leader}
         return TransportResult("completed", json.dumps(reply))
 
 
@@ -368,11 +374,12 @@ def test_batch_resume_skips_interrupted_evaluation_without_another_llm_turn(inpu
     result = IterativeDesignController(Transport([]), prompts_dir=PROMPTS, budget=budget,
                                        evaluator=evaluator).run(*inputs, resume=True)
     assert result["turns"] == 1 and result["candidate_attempts"] == 2 and result["failed_attempts"] == 1
-    assert result["confirmation_attempts"] == 1 and len(evaluator.calls) == 4
+    assert result["confirmation_attempts"] == 0 and len(evaluator.calls) == 3
     rows = DesignJournal(inputs[3]).restore()["last_batch"]["results"]
     assert [r["status"] for r in rows] == ["completed", "interrupted", "completed"]
     assert len({r["bundle_id"] for r in rows}) == 3
-    assert result["selected_bundle_id"] == rows[2]["bundle_id"]
+    assert result["selected_bundle_id"] is None
+    assert result["research"]["search_evidence"]["recent_candidates"][-1]["bundle_id"] == rows[2]["bundle_id"]
 
 
 def test_batch_blocks_sensitive_items_and_research_notes_before_journaling(inputs):
@@ -411,8 +418,8 @@ def test_batch_never_promotes_a_failed_safety_check(inputs):
 def test_batch_stops_at_each_evaluation_budget(inputs, limit, expected):
     batch = turn(inputs[1], experiment={"experiments": [
         {"estimator_id": "invalid"}, {"estimator_id": "hist_gbdt"}, {"estimator_id": "linear_regularized"}]})
-    result, _, evaluator = run(inputs, [batch], budget=DesignBudget(**{limit: 1}))
-    assert result["stop_reason"] == limit.removeprefix("max_")
+    result, _, evaluator = run(inputs, [batch], budget=DesignBudget(max_turns=1, **{limit: 1}))
+    assert result["stop_reason"] == ("turns" if limit == "max_candidates" else "failed_attempts")
     assert result["candidate_attempts"] == expected and result["failed_attempts"] == 1
     assert sum(not call["evaluate_confirmation"] for call in evaluator.calls) == expected
 
@@ -444,56 +451,25 @@ def test_studio_time_only_continues_after_large_usage_and_confirms(inputs):
     assert [call["evaluate_confirmation"] for call in evaluator.calls] == [False, True]
 
 
-def test_studio_finishes_before_another_token_heavy_request(inputs):
-    first = TransportResult("completed", json.dumps(turn(inputs[1])), input_tokens=9, output_tokens=1)
+def test_studio_hard_limit_records_already_measured_search_without_promotion(inputs):
+    first = TransportResult("completed", json.dumps(turn(inputs[1])), input_tokens=24, output_tokens=1)
     result, transport, evaluator = run(inputs, [first], budget=DesignBudget(max_tokens=25, reserve_finalization=True))
-    assert result["status"] == "ready_for_holdout" and result["stop_reason"] == "tokens"
-    assert result["tokens_used"] == 10 and len(transport.contexts) == 1
-    assert [call["evaluate_confirmation"] for call in evaluator.calls] == [False, True]
+    assert result["status"] == "token_budget_exhausted" and result["stop_reason"] == "tokens"
+    assert result["tokens_used"] == 25 and len(transport.contexts) == 1
+    assert [call["evaluate_confirmation"] for call in evaluator.calls] == [False]
+    assert result["research"]["search_evidence"]["eligible_candidates"] == 1
 
 
-@pytest.mark.parametrize("passed", [True, False])
-def test_studio_spends_last_local_fit_on_screen_without_granting_eligibility(inputs, passed):
-    class Search(Evaluator):
-        def __call__(self, *args, **kwargs):
-            report = super().__call__(*args, **kwargs)
-            if not kwargs["evaluate_confirmation"]:
-                report["reproducibility"]["passed"] = passed
-            return report
-
+def test_studio_does_not_advance_a_screen_without_llm_request(inputs):
     first = TransportResult("completed", json.dumps(turn(inputs[1], "screen_candidate")),
                             input_tokens=9, output_tokens=1)
-    result, transport, evaluator = run(inputs, [first], evaluator=Search(), screener=lambda *a, **k: screen_report(),
+    result, transport, evaluator = run(inputs, [first], screener=lambda *a, **k: screen_report(),
                                        budget=DesignBudget(max_tokens=10, reserve_finalization=True))
     state = DesignJournal(inputs[3]).restore()
-    assert len(transport.contexts) == result["screen_attempts"] == result["candidate_attempts"] == 1
-    assert state["candidates"][0]["source_sha256"] == state["screened_candidates"][0]["source_sha256"]
-    assert state["candidates"][0]["parent_bundle_id"] == state["screened_candidates"][0]["bundle_id"]
-    assert [call["evaluate_confirmation"] for call in evaluator.calls] == ([False, True] if passed else [False])
-    assert result["status"] == ("ready_for_holdout" if passed else "token_budget_exhausted")
-    assert (inputs[3] / "ready_for_holdout.json").exists() == passed
-
-
-@pytest.mark.parametrize(("seconds", "completed"), [(35, 1), (55, 3)])
-def test_studio_reserves_confirmation_time_per_experiment_in_batch(inputs, monkeypatch, seconds, completed):
-    from harness.model_lab.orchestration import controller
-    clock = [0.]
-    monkeypatch.setattr(controller.time, "monotonic", lambda: clock[0])
-
-    class Timed(Evaluator):
-        def __call__(self, *args, **kwargs):
-            clock[0] += 10.
-            return super().__call__(*args, **kwargs)
-
-    batch = turn(inputs[1], experiment={"experiments": [
-        {"estimator_id": "hist_gbdt"}, {"estimator_id": "linear_regularized"}, {"estimator_id": "lightgbm"}]})
-    result, transport, evaluator = run(inputs, [batch], evaluator=Timed(),
-                                       budget=DesignBudget(max_runtime_seconds=seconds, reserve_finalization=True))
-    state = DesignJournal(inputs[3]).restore()
-    assert state["last_batch"].get("not_run", 0) == 3 - completed and "pending_experiments" not in state
-    assert result["status"] == "ready_for_holdout" and result["stop_reason"] == "finalization_reserve"
-    assert result["elapsed_seconds"] == (completed + 1) * 10 and len(transport.contexts) == 1
-    assert [call["evaluate_confirmation"] for call in evaluator.calls] == [False] * completed + [True]
+    assert len(transport.contexts) == result["screen_attempts"] == 1
+    assert state["screened_candidates"] and not state["candidates"]
+    assert not evaluator.calls and result["status"] == "token_budget_exhausted"
+    assert result["selected_bundle_id"] is None and result["confirmation_attempts"] == 0
 
 
 @pytest.mark.parametrize("reason", ["token_budget_exhausted", "runtime_exhausted"])
@@ -504,31 +480,8 @@ def test_studio_host_admission_denial_is_not_charged_or_retried(inputs, reason):
     result, transport, evaluator = run(inputs, [first, rejected], budget=DesignBudget(reserve_finalization=True))
     assert result["turns"] == 1 and result["tokens_used"] == 12 and result["failed_attempts"] == 0
     assert len(transport.contexts) == 2
-    if reason == "token_budget_exhausted":
-        assert result["status"] == "ready_for_holdout" and len(evaluator.calls) == 2
-    else:
-        assert result["status"] == "runtime_exhausted" and len(evaluator.calls) == 1
-
-
-def test_development_keeps_time_for_full_validation_of_the_best_screen(inputs, monkeypatch):
-    from harness.model_lab.orchestration import controller
-
-    clock = [0.]
-    monkeypatch.setattr(controller.time, "monotonic", lambda: clock[0])
-
-    def screen(*args, **kwargs):
-        clock[0] += 10
-        return {**screen_report(), "elapsed_seconds": 10.}
-
-    result, transport, evaluator = run(
-        inputs, [turn(inputs[1], "screen_candidate")], screener=screen,
-        budget=DesignBudget(search_only=True, max_runtime_seconds=45),
-    )
-    state = DesignJournal(inputs[3]).restore()
-    assert result["status"] == "search_only" and result["stop_reason"] == "finalization_reserve"
-    assert result["candidate_attempts"] == result["screen_attempts"] == len(transport.contexts) == 1
-    assert state["candidates"][0]["source_sha256"] == state["screened_candidates"][0]["source_sha256"]
-    assert not evaluator.calls[0]["evaluate_confirmation"] and result["confirmation_attempts"] == 0
+    assert result["status"] == reason and len(evaluator.calls) == 1
+    assert not result["confirmation_attempts"]
 
 
 @pytest.mark.parametrize(("remaining", "choice"), [(500, "best"), (80, "fast"), (5, "fast")])
@@ -547,61 +500,6 @@ def test_last_validation_favors_a_candidate_that_can_finish(inputs, remaining, c
     assert selected == choice and cost > 0
 
 
-def test_unrelated_fit_cannot_spend_the_last_full_validation_window(inputs, monkeypatch):
-    from harness.model_lab import kitchen
-
-    clock = [0.]
-    monkeypatch.setattr(kitchen.time, "monotonic", lambda: clock[0])
-    limits = []
-
-    def screen(*args, **kwargs):
-        clock[0] += 10.
-        return {**screen_report(), "elapsed_seconds": 10.}
-
-    class SlowChallenger(Evaluator):
-        def __call__(self, *args, **kwargs):
-            limits.append(kitchen._worker_timeout(120))
-            if len(limits) == 1:
-                clock[0] += limits[0]
-                raise RuntimeError("worker timeout")
-            return super().__call__(*args, **kwargs)
-
-    result, _, evaluator = run(
-        inputs, [turn(inputs[1], "screen_candidate"),
-                 turn(inputs[1], implementation_kind="compose", compose={"estimator_id": "hist_gbdt"})],
-        evaluator=SlowChallenger(), screener=screen,
-        budget=DesignBudget(search_only=True, max_runtime_seconds=100),
-    )
-    state = DesignJournal(inputs[3]).restore()
-    assert result["status"] == "search_only" and result["failed_attempts"] == 1
-    assert sum(limits) == 90 and min(limits) > 0
-    assert state["candidates"][-1]["source_sha256"] == state["screened_candidates"][0]["source_sha256"]
-    assert len(evaluator.calls) == 1 and not evaluator.calls[0]["evaluate_confirmation"]
-
-
-@pytest.mark.parametrize(("limit", "calls"), [(4.8, 1), (10., 2)])
-def test_live_development_reserves_completed_candidate_near_deadline(inputs, monkeypatch, limit, calls):
-    from harness.model_lab.orchestration import controller
-
-    clock = [0.]
-    monkeypatch.setattr(controller.time, "monotonic", lambda: clock[0])
-
-    class Timed(Transport):
-        live = True
-
-        def send(self, context):
-            clock[0] += 4.
-            return super().send(context)
-
-    transport = Timed([turn(inputs[1]), turn(inputs[1], "stop_and_promote")])
-    evaluator = Evaluator()
-    result = IterativeDesignController(transport, prompts_dir=PROMPTS, evaluator=evaluator,
-        budget=DesignBudget(max_runtime_seconds=limit, search_only=True)).run(*inputs)
-    assert len(transport.contexts) == calls and clock[0] < limit
-    assert result["status"] == "search_only" and result["selected_bundle_id"]
-    assert result["confirmation_attempts"] == 0 and len(evaluator.calls) == 1
-
-
 @pytest.mark.parametrize("reserve", [False, True])
 def test_development_deadline_preserves_completed_selection_without_new_work(inputs, reserve):
     rejected = RuntimeError("host exhausted")
@@ -610,8 +508,8 @@ def test_development_deadline_preserves_completed_selection_without_new_work(inp
     result, transport, evaluator = run(
         inputs, [first, rejected], budget=DesignBudget(search_only=True, reserve_finalization=reserve),
     )
-    assert result["status"] == "search_only" and result["stop_reason"] == "runtime_seconds"
-    assert result["selected_bundle_id"] and result["confirmation_attempts"] == 0
+    assert result["status"] == "runtime_exhausted" and result["stop_reason"] == "runtime_seconds"
+    assert result["selected_bundle_id"] is None and result["confirmation_attempts"] == 0
     assert len(transport.contexts) == 2 and result["tokens_used"] == 12
     assert len(evaluator.calls) == 1 and not evaluator.calls[0]["evaluate_confirmation"]
 
@@ -694,7 +592,8 @@ def test_final_decision_keeps_best_screen_for_full_search(inputs, monkeypatch):
     result = IterativeDesignController(transport, prompts_dir=PROMPTS, evaluator=Evaluator(),
         screener=lambda *a, **kw: {**screen_report(), "primary_score": next(scores)},
         budget=DesignBudget(max_tokens=100_000, max_turns=2)).run(*inputs)
-    assert result["status"] == "ready_for_holdout" and result["candidate_attempts"] == 1
+    assert result["status"] == "research_budget_exhausted" and result["candidate_attempts"] == 1
+    assert result["confirmation_attempts"] == 0
     last = transport.contexts[1]
     assert last["budget_signal"]["decision_summary_only"]
     assert last["screened_candidates"] == [{"bundle_id": best.bundle_id, "quick_screen": {"primary_score": .2}}]
@@ -713,7 +612,7 @@ def test_codex_output_reserve_blocks_unaffordable_retry_and_reports_actual_overr
     assert result["tokens_used"] == 25_000 + output_tokens
     assert result["token_usage"]["estimated_tokens"] == 0
     assert result.get("token_budget_overrun", 0) == overrun
-    assert result["status"] == "ready_for_holdout"
+    assert result["status"] == "token_budget_exhausted" and not result["confirmation_attempts"]
 
 
 def test_promotion_without_evidence_cannot_end_research(inputs):
@@ -722,7 +621,7 @@ def test_promotion_without_evidence_cannot_end_research(inputs):
         turn(contract, "stop_and_promote", recommended_bundle_id="absent"),
         turn(contract), turn(contract, "stop_and_promote"),
     ])
-    assert transport.contexts[1]["feedback"][-1]["code"] == "qualified_full_search_required"
+    assert transport.contexts[1]["feedback"][-1]["code"] == "promotion_requires_eligible_full_search_candidate"
     assert result["status"] == "ready_for_holdout" and result["candidate_attempts"] == 1
     assert len(evaluator.calls) == 2
 
@@ -747,7 +646,7 @@ def test_token_budget_counts_bad_replies_and_retries_across_resume(inputs):
         budget=DesignBudget(max_tokens=14)).run(*inputs, resume=True)
     assert replay.contexts[0]["remaining_budget"]["tokens"] == 4
     assert result["tokens_used"] == 14 and result["stop_reason"] == "tokens"
-    assert result["status"] == "ready_for_holdout" and result["confirmation_attempts"] == 1
+    assert result["status"] == "token_budget_exhausted" and result["confirmation_attempts"] == 0
 
 
 def test_no_live_call_when_prompt_would_exceed_budget(inputs):
@@ -781,132 +680,6 @@ def test_live_request_is_limited_and_prompt_estimate_is_replaced_by_usage(inputs
     assert len(calls) == 1 and 0 < calls[0]["timeout"] <= 120
     assert 0 < calls[0]["max_output_tokens"] < 500_000
     assert result["tokens_used"] == 2858 and result["token_usage"]["estimated_tokens"] == 0
-
-
-def test_early_stop_requests_review_and_accepts_same_bundle_next_turn(inputs):
-    contract = inputs[1]
-    candidate = turn(contract)
-    bundle = assemble_candidate(CandidateDesignTurn.model_validate(candidate), contract)
-    budget = DesignBudget(max_turns=4, max_candidates=2, max_failed_attempts=1, max_consecutive_failures=1,
-                          challenge_early_promote=True)
-    assert budget.challenge_early_promote is True
-    result, transport, evaluator = run(
-        inputs, [candidate, *stop_and_confirm(contract, recommended_bundle_id=bundle.bundle_id)], budget=budget)
-
-    review = transport.contexts[2]["feedback"][-1]
-    assert review["action"] == "stop_and_promote"
-    assert review["status"] == "review_requested"
-    assert review["code"] == "confirm_convergence_before_promote"
-    assert review["recommended_bundle_id"] == bundle.bundle_id
-    assert review["message"]
-    assert review["exploration_status"] == {
-        "completed_official_count": 1,
-        "distinct_families_tried": [bundle.family_id],
-        "stale_rounds_since_best": 0,
-        "best_official_score": .5,
-    }
-    assert transport.contexts[2]["remaining_budget"]["failed_attempts"] == 1
-    assert transport.contexts[2]["remaining_budget"]["consecutive_failures"] == 1
-    assert result["status"] == "ready_for_holdout" and result["selected_bundle_id"] == bundle.bundle_id
-    assert result["turns"] == 3 and result["candidate_attempts"] == 1
-    assert result["research"]["promotion_review"] == {"measured_alternatives": 0, "trials_since_leader": 0}
-    assert result["failed_attempts"] == result["consecutive_failures"] == 0
-    assert result["confirmation_attempts"] == 1
-    assert [call["evaluate_confirmation"] for call in evaluator.calls] == [False, True]
-
-
-def test_promotion_counts_a_measured_alternative_without_requiring_a_second_winner(inputs):
-    class WeakerChallenger(Evaluator):
-        def __call__(self, *a, **kw):
-            report = super().__call__(*a, **kw)
-            if len(self.calls) == 2:
-                report["metrics"]["baseline_gain"] = -.2
-                report["search_qualified"] = False
-            return report
-
-    contract = inputs[1]
-    stop = turn(contract, "stop_and_promote")
-    challenger = turn(contract, implementation_kind="compose", compose={"estimator_id": "hist_gbdt"})
-    result, transport, evaluator = run(
-        inputs, [turn(contract), stop, challenger, stop], evaluator=WeakerChallenger(search_scores=(.5, .9)),
-        budget=DesignBudget(challenge_early_promote=True))
-    assert result["research"]["promotion_review"] == {"measured_alternatives": 1, "trials_since_leader": 1}
-    status = transport.contexts[3]["exploration_status"]
-    assert status["measured_search_count"] == len(status["distinct_families_tried"]) == 2
-    assert status["completed_official_count"] == 1 and status["stale_rounds_since_best"] == 1
-    assert result["status"] == "ready_for_holdout" and result["selected_bundle_id"] == status["best_bundle_id"]
-    assert [call["evaluate_confirmation"] for call in evaluator.calls] == [False, False, True]
-
-
-def test_early_stop_review_runs_more_search_before_promoting_best(inputs):
-    contract = inputs[1]
-    first = turn(contract)
-    better = turn(contract, implementation_kind="compose", compose={"estimator_id": "hist_gbdt"})
-    stale = turn(contract, implementation_kind="compose",
-                 compose={"estimator_id": "linear_regularized", "params": {"alpha": .5}})
-    first_id = assemble_candidate(CandidateDesignTurn.model_validate(first), contract).bundle_id
-    better_id = assemble_candidate(CandidateDesignTurn.model_validate(better), contract).bundle_id
-    result, transport, evaluator = run(inputs, [
-        first,
-        turn(contract, "stop_and_promote", recommended_bundle_id=first_id),
-        turn(contract, "explore_workspace", workspace={"operation": "list_files"}),
-        better,
-        stale,
-        turn(contract, "stop_and_promote", recommended_bundle_id=better_id),
-    ], evaluator=Evaluator(search_scores=(.5, .3, .4)), budget=DesignBudget(challenge_early_promote=True))
-
-    assert transport.contexts[2]["feedback"][-1]["code"] == "confirm_convergence_before_promote"
-    state = DesignJournal(inputs[3]).restore()
-    assert state["promote_challenges"] == 1
-    assert result["status"] == "ready_for_holdout" and result["selected_bundle_id"] == better_id
-    assert result["explore_turns"] == 1 and result["turns"] == 6
-    assert result["candidate_attempts"] == 3 and result["failed_attempts"] == 0
-    assert [call["evaluate_confirmation"] for call in evaluator.calls] == [False, False, False, True]
-
-
-def test_screen_after_an_official_improvement_cannot_skip_convergence_review(inputs):
-    contract = inputs[1]
-    stop = turn(contract, "stop_and_promote")
-    result, transport, _ = run(inputs, [
-        turn(contract), stop,
-        turn(contract, implementation_kind="compose", compose={"estimator_id": "hist_gbdt"}),
-        turn(contract, "screen_candidate"), stop, stop,
-    ], evaluator=Evaluator(search_scores=(.5, .3)), screener=lambda *a, **kw: screen_report(),
-        budget=DesignBudget(challenge_early_promote=True))
-
-    status = transport.contexts[4]["exploration_status"]
-    assert status["completed_official_count"] == 2 and status["completed_screen_count"] == 1
-    assert status["stale_rounds_since_best"] == 0
-    assert transport.contexts[5]["feedback"][-1]["code"] == "confirm_convergence_before_promote"
-    assert result["status"] == "ready_for_holdout"
-
-
-def test_convergence_review_follows_each_new_leader_only_once(inputs):
-    contract = inputs[1]
-    candidates = [
-        turn(contract),
-        turn(contract, implementation_kind="compose", compose={"estimator_id": "hist_gbdt"}),
-        turn(contract, implementation_kind="compose", compose={"estimator_id": "catboost"}),
-    ]
-    bundles = [assemble_candidate(CandidateDesignTurn.model_validate(candidate), contract) for candidate in candidates]
-    replies = []
-    for candidate, bundle in zip(candidates, bundles):
-        replies.extend([candidate, turn(contract, "stop_and_promote", recommended_bundle_id=bundle.bundle_id)])
-    replies.append(replies[-1])  # Same leader after its review may now proceed.
-    result, transport, _ = run(inputs, replies, evaluator=Evaluator(search_scores=(.5, .4, .3)),
-                               budget=DesignBudget(challenge_early_promote=True))
-
-    assert result["status"] == "ready_for_holdout" and result["selected_bundle_id"] == bundles[-1].bundle_id
-    assert result["turns"] == 7 and result["failed_attempts"] == 0
-    second_review = transport.contexts[4]["feedback"][-1]
-    assert second_review["status"] == "review_requested"
-    assert second_review["exploration_status"] == {
-        "completed_official_count": 2,
-        "distinct_families_tried": [bundle.family_id for bundle in bundles[:2]],
-        "stale_rounds_since_best": 0,
-        "best_official_score": .4,
-    }
-    assert DesignJournal(inputs[3]).restore()["promote_challenges"] == 3
 
 
 @pytest.mark.parametrize("options", [
@@ -1139,7 +912,7 @@ def test_controller_honors_near_tie_recommendation_and_syncs(inputs):
     result, _, _ = run(inputs, [first, second, *stop_and_confirm(inputs[1], recommended_bundle_id=bundle.bundle_id)],
                        evaluator=evaluate)
     assert result["selected_bundle_id"] == bundle.bundle_id
-    assert result["selection_audit"]["reason"] == "recommended_within_near_tie_band"
+    assert result["selection_audit"]["reason"] == "researcher_selected_eligible_candidate"
     directory = inputs[3] / "search_workspace" / "candidates" / bundle.bundle_id
     assert (directory / "candidate_pipeline.py").is_file()
     assert json.loads((directory / "search_report.json").read_text())["stage"] == "search"
@@ -1213,45 +986,10 @@ def test_first_candidate_custom_two_stage(inputs):
     assert "second_coef" in evaluator.calls[0]["candidate"].read_text()
 
 
-def test_enrichment_requires_a_measured_official_search_shortfall(inputs):
-    request = turn(inputs[1], "needs_enrichment", missing_signals=["stock"], reason="Missing stock")
-    result, transport, evaluator = run(
-        inputs, [request, turn(inputs[1]), request], evaluator=Evaluator(search_scores=(2.5,)))
-    assert transport.contexts[1]["feedback"][-1]["code"] == "official_search_shortfall_required"
-    assert result["status"] == "needs_enrichment" and result["confirmation_attempts"] == 0
-    assert result["enrichment"]["missing_signals"] == ["stock"]
-    assert len(evaluator.calls) == 1 and not evaluator.calls[0]["evaluate_confirmation"]
-
-
-def test_enrichment_uses_current_engine_report_when_bundle_id_is_reused(inputs):
-    from harness.model_lab.orchestration.controller import _enrichment_exit_denial
-
-    saved = {"bundle_id": "same-bundle", "family_id": "linear"}
-    previous = [
-        {**saved, "evaluation_status": "engine_changed", "search": search_report(.4)},
-        {**saved, "evaluation_status": "completed", "search": search_report(2.5)},
-    ]
-    context = build_model_design_context(*inputs[:2], candidates=previous)
-    assert _enrichment_exit_denial(None, context) is None
-
-
 def _eligible_rule_at(score, path):
     return {"strongest_baseline": "group_mean", "eligible_rule": "group_mean",
             "primary_metric": "mae", "strongest_baseline_score": score, "primary_score": score,
             "development_sha256": referee._digest(path.read_bytes())}
-
-
-@pytest.mark.parametrize("action", ["needs_enrichment", "deploy_rule"])
-def test_terminal_action_cannot_discard_a_qualified_search_model(inputs, monkeypatch, action):
-    contract = inputs[1]
-    monkeypatch.setattr(referee, "evaluate_search_rules", lambda recipe, path: _eligible_rule_at(.8, path))
-    request = (turn(contract, action, missing_signals=["stock"], reason="Missing stock")
-               if action == "needs_enrichment" else turn(contract, action))
-    result, transport, _ = run(inputs, [request, turn(contract), request, *stop_and_confirm(contract)])
-    code = "eligible_search_rule_available" if action == "needs_enrichment" else "official_search_evidence_required"
-    assert transport.contexts[1]["feedback"][-1]["code"] == code
-    assert transport.contexts[3]["feedback"][-1]["code"] == "qualified_search_candidate_available"
-    assert result["status"] == "ready_for_holdout" and result["confirmation_attempts"] == 1
 
 
 def test_rule_can_win_after_safe_official_search_with_insufficient_gain(inputs, monkeypatch):
@@ -1561,7 +1299,8 @@ def predict(eval_df, model_state, context):
             else:
                 assert not request.is_recovery and "repair" not in view
                 assert len(self.contexts) == 3
-                reply = turn(inputs[1], "stop_and_promote")
+                reply = turn(inputs[1], "stop_and_promote",
+                             recommended_bundle_id=view["exploration_status"]["best_bundle_id"])
             return TransportResult("completed", json.dumps(reply))
 
     designer = Designer([])
@@ -1874,8 +1613,9 @@ def test_turn_candidate_and_inspect_budgets(inputs):
 
 def test_candidate_budget_excludes_static_failure(inputs):
     bad = turn(inputs[1], implementation_kind="custom", custom={"reason": "test", "source_code": "import os"})
-    result, transport, evaluator = run(inputs, [bad, turn(inputs[1])], budget=DesignBudget(max_candidates=1))
-    assert result["candidate_attempts"] == 1 and len(transport.contexts) == 2
+    result, transport, evaluator = run(inputs, [bad, turn(inputs[1]), turn(inputs[1], "stop_and_promote")],
+                                       budget=DesignBudget(max_candidates=1))
+    assert result["candidate_attempts"] == 1 and len(transport.contexts) == 3
     assert result["failed_attempts"] == 1 and len(evaluator.calls) == 2
 
 
@@ -1908,7 +1648,7 @@ def test_screen_safe_feedback_separate_budget_and_no_promotion(inputs):
     assert calls[0][0][0].parent.parent.name == "screen_bundles"
     state = DesignJournal(inputs[3]).restore()
     assert state["candidates"] == [] and "llm_recommended_bundle_id" not in state
-    assert state["feedback"][-1]["code"] == "qualified_full_search_required"
+    assert state["feedback"][-1]["code"] == "promotion_requires_eligible_full_search_candidate"
     projected = transport.contexts[-1]["screened_candidates"][0]["quick_screen"]
     assert projected["metrics"] == {"mae": .3, "rmse": .4}
     assert projected["error_diagnostics"]["mean_residual"] == -.1
@@ -2144,15 +1884,14 @@ def test_known_transient_exhaustion_reuses_only_passed_full_search(inputs, devel
     evaluator = Evaluator()
     controller = IterativeDesignController(transport, prompts_dir=PROMPTS, budget=budget, evaluator=evaluator)
     result = controller.run(*inputs)
-    assert result["status"] == ("search_only" if development else "ready_for_holdout")
+    assert result["status"] == "transport_failed"
     assert result["transport_status"] == "unavailable" and result["transport_failures"] == len(errors)
     assert result["stop_reason"] == ("turns" if limited else "transport_retry_exhausted")
     assert result["tokens_used"] == 107 + 18 * len(errors)
-    assert result["research"]["comparison_skipped"] == "transport_exhausted"
-    assert result["selection_audit"]["selected_bundle_id"] == result["selected_bundle_id"]
-    assert result["selected_bundle_id"] and controller.run(*inputs, resume=True) == result
+    assert result["research"]["search_evidence"]["eligible_candidates"] == 1
+    assert result["selected_bundle_id"] is None and controller.run(*inputs, resume=True) == result
     assert waits == ([] if limited else [15, 30, 60])
-    assert [call["evaluate_confirmation"] for call in evaluator.calls] == ([False] if development else [False, True])
+    assert [call["evaluate_confirmation"] for call in evaluator.calls] == [False]
 
 
 @pytest.mark.parametrize('status,usage', [('timeout', None), ('unavailable', None), ('refusal', 1), ('quota_exceeded', 0)])
@@ -2262,7 +2001,7 @@ def test_expanded_budget_resumes_stopped_search(inputs):
     evaluator = Evaluator()
     result = IterativeDesignController(Transport([turn(inputs[1])]), prompts_dir=PROMPTS,
         evaluator=evaluator, budget=expanded).run(*inputs, resume=True)
-    assert result["status"] == "ready_for_holdout" and result["candidate_attempts"] == 1
+    assert result["status"] == "research_budget_exhausted" and result["candidate_attempts"] == 1
     assert DesignJournal(inputs[3]).restore()["budget"] == expanded.model_dump(mode="json")
 
 
@@ -2299,13 +2038,13 @@ def test_expanded_resume_rejects_changed_package(inputs, rebuild_contract):
             package, contract, inputs[2], inputs[3], resume=True)
 
 
-def test_recommendation_is_audit_only_and_parent_history_does_not_veto(inputs):
+def test_named_candidate_and_parent_history_does_not_veto(inputs):
     first = turn(inputs[1])
     bundle = assemble_candidate(CandidateDesignTurn.model_validate(first), inputs[1])
     second = turn(inputs[1], implementation_kind="compose", compose={"estimator_id": "hist_gbdt"})
     result, _, _ = run(inputs, [first, second, *stop_and_confirm(inputs[1], recommended_bundle_id=bundle.bundle_id)])
-    assert result["selected_bundle_id"] != bundle.bundle_id
-    assert DesignJournal(inputs[3]).restore()["llm_recommended_bundle_id"] == bundle.bundle_id
+    assert result["selected_bundle_id"] == bundle.bundle_id
+    assert DesignJournal(inputs[3]).restore()["research"]["decision"]["bundle_id"] == bundle.bundle_id
     candidates = [{"evaluation_status": "completed", "preserves_secondary_gates": False, "search": search_report()}]
     assert select_final_candidate(candidates, config()) is candidates[0]
 
@@ -2439,8 +2178,8 @@ def test_screen_submit_and_finalization_use_registered_timeouts(inputs, monkeypa
 
     monkeypatch.setattr(kitchen, "run_candidate_batches", fit)
     monkeypatch.setattr(kitchen, "predict_frozen_batches", predict)
-    transport = Transport([turn(contract, "screen_candidate"), turn(contract)])
-    controller = IterativeDesignController(transport, prompts_dir=PROMPTS, budget=DesignBudget(max_turns=2))
+    transport = Transport([turn(contract, "screen_candidate"), turn(contract), turn(contract, "stop_and_promote")])
+    controller = IterativeDesignController(transport, prompts_dir=PROMPTS, budget=DesignBudget(max_turns=3))
     result = controller.run(package, contract, development, output)
 
     assert result["screen_attempts"] == result["candidate_attempts"] == 1
@@ -2449,7 +2188,7 @@ def test_screen_submit_and_finalization_use_registered_timeouts(inputs, monkeypa
     assert fit_calls[-1] == ("official_reproducible", 2.5 * expected_timeout)
     assert set(predict_timeouts) == {expected_timeout}
     assert [context["runtime_limits"]["worker_timeout_seconds"] for context in transport.contexts] == [
-        expected_timeout, expected_timeout,
+        expected_timeout, expected_timeout, expected_timeout,
     ]
 
 
@@ -2701,8 +2440,8 @@ def test_referee_module_approval_flows_through_probes_manifest_and_holdout(tmp_p
     assert referee._EXTRA_MODULES.get() == ()
 
 
-@pytest.mark.parametrize("action", ["deploy_rule", "stop_and_promote"])
-def test_v33_recommends_search_rule_without_any_ml_candidate(inputs, action):
+def test_explicit_rule_request_without_any_ml_candidate(inputs):
+    action = "deploy_rule"
     package, _, development, output = inputs
     settings = config()
     del settings["gate"]
@@ -2710,23 +2449,13 @@ def test_v33_recommends_search_rule_without_any_ml_candidate(inputs, action):
     rows = [f"{i},10,{i // 3}" for i in range(60)]
     development.write_text("x,outcome,group\n" + "\n".join(rows), encoding="utf-8")
 
-    reply = {"action": action}
-    if action == "stop_and_promote":
-        reply.update(reason="No improvement", recommended_bundle_id="host-selects")
-    replies = [reply, reply] if action == "stop_and_promote" else [reply]
+    replies = [{"action": action}]
     result, transport, evaluator = run((package, contract, development, output), replies,
                                        budget=DesignBudget(challenge_early_promote=True))
 
     assert result["status"] == "deploy_rule" and result["phase"] == "DONE"
     assert result["turns"] == len(replies)
     assert result["failed_attempts"] == result["confirmation_attempts"] == 0
-    if action == "stop_and_promote":
-        assert transport.contexts[1]["feedback"][-1]["exploration_status"] == {
-            "completed_official_count": 0,
-            "distinct_families_tried": [],
-            "stale_rounds_since_best": None,
-            "best_official_score": None,
-        }
     assert not evaluator.calls
     recommendation = result["rule_recommendation"]
     assert recommendation["eligible_rule"] == recommendation["strongest_baseline"]
@@ -2759,7 +2488,7 @@ def predict(eval_df, model_state, context):
     assert result["consecutive_failures"] == 1 and len(evaluator.calls) == 2
     assert transport.contexts[1]["remaining_budget"]["consecutive_failures"] == 1
     assert transport.contexts[2]["remaining_budget"]["consecutive_failures"] == 2
-    assert transport.contexts[4]["remaining_budget"]["consecutive_failures"] == 1
+    assert transport.contexts[3]["remaining_budget"]["consecutive_failures"] == 1
     for key in ("turns", "candidates", "screen_attempts", "explore_turns", "inspect_turns", "runtime_seconds"):
         assert transport.contexts[0]["remaining_budget"][key] is None
 

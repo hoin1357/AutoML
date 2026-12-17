@@ -1,5 +1,6 @@
 """Search EDA tool execution, provenance, and automatic model design handoff."""
 
+from dataclasses import replace
 import hashlib
 import json
 from pathlib import Path
@@ -31,7 +32,15 @@ class RecordingTransport(ScriptedTransport):
 
     def send(self, context):
         self.contexts.append(context)
-        return super().send(context)
+        response = super().send(context)
+        if context.role == "model_design" and response.status == "completed":
+            payload = json.loads(response.output)
+            if isinstance(payload, dict) and payload.get("recommended_bundle_id") == "host-selects":
+                leader = json.loads(context.messages[1][1])["exploration_status"]["best_bundle_id"]
+                if leader is not None:
+                    # The scripted researcher names the candidate, not the app.
+                    response = replace(response, output=json.dumps({**payload, "recommended_bundle_id": leader}))
+        return response
 
 
 def turn(action, **fields):
