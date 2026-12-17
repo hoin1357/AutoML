@@ -95,6 +95,9 @@ jobs:
           tests/local/test_research_integration.py
           tests/local/test_pipeline_dashboard.py
           tests/local/test_studio_recovery.py
+          tests/local/test_llm_settlement.py
+          tests/local/test_ai_scope_integrity.py
+          tests/local/test_referee_cohort_clock.py
           tests/local/test_living_ontology_lifecycle.py
           tests/local/test_pipeline_partition_maturity.py
           tests/local/test_components_v3_history.py

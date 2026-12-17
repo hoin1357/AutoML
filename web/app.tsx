@@ -2,7 +2,7 @@ import {useState,useEffect,useRef,type ReactNode} from 'react'
 import {createRoot} from 'react-dom/client'
 import {Activity,ArrowDownToLine,ArrowUpRight,Check,ChevronRight,CircleHelp,FileCheck2,FileDown,
   Table2,KeyRound,LoaderCircle,MessageSquare,PanelLeft,Plus,Settings2,Square,Trash2,TriangleAlert,X,ChartNoAxesCombined,FolderOpen,Paperclip} from 'lucide-react'
-import {api,effortName,live,watchProject,modelName,modes,nice,outcomes,researchModes,sample,stageNames,upload,type Connection,type Profile,type Project,type ResearchMode,type Summary,type Desktop} from './api'
+import {api,effortName,live,watchProject,usageNote,modelName,modes,nice,outcomes,researchModes,sample,stageNames,upload,type Connection,type Profile,type Project,type ResearchMode,type Summary,type Desktop} from './api'
 import {Budget,Composer,FileInfo,FilePicker,Help,Intake,Modal,Settings} from './controls'
 import {dropped,FolderPicker,importProfile,picked,tables,UploadProgress,useNativePicker,type TableFile,type NativeSelection} from './folder'
 import {Elapsed,Hardware,LegacyProgress} from './large'
@@ -33,6 +33,7 @@ function Tracker({job,stop}:{job:Project,stop:()=>void}){
   const {stages={},researching}=job.progress
   const design=stages.design_run
   const sources=job.public_research_summary
+  const usage=usageNote(job)
   return <aside className="tracker">
     <h3><Activity/>연구 현황</h3>
     {job.status==='recovering'&&<p role="status">저장된 작업을 복구하고 있어요.</p>}
@@ -47,9 +48,10 @@ function Tracker({job,stop}:{job:Project,stop:()=>void}){
       </div>
     })}
     <div className="budget">
-      <div>누적 사용량 <strong>{nice(job.tokens||0)} 토큰</strong></div>
-      {job.max_tokens!=null&&<progress aria-label="토큰 사용량" max={job.max_tokens} value={job.tokens||0}/>}
-      {job.cost!=null&&<div>예상 비용 (할인 전) <span>{job.cost.toFixed(3)} USD</span></div>}
+      <div>{usage?'확인된 사용량':'누적 사용량'} <strong>{nice(job.tokens||0)} 토큰</strong></div>
+      {usage&&<small role="status">{usage}</small>}
+      {!usage&&job.max_tokens!=null&&<progress aria-label="토큰 사용량" max={job.max_tokens} value={job.tokens||0}/>}
+      {!usage&&job.cost!=null&&<div>예상 비용 (할인 전) <span>{job.cost.toFixed(3)} USD</span></div>}
       <div>연구 방식 <span>{researchModes[job.research_mode??'legacy'].name}</span></div>
       {job.public_research!=null&&<div>추가 공개 자료 <span>{job.public_research?'조사 허용':'외부 조회 없음'}</span></div>}
       {job.public_research&&sources&&<>

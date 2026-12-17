@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {live, outcomes, watchProject} from './api.ts'
+import {live, outcomes, usageNote, watchProject} from './api.ts'
 
 function setup(t) {
   const streams=[], states=[], alerts=[], reads=[]
@@ -77,4 +77,13 @@ test('leaving the project while a read is pending discards its late result',asyn
   await new Promise(setImmediate)
   assert.deepEqual(states,[])
   assert.equal(streams.length,1)
+})
+
+test('known tokens are not displayed as a complete total during a call or after lost usage',()=>{
+  const job={status:'running',progress:{}}
+  assert.equal(usageNote(job),'')
+  assert.match(usageNote({...job,llm_in_flight:true}),/응답 후/)
+  assert.match(usageNote({...job,status:'cancelled',llm_in_flight:true}),/미확정/)
+  assert.match(usageNote({...job,usage_missing:true}),/미확정/)
+  assert.match(usageNote({...job,progress:{llm_usage:{total:{unknown_usage_calls:1}}}}),/미확정/)
 })
