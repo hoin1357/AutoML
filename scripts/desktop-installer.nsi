@@ -87,6 +87,13 @@ Section "AutoML Studio"
             FindNext $1 $2
         ${EndWhile}
         FindClose $1
+    ${Else}
+        ; Never run an unverified old uninstaller or recursively remove user files.
+        ReadRegStr $1 HKCU "${ARP}" "PayloadLayout"
+        ${If} $1 != "${PAYLOAD}"
+            MessageBox MB_ICONSTOP|MB_OK "이전 실행 파일과 섞이지 않도록 기존 AutoML Studio를 먼저 제거하거나 비어 있는 다른 폴더를 선택하세요. 프로젝트는 설치 폴더와 별도로 보관됩니다." /SD IDOK
+            Abort
+        ${EndIf}
     ${EndIf}
     !insertmacro RequireClosed
     !include "${BUILD}\install-files.nsh"
@@ -95,6 +102,7 @@ Section "AutoML Studio"
     ${If} $qa != 1
         CreateShortcut "$DESKTOP\${PRODUCT}.lnk" "$INSTDIR\AutoML-Studio.exe"
         CreateShortcut "$SMPROGRAMS\${PRODUCT}.lnk" "$INSTDIR\AutoML-Studio.exe"
+        WriteRegStr HKCU "${ARP}" "PayloadLayout" "${PAYLOAD}"
         WriteRegStr HKCU "${ARP}" "DisplayName" "${PRODUCT}"
         WriteRegStr HKCU "${ARP}" "DisplayVersion" "${VERSION}"
         WriteRegStr HKCU "${ARP}" "InstallLocation" "$INSTDIR"
