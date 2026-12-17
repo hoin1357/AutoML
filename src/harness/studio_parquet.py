@@ -12,7 +12,7 @@ import duckdb
 from ._artifact_io import ArtifactIntegrityError, require_plain
 from ._resources import plan_resources
 from .studio_data import (_DATE_VALUE, _ID_NAME, _INCOMPATIBLE_TABLES,
-                          _DataError, _csv_delimiter, _excel_rows, _validated_rows)
+                          _DataError, _csv_delimiter, _excel_rows, _lookup_columns, _validated_rows)
 from .studio_progress import watch_copy
 
 
@@ -78,7 +78,7 @@ def _bad_key(db, source, name, params=None):
     ).fetchone()
 
 
-def _combine(db, paths, warnings):
+def _combine(db, paths, warnings, join_keys=None):
     base, skipped, delimiter = _header(paths[0])
     scan, args = _scan(paths[0], base, skipped, delimiter)
     if len(paths) == 1:
@@ -89,7 +89,7 @@ def _combine(db, paths, warnings):
     for index, path in enumerate(paths[1:]):
         names, skip, delimiter = _header(path)
         other, params = _scan(path, names, skip, delimiter)
-        same = set(names) == set(base)
+        same = join_keys is None and set(names) == set(base)
         if index == 0:
             append = same
             if append and not db.execute("CREATE TEMP TABLE stacked AS " + scan, args).fetchone()[0]:
@@ -101,19 +101,17 @@ def _combine(db, paths, warnings):
                 raise _DataError("데이터 행이 없는 파일이 있습니다.")
             continue
 
-        shared = set(names).intersection(base)
-        if len(shared) != 1 or len(names) == 1:
-            raise _DataError(_INCOMPATIBLE_TABLES)
-        key = shared.pop()
-        extra = [name for name in names if name != key]
+        left, right, keep_unmatched = _lookup_columns(base, names, join_keys[index] if join_keys else None)
+        extra = [name for name in names if name != right]
         if set(map(str.casefold, output)).intersection(map(str.casefold, extra)) or len(output) + len(extra) > 1024:
             raise _DataError("합친 열 이름이 중복되거나 열 개수가 1,024개를 넘습니다.")
         output.extend(extra)
         table = f"ref{index}"
-        db.execute(f"CREATE TEMP TABLE {table} AS " + other, params)
-        if _bad_key(db, table, key):
-            raise _DataError(f"연결할 파일의 ‘{key}’ 열에 빈 값이나 중복 값이 있습니다.")
-        references.append((table, key))
+        if not db.execute(f"CREATE TEMP TABLE {table} AS " + other, params).fetchone()[0]:
+            raise _DataError("데이터 행이 없는 파일이 있습니다.")
+        if _bad_key(db, table, right):
+            raise _DataError(f"연결할 파일의 ‘{right}’ 열에 빈 값이나 중복 값이 있습니다.")
+        references.append((table, left, right, extra, keep_unmatched))
 
     if append:
         warnings.append(f"열 이름이 같은 파일 {len(paths)}개의 행을 순서대로 이어 붙였습니다.")
@@ -124,18 +122,22 @@ def _combine(db, paths, warnings):
     while seq in set(map(str.casefold, base)):
         seq += "_"
     fields, joins, missing = [f"b.* EXCLUDE ({seq})"], [], []
-    for table, key in references:
-        col = _quote(key)
-        fields.append(f"{table}.* EXCLUDE ({col})")
-        joins.append(f"LEFT JOIN {table} ON b.{col}={table}.{col}")
-        missing.append(f"{table}.{col} IS NULL")
+    for table, left, right, extra, keep_unmatched in references:
+        quote_right = _quote(right)
+        fields.extend(f"COALESCE({table}.{_quote(name)}, '') AS {_quote(name)}" for name in extra)
+        joins.append(f"LEFT JOIN {table} ON b.{_quote(left)}={table}.{quote_right}")
+        if not keep_unmatched:
+            missing.append(f"{table}.{quote_right} IS NULL")
+    checked = f"WHERE CASE WHEN {' OR '.join(missing)} THEN error('studio_missing_key') ELSE true END" if missing else ""
     sql = f"""SELECT {', '.join(fields)}
               FROM (SELECT *, row_number() OVER () AS {seq} FROM ({scan})) b
               {' '.join(joins)}
-              WHERE CASE WHEN {' OR '.join(missing)} THEN error('studio_missing_key') ELSE true END
+              {checked}
               ORDER BY b.{seq}"""
-    keys = ", ".join(key for _, key in references)
+    keys = ", ".join(left for _, left, _, _, _ in references)
     warnings.append(f"기준 파일의 행을 유지하고 {keys} 열로 파일 {len(paths)}개를 연결했습니다.")
+    if any(keep for _, _, _, _, keep in references):
+        warnings.append("일치하는 보조 기록이 없는 기준 행도 유지하고, 연결할 수 없는 값은 비워 둡니다.")
     return sql, args, output
 
 
@@ -153,10 +155,12 @@ def _profile(db, table, columns, rows, warnings):
     return dict(columns=columns, rows=rows, dates=dates, ids=ids, warnings=warnings)
 
 
-def prepare_parquet(sources: list[Path], dest: Path) -> dict:
+def prepare_parquet(sources: list[Path], dest: Path, *, join_keys=None) -> dict:
     """Use a private spill directory and publish only after full validation."""
     if not sources:
         raise ValueError("CSV 또는 엑셀(.xlsx) 파일을 선택하세요.")
+    if join_keys is not None and (not join_keys or len(join_keys) != len(sources) - 1):
+        raise _DataError(_INCOMPATIBLE_TABLES)
     try:
         paths = []
         for path in sources:
@@ -186,7 +190,7 @@ def prepare_parquet(sources: list[Path], dest: Path) -> dict:
             with duckdb.connect(config=config) as db:
                 db.execute("SET allowed_paths = ?", [[str(p) for p in [*paths, staged]]])
                 db.execute("SET enable_external_access = false")
-                sql, args, columns = _combine(db, paths, warnings)
+                sql, args, columns = _combine(db, paths, warnings, join_keys)
                 with watch_copy(db):
                     rows = db.execute(f"COPY ({sql}) TO $dest (FORMAT PARQUET, COMPRESSION ZSTD)",
                                       dict(args, dest=str(staged))).fetchone()[0]

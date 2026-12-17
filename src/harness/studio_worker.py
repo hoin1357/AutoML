@@ -237,6 +237,7 @@ class _Session:
             confirmed = True
         feedback = ""
         repairing = False
+        required_join = False
         while True:
             review = self.overview(tables, feedback, confirmed_history=confirmed)
             if review and review["strategy"] == "clarify":
@@ -246,7 +247,8 @@ class _Session:
                 self.first_message += "\n" + text
                 feedback = "앞서 물은 내용에 대해 고객이 답했으니 이 목표로 분석 범위를 정한다."
                 continue
-            if review:
+            required_join = required_join or bool(review and review.get("join_keys"))
+            if review and (not required_join or review.get("join_keys")):
                 try:
                     profile, config = prepare_choice(self.project, self.meta, review)
                     break
@@ -254,7 +256,7 @@ class _Session:
                     raise
                 except ValueError:
                     # No raw exception, filenames or unverified key values go to the model.
-                    if repairing and len(review["indices"]) > 1:
+                    if repairing and not required_join and len(review["indices"]) > 1:
                         review["indices"] = review["indices"][:1]
                         review["strategy"] = "single"
                         review["direction"] = "자료를 연결할 근거가 부족해 기준 자료로 먼저 살펴볼게요. 나머지는 별도로 보관했어요."
@@ -269,8 +271,10 @@ class _Session:
                 raise _Stopped("자료의 용도나 검증 기준을 안전하게 정하지 못했어요. 원본은 그대로 보관했어요.")
             repairing = True
             prior = [i + 1 for i in review["indices"]] if review else []
-            feedback = (f"재검토 필요. 직전 후보 {prior}의 구성이나 검증 조건이 맞지 않았다. "
-                        "예측·제출 자료를 빼고 기준 표 하나로 single을 다시 정한다. 날짜와 고유 번호 후보를 확인한다.")
+            reason = ("선택한 각 보조 표의 정확한 기준 열과 보조 열 이름, 기준 행 보존 조건을 다시 확인한다. "
+                      "보조 표를 조용히 빼거나 단일 표로 바꾸지 않는다." if required_join else
+                      "예측·제출 자료를 빼고 기준 표 하나로 single을 다시 정한다. 날짜와 고유 번호 후보를 확인한다.")
+            feedback = f"재검토 필요. 직전 후보 {prior}의 구성이나 검증 조건이 맞지 않았다. {reason}"
 
         self.meta.update(profile=profile, config=config, filename=profile["filename"])
         if source.get("tables"):

@@ -187,7 +187,20 @@ def _validated_rows(rows):
         raise _DataError("열 이름과 데이터가 한 행 이상 있는 파일을 선택하세요.")
 
 
-def _combined_rows(sources, warnings):
+def _lookup_columns(base, names, pair=None):
+    if pair is None:
+        shared = set(base).intersection(names)
+        if len(shared) != 1:
+            raise _DataError(_INCOMPATIBLE_TABLES)
+        key, = shared
+        pair = key, key, False
+    left, right, keep_unmatched = pair
+    if left not in base or right not in names or len(names) == 1:
+        raise _DataError(_INCOMPATIBLE_TABLES)
+    return left, right, keep_unmatched
+
+
+def _combined_rows(sources, warnings, join_keys=None):
     """Stream the first table. Only unique reference keys and their values stay in memory."""
     base = _checked_rows(sources[0], warnings)
     columns = next(base)
@@ -197,7 +210,7 @@ def _combined_rows(sources, warnings):
     for index, source in enumerate(sources[1:], start=1):
         rows = _checked_rows(source, warnings)
         names = next(rows)
-        same = set(names) == set(columns)
+        same = join_keys is None and set(names) == set(columns)
         if index == 1:
             append = same
         elif same != append:
@@ -212,13 +225,11 @@ def _combined_rows(sources, warnings):
                 yield [row[i] for i in order]
             continue
 
-        shared = set(columns).intersection(names)
-        if len(shared) != 1 or len(names) == 1:
-            raise _DataError(_INCOMPATIBLE_TABLES)
-        key = shared.pop()
-        position = names.index(key)
-        extra = [name for name in names if name != key]
-        if set(output).intersection(extra) or len(output) + len(extra) > 1024:
+        left, right, keep_unmatched = _lookup_columns(columns, names, join_keys[index - 1] if join_keys else None)
+        position = names.index(right)
+        extra = [name for name in names if name != right]
+        if (set(map(str.casefold, output)).intersection(map(str.casefold, extra))
+                or len(output) + len(extra) > 1024):
             raise _DataError("합친 열 이름이 중복되거나 열 개수가 1,024개를 넘습니다.")
         output.extend(extra)
         lookup = {}
@@ -229,33 +240,37 @@ def _combined_rows(sources, warnings):
                 raise _SizeLimit("연결할 자료가 70MB를 넘습니다. 파일을 줄여 주세요.")
             value = row.pop(position)
             if not value.strip() or value in lookup:
-                raise _DataError(f"연결할 파일의 ‘{key}’ 열에 빈 값이나 중복 값이 있습니다.")
+                raise _DataError(f"연결할 파일의 ‘{right}’ 열에 빈 값이나 중복 값이 있습니다.")
             lookup[value] = row
-        lookups.append((columns.index(key), lookup))
+        lookups.append((columns.index(left), lookup, [""] * len(extra) if keep_unmatched else None))
 
     if lookups:
-        keys = ", ".join(columns[i] for i, _ in lookups)
+        keys = ", ".join(columns[i] for i, _, _ in lookups)
         warnings.append(f"기준 파일의 행을 유지하고 {keys} 열로 파일 {len(sources)}개를 연결했습니다.")
+        if any(blanks is not None for _, _, blanks in lookups):
+            warnings.append("일치하는 보조 기록이 없는 기준 행도 유지하고, 연결할 수 없는 값은 비워 둡니다.")
         yield output
         for row in base:
-            for i, lookup in lookups:
-                extra = lookup.get(row[i])
+            for i, lookup, blanks in lookups:
+                extra = lookup.get(row[i], blanks)
                 if extra is None:
                     raise _DataError(f"기준 파일의 ‘{columns[i]}’ 열에 연결할 수 없는 값이 있습니다.")
                 row.extend(extra)
             yield row
 
 
-def prepare_tables(sources: list[Path], dest: Path) -> dict:
+def prepare_tables(sources: list[Path], dest: Path, *, join_keys=None) -> dict:
     """Append equivalent tables or join unique lookups onto the first table."""
     if not sources:
         raise ValueError("CSV 또는 엑셀(.xlsx) 파일을 선택하세요.")
+    if join_keys is not None and (not join_keys or len(join_keys) != len(sources) - 1):
+        raise _DataError(_INCOMPATIBLE_TABLES)
     if len(sources) == 1:
         return prepare_data(sources[0], dest)
     if any(source.resolve() == dest.resolve() for source in sources):
         raise ValueError("원본 파일과 다른 저장 위치가 필요합니다.")
     warnings = []
-    return _write_profile(_combined_rows(sources, warnings), dest, warnings)
+    return _write_profile(_combined_rows(sources, warnings, join_keys), dest, warnings)
 
 
 def prepare_data(source: Path, dest: Path) -> dict:

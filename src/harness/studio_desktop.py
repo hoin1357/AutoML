@@ -483,24 +483,24 @@ def prepare_upload(paths, folder, *, desktop=True):
     return dict(tables=tables, rows=sum(t["rows"] for t in tables), columns=[], dates=[], ids=[], warnings=[])
 
 
-def prepare_selected(paths, folder, *, desktop=True):
+def prepare_selected(paths, folder, *, desktop=True, join_keys=None):
     """Choose a storage format only. Both formats go through the same research pipeline."""
     if not desktop and all(path.suffix.lower() in {".csv", ".xlsx"} for path in paths):
-        return _prepare_tables(paths, folder, desktop=False)
+        return _prepare_tables(paths, folder, desktop=False, join_keys=join_keys)
     with tempfile.TemporaryDirectory(dir=folder) as tmp:
         # Studio may already have normalized a web upload to disk-backed Parquet.
         # An automatic combination still has to meet the web size boundaries.
         sources = [_stage_table(path, Path(tmp) / f"source-{i}.csv") for i, path in enumerate(paths)]
-        return _prepare_tables(sources, folder, desktop=desktop)
+        return _prepare_tables(sources, folder, desktop=desktop, join_keys=join_keys)
 
 
-def _prepare_tables(paths, folder, *, desktop):
+def _prepare_tables(paths, folder, *, desktop, join_keys=None):
     normalized = folder / "input.csv"
     converted = None
     size = sum(path.stat().st_size for path in paths)
     if not desktop or (size <= studio_data._MAX_BYTES and not plan_resources(0, 0, size_bytes=size).use_disk):
         try:
-            converted = studio_data.prepare_tables(paths, normalized)
+            converted = studio_data.prepare_tables(paths, normalized, join_keys=join_keys)
         except studio_data._SizeLimit:
             if not desktop:
                 raise
@@ -510,8 +510,9 @@ def _prepare_tables(paths, folder, *, desktop):
                 return converted
             # Reuse the checked table instead of decoding and combining the files twice.
             paths = [normalized]
+            join_keys = None
     from .studio_parquet import prepare_parquet
-    profile = prepare_parquet(paths, folder / "input.parquet")
+    profile = prepare_parquet(paths, folder / "input.parquet", join_keys=join_keys)
     if converted is not None:
         profile["warnings"][:0] = converted["warnings"]
         normalized.unlink()
