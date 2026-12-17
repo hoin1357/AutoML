@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import uuid
 
-from ._artifact_io import read_artifact_bytes, read_json, require_plain, sha256
+from ._artifact_io import ArtifactIntegrityError, read_artifact_bytes, read_json, require_plain, sha256
 from .contracts.common import canonical_sha256
 from .model_lab.orchestration.journal import atomic_json
 
@@ -58,7 +58,45 @@ def _check_usage(output, summary, tokens):
         raise ValueError("Interrupted report token accounting is uncertain.")
 
 
-def recover_report(output: Path, tokens: int, *, search_only=False):
+def assessment_receipt(phase, status):
+    return {"schema_version": "study-decision-receipt.v1", "phase": phase, "status": status}
+
+
+def assessment_phase(summary):
+    """Only an intact final assessment may be supplied to an advisory role."""
+    steps = summary.get("stages", {})
+    holdout = steps.get("holdout", {})
+    if holdout.get("status") != "completed":
+        return None
+    if (holdout.get("evaluation_status") == "OFFICIAL_HOLDOUT_SCORED"
+            and summary.get("holdout", {}).get("status") == "OFFICIAL_HOLDOUT_SCORED"
+            and holdout.get("receipt") in {"07_design_run/confirmation/holdout.json",
+                                          "07_design_run/rule_evaluation/holdout.json"}):
+        return "holdout"
+    if (steps.get("design_run", {}).get("outcome") == "confirmation_failed"
+            and holdout.get("evaluation_status") == "skipped" and not holdout.get("receipt")
+            and summary.get("deployment_recommendation") is None
+            and summary.get("holdout") == {"status": "skipped", "reason": "confirmation_failed"}):
+        return "confirmation"
+    return None
+
+
+def assessment_packet(output, summary, phase):
+    """Same exact verified aggregation for live advice and a read-only recovery."""
+    from .model_lab import referee
+    from .reporting.study_decision import StudyDecisionInput
+
+    rule = phase == "holdout" and summary.get("pre_holdout_recommendation") == "deploy_rule"
+    run = output / "07_design_run" / ("rule_evaluation" if rule else "confirmation")
+    evidence = referee.study_decision_evidence(run, phase=phase)
+    if phase == "holdout":
+        evidence = [*evidence, {"evidence_id": "holdout.operational_conditions_pending",
+                                "kind": "constraint", "code": "operational_conditions_pending",
+                                "value": bool(summary.get("deployment_conditions"))}]
+    return StudyDecisionInput.model_validate({"phase": phase, "evidence": evidence})
+
+
+def recover_report(output: Path, tokens: int, *, search_only=False, unsettled_advice=False):
     """Consume a verified receipt, not the holdout. No provider credentials or raw data needed."""
     from .model_lab import referee
     from .pipeline import _finish_pipeline
@@ -74,7 +112,15 @@ def recover_report(output: Path, tokens: int, *, search_only=False):
             or not stage or design.get("status") != "completed" or not design.get("report_inputs")
             or design["report_inputs"] != report_inputs(output, summary)):
         return None
-    _check_usage(output, summary, tokens)
+    if unsettled_advice:
+        phase = assessment_phase(summary)
+        advice = summary.get("study_decision", {})
+        if (not phase or advice.get("phase") != phase
+                or steps.get("study_decision", {}).get("status") not in {"running", "completed"}
+                or advice.get("status") not in {"pending", "usage_unconfirmed"}):
+            return None
+    else:
+        _check_usage(output, summary, tokens)
     run = output / "07_design_run"
     outcome = read_json(run / "design_result.json")["status"]
     if outcome != design["outcome"]:
@@ -115,6 +161,26 @@ def recover_report(output: Path, tokens: int, *, search_only=False):
     if "prediction_review" in summary or "alternative_research" in steps:
         # Never silently discard a review decision or replace an unfinished supplemental study.
         return None
+    if phase := assessment_phase(summary):
+        advice = summary.get("study_decision") or assessment_receipt(phase, "interrupted")
+        if advice["status"] == "pending":
+            advice["status"] = "usage_unconfirmed" if unsettled_advice else "interrupted"
+        elif advice["status"] == "completed":
+            from .reporting.study_decision import validate_study_decision
+
+            try:
+                packet = assessment_packet(output, summary, phase)
+                if (advice["phase"] != phase
+                        or advice["evidence_sha256"] != canonical_sha256(packet.model_dump(mode="json"))):
+                    raise ValueError("Study advice does not match the immutable assessment.")
+                advice["decision"] = validate_study_decision(packet, advice["decision"]).model_dump(mode="json")
+            except (OSError, ArtifactIntegrityError, ValueError, KeyError, TypeError):
+                advice = assessment_receipt(phase, "invalid_decision")
+        if advice["status"] != "completed":
+            advice.pop("decision", None)
+        summary["study_decision"] = advice
+        if steps.get("study_decision", {}).get("status") == "running":
+            steps["study_decision"].update(status="failed", outcome=advice["status"])
     if directory.exists():
         require_plain(directory)
         directory.rename(output / ("interrupted-report-" + uuid.uuid4().hex))

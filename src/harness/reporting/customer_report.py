@@ -451,6 +451,7 @@ class CustomerFeedbackReport(Contract):
     prediction_template: Text | None = None
     prediction_guidance: Text | None = None
     decision_overview: DecisionOverview | None = None
+    study_decision: dict | None = Field(default=None, exclude_if=lambda value: value is None)
     validation_summary: str | None = None
     design_summary: DesignJournalSummary | None = None
     comparison_stage: str | None = None
@@ -1951,6 +1952,23 @@ def _brief(report: CustomerFeedbackReport) -> _Brief:
         headline = "추가 자료가 필요합니다" if missing else "최종 결과를 확인하지 못했습니다"
         if needs:
             action = f"다음 자료를 준비해 주세요. {needs}"
+
+    if report.study_decision:
+        advice = report.study_decision
+        choice = advice.get("decision")
+        if approved:
+            status = "기술 검증 통과 · 합의 범위 예측 가능"
+            headline = "독립 평가에서 기술 기준을 통과했습니다"
+        action = "추가 AI 검토를 완료하지 못했습니다. 이 보고서는 업무 적용을 권고하지 않습니다."
+        if advice.get("status") == "completed" and isinstance(choice, dict):
+            lead = {
+                "close_current_study": "이 연구는 여기서 마치는 것을 제안합니다.",
+                "request_new_information": "추가 정보를 확인하는 것을 제안합니다.",
+                "recommend_separate_study": "동의하시면 별도 연구를 검토할 수 있습니다.",
+                "recommend_scoped_use": "이미 합의한 범위 안에서 결과 활용을 제안합니다." if approved else None,
+            }.get(choice.get("action"))
+            if lead and isinstance(choice.get("reason"), str):
+                action = f"{lead} {choice['reason']} 실제 적용이나 새 연구는 자동으로 시작하지 않았습니다."
 
     if report.deployment_conditions:
         prior_warning = [warning] if warning and warning not in report.deployment_conditions else []

@@ -10,12 +10,12 @@ from pathlib import Path
 from time import monotonic
 
 from . import _dashboard
-from ._artifact_io import read_json, require_plain
+from ._artifact_io import ArtifactIntegrityError, read_json, require_plain
 from .broker import BrokerError
 from .broker.transport import TRANSIENT_TRANSPORT_STATUSES, TransportFailure, observe_attempts
 from .model_lab.orchestration.journal import atomic_json
 from .paths import project_root
-from .report_recovery import apply_receipt, report_digest, report_inputs
+from .report_recovery import apply_receipt, assessment_phase, report_digest, report_inputs
 
 
 def _config_object(config):
@@ -271,6 +271,46 @@ def _stage(summary, name, directory, *, prior_attempts=()):
         _dashboard.update()
 
 
+def _review_study_assessment(output, summary, service_client, phase):
+    """One advisory decision after the immutable gate, never a model selection."""
+    from .report_recovery import assessment_packet, assessment_receipt
+
+    summary["study_decision"] = receipt = assessment_receipt(phase, "not_available")
+    with _stage(summary, "study_decision", output / "07_design_run") as step:
+        if not getattr(service_client, "live", False):
+            step["outcome"] = receipt["status"]
+            return
+        if summary["llm_usage"]["total"]["unknown_usage_calls"]:
+            receipt["status"] = step["outcome"] = "usage_unconfirmed"
+            return
+        from .contracts.common import canonical_sha256
+        from .reporting.study_decision import request_study_decision
+
+        try:
+            packet = assessment_packet(output, summary, phase)
+        except (OSError, ValueError, KeyError, TypeError, ArtifactIntegrityError):
+            receipt["status"] = step["outcome"] = "evidence_unavailable"
+            return
+        receipt.update(status="pending", evidence_sha256=canonical_sha256(packet.model_dump(mode="json")))
+        # A crash after this write may leave uncertain spend. Recovery only renders
+        # the unapproved report; it never replays a decision or another score.
+        atomic_json(output / "pipeline_summary.json", summary)
+        try:
+            decision, status = request_study_decision(service_client, packet)
+        except RuntimeError as error:
+            if not getattr(error, "host_stop", False):
+                raise
+            cancel = getattr(service_client, "check_cancel", None)
+            if cancel is not None:
+                cancel()  # Explicit user stop still stops the run.
+            decision, status = None, getattr(error, "budget_status", None) or "not_available"
+        if step["llm_usage"]["unknown_usage_calls"]:
+            decision, status = None, "usage_unconfirmed"
+        if decision is not None and status == "completed":
+            receipt["decision"] = decision
+        receipt["status"] = step["outcome"] = status
+
+
 def _finish_pipeline(output, summary, status, build_report, pdf, *, service_client=None, prompts_dir=None,
                      supplement=None, prior_report_usage=None):
     from .reporting.customer_report import _brief, render_and_export_customer_report
@@ -282,6 +322,10 @@ def _finish_pipeline(output, summary, status, build_report, pdf, *, service_clie
             step.update(llm_usage=prior_report_usage, recovered=True)
         report_dir.mkdir()
         report = build_report()
+        if advice := summary.get("study_decision"):
+            report.study_decision = advice
+            if summary.get("deployment_recommendation") in {"deploy_ml", "deploy_rule"}:
+                report.recommendation_headline = "기술 검증 통과 · 합의 범위의 예측 가능"
         step["narrative"] = "not_approved"
         if status == "pending_operations":
             from .service_ontology.prediction_review import review_prediction
@@ -296,7 +340,10 @@ def _finish_pipeline(output, summary, status, build_report, pdf, *, service_clie
             with (report_dir / "input_template.csv").open("x", encoding="utf-8-sig", newline="") as stream:
                 csv.writer(stream).writerow(columns)
             step["input_template"] = "08_report/input_template.csv"
-            if not getattr(service_client, "live", False):
+            if report.study_decision:
+                # The typed final advice is the only business interpretation here.
+                step["narrative"] = "study_decision"
+            elif not getattr(service_client, "live", False):
                 step["narrative"] = "offline"
             elif summary["llm_usage"]["total"]["unknown_usage_calls"]:
                 step["narrative"] = "usage_missing"
@@ -690,6 +737,10 @@ def run_pipeline(
                 status = "ready_for_holdout"
         status = apply_receipt(summary, step, receipt, status, pre_holdout_recommendation)
 
+    review_phase = assessment_phase(summary)
+    if review_phase:
+        _review_study_assessment(output, summary, service_client, review_phase)
+
     def supplement(report):
         from .model_lab.alternatives import investigate
         from .reporting.customer_report import AlternativeComparison
@@ -712,4 +763,5 @@ def run_pipeline(
         run_dir, design_package_path=package_path, ontology_path=eda_path,
         operator_requests_path=intake.operator_requests_path,
     ), pdf, service_client=service_client, prompts_dir=root / "prompts",
-        supplement=supplement if (package.decision_terms or {}).get("alternative_outcomes") else None)
+        supplement=(supplement if not review_phase
+                    and (package.decision_terms or {}).get("alternative_outcomes") else None))

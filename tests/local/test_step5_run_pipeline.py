@@ -757,6 +757,8 @@ def test_selected_finalization_failure_keeps_official_holdout_unclaimed(tmp_path
     assert summary["status"] == "confirmation_failed"
     assert summary["deployment_recommendation"] is None
     assert summary["holdout"] == {"status": "skipped", "reason": "confirmation_failed"}
+    assert summary["study_decision"]["status"] == "not_available"
+    assert summary["stages"]["study_decision"]["llm_usage"]["calls"] == 0
     run_dir = output / "07_design_run"
     result = _read_json(run_dir / "design_result.json")
     reason = "finalization_reproducibility_failed" if parity_failure else "finalization_failed"
@@ -1512,10 +1514,8 @@ def test_openai_responses_interactive_research_to_report(tmp_path, monkeypatch):
         _split_response(), eda_turn("read_file", path="search_data.csv", end_line=3), eda_turn("finish"),
         {"action": "submit_candidate", "source_code": CANDIDATE},
         {"action": "stop_and_promote", "reason": "Checked the linear candidate.", "recommended_bundle_id": "host-selects"},
-        {"takeaway": "대기열을 점검할 때는 처리량을 적게 예상한 경우도 살펴보세요.",
-         "prepare": "아침에 확인할 수 있는 대기 정보를 준비하세요.",
-         "record": "평소 점검 순서와 예측 결과를 따로 기록하세요.",
-         "compare": "업무가 끝나면 예상 처리량을 실제 처리량과 비교하세요."},
+        {"action": "recommend_scoped_use", "reason": "합의한 점검 범위 안에서 확인 결과를 참고할 수 있습니다.",
+         "evidence_refs": ["holdout.assessment_passed"]},
     ])
     calls = []
 
@@ -1538,6 +1538,9 @@ def test_openai_responses_interactive_research_to_report(tmp_path, monkeypatch):
                 payload = {**payload, "recommended_bundle_id":
                            json.loads(body["input"][1]["content"])["exploration_status"]["best_bundle_id"]}
             payload = dict.fromkeys(schema["properties"]) | payload
+        if form["name"] == "StudyDecision":
+            assert b"holdout.assessment_passed" in request.content
+            assert b"holdout.operational_conditions_pending" in request.content
         errors = list(Draft202012Validator(schema).iter_errors(payload))
         if errors:
             pytest.fail(errors[0].message)
@@ -1566,11 +1569,14 @@ def test_openai_responses_interactive_research_to_report(tmp_path, monkeypatch):
             design_budget=DesignBudget(max_turns=2, allow_library_install=False),
         )
     assert calls == ["ConsultationStep", "OntologyProposal", "SplitPlanProposal", "SearchEDATurn", "SearchEDATurn",
-                     "CandidateDesignTurn", "CandidateDesignTurn", "ReportNarrative"]
-    assert summary["stages"]["customer_report"]["narrative"] == "accepted"
+                     "CandidateDesignTurn", "CandidateDesignTurn", "StudyDecision"]
+    assert summary["stages"]["customer_report"]["narrative"] == "study_decision"
+    assert summary["study_decision"]["status"] == "completed"
+    assert summary["study_decision"]["decision"]["action"] == "recommend_scoped_use"
+    assert summary["stages"]["study_decision"]["llm_usage"]["calls"] == 1
     for ext in ("json", "md", "html"):
         report = (output / f"08_report/customer_report.{ext}").read_text(encoding="utf-8")
-        assert "평소 점검 순서와 예측 결과를 따로 기록하세요." in report
+        assert "합의한 점검 범위 안에서 확인 결과를 참고할 수 있습니다." in report
     assert summary["llm_usage"]["total"]["tokens"] == 100 * len(calls)
     assert summary["holdout"]["status"] == "OFFICIAL_HOLDOUT_SCORED"
     assert summary["status"] == "deploy_ml"
