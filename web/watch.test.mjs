@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {evaluationGateNote, isAssistedProject, live, outcomes, providerLabel, stageNames, usageNote, watchProject} from './api.ts'
+import {evaluationGateNote, isAssistedProject, live, outcomes, providerLabel, searchActivityLabel, stageNames, usageNote, watchProject} from './api.ts'
 
 test('role-assisted proof is not labelled a live Codex provider', ()=>{
   assert.equal(isAssistedProject({provider:'agent-assisted-replay'}),true)
@@ -8,6 +8,20 @@ test('role-assisted proof is not labelled a live Codex provider', ()=>{
   assert.match(providerLabel('agent-assisted-replay'),/실제 제공자 호출 없음/)
   assert.equal(providerLabel('future-unknown'),'연결 방식 미확인')
   assert.equal(stageNames.study_decision,'확인 결과 검토')
+})
+
+test('Search UI describes only an active known checkpoint, never completion or a verdict', ()=>{
+  const job={status:'running',progress:{stages:{design_run:{status:'running'}}}}
+  const at=(name)=>({...job,progress:{...job.progress,search_activity:name}})
+  assert.match(searchActivityLabel(at('preparing')),/확인/)
+  assert.match(searchActivityLabel(at('awaiting_design')),/기다리고/)
+  assert.match(searchActivityLabel(at('screening')),/빠른 실험/)
+  assert.match(searchActivityLabel(at('full_search')),/개발 자료.*학습과 비교/)
+  assert.equal(searchActivityLabel(at('constructor')),'')
+  assert.equal(searchActivityLabel(at('CONFIRM_ONCE')),'')
+  assert.equal(searchActivityLabel({...at('full_search'),status:'cancelled'}),'')
+  assert.equal(searchActivityLabel({...at('full_search'),status:'recovering'}),'')
+  assert.equal(searchActivityLabel({...job,progress:{search_activity:'full_search'}}),'')
 })
 
 test('only app-confirmed skipped holdout allows the no-evaluation badge', ()=>{

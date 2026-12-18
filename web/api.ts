@@ -22,6 +22,7 @@ export const researchModes={
 }
 export type ResearchMode = keyof typeof researchModes
 export type Summary = {id:string, name:string, created:number, status:string}
+type SearchActivity = 'preparing'|'awaiting_design'|'screening'|'full_search'
 type Result = {status?:string, primary_metric?:string, score?:number, baseline_score?:number}
 type Stage = {status:string, evaluation_status?:string, turns?:number, screen_attempts?:number, candidate_attempts?:number}
 export type Project = Summary & {
@@ -37,7 +38,7 @@ export type Project = Summary & {
   review?:{roles?:string[]}|null,
   coverage?:{rows:number,columns:number,missing:{name:string,rate:number}[]}|null,
   started?:number, ended?:number, waiting_since?:number, waited_seconds?:number, tokens:number, error?:string, offer:boolean, turn:number, recoveries?:number,
-  messages:{role:string,text:string}[], progress:{llm_usage?:{total?:{unknown_usage_calls?:number}},status?:string,researching?:boolean,rechecking?:boolean,stages?:Record<string,Stage>,holdout?:Result,deployment_recommendation?:string},
+  messages:{role:string,text:string}[], progress:{llm_usage?:{total?:{unknown_usage_calls?:number}},status?:string,researching?:boolean,rechecking?:boolean,search_activity?:SearchActivity,stages?:Record<string,Stage>,holdout?:Result,deployment_recommendation?:string},
   report:boolean,can_predict:boolean,can_resume?:boolean,resume_research?:boolean,resume_design?:boolean,can_skip_comparisons?:boolean,
   can_review_prediction?:boolean,can_forecast?:boolean,reference_only?:boolean,prediction_guidance?:string|null,
   predictions:{id:string,created:number}[]
@@ -61,6 +62,17 @@ export function upload(...files:File[]){
 }
 export const nice=(value:number)=>value.toLocaleString('ko-KR',{maximumFractionDigits:Math.abs(value)<1?5:2})
 export const live=(j:Pick<Summary,'status'>)=>j.status==='running'||j.status==='recovering'||j.status==='waiting'
+const searchActivityLabels:Record<SearchActivity,string>={
+  preparing:'다음 실험 요청과 검증 자료를 확인하고 있어요.',
+  awaiting_design:'AI의 다음 연구 결정을 기다리고 있어요.',
+  screening:'개발 자료에서 빠른 실험을 처리하고 있어요.',
+  full_search:'개발 자료에서 후보 모델의 학습과 비교를 처리하고 있어요.'
+}
+export function searchActivityLabel(job:Pick<Project,'status'|'progress'>){
+  if(job.status!=='running'||job.progress.stages?.design_run?.status!=='running')return ''
+  const observed=job.progress.search_activity
+  return observed&&Object.prototype.hasOwnProperty.call(searchActivityLabels,observed)?searchActivityLabels[observed]:''
+}
 export function usageNote(job:Project){
   if(job.usage_missing||job.progress.llm_usage?.total?.unknown_usage_calls||(job.llm_in_flight&&!live(job)))
     return '사용량을 확인하지 못한 요청이 있어요. 최종 합계는 미확정이에요.'

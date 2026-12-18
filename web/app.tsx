@@ -2,7 +2,7 @@ import {useState,useEffect,useRef,type ReactNode} from 'react'
 import {createRoot} from 'react-dom/client'
 import {Activity,ArrowDownToLine,ArrowUpRight,Check,ChevronRight,CircleHelp,FileCheck2,FileDown,
   Table2,KeyRound,LoaderCircle,MessageSquare,PanelLeft,Plus,Settings2,Square,Trash2,TriangleAlert,X,ChartNoAxesCombined,FolderOpen,Paperclip} from 'lucide-react'
-import {api,effortName,live,watchProject,usageNote,modelName,isAssistedProject,providerLabel,evaluationGateNote,modes,nice,outcomes,researchModes,sample,stageNames,upload,type Connection,type Profile,type Project,type ResearchMode,type Summary,type Desktop} from './api'
+import {api,effortName,live,watchProject,usageNote,searchActivityLabel,modelName,isAssistedProject,providerLabel,evaluationGateNote,modes,nice,outcomes,researchModes,sample,stageNames,upload,type Connection,type Profile,type Project,type ResearchMode,type Summary,type Desktop} from './api'
 import {Budget,Composer,FileInfo,FilePicker,Help,Intake,Modal,ProjectEntry,Settings} from './controls'
 import {dropped,FolderPicker,importProfile,picked,tables,UploadProgress,useNativePicker,type TableFile,type NativeSelection} from './folder'
 import {Elapsed,Hardware,LegacyProgress} from './large'
@@ -68,8 +68,8 @@ function Tracker({job,stop}:{job:Project,stop:()=>void}){
       <div>작업 시간 한도 <span>{job.max_seconds==null?'상한 없음':nice(job.max_seconds/60)+'분'}</span></div>
       <div>{job.waited_seconds==null?'경과 시간':job.waiting_since?'작업 시간 (대기 중)':'사용한 작업 시간'} <Elapsed job={job}/></div>
       {design?.turns!=null&&<div>모델 연구 <span>{design.turns}회</span></div>}
-      {design?.screen_attempts!=null&&<div>빠른 실험 <span>{design.screen_attempts}개</span></div>}
-      {design?.candidate_attempts!=null&&<div>전체 실험 <span>{design.candidate_attempts}개</span></div>}
+      {design?.screen_attempts!=null&&<div>빠른 실험 완료 <span>{design.screen_attempts}개</span></div>}
+      {design?.candidate_attempts!=null&&<div>개발 비교 완료 <span>{design.candidate_attempts}개</span></div>}
       {!!job.recoveries&&<div>자동 복구 시도 <span>{job.recoveries}회</span></div>}
       <small>{!assisted&&<>{modelName(job.model)} · </>}{providerLabel(job.provider)}</small>
     </div>
@@ -251,7 +251,7 @@ function Workspace({job,reload,apply,retry,desktop}:{job:Project,reload:()=>void
     job.reviewing?'AI가 자료의 용도와 함께 쓸 표를 살펴보고 있어요.':
     !current?'분석에 쓸 자료를 준비하고 있어요.':
     job.progress.rechecking?'자료를 직접 확인한 결과로 가능한 실험을 다시 검토하고 있어요.':
-    studying?(job.progress.researching&&current==='intake'?'데이터 구조 분석':stageNames[current])+' 진행 중':'상담 내용을 검토하고 있어요.'
+    searchActivityLabel(job)|| (studying?(job.progress.researching&&current==='intake'?'데이터 구조 분석':stageNames[current])+' 진행 중':'상담 내용을 검토하고 있어요.')
   const footer=<div className="workfooter">
     {active&&job.offer&&<div className="decide row wrap"><button className="primary" disabled={busy} onClick={()=>reply('수락')}><Check/>계획 수락</button>
       <button className="soft" disabled={busy} onClick={()=>reply('원안 유지')}>원안 유지</button>

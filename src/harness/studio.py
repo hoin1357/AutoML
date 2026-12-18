@@ -489,26 +489,70 @@ def _restart(folder, settings, skip_remaining_comparisons, automatic):
         raise
 
 
-def _experiments(run, snapshot):
+def _design_checkpoint(run, snapshot):
+    if "design_run" in snapshot.get("stages", {}):
+        with suppress(OSError, ArtifactIntegrityError, ValueError):
+            state = _get(run / "07_design_run/orchestration_state.json", {})
+            if isinstance(state, dict):
+                return state
+    return {}
+
+
+def _search_activity(checkpoint, snapshot, status):
+    """Live development stage only, not evidence of fit completion or evaluation."""
+    if (status != "running" or type(checkpoint.get("version")) is not int or checkpoint["version"] != 1
+            or checkpoint.get("status") != "running"
+            or snapshot.get("stages", {}).get("design_run", {}).get("status") != "running"):
+        return None
+    phase = checkpoint.get("phase")
+    if phase == "WAIT_FOR_DESIGN":
+        return "awaiting_design"
+    if phase in ("VALIDATE_DESIGN", "PREPARE_CONTEXT", "VALIDATE_CANDIDATE", "RETURN_FEEDBACK"):
+        return "preparing"
+    if phase == "SCREEN_EVALUATE":
+        records, activity = checkpoint.get("screened_candidates"), "screening"
+    elif phase == "SEARCH_EVALUATE":
+        records, activity = checkpoint.get("candidates"), "full_search"
+    else:
+        return None  # Never describe Confirmation, Final, stale or unknown phases as Search.
+    # A saved reservation is a work-in-progress checkpoint, not a fit or a score.
+    turn = checkpoint.get("turns")
+    last = records[-1] if isinstance(records, list) and records else None
+    if (isinstance(last, dict) and last.get("evaluation_status") == "reserved"
+            and type(turn) is int and turn > 0 and type(last.get("evaluation_turn")) is int
+            and last["evaluation_turn"] == turn):
+        return activity
+    return None
+
+
+def _experiment_rows(state):
     """Expose comparable Search scores, never generated code or evaluation rows."""
-    if "design_run" not in snapshot.get("stages", {}):
-        return []
-    state = _get(run / "07_design_run/orchestration_state.json", {})
     trials = []
-    for index, row in enumerate(state.get("candidates", []), 1):
-        search = row.get("search") or {}
-        name = search.get("primary_metric")
-        value = (search.get("metrics") or {}).get(name)
+    candidates = state.get("candidates")
+    if not isinstance(candidates, list):
+        return trials
+    for index, row in enumerate(candidates, 1):
+        search = row.get("search") if isinstance(row, dict) else None
+        if not isinstance(search, dict):
+            continue
+        name, metrics = search.get("primary_metric"), search.get("metrics")
+        value = metrics.get(name) if isinstance(name, str) and isinstance(metrics, dict) else None
         if not name or type(value) not in (float, int) or not math.isfinite(value):
             continue
         trials.append({"number": index, "family": row.get("family_id") or "custom",
                        "metric": name, "score": value, "qualified": search.get("search_qualified") is True,
                        "selected": row.get("bundle_id") == state.get("selected_bundle_id")})
-        failures = (search.get("leakage_check") or {}).get("failed_checks", [])
-        if any(item.get("reason_code") in ("kitchen_timeout", "kitchen_timeout_or_resource_limit")
-               for item in failures):
+        leakage = search.get("leakage_check")
+        failures = leakage.get("failed_checks", []) if isinstance(leakage, dict) else []
+        if isinstance(failures, list) and any(
+                isinstance(item, dict) and item.get("reason_code") in ("kitchen_timeout", "kitchen_timeout_or_resource_limit")
+                for item in failures):
             trials[-1]["incomplete_check"] = True
     return trials
+
+
+def _experiments(run, snapshot):
+    return _experiment_rows(_design_checkpoint(run, snapshot))
 
 
 @lru_cache(maxsize=16)
@@ -535,6 +579,9 @@ def _details(folder):
     summary = _get(run / "pipeline_summary.json", None)
     interrupted = state["status"] == "failed" and (summary or {}).get("status") == "running"
     snapshot = _dashboard._snapshot(summary, run, interrupted) if summary else {}
+    design = _design_checkpoint(run, snapshot)
+    if activity := _search_activity(design, snapshot, state["status"]):
+        snapshot["search_activity"] = activity
     report_dir = run / "08_report"
     complete = state["status"] == "completed"
     rendered = snapshot.get("stages", {}).get("customer_report", {}).get("status") == "completed"
@@ -587,7 +634,7 @@ def _details(folder):
             "resume_design": bool(checkpoint and checkpoint["prefix"].get("resume_design")),
             "can_skip_comparisons": bool(checkpoint and checkpoint["can_skip_comparisons"]),
             "coverage": coverage,
-            "experiments": _experiments(run, snapshot), "cost": cost, "predictions": results}
+            "experiments": _experiment_rows(design), "cost": cost, "predictions": results}
 
 
 _RECOVERY_ERRORS = (OSError, psutil.Error, ArtifactIntegrityError, ValueError, KeyError, TypeError)

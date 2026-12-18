@@ -943,6 +943,73 @@ def test_search_scores_only_expose_comparable_metrics(tmp_path):
     assert trial["incomplete_check"] and not trial["qualified"] and "PRIVATE" not in str(trial)
 
 
+def test_authenticated_live_search_activity_is_checkpoint_only(browser, tmp_path):
+    ident = "b" * 32
+    folder = tmp_path / "projects" / ident
+    run = folder / "run"
+    last = run / "07_design_run" / "orchestration_state.json"
+    last.parent.mkdir(parents=True)
+    studio._save(folder / "meta.json", {"id": ident, "name": "Synthetic project"})
+    progress = {"status": "running", "stages": {"design_run": {"status": "running", "llm_usage": {}}},
+                "llm_usage": {"total": {}, "by_schema": {}}}
+    studio._save(run / "pipeline_summary.json", progress)
+    state = {"status": "running", "messages": [], "tokens": 0}
+    studio._save(folder / "state.json", state)
+    uri = f"/api/projects/{ident}"
+    assert browser.get(uri).status_code == 401
+    _unlock(browser)
+
+    def fetch():
+        reply = browser.get(uri)
+        assert reply.status_code == 200 and "PRIVATE" not in reply.text
+        payload = reply.json()
+        assert not payload["report"] and not payload["can_predict"]
+        return payload
+
+    assert "search_activity" not in fetch()["progress"]
+    pending = {"evaluation_status": "reserved", "evaluation_turn": 8, "bundle_id": "PRIVATE",
+               "source_code": "PRIVATE"}
+    checkpoint = {"version": 1, "status": "running", "turns": 8,
+                  "screened_candidates": [pending], "candidates": [pending],
+                  "engine_generation": 0, "candidate_attempts": 3, "screen_attempts": 2,
+                  "arbitrary_text": "PRIVATE"}
+    phases = {
+        "VALIDATE_DESIGN": "preparing", "VALIDATE_CANDIDATE": "preparing",
+        "WAIT_FOR_DESIGN": "awaiting_design", "SCREEN_EVALUATE": "screening",
+        "SEARCH_EVALUATE": "full_search", "CONFIRM_ONCE": None,
+        "FREEZE": None, "DONE": None, "PRIVATE": None,
+    }
+    for phase, expected in phases.items():
+        studio._save(last, dict(checkpoint, phase=phase))
+        before = last.read_bytes()
+        detail = fetch()
+        assert detail["progress"].get("search_activity") == expected
+        assert detail["experiments"] == []  # A reservation isn't a measured candidate.
+        assert detail["progress"]["stages"]["design_run"]["candidate_attempts"] == 3
+        assert detail["progress"]["stages"]["design_run"]["screen_attempts"] == 2
+        assert last.read_bytes() == before  # Reading progress never advances Search.
+
+    for stale in ({**pending, "evaluation_turn": 7}, {**pending, "evaluation_status": "failed"}):
+        studio._save(last, dict(checkpoint, phase="SEARCH_EVALUATE", candidates=[stale]))
+        assert "search_activity" not in fetch()["progress"]
+    last.write_text('invalid checkpoint', encoding="utf-8")
+    assert "search_activity" not in fetch()["progress"]
+    studio._save(last, dict(checkpoint, phase="SEARCH_EVALUATE"))
+    assert fetch()["progress"]["search_activity"] == "full_search"
+
+    for status in ("cancelled", "completed"):
+        studio._save(folder / "state.json", dict(state, status=status))
+        assert "search_activity" not in fetch()["progress"]
+        events = browser.get(uri + "/events")
+        assert events.status_code == 200 and events.text.startswith("data: ")
+        assert "search_activity" not in events.text and "PRIVATE" not in events.text
+
+    studio._save(folder / "state.json", state)
+    progress["stages"]["design_run"]["status"] = "completed"
+    studio._save(run / "pipeline_summary.json", progress)
+    assert "search_activity" not in fetch()["progress"]
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Windows temporary journal locks")
 def test_journal_retry_outlasts_short_viewer_lock(tmp_path, monkeypatch):
     from harness import _artifact_io
