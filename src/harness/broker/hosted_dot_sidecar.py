@@ -15,6 +15,7 @@ from . import dot_assisted_transport as relay
 MAX_REQUEST = 524_288
 MAX_RESPONSE = 262_144
 MAX_OFFER = 32_768
+MAX_REPORT_ARCHIVE = 352_000
 _FRAME_BYTES = MAX_RESPONSE * 2 + 1024
 _STOP_REASONS = {
     "startup_failed", "await_operator", "operator_declined", "deadline", "search_runtime_exhausted",
@@ -117,7 +118,7 @@ class PipeCarrier:
             return reply["choice"]
 
     def finish(self, *, calls, status, report_created, phase="unknown", official_evaluation=False, evidence=None,
-               stop_reason=None, search=None):
+               stop_reason=None, search=None, report_archive=None):
         if (type(calls) is not int or not 0 <= calls <= 18 or status not in {"reported", "stopped", "failed"}
                 or type(report_created) is not bool or (status == "reported" and not report_created)
                 or phase not in {"startup", "intake", "consultation", "awaiting_user", "ontology", "split",
@@ -125,13 +126,17 @@ class PipeCarrier:
                 or (evidence is not None and (not report_created or not _report_facts(evidence)))
                 or (stop_reason is not None and (not isinstance(stop_reason, str) or stop_reason not in _STOP_REASONS
                                                 or status == "reported"))
-                or (search is not None and not _search_facts(search))):
+                or (search is not None and not _search_facts(search))
+                or (report_archive is not None and (status != 'reported' or evidence is None
+                    or type(report_archive) is not bytes or not 0 < len(report_archive) <= MAX_REPORT_ARCHIVE))):
             raise BridgeStopped("Hosted relay terminal facts were not accepted.")
         self._write_frame({"op": "finish", "calls": calls, "operatorReplies": self.operator_replies,
                            "status": status, "reportCreated": report_created, "phase": phase,
                            "officialEvaluation": False, "evidence": evidence,
                            **({"stopReason": stop_reason} if stop_reason is not None else {}),
-                           **({"search": search} if search is not None else {})})
+                           **({"search": search} if search is not None else {}),
+                           **({"reportArchiveBase64": base64.b64encode(report_archive).decode("ascii")}
+                              if report_archive is not None else {})})
 
 
 def _search_facts(search):

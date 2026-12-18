@@ -40,12 +40,13 @@ def main():
     parser.add_argument("archive", type=Path)
     parser.add_argument("sha256")
     parser.add_argument("private_directory", type=Path)
-    parser.add_argument("sequence", type=int)
+    parser.add_argument("sequence")
     args = parser.parse_args()
     try:
         directory = args.private_directory.absolute()
         st = directory.lstat()
-        if (not 1 <= args.sequence <= 19 or not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid()
+        if (not re.fullmatch(r"(?:[1-9]|1[0-9]|report)", args.sequence)
+                or not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid()
                 or st.st_mode & 0o077 or directory.resolve() != directory):
             raise ValueError
         content = extract(args.archive, args.sha256)

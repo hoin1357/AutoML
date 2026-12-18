@@ -36,12 +36,14 @@ function scopeOf(scope) {
     && Number.isSafeInteger(runId) && runId > 0 && attempt === 1 && ticketPattern.test(nonce)
     && Number.isSafeInteger(expiresAt) && expiresAt > Date.now() && expiresAt <= Date.now() + 7_200_000
     && Number.isSafeInteger(maxCalls) && maxCalls > 0 && maxCalls <= 80);
-  return Object.freeze({ repository, commit, runId, attempt, nonce, expiresAt, maxCalls });
+  return Object.freeze({ repository, commit, runId, attempt, nonce, expiresAt, maxCalls,
+    ...(scope.reportDelivery === true ? { reportDelivery: true } : {}) });
 }
 
 function header(scope, direction, ticket, seq, runner, request = null) {
-  check(ticketPattern.test(ticket) && Number.isSafeInteger(seq) && seq > 0 && seq <= scope.maxCalls);
-  if (direction === "reply" || direction === "operator-reply") check(hex64.test(request));
+  check(ticketPattern.test(ticket) && Number.isSafeInteger(seq) && (direction === "report"
+    ? scope.reportDelivery === true && seq === 0 : seq > 0 && seq <= scope.maxCalls));
+  if (["reply", "operator-reply", "report"].includes(direction)) check(hex64.test(request));
   return { version: "automl-dot-hosted.v1", scope, direction, ticket, seq, runner, request };
 }
 
@@ -95,6 +97,11 @@ function checkAppRequest(raw, ticket, operator = false) {
 export function artifactName(scope, seq) {
   return `dot-${scope.nonce}-a${scope.attempt}-${seq}`;
 }
+export const reportArtifactName = scope => artifactName(scope, "report");
+const reportAnchor = (last, reportSha256) => {
+  check(hex64.test(reportSha256));
+  return sha256hex(json({ request: last.request, report: reportSha256 }));
+};
 
 /** Create keys before the push, then bind them once to the trusted run returned by GitHub. */
 export function prepareRoot(nonce) {
@@ -116,7 +123,7 @@ export function prepareRoot(nonce) {
 
 function rootCodec(scope, x, signature) {
   const seen = new Set();
-  let next = 1, active = null;
+  let next = 1, active = null, answered = null, boundRunner = null, reportOpened = false;
   return {
     // The caller must construct artifact evidence from an independently verified GitHub
     // run/artifact and extracted ciphertext. No metadata from the application is authoritative.
@@ -127,13 +134,15 @@ function rootCodec(scope, x, signature) {
         && artifact.name === artifactName(scope, next) && artifact.envelopeSha256 === sha256hex(blob));
       const body = parse(blob);
       const { ticket, runner, direction } = body.header;
-      check(direction === "request" || direction === "operator-offer");
+      check(!reportOpened && (direction === "request" || direction === "operator-offer"));
+      if (scope.reportDelivery && boundRunner) check(runner === boundRunner);
       const operator = direction === "operator-offer";
       check(!seen.has(ticket));
       const expected = header(scope, direction, ticket, next, runner);
       const peer = publicKey(runner, "x25519");
       const raw = open(body, expected, x.privateKey, peer);
       checkAppRequest(raw, ticket, operator);
+      if (scope.reportDelivery) boundRunner ??= runner;
       seen.add(ticket); // Reserve before exposing plaintext to the caller; do not reopen.
       active = { ticket, runner, peer, seq: next++, request: sha256hex(blob), operator };
       return { ticket, appRequestSha256: sha256hex(raw), raw, ...(operator ? { operator: true } : {}) };
@@ -144,7 +153,18 @@ function rootCodec(scope, x, signature) {
       active = null; // Even a failure of the caller's single reply does not authorize a repeat.
       const h = header(scope, current.operator ? "operator-reply" : "reply",
         current.ticket, current.seq, current.runner, current.request);
-      return seal(raw, h, x.privateKey, current.peer, signature.privateKey);
+      const blob = seal(raw, h, x.privateKey, current.peer, signature.privateKey);
+      answered = current;
+      return blob;
+    },
+    acceptReport(blob, artifact, reportSha256) {
+      check(scope.reportDelivery && !active && answered && !reportOpened && Date.now() < scope.expiresAt
+        && artifact.repository === scope.repository && artifact.commit === scope.commit
+        && artifact.runId === scope.runId && artifact.attempt === scope.attempt
+        && artifact.name === reportArtifactName(scope) && artifact.envelopeSha256 === sha256hex(blob));
+      reportOpened = true;
+      const expected = header(scope, "report", answered.ticket, 0, boundRunner, reportAnchor(answered, reportSha256));
+      return open(parse(blob), expected, x.privateKey, answered.peer);
     },
   };
 }
@@ -156,10 +176,10 @@ export function runnerCodec(unverifiedScope, pinnedRoot) {
   const x = generateKeyPairSync("x25519");
   const runner = keyBytes(x.publicKey);
   const seen = new Set();
-  let next = 1, active = null;
+  let next = 1, active = null, answered = null, reportSealed = false;
   return {
     request(ticket, raw, { operator = false } = {}) {
-      check(!active && Date.now() < scope.expiresAt && !seen.has(ticket));
+      check(!active && !reportSealed && Date.now() < scope.expiresAt && !seen.has(ticket));
       checkAppRequest(raw, ticket, operator);
       const seq = next;
       const h = header(scope, operator ? "operator-offer" : "request", ticket, seq, runner);
@@ -175,8 +195,15 @@ export function runnerCodec(unverifiedScope, pinnedRoot) {
         active.ticket, active.seq, runner, active.request);
       const raw = open(parse(blob), h, x.privateKey, rootEncryption, rootSignature);
       const { ticket, appRequestSha256 } = active;
+      answered = active;
       active = null; // A valid reply can be consumed exactly once.
       return { ticket, appRequestSha256, raw };
+    },
+    sealReport(raw, reportSha256) {
+      check(scope.reportDelivery && !active && answered && !reportSealed && Date.now() < scope.expiresAt);
+      reportSealed = true;
+      const h = header(scope, "report", answered.ticket, 0, runner, reportAnchor(answered, reportSha256));
+      return { name: reportArtifactName(scope), blob: seal(raw, h, x.privateKey, rootEncryption) };
     },
   };
 }

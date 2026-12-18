@@ -1,6 +1,7 @@
 """Credential-free child: one bounded, development-only run of actual Studio."""
 
 import argparse
+from base64 import b64encode
 from concurrent.futures import Future
 from contextlib import redirect_stderr, redirect_stdout, suppress
 from http.cookiejar import CookieJar
@@ -11,6 +12,7 @@ import os
 from pathlib import Path
 from queue import Empty, Queue
 import re
+import stat
 import sys
 from threading import Thread
 from time import monotonic, time
@@ -32,6 +34,7 @@ _GOAL = (
 )
 _MAX_CALLS, _MAX_SECONDS, _FINALIZE_SECONDS = 18, 900, 15
 _MAX_OFFER_BYTES, _MAX_REPORT_BYTES = 32_768, 4_000_000
+_REPORT_DELIVERY_LIMIT = 128 * 1024
 _CREDENTIALS = frozenset({
     "GITHUB_TOKEN", "GH_TOKEN", "GITHUB_PAT", "ACTIONS_RUNTIME_TOKEN",
     "ACTIONS_ID_TOKEN_REQUEST_TOKEN", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "CODEX_ACCESS_TOKEN",
@@ -271,6 +274,42 @@ def _report_evidence(project, search):
                 "selected_candidate", "completed_search_fits", "completed_search_folds")}}
 
 
+def _report_archive(project, *, status, report_created, evidence):
+    """Only opt in to an exact app-produced pair; never rerender or expose paths."""
+    if (os.environ.get("AUTOML_HOSTED_REPORT_DELIVERY") != "1" or status != "reported"
+            or report_created is not True or not isinstance(evidence, dict)
+            or evidence.get("holdout_scored") is not False):
+        return None
+    size, digest = evidence.get("report_bytes"), evidence.get("report_sha256")
+    if (type(size) is not int or not 0 < size <= _REPORT_DELIVERY_LIMIT
+            or not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)):
+        return None
+
+    from harness._artifact_io import ArtifactIntegrityError, read_artifact_bytes, require_plain
+
+    run = project / "run"
+    report = run / "08_report"
+    try:
+        for folder in (project, run, report):
+            if not stat.S_ISDIR(require_plain(folder).st_mode):
+                return None
+        app_json = read_artifact_bytes(report / "customer_report.json", limit=_REPORT_DELIVERY_LIMIT)
+        if len(app_json) != size or sha256(app_json).hexdigest() != digest:
+            return None
+        app_md = read_artifact_bytes(report / "customer_report.md", limit=_REPORT_DELIVERY_LIMIT)
+        # Validate text without altering app bytes, including newline or spacing.
+        app_json.decode("utf-8", errors="strict")
+        app_md.decode("utf-8", errors="strict")
+    except (OSError, ValueError, ArtifactIntegrityError):
+        return None
+    files = {
+        name: {"sha256": sha256(raw).hexdigest(), "bytes": len(raw), "base64": b64encode(raw).decode("ascii")}
+        for name, raw in (("customer_report.md", app_md), ("customer_report.json", app_json))
+    }
+    return json.dumps({"version": "hosted-studio-report.v1", "files": files},
+                      sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
 def _stop_reason(status, *, host, pipeline, search):
     if status == "reported":
         return None
@@ -413,9 +452,11 @@ def _run(carrier, source, directory, limits):
     evidence = _report_evidence(project, search) if report_created else None
     if host is not None and status != "reported":
         status = "stopped"
+    archive = _report_archive(project, status=status, report_created=report_created, evidence=evidence)
     carrier.finish(calls=summary.calls, status=status, report_created=report_created,
                    phase=phase, official_evaluation=False, evidence=evidence,
-                   stop_reason=_stop_reason(status, host=host, pipeline=pipeline, search=search), search=search)
+                   stop_reason=_stop_reason(status, host=host, pipeline=pipeline, search=search), search=search,
+                   **({"report_archive": archive} if archive is not None else {}))
 
 
 def main():

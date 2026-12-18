@@ -6,13 +6,14 @@ import { BRANCH, REPO, WORKFLOW, createCarrier, githubInbox, scopeForEnv, toolki
   from "../../scripts/hosted_dot_studio_carrier.mjs";
 import { prepareRoot, sha256hex } from "../../scripts/hosted_dot_envelope.mjs";
 import { rootHost } from "../../scripts/hosted_dot_studio_host.mjs";
-import { frames, workerEnv } from "../../.github/actions/hosted-dot-studio/index.mjs";
+import { finishDelivery, frames, workerEnv } from "../../.github/actions/hosted-dot-studio/index.mjs";
 
-function fixture(maxOperatorReplies = 0) {
+function fixture(maxOperatorReplies = 0, reportDelivery = false) {
   const nonce = "a".repeat(32);
   const prepared = prepareRoot(nonce);
   const config = { version: "hosted-dot-studio.v1", nonce, expiresAt: Date.now() + 60000,
-    maxCalls: 2, maxOperatorReplies, maxSeconds: 30, pinned: prepared.pinned };
+    maxCalls: 2, maxOperatorReplies, maxSeconds: 30, pinned: prepared.pinned,
+    ...(reportDelivery ? { reportDelivery: true } : {}) };
   const env = { GITHUB_REPOSITORY: REPO, GITHUB_EVENT_NAME: "push", GITHUB_REF: `refs/heads/${BRANCH}`,
     GITHUB_WORKFLOW_REF: `${REPO}/.github/workflows/${WORKFLOW}@refs/heads/${BRANCH}`,
     GITHUB_RUN_ID: "241123", GITHUB_RUN_ATTEMPT: "1", GITHUB_SHA: "b".repeat(40) };
@@ -220,4 +221,149 @@ test("terminal Search diagnostics reject raw material, coercion, and nonallowlis
     { search: { ...search, last_search_attempt: "trace" } },
   ]) assert.throws(() => carrier.finish({ ...terminal, ...changed }));
   assert.equal(carrier.finish(terminal).stopReason, "search_candidate_failed");
+});
+
+function reportFixture() {
+  const files = {
+    "customer_report.md": Buffer.from("# Marker report 원문\n\n  Exact markdown.\n"),
+    "customer_report.json": Buffer.from(' { "marker": "원문" }\n'),
+  };
+  const archive = { version: "hosted-studio-report.v1", files: Object.fromEntries(Object.entries(files)
+    .map(([name, raw]) => [name, { bytes: raw.length, sha256: sha256hex(raw), base64: raw.toString("base64") }])) };
+  return { files, archive, terminal: {
+    op: "finish", calls: 1, operatorReplies: 0, status: "reported", phase: "report",
+    reportCreated: true, officialEvaluation: false, evidence: {
+      report_sha256: sha256hex(files["customer_report.json"]), report_bytes: files["customer_report.json"].length,
+      holdout_scored: false, selected_candidate: false, completed_search_fits: 0, completed_search_folds: 0,
+    },
+  } };
+}
+
+test("opt-in one encrypted report restores exact app Markdown and JSON, never prints or sends a model turn", async () => {
+  const { config, scope, host } = fixture(0, true);
+  const { archive, files, terminal } = reportFixture();
+  let answer, reportCipher, name, reportUploads = 0;
+  const carrier = createCarrier(config, scope, {
+    upload: async (artifact, blob) => {
+      if (artifact.endsWith("-report")) {
+        assert(!blob.includes(Buffer.from("Marker report")));
+        assert(!blob.includes(Buffer.from("customer_report.md")));
+        reportUploads++;
+        reportCipher = blob;
+        name = artifact;
+        return { id: 7, digest: "d".repeat(64) };
+      }
+      const opened = host.open(evidence(scope, artifact, blob), blob);
+      answer = Buffer.from(host.reply(opened.seq, Buffer.from('{"fixture":true}')).content);
+    },
+    readInbox: async () => answer,
+  });
+  await carrier.turn(app(1, Date.now() + 15_000).frame, cancel.signal);
+  const summary = carrier.finish({ ...terminal, reportArchiveBase64: Buffer.from(JSON.stringify(archive)).toString("base64") });
+  assert.deepEqual(summary.evidence, terminal.evidence);
+  assert(!JSON.stringify(summary).includes("Marker report") && !JSON.stringify(summary).includes("reportArchiveBase64"));
+  const delivery = await carrier.publishReport();
+  assert.equal(delivery.status, "encrypted");
+  const expected = { ...summary, reportDelivery: delivery };
+  const artifact = evidence(scope, name, reportCipher, { artifactId: delivery.artifactId });
+  assert.throws(() => host.openReport({ ...artifact, runId: scope.runId + 1 }, reportCipher, expected));
+  assert.deepEqual(host.openReport(artifact, reportCipher, expected), files);
+  assert.throws(() => host.openReport(artifact, reportCipher, expected));
+  assert.equal((await carrier.publishReport()).status, "not_delivered");
+  assert.equal(reportUploads, 1);
+  assert.equal(carrier.calls, 1);
+});
+
+test("default-off, wrong report digest, unknown entries and oversize never upload an archive", async () => {
+  for (const mode of ["disabled", "wrong-digest", "other-file", "oversize"]) {
+    const { config, scope, host } = fixture(0, mode !== "disabled");
+    const { archive, terminal } = reportFixture();
+    let reply;
+    const carrier = createCarrier(config, scope, {
+      upload: async (name, ciphertext) => {
+        assert(!name.endsWith("-report"));
+        const opened = host.open(evidence(scope, name, ciphertext), ciphertext);
+        reply = Buffer.from(host.reply(opened.seq, Buffer.from('{"fixture":true}')).content);
+      },
+      readInbox: async () => reply,
+    });
+    await carrier.turn(app(1, Date.now() + 15_000).frame, cancel.signal);
+    if (mode === "wrong-digest") terminal.evidence.report_sha256 = "0".repeat(64);
+    if (mode === "other-file") archive.files["private.csv"] = archive.files["customer_report.json"];
+    if (mode === "oversize") archive.files["customer_report.md"].bytes = 131_073;
+    const done = { ...terminal, reportArchiveBase64: Buffer.from(JSON.stringify(archive)).toString("base64") };
+    if (mode === "disabled") {
+      assert.throws(() => carrier.finish(done));
+      assert.equal(await carrier.publishReport(), null);
+    } else {
+      assert.equal(carrier.finish(done).status, "reported"); // Delivery failure is not an app report failure.
+      assert.equal((await carrier.publishReport()).status, "not_delivered");
+    }
+  }
+});
+
+test("report authentication fails closed even with recomputed external digests", async () => {
+  const { config, scope, host } = fixture(0, true);
+  const { archive, terminal } = reportFixture();
+  let answer, encrypted, name;
+  const carrier = createCarrier(config, scope, {
+    upload: async (artifact, blob) => {
+      if (artifact.endsWith("-report")) {
+        encrypted = blob;
+        name = artifact;
+        return { id: 7, digest: "d".repeat(64) };
+      }
+      const opened = host.open(evidence(scope, artifact, blob), blob);
+      answer = Buffer.from(host.reply(opened.seq, Buffer.from('{"fixture":true}')).content);
+    },
+    readInbox: async () => answer,
+  });
+  await carrier.turn(app(1, Date.now() + 15_000).frame, cancel.signal);
+  const summary = carrier.finish({ ...terminal, reportArchiveBase64: Buffer.from(JSON.stringify(archive)).toString("base64") });
+  const result = await carrier.publishReport();
+  const payload = JSON.parse(encrypted);
+  payload.ciphertext = (payload.ciphertext[0] === "A" ? "B" : "A") + payload.ciphertext.slice(1);
+  const damaged = Buffer.from(JSON.stringify(payload));
+  const response = { ...summary, reportDelivery: { ...result, envelopeSha256: sha256hex(damaged) } };
+  const fake = evidence(scope, name, damaged, { artifactId: result.artifactId });
+  assert.throws(() => host.openReport(fake, damaged, response));
+  assert.throws(() => host.openReport(evidence(scope, name, encrypted, { artifactId: result.artifactId }),
+    encrypted, { ...summary, reportDelivery: result }));
+});
+
+test("measured verdict survives a pending optional archive without claiming delivery", async () => {
+  const { config, scope, host } = fixture(0, true);
+  const { archive, terminal } = reportFixture();
+  const lines = [];
+  let release, answer, uploading = false;
+  const pending = new Promise(resolve => { release = resolve; });
+  const carrier = createCarrier(config, scope, {
+    async upload(name, blob) {
+      if (name.endsWith("-report")) {
+        uploading = true;
+        await pending;
+        throw new Error("simulated offline artifact rejection");
+      }
+      const request = host.open(evidence(scope, name, blob), blob);
+      answer = Buffer.from(host.reply(request.seq, Buffer.from('{"fixture":true}')).content);
+    },
+    readInbox: async () => answer,
+  });
+  await carrier.turn(app(1, Date.now() + 15_000).frame, cancel.signal);
+  const final = carrier.finish({ ...terminal, reportArchiveBase64: Buffer.from(JSON.stringify(archive)).toString("base64") });
+  const result = finishDelivery(final, carrier, true, line => {
+    assert.equal(uploading, false, "public verdict must precede archive I/O");
+    lines.push(line);
+  });
+  assert.equal(uploading, true);
+  assert.equal(lines.length, 1);
+  assert.deepEqual(lines, [`Studio measured: ${JSON.stringify(final)}\n`]);
+  assert.equal(final.status, "reported");
+  for (const privateText of ["reportDelivery", "reportArchiveBase64", "Marker report",
+    archive.files["customer_report.json"].base64]) assert(!lines[0].includes(privateText));
+  release();
+  assert.deepEqual(await result, { ...final, reportDelivery: { status: "not_delivered" } });
+  const unchanged = await finishDelivery(final, { publishReport: async () => null }, false,
+    () => assert.fail("default-off logs must not change"));
+  assert.deepEqual(unchanged, final);
 });

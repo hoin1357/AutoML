@@ -14,11 +14,12 @@ const equivalent = (a, b) => a.toLowerCase() === b.toLowerCase();
 const contained = (root, path) => isAbsolute(path) && !!relative(root, path)
   && !relative(root, path).split(sep).includes("..") && !isAbsolute(relative(root, path));
 
-export function workerEnv(env, { maxCalls, maxOperatorReplies = 0, deadline }) {
+export function workerEnv(env, { maxCalls, maxOperatorReplies = 0, deadline, reportDelivery = false }) {
   const out = Object.fromEntries(Object.entries(env).filter(([key]) => trustedEnv.has(key.toUpperCase())));
   out.AUTOML_HOSTED_MAX_CALLS = String(maxCalls);
   out.AUTOML_HOSTED_MAX_OPERATOR_REPLIES = String(maxOperatorReplies);
   out.AUTOML_HOSTED_EXPIRES_AT = String(deadline);
+  if (reportDelivery === true) out.AUTOML_HOSTED_REPORT_DELIVERY = "1";
   out.HARNESS_KITCHEN_BACKEND = "windows_guarded";
   out.PYTHONDONTWRITEBYTECODE = "1";
   return out;
@@ -57,11 +58,20 @@ export async function* frames(stream, limit = MAX_FRAME) {
   check(rest.length === 0);
 }
 
+// final is the allowlisted carrier.finish() result, never the private worker frame.
+// The caller has already verified a clean worker exit and an unexpired session.
+export async function finishDelivery(final, carrier, enabled, write = safeOut) {
+  if (enabled === true) write(`Studio measured: ${JSON.stringify(final)}\n`);
+  const delivery = await carrier.publishReport();
+  return delivery ? { ...final, reportDelivery: delivery } : final;
+}
+
 async function runWorker(python, source, directory, workspace, carrier, config) {
   const controller = new AbortController();
   const worker = spawn(python, ["-I", "-B", resolve(workspace, "scripts/hosted_dot_studio_worker.py"),
     "--source", source, "--work-dir", directory], {
-    cwd: workspace, env: workerEnv(process.env, { maxCalls: config.maxCalls, maxOperatorReplies: config.maxOperatorReplies, deadline: carrier.deadline }),
+    cwd: workspace, env: workerEnv(process.env, { maxCalls: config.maxCalls,
+      maxOperatorReplies: config.maxOperatorReplies, deadline: carrier.deadline, reportDelivery: config.reportDelivery }),
     shell: false, windowsHide: true, stdio: ["pipe", "pipe", "ignore"],
   });
   worker.stdin.on("error", () => controller.abort());
@@ -91,7 +101,7 @@ async function runWorker(python, source, directory, workspace, carrier, config) 
       }
     }
     check((await exit) === 0 && final && Date.now() < carrier.deadline);
-    return final;
+    return await finishDelivery(final, carrier, config.reportDelivery);
   } finally {
     clearTimeout(timer);
     controller.abort();
