@@ -1,7 +1,7 @@
 """Credential-free child: one bounded, development-only run of actual Studio."""
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future
 from contextlib import redirect_stderr, redirect_stdout, suppress
 from http.cookiejar import CookieJar
 from hashlib import sha256
@@ -12,6 +12,7 @@ from pathlib import Path
 from queue import Empty, Queue
 import re
 import sys
+from threading import Thread
 from time import monotonic, time
 from urllib.request import HTTPCookieProcessor, ProxyHandler, Request, build_opener
 
@@ -165,49 +166,84 @@ class _OperatorOffer:
         return True
 
 
-def _report_evidence(project, pipeline):
+_SEARCH_ATTEMPTS = {"reserved", "completed", "failed", "runtime_exhausted"}
+
+
+def _anchored_candidate_search(directory, entry):
+    """Read only the stock referee's anchor + verified Search report, never rows."""
+    from harness._artifact_io import require_plain
+    from harness.model_lab import referee
+
+    bundle, relative = entry.get("bundle_id"), entry.get("search_run")
+    if (not isinstance(bundle, str) or not re.fullmatch(r"candidate-[0-9a-f]{24}", bundle)
+            or not isinstance(relative, str)
+            or not re.fullmatch(r"search/(?:engine-[0-9]+/)?" + bundle, relative)):
+        raise ValueError("Unrecognized Search receipt identity.")
+    folder = directory / relative
+    if folder.resolve(strict=True) != folder:
+        raise ValueError("Indirect Search receipt path.")
+    # Bound the only candidate documents that the stock API will read.
+    for name in ("manifest.json", "report.json"):
+        if not 0 < require_plain(folder / name).st_size <= _MAX_REPORT_BYTES:
+            raise ValueError("Unexpected Search receipt size.")
+    files, _ = referee._open_run(folder, check_engine=True)
+    if files.get("candidate_pipeline.py") != entry.get("source_sha256"):
+        raise ValueError("The anchored Search receipt is for another candidate.")
+    report = json.loads(referee._snapshot(folder, files, "report.json"))
+    if report.get("stage") != "search" or not isinstance(report.get("primary_metric"), str):
+        raise ValueError("Only a verified Search report may prove fitting.")
+    folds, metric = report.get("folds"), report["primary_metric"]
+    if not isinstance(folds, list) or not folds:
+        raise ValueError("Search fold receipts are missing.")
+    seen = set()
+    for fold in folds:
+        if not isinstance(fold, dict) or not isinstance(fold.get("metrics"), dict):
+            raise ValueError("Invalid Search fold receipt.")
+        index, score = fold.get("fold_id"), fold["metrics"].get(metric)
+        if (type(index) not in {str, int} or index in seen or type(score) not in {float, int}
+                or not isfinite(score)):
+            raise ValueError("Unverified measured Search fold.")
+        seen.add(index)
+    return len(seen)
+
+
+def _search_evidence(project, pipeline, *, snapshot_deadline=None):
     from harness._artifact_io import ArtifactIntegrityError, read_artifact_bytes
 
-    run = project / "run"
-    payload = read_artifact_bytes(run / "08_report" / "customer_report.json", limit=_MAX_REPORT_BYTES)
-    result = {"report_sha256": sha256(payload).hexdigest(), "report_bytes": len(payload),
-              "holdout_scored": False, "selected_candidate": False,
-              "completed_search_fits": None, "completed_search_folds": None}
+    directory = project / "run" / "07_design_run"
     try:
-        journal = _read_object(run / "07_design_run" / "orchestration_state.json")
+        journal = _read_object(directory / "orchestration_state.json")
     except (OSError, ValueError, ArtifactIntegrityError):
-        return result
+        return None
     candidates = journal.get("candidates")
     if not isinstance(candidates, list):
-        return result
+        return None
+    last = candidates[-1].get("evaluation_status") if candidates and isinstance(candidates[-1], dict) else None
+    result = {"completed_search_fits": None, "completed_search_folds": None, "selected_candidate": False,
+              "last_search_attempt": last if isinstance(last, str) and last in _SEARCH_ATTEMPTS else "unknown"}
     receipts, folds = set(), 0
     for entry in candidates:
         if not isinstance(entry, dict):
             return result
         if entry.get("evaluation_status") != "completed":
             continue
-        bundle, search = entry.get("bundle_id"), entry.get("search") or {}
-        fold_rows, metric = search.get("folds"), search.get("primary_metric")
-        if (not isinstance(bundle, str) or not bundle or bundle in receipts or search.get("stage") != "search"
-                or not isinstance(fold_rows, list) or not fold_rows or not isinstance(metric, str)):
-            return result  # unverifiable counts remain unknown
-        seen = set()
-        for fold in fold_rows:
-            if not isinstance(fold, dict) or not isinstance(fold.get("metrics"), dict):
-                return result
-            index, score = fold.get("fold_id"), fold["metrics"].get(metric)
-            if (type(index) not in {str, int} or index in seen or type(score) not in {float, int}
-                    or not isfinite(score)):
-                return result
-            seen.add(index)
+        if snapshot_deadline is not None and time() >= snapshot_deadline:
+            return result
+        try:
+            measured = _anchored_candidate_search(directory, entry)
+        except (OSError, ValueError, TypeError, KeyError, ArtifactIntegrityError):
+            return result  # don't turn partial/missing evidence into zero
+        bundle = entry["bundle_id"]
+        if bundle in receipts:
+            return result
+        folds += measured
         receipts.add(bundle)
-        folds += len(seen)
     selected = journal.get("selected_bundle_id")
     design = pipeline.get("stages", {}).get("design_run", {})
     selected_exists = False
     if (isinstance(selected, str) and selected in receipts and selected == design.get("selected_bundle_id")
             and re.fullmatch(r"candidate-[0-9a-f]{24}", selected)):
-        bundle = run / "07_design_run" / "bundles" / selected
+        bundle = directory / "bundles" / selected
         if bundle.resolve() == bundle:
             try:
                 manifest = _read_object(bundle / "bundle_manifest.json")
@@ -220,9 +256,39 @@ def _report_evidence(project, pipeline):
     result.update(
         selected_candidate=selected_exists,
         completed_search_fits=len(receipts),  # completed full-Search candidate evaluations, not inner/repro fits
-        completed_search_folds=folds,          # scored (candidate, fold) receipts; excludes quick screen
+        completed_search_folds=folds,          # measured candidate-fold receipts; excludes quick screen
     )
     return result
+
+
+def _report_evidence(project, search):
+    from harness._artifact_io import read_artifact_bytes
+
+    payload = read_artifact_bytes(project / "run" / "08_report" / "customer_report.json", limit=_MAX_REPORT_BYTES)
+    facts = search or {"selected_candidate": False, "completed_search_fits": None, "completed_search_folds": None}
+    return {"report_sha256": sha256(payload).hexdigest(), "report_bytes": len(payload),
+            "holdout_scored": False, **{key: facts[key] for key in (
+                "selected_candidate", "completed_search_fits", "completed_search_folds")}}
+
+
+def _stop_reason(status, *, host, pipeline, search):
+    if status == "reported":
+        return None
+    if host is not None:
+        return host
+    stages = pipeline.get("stages", {})
+    design, report = stages.get("design_run", {}), stages.get("customer_report", {})
+    if design and (pipeline.get("status") == "runtime_exhausted" or design.get("outcome") == "runtime_exhausted"):
+        return "search_runtime_exhausted"
+    if design and (pipeline.get("status") == "transport_failed" or design.get("outcome") == "transport_failed"):
+        return "search_transport_failed"
+    if report.get("status") == "failed":
+        return "report_failed"
+    if (design.get("status") == "failed" and (search or {}).get("last_search_attempt") == "failed"):
+        return "search_candidate_failed"
+    if design.get("outcome") == "search_only":
+        return "search_complete_no_report"
+    return "unknown"
 
 
 def _verdict(project, *, awaiting_user=False):
@@ -232,11 +298,12 @@ def _verdict(project, *, awaiting_user=False):
     stages = pipeline.get("stages", {})
     holdout, holdout_stage = pipeline.get("holdout", {}), stages.get("holdout", {})
     if ((holdout and holdout.get("status") != "skipped") or holdout_stage.get("receipt")
-            or holdout_stage.get("evaluation_status") not in {None, "skipped"} or (project / "predictions").exists()):
+            or holdout_stage.get("evaluation_status") not in {None, "skipped"} or (project / "predictions").exists()
+            or (run / "08_report" / "input_template.csv").exists()):
         # This is outside the explicitly approved experiment. Never publish a verdict as a success.
         raise ValueError("Unexpected evaluation or prediction in development-only run.")
     finished_report = (
-        state.get("status") == "completed" and pipeline.get("status") == "search_only"
+        pipeline.get("status") == "search_only"
         and stages.get("design_run", {}).get("outcome") == "search_only"
         and stages.get("customer_report", {}).get("status") == "completed"
         and holdout.get("status") == "skipped" and holdout.get("reason") == "disabled"
@@ -244,7 +311,20 @@ def _verdict(project, *, awaiting_user=False):
                 for kind in ("html", "md", "json"))
     )
     if finished_report:
-        return "reported", True, "report"
+        from harness._artifact_io import ArtifactIntegrityError
+
+        try:
+            report = _read_object(run / "08_report" / "customer_report.json")
+            finished_report = (isinstance(report, dict) and report.get("recommendation_code") == "search_only"
+                               and report.get("holdout_scored") is False and report.get("deployment_recommendation") is None)
+        except (OSError, ValueError, ArtifactIntegrityError):
+            finished_report = False
+    if finished_report:
+        # A durable report can narrowly precede project cancellation. Preserve
+        # its actual hash without changing the parent run status to completed.
+        run_status = state.get("status")
+        return ("reported" if run_status == "completed" else
+                "stopped" if run_status in {"running", "cancelled"} else "failed"), True, "report"
     phase = next((label for stage, label in (
         ("customer_report", "report"), ("design_run", "search"), ("search_eda", "search"),
         ("design_splits", "split"), ("build_package", "ontology"), ("intake", "consultation"),
@@ -268,45 +348,74 @@ def _run(carrier, source, directory, limits):
         _verify_application_input(project)
         ready.put_nowait((origin, launch, project, mailbox))
 
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        task = pool.submit(run, directory, source, _GOAL, max_calls=calls, max_seconds=seconds, on_ready=on_ready)
-        initial_limit = monotonic() + 60
-        while True:
-            try:
-                origin, launch, project, mailbox = ready.get(timeout=.2)
-                break
-            except Empty:
-                if task.done():
-                    task.result()
-                    raise RuntimeError("Studio stopped before starting.")
-                if monotonic() >= initial_limit or time() >= expiry:
-                    raise TimeoutError("Studio did not initialize within its one-run bound.")
+    task = Future()
 
-        studio = _LocalStudio(origin, launch, project)
-        del launch
-        approval = _OperatorOffer(studio, carrier, project, operator_limit, expiry)
-
-        def should_stop():
-            return task.done() or time() >= expiry
-
-        # The HTTP binding comes from actual Studio, not a replacement evaluator.
+    def execute():
         try:
-            if studio.project_status().get("id") != project.name:
-                raise ValueError("Unexpected Studio project.")
-            summary = supervise(mailbox, carrier, should_stop=should_stop, max_calls=calls, deadline=expiry,
-                                on_idle=lambda: approval.on_idle(should_stop))
-        finally:
-            if not task.done():
-                with suppress(OSError, ValueError):
-                    studio.cancel()
-                with suppress(OSError, ValueError):
-                    mailbox_io.cancel(mailbox)
-        task.result(timeout=12)
-        status, report_created, phase = _verdict(project, awaiting_user=approval.awaiting_user)
-        evidence = (_report_evidence(project, _read_object(project / "run" / "pipeline_summary.json"))
-                    if report_created else None)
-        carrier.finish(calls=summary.calls, status=status, report_created=report_created,
-                       phase=phase, official_evaluation=False, evidence=evidence)
+            task.set_result(run(directory, source, _GOAL, max_calls=calls, max_seconds=seconds, on_ready=on_ready))
+        except BaseException as error:
+            task.set_exception(error)
+
+    # The app has its normal cooperative stop and the Windows Job Object. A
+    # wedged worker must not prevent the runner emitting already durable facts
+    # before the outer carrier's independent hard process deadline.
+    Thread(target=execute, daemon=True, name="bounded-studio").start()
+    initial_limit = monotonic() + 60
+    while True:
+        try:
+            origin, launch, project, mailbox = ready.get(timeout=.2)
+            break
+        except Empty:
+            if task.done():
+                task.result()
+                raise RuntimeError("Studio stopped before starting.")
+            if monotonic() >= initial_limit or time() >= expiry:
+                raise TimeoutError("Studio did not initialize within its one-run bound.")
+
+    studio = _LocalStudio(origin, launch, project)
+    del launch
+    approval = _OperatorOffer(studio, carrier, project, operator_limit, expiry)
+    host = None
+
+    def should_stop():
+        nonlocal host
+        if task.done():
+            return True
+        if time() >= expiry:
+            host = host or "deadline"
+            return True
+        return False
+
+    # The HTTP binding comes from actual Studio, not a replacement evaluator.
+    try:
+        if studio.project_status().get("id") != project.name:
+            raise ValueError("Unexpected Studio project.")
+        summary = supervise(mailbox, carrier, should_stop=should_stop, max_calls=calls, deadline=expiry,
+                            on_idle=lambda: approval.on_idle(should_stop))
+    finally:
+        if not task.done():
+            with suppress(OSError, ValueError):
+                studio.cancel()
+            with suppress(OSError, ValueError):
+                mailbox_io.cancel(mailbox)
+    if approval.awaiting_user:
+        host = host or "await_operator"
+    if approval.declined:
+        host = host or "operator_declined"
+    try:
+        task.result(timeout=6)
+    except TimeoutError:
+        if host is None:
+            raise
+    pipeline = _read_object(project / "run" / "pipeline_summary.json")
+    status, report_created, phase = _verdict(project, awaiting_user=approval.awaiting_user)
+    search = _search_evidence(project, pipeline, snapshot_deadline=expiry + _FINALIZE_SECONDS - 3)
+    evidence = _report_evidence(project, search) if report_created else None
+    if host is not None and status != "reported":
+        status = "stopped"
+    carrier.finish(calls=summary.calls, status=status, report_created=report_created,
+                   phase=phase, official_evaluation=False, evidence=evidence,
+                   stop_reason=_stop_reason(status, host=host, pipeline=pipeline, search=search), search=search)
 
 
 def main():
@@ -333,7 +442,8 @@ def main():
                     or os.path.lexists(directory)):
                 raise ValueError("Use a new private NTFS Studio folder.")
         except Exception:
-            carrier.finish(calls=0, status="failed", report_created=False, phase="startup", official_evaluation=False)
+            carrier.finish(calls=0, status="failed", report_created=False, phase="startup",
+                           official_evaluation=False, stop_reason="startup_failed")
             return 0
         try:
             _run(carrier, source, directory, limits)

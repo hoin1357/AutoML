@@ -185,3 +185,39 @@ test("nonpublic evidence, invented score, or type mismatch never reaches summary
   assert.throws(() => carrier.finish({ ...final, evidence: { ...final.evidence, completed_search_fits: "1" } }));
   assert.deepEqual(carrier.finish(final).evidence, final.evidence);
 });
+
+test("stopped runs preserve nullable app Search evidence even when the report was never created", () => {
+  for (const search of [
+    { completed_search_fits: null, completed_search_folds: null, selected_candidate: false, last_search_attempt: "unknown" },
+    { completed_search_fits: 1, completed_search_folds: 3, selected_candidate: true, last_search_attempt: "completed" },
+  ]) {
+    const { config, scope } = fixture();
+    const carrier = createCarrier(config, scope, { upload: () => assert.fail(), readInbox: () => assert.fail() });
+    const terminal = { op: "finish", calls: 0, operatorReplies: 0, status: "stopped", phase: "report",
+      reportCreated: false, officialEvaluation: false, evidence: null, stopReason: "deadline", search };
+    const result = carrier.finish(terminal);
+    assert.deepEqual(result.search, search);
+    assert.equal(result.stopReason, "deadline");
+    assert.equal(result.evidence, null);
+    assert.equal(result.officialEvaluation, false);
+    assert.equal(result.reportCreated, false);
+    assert.throws(() => carrier.finish(terminal));
+  }
+});
+
+test("terminal Search diagnostics reject raw material, coercion, and nonallowlisted reasons", () => {
+  const { config, scope } = fixture();
+  const carrier = createCarrier(config, scope, { upload: () => assert.fail(), readInbox: () => assert.fail() });
+  const search = { completed_search_fits: null, completed_search_folds: 0,
+    selected_candidate: false, last_search_attempt: "failed" };
+  const terminal = { op: "finish", calls: 0, operatorReplies: 0, status: "failed", phase: "search",
+    reportCreated: false, officialEvaluation: false, evidence: null, stopReason: "search_candidate_failed", search };
+  for (const changed of [
+    { stopReason: "/private/error" }, { stopReason: null },
+    { search: { ...search, message: "private" } }, { private: "raw" },
+    { search: { ...search, completed_search_fits: true } },
+    { search: { ...search, completed_search_folds: 1_000_001 } },
+    { search: { ...search, last_search_attempt: "trace" } },
+  ]) assert.throws(() => carrier.finish({ ...terminal, ...changed }));
+  assert.equal(carrier.finish(terminal).stopReason, "search_candidate_failed");
+});

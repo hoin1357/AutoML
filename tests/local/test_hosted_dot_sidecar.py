@@ -127,3 +127,36 @@ def test_single_signed_operator_choice_is_a_separate_idle_event(tmp_path):
     result = supervise(folder, carrier, should_stop=lambda: False, on_idle=idle, max_calls=2, deadline=time()+4)
     assert result.calls == 0 and carrier.operator_replies == 1
     assert transport.initial_state()["calls"] == 0
+
+
+@pytest.mark.parametrize("fits, folds, selected, last_attempt", [
+    (None, None, False, "unknown"),
+    (1, 3, True, "completed"),
+])
+def test_terminal_search_facts_survive_stop_without_any_report(fits, folds, selected, last_attempt):
+    # Host deadline/cancellation must not erase committed Search measurements.
+    # With no validated receipts, never imply that unknown counts are zero.
+    sink = BytesIO()
+    carrier = PipeCarrier(BytesIO(), sink)
+    evidence = {"completed_search_fits": fits, "completed_search_folds": folds,
+                "selected_candidate": selected, "last_search_attempt": last_attempt}
+    carrier.finish(calls=7, status="stopped", report_created=False, phase="report",
+                   stop_reason="deadline", search=evidence)
+    result = json.loads(sink.getvalue())
+    assert result["reportCreated"] is False and result["evidence"] is None
+    assert result["stopReason"] == "deadline" and result["search"] == evidence
+
+
+def test_terminal_rejects_new_raw_fields_and_unverified_types_before_output():
+    output = BytesIO()
+    carrier = PipeCarrier(BytesIO(), output)
+    facts = {"completed_search_fits": None, "completed_search_folds": 0,
+             "selected_candidate": False, "last_search_attempt": "reserved"}
+    for invalid in ({"stop_reason": "/private/error"}, {"stop_reason": []},
+                    {"search": {**facts, "candidate": "private"}},
+                    {"search": {**facts, "completed_search_fits": True}},
+                    {"search": {**facts, "completed_search_folds": "0"}},
+                    {"search": {**facts, "last_search_attempt": "trace"}}):
+        with pytest.raises(BridgeStopped):
+            carrier.finish(calls=0, status="failed", report_created=False, **invalid)
+    assert output.getvalue() == b""

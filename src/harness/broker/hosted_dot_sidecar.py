@@ -16,6 +16,11 @@ MAX_REQUEST = 524_288
 MAX_RESPONSE = 262_144
 MAX_OFFER = 32_768
 _FRAME_BYTES = MAX_RESPONSE * 2 + 1024
+_STOP_REASONS = {
+    "startup_failed", "await_operator", "operator_declined", "deadline", "search_runtime_exhausted",
+    "search_transport_failed", "search_candidate_failed", "search_complete_no_report", "report_failed", "unknown",
+}
+_SEARCH_ATTEMPTS = {"reserved", "completed", "failed", "runtime_exhausted", "unknown"}
 
 
 class BridgeStopped(RuntimeError):
@@ -111,16 +116,31 @@ class PipeCarrier:
                 raise BridgeStopped("Operator decision not valid for this exact offer.")
             return reply["choice"]
 
-    def finish(self, *, calls, status, report_created, phase="unknown", official_evaluation=False, evidence=None):
+    def finish(self, *, calls, status, report_created, phase="unknown", official_evaluation=False, evidence=None,
+               stop_reason=None, search=None):
         if (type(calls) is not int or not 0 <= calls <= 18 or status not in {"reported", "stopped", "failed"}
                 or type(report_created) is not bool or (status == "reported" and not report_created)
                 or phase not in {"startup", "intake", "consultation", "awaiting_user", "ontology", "split",
                                  "search", "report", "unknown"} or official_evaluation is not False
-                or (evidence is not None and (not report_created or not _report_facts(evidence)))):
+                or (evidence is not None and (not report_created or not _report_facts(evidence)))
+                or (stop_reason is not None and (not isinstance(stop_reason, str) or stop_reason not in _STOP_REASONS
+                                                or status == "reported"))
+                or (search is not None and not _search_facts(search))):
             raise BridgeStopped("Hosted relay terminal facts were not accepted.")
         self._write_frame({"op": "finish", "calls": calls, "operatorReplies": self.operator_replies,
                            "status": status, "reportCreated": report_created, "phase": phase,
-                           "officialEvaluation": False, "evidence": evidence})
+                           "officialEvaluation": False, "evidence": evidence,
+                           **({"stopReason": stop_reason} if stop_reason is not None else {}),
+                           **({"search": search} if search is not None else {})})
+
+
+def _search_facts(search):
+    return (type(search) is dict and set(search) == {"selected_candidate", "completed_search_fits",
+                                                   "completed_search_folds", "last_search_attempt"}
+            and type(search["selected_candidate"]) is bool
+            and isinstance(search["last_search_attempt"], str) and search["last_search_attempt"] in _SEARCH_ATTEMPTS
+            and all(search[key] is None or (type(search[key]) is int and 0 <= search[key] <= 1_000_000)
+                    for key in ("completed_search_fits", "completed_search_folds")))
 
 
 def _report_facts(evidence):

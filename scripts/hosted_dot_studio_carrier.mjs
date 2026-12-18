@@ -17,6 +17,10 @@ export const INBOUND_BYTES = 354_304;
 export const MAX_FRAME = OUTBOUND_BYTES + 4096;
 const allowedRoles = new Set(["consultation", "ontology", "ontology_preview", "split_designer",
   "ontology_search_eda", "model_design", "model_lab_advisor", "customer_report"]);
+const stopReasons = new Set(["startup_failed", "await_operator", "operator_declined", "deadline",
+  "search_runtime_exhausted", "search_transport_failed", "search_candidate_failed", "search_complete_no_report",
+  "report_failed", "unknown"]);
+const searchAttempts = new Set(["reserved", "completed", "failed", "runtime_exhausted", "unknown"]);
 const hex64 = /^[a-f0-9]{64}$/;
 const ticketPattern = /^[a-f0-9]{32}$/;
 export const check = ok => { if (!ok) throw new Error("Hosted Studio carrier stopped."); };
@@ -101,6 +105,13 @@ function reportFacts(evidence) {
     && Number.isSafeInteger(evidence.report_bytes) && evidence.report_bytes > 0 && evidence.report_bytes <= 33_554_432
     && evidence.holdout_scored === false && typeof evidence.selected_candidate === "boolean"
     && [evidence.completed_search_fits, evidence.completed_search_folds].every(value =>
+      value === null || (Number.isSafeInteger(value) && value >= 0 && value <= 1_000_000));
+}
+
+function searchFacts(search) {
+  return keys(search, "completed_search_fits,completed_search_folds,last_search_attempt,selected_candidate")
+    && typeof search.selected_candidate === "boolean" && searchAttempts.has(search.last_search_attempt)
+    && [search.completed_search_fits, search.completed_search_folds].every(value =>
       value === null || (Number.isSafeInteger(value) && value >= 0 && value <= 1_000_000));
 }
 
@@ -216,7 +227,12 @@ export function createCarrier(config, scope, { upload, readInbox }) {
       }
     },
     finish(frame) {
-      check(!active && !failed && keys(frame, "calls,evidence,officialEvaluation,op,operatorReplies,phase,reportCreated,status")
+      const reason = Object.hasOwn(frame ?? {}, "stopReason");
+      const search = Object.hasOwn(frame ?? {}, "search");
+      const fields = `calls,evidence,officialEvaluation,op,operatorReplies,phase,reportCreated${search ? ",search" : ""},status${reason ? ",stopReason" : ""}`;
+      check(!active && !failed && keys(frame, fields)
+        && (!reason || (frame.status !== "reported" && stopReasons.has(frame.stopReason)))
+        && (!search || searchFacts(frame.search))
         && frame.op === "finish" && frame.calls === turns && frame.operatorReplies === operatorReplies
         && frame.officialEvaluation === false && (frame.evidence === null || (frame.reportCreated && reportFacts(frame.evidence)))
         && typeof frame.reportCreated === "boolean" && ["reported", "stopped", "failed"].includes(frame.status)
@@ -225,7 +241,8 @@ export function createCarrier(config, scope, { upload, readInbox }) {
       failed = true; // Terminal; never reopen.
       return { calls: turns, operatorReplies, status: frame.status, phase: frame.phase,
         reportCreated: frame.reportCreated, evidence: frame.evidence, officialEvaluation: false,
-        actualModelVerified: false, usageVerified: false };
+        actualModelVerified: false, usageVerified: false,
+        ...(reason ? { stopReason: frame.stopReason } : {}), ...(search ? { search: frame.search } : {}) };
     },
   };
 }

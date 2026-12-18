@@ -45,3 +45,20 @@ evaluations and measured candidate-fold receipts. These counts do not include
 internal model fits, screening, unmeasured folds, or proposals; unavailable
 counts remain unknown, never guessed. The evidence does not assert an official
 score or one completed dataset in the 100-dataset campaign.
+
+## Bounded retry and incomplete results
+
+Use a fresh authorization with new nonce and keys. The existing ceiling is
+900 seconds for one development-only attempt; changing it does not authorize
+any extra provider, official evaluation, or prediction. Do not resume a
+previously bound GitHub run or replay its responses.
+
+On cooperative stop this carrier reports the first observed enum cause, not a
+model failure inferred from the elapsed clock. Under a tight time limit it can
+also report independent Search evidence when no development report exists:
+only completed candidate entries with a stock registry-anchored Search
+receipt and measured folds may count. Unavailable or changed receipts stay
+unknown. A durable, no-Holdout development report that finished just before
+cancellation may be hashed without relabeling the run as completed. The
+absolute runner limit remains in force and no paths, scores or texts are
+included in terminal facts.
