@@ -720,8 +720,10 @@ class _DotOnlyConnection:
 
 
 def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None, dot_only=False,
-               clarification_authority=None):
-    if clarification_authority is not None and (not dot_only or not callable(clarification_authority)):
+               clarification_authority=None, clarification_project_id=None):
+    if (clarification_authority is not None and (not dot_only or not callable(clarification_authority))
+            or clarification_project_id is not None and (clarification_authority is None
+                or type(clarification_project_id) is not str or not re.fullmatch(r"[a-f0-9]{32}", clarification_project_id))):
         raise ValueError("Hosted clarification requires a trusted Dot-only server authority.")
     root = root or project_root()
     web = root / "web" / "public"
@@ -1022,7 +1024,8 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
         folder = _checked(storage, ident)
         with lock:
             _, state = _status(folder)
-            if clarification_authority is not None and clarification_authority(folder) is not None:
+            if (ident == clarification_project_id and state.get("offer") is not True
+                    or clarification_authority is not None and clarification_authority(folder) is not None):
                 raise HTTPException(409, "이 상담 답변은 확인된 연결로만 받을 수 있어요.")
             answer = {"text": body.text.strip()}
             if state["status"] != "waiting" or body.turn != state["turn"] or not answer["text"]:
@@ -1037,6 +1040,8 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
         from .studio_clarification_http import StudioClarificationContext, load_pending_clarification
 
         def submit_verified_reply(ident, raw):
+            if clarification_project_id is not None and ident != clarification_project_id:
+                raise ClarificationRejected("No authorized Studio clarification.")
             with lock:
                 folder = _checked(storage, ident)
                 if ident in in_use or any(p["id"] != ident and p["status"] in ("running", "recovering")

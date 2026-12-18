@@ -11,6 +11,7 @@ from time import sleep, time
 from uuid import uuid4
 
 from . import dot_assisted_transport as relay
+from ..hosted_clarification import MAX_PACKET, _scope, parse_answer, parse_question
 
 MAX_REQUEST = 524_288
 MAX_RESPONSE = 262_144
@@ -32,14 +33,43 @@ class BridgeStopped(RuntimeError):
 class PipeCarrier:
     """Read and write actual Studio packets on private, parent-owned binary pipes."""
 
-    def __init__(self, read, write, *, max_operator_replies=0):
-        if type(max_operator_replies) is not int or not 0 <= max_operator_replies <= 1:
-            raise ValueError("Invalid operator relay cap.")
+    def __init__(self, read, write, *, max_operator_replies=0, max_clarifications=0):
+        if (type(max_operator_replies) is not int or not 0 <= max_operator_replies <= 1
+                or type(max_clarifications) is not int or max_clarifications not in (0, 1)):
+            raise ValueError("Invalid operator or clarification relay cap.")
         self._read, self._write = read, write
         self._lock = Lock()
         self._failed = False
         self._operator_cap = max_operator_replies
         self._operator_turns = set()
+        self._clarification_cap = max_clarifications
+        self._clarification_init = None
+        self._clarification_reserved = False
+
+    def read_clarification_init(self, hard_deadline_ms):
+        """Consume the exact parent-owned bootstrap before startup; no client fields."""
+        if self._clarification_cap == 0:
+            return None
+        with self._lock:
+            if self._failed or self._clarification_init is not None:
+                raise BridgeStopped("Hosted clarification initialization closed.")
+            self._failed = True
+            try:
+                raw = self._read.readline(4097)
+                if not raw.endswith(b"\n") or len(raw) > 4096:
+                    raise ValueError
+                frame = json.loads(raw, object_pairs_hook=_unique_keys)
+                if (type(frame) is not dict or set(frame) != {"op", "projectId", "scope"}
+                        or frame["op"] != "clarification-init" or type(frame["projectId"]) is not str
+                        or not re.fullmatch(r"[a-f0-9]{32}", frame["projectId"])
+                        or not _scope(frame["scope"]) or type(hard_deadline_ms) is not int
+                        or not int(time() * 1000) < hard_deadline_ms <= frame["scope"]["expires_ms"]):
+                    raise ValueError
+                self._clarification_init = frame
+                self._failed = False
+                return frame["projectId"], frame["scope"].copy()
+            except (OSError, UnicodeError, ValueError, TypeError, RecursionError):
+                raise BridgeStopped("Hosted clarification initialization was not accepted.") from None
 
     @property
     def operator_replies(self):
@@ -54,13 +84,13 @@ class PipeCarrier:
         with self._lock:
             return self._exchange("turn", ticket, digest, raw, expires_at, should_stop)
 
-    def _exchange(self, op, ticket, digest, raw, expires_at, should_stop):
+    def _exchange(self, op, ticket, digest, raw, expires_at, should_stop, *, expires_ms=None):
         if self._failed or should_stop() or time() >= expires_at:
             raise BridgeStopped("Hosted relay closed.")
         self._failed = True  # Unknown dispatch state cannot ever authorize a second exchange.
         self._write_frame({"op": op, "ticket": ticket, "requestSha256": digest,
                            "requestBase64": base64.b64encode(raw).decode("ascii"),
-                           "expiresAt": int(expires_at * 1000)})
+                           "expiresAt": int(expires_at * 1000) if expires_ms is None else expires_ms})
         answer = queue.Queue(maxsize=1)
 
         def receive():
@@ -80,7 +110,8 @@ class PipeCarrier:
                     raise ValueError
                 response = json.loads(frame)
                 if (set(response) != {"op", "ticket", "requestSha256", "responseBase64"}
-                        or response["op"] != ("reply" if op == "turn" else "operator-reply")
+                        or response["op"] != {"turn": "reply", "operator-offer": "operator-reply",
+                                              "clarification-question": "clarification-reply"}[op]
                         or response["ticket"] != ticket
                         or response["requestSha256"] != digest):
                     raise ValueError
@@ -118,6 +149,29 @@ class PipeCarrier:
                 raise BridgeStopped("Operator decision not valid for this exact offer.")
             return reply["choice"]
 
+    def clarification_reply(self, question_raw, *, should_stop):
+        """Accept only bytes delivered by the parent after authenticated decryption."""
+        with self._lock:
+            if self._clarification_init is None or self._clarification_reserved or self._failed:
+                raise BridgeStopped("Hosted clarification slot is not available.")
+            self._clarification_reserved = True
+            scope = self._clarification_init["scope"]
+            try:
+                question = parse_question(question_raw, expected_scope=scope, now_ms=int(time() * 1000))
+                if question["project_id"] != self._clarification_init["projectId"]:
+                    raise ValueError
+                expires_ms = question["expires_ms"]
+                raw = self._exchange("clarification-question", question["ticket"],
+                                     sha256(question_raw).hexdigest(), question_raw, expires_ms / 1000,
+                                     should_stop, expires_ms=expires_ms)
+                if len(raw) > MAX_PACKET or should_stop():
+                    raise ValueError
+                parse_answer(raw, question_raw=question_raw, expected_scope=scope, now_ms=int(time() * 1000))
+                return raw
+            except (BridgeStopped, OSError, ValueError, TypeError):
+                self._failed = True
+                raise BridgeStopped("Hosted clarification relay stopped; no retry.") from None
+
     def finish(self, *, calls, status, report_created, phase="unknown", official_evaluation=False, evidence=None,
                stop_reason=None, search=None, report_archive=None):
         if (type(calls) is not int or not 0 <= calls <= 18 or status not in {"reported", "stopped", "failed"}
@@ -141,6 +195,13 @@ class PipeCarrier:
                            **({"search": search} if search is not None else {}),
                            **({"reportArchiveBase64": base64.b64encode(report_archive).decode("ascii")}
                               if report_archive is not None else {})})
+
+
+def _unique_keys(pairs):
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        raise ValueError("Duplicate private initialization field.")
+    return out
 
 
 def _search_facts(search):

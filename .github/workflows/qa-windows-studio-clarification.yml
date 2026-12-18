@@ -2,7 +2,11 @@ name: Isolated Windows Studio clarification QA
 'on':
   push:
     branches: ['qa/windows-studio-clarification']
-    paths: ['.github/workflows/qa-windows-studio-clarification.yml', 'tests/qa/studio_clarification_windows_smoke.py']
+    paths:
+      - '.github/workflows/qa-windows-studio-clarification.yml'
+      - 'tests/qa/studio_clarification_windows_smoke.py'
+      - 'tests/qa/studio_clarification_binding_windows.py'
+      - 'tests/qa/studio_clarification_binding_windows.mjs'
 
 permissions:
   contents: read
@@ -103,3 +107,11 @@ jobs:
             throw 'Native clarification QA exceeded its two-minute runtime.'
           }
           if ($process.ExitCode -ne 0) { exit $process.ExitCode }
+      - name: Exercise real encrypted pipe to stock loopback Studio, synthetic only
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'ds-clarification-qa'
+          $env:TEMP = $root
+          $env:TMP = $root
+          $python = Join-Path $root 'venv/Scripts/python.exe'
+          & node tests/qa/studio_clarification_binding_windows.mjs $python
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }

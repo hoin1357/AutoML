@@ -7,6 +7,9 @@ import {
 import { parseClarificationAnswer, parseClarificationQuestion } from "./hosted_dot_clarification.mjs";
 
 const REHEARSAL = "studio-clarification.v1";
+export const CLARIFICATION_BINDING = "studio-clarification.live-binding.v1";
+const clarificationEnabled = scope => scope.clarificationRehearsal === REHEARSAL
+  || scope.clarificationVersion === CLARIFICATION_BINDING;
 const json = value => Buffer.from(JSON.stringify(value), "utf8");
 const b64 = value => value.toString("base64url");
 const hash = value => createHash("sha256").update(value).digest();
@@ -40,25 +43,29 @@ function scopeOf(scope) {
     && Number.isSafeInteger(expiresAt) && expiresAt > Date.now() && expiresAt <= Date.now() + 7_200_000
     && Number.isSafeInteger(maxCalls) && maxCalls > 0 && maxCalls <= 80
     // The production scope parser does not admit this rehearsal-only opt-in.
-    && ((!Object.hasOwn(scope, "clarificationRehearsal") && !Object.hasOwn(scope, "clarificationProjectId"))
-      || (scope.clarificationRehearsal === REHEARSAL && scope.reportDelivery !== true
+    && ((!Object.hasOwn(scope, "clarificationRehearsal") && !Object.hasOwn(scope, "clarificationVersion")
+          && !Object.hasOwn(scope, "clarificationProjectId"))
+      || (clarificationEnabled(scope) && scope.reportDelivery !== true
+        && Object.hasOwn(scope, "clarificationRehearsal") !== Object.hasOwn(scope, "clarificationVersion")
         && typeof scope.clarificationProjectId === "string" && ticketPattern.test(scope.clarificationProjectId))));
   return Object.freeze({ repository, commit, runId, attempt, nonce, expiresAt, maxCalls,
     ...(scope.reportDelivery === true ? { reportDelivery: true } : {}),
-    ...(scope.clarificationRehearsal === REHEARSAL ? { clarificationRehearsal: REHEARSAL, clarificationProjectId: scope.clarificationProjectId } : {}) });
+    ...(scope.clarificationRehearsal === REHEARSAL ? { clarificationRehearsal: REHEARSAL, clarificationProjectId: scope.clarificationProjectId } : {}),
+    ...(scope.clarificationVersion === CLARIFICATION_BINDING
+      ? { clarificationVersion: CLARIFICATION_BINDING, clarificationProjectId: scope.clarificationProjectId } : {}) });
 }
 
 function header(scope, direction, ticket, seq, runner, request = null) {
   check(ticketPattern.test(ticket) && Number.isSafeInteger(seq) && (direction === "report"
     ? scope.reportDelivery === true && seq === 0 : seq > 0 && seq <= scope.maxCalls));
   if (["reply", "operator-reply", "clarification-reply", "report"].includes(direction)) check(hex64.test(request));
-  const version = scope.clarificationRehearsal === REHEARSAL
-    ? "automl-dot-hosted-clarification-rehearsal.v1" : "automl-dot-hosted.v1";
+  const version = scope.clarificationVersion === CLARIFICATION_BINDING ? "automl-dot-hosted-clarification.v1"
+    : scope.clarificationRehearsal === REHEARSAL ? "automl-dot-hosted-clarification-rehearsal.v1" : "automl-dot-hosted.v1";
   return { version, scope, direction, ticket, seq, runner, request };
 }
 
 function clarificationScope(scope, runner) {
-  check(scope.clarificationRehearsal === REHEARSAL);
+  check(clarificationEnabled(scope));
   return Object.freeze({
     repository: scope.repository, branch: "ci/automl-hosted-dot-studio", workflow: "hosted-dot-studio.yml",
     commit: scope.commit, run_id: scope.runId, attempt: scope.attempt, nonce: scope.nonce,
@@ -165,8 +172,8 @@ function rootCodec(scope, x, signature) {
       const { ticket, runner, direction } = body.header;
       const clarification = direction === "clarification-question";
       check(!clarificationFailed && !reportOpened && (direction === "request" || direction === "operator-offer"
-        || (clarification && scope.clarificationRehearsal === REHEARSAL && !clarificationUsed)));
-      const pinRunner = scope.reportDelivery || scope.clarificationRehearsal === REHEARSAL;
+        || (clarification && clarificationEnabled(scope) && !clarificationUsed)));
+      const pinRunner = scope.reportDelivery || clarificationEnabled(scope);
       if (pinRunner && boundRunner) check(runner === boundRunner);
       const operator = direction === "operator-offer";
       check(!seen.has(ticket));
@@ -178,7 +185,7 @@ function rootCodec(scope, x, signature) {
         clarificationUsed = true;
       } else {
         checkAppRequest(raw, ticket, operator);
-        if (scope.clarificationRehearsal === REHEARSAL) {
+        if (clarificationEnabled(scope)) {
           check(JSON.parse(raw.toString("utf8")).project_id === scope.clarificationProjectId);
         }
       }
@@ -187,7 +194,7 @@ function rootCodec(scope, x, signature) {
       active = { ticket, runner, peer, seq: next++, request: sha256hex(blob), operator,
         ...(clarification ? { clarificationRaw: Buffer.from(raw) } : {}) };
       return { ticket, appRequestSha256: sha256hex(raw), raw, ...(operator ? { operator: true } : {}),
-        ...(clarification ? { clarification: true } : {}) };
+        ...(clarification ? { clarification: true, clarificationScope: clarificationScope(scope, runner) } : {}) };
     },
     reply(raw, { verifyHumanAuthorization } = {}) {
       check(active && (active.clarificationRaw || Date.now() < scope.expiresAt));
@@ -208,7 +215,7 @@ function rootCodec(scope, x, signature) {
         parseClarificationQuestion(current.clarificationRaw, innerScope, Date.now());
       } else {
         check(verifyHumanAuthorization === undefined);
-        if (scope.clarificationRehearsal === REHEARSAL) {
+        if (clarificationEnabled(scope)) {
           check(Buffer.isBuffer(raw) && raw.length <= MAX_RAW
             && JSON.parse(raw.toString("utf8"))?.kind !== "clarification-answer");
         }
@@ -242,8 +249,8 @@ export function runnerCodec(unverifiedScope, pinnedRoot) {
   let next = 1, active = null, answered = null, reportSealed = false, clarificationUsed = false;
   let clarificationFailed = false;
   return {
-    // Only the test-only scope exposes the scope for its actual fresh runner key.
-    ...(scope.clarificationRehearsal === REHEARSAL ? { clarificationScope: clarificationScope(scope, runner) } : {}),
+    // Bind the inner packet and private child init to this actual fresh runner key.
+    ...(clarificationEnabled(scope) ? { clarificationScope: clarificationScope(scope, runner) } : {}),
     request(ticket, raw, { operator = false, clarification = false } = {}) {
       check(!clarificationFailed && !active && !reportSealed && Date.now() < scope.expiresAt && !seen.has(ticket)
         && typeof operator === "boolean" && typeof clarification === "boolean" && !(operator && clarification));
@@ -252,7 +259,7 @@ export function runnerCodec(unverifiedScope, pinnedRoot) {
         checkClarificationQuestion(raw, ticket, scope, runner);
       } else {
         checkAppRequest(raw, ticket, operator);
-        if (scope.clarificationRehearsal === REHEARSAL) {
+        if (clarificationEnabled(scope)) {
           check(JSON.parse(raw.toString("utf8")).project_id === scope.clarificationProjectId);
         }
       }

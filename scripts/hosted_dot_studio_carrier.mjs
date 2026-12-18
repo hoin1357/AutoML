@@ -3,7 +3,8 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
-import { runnerCodec, artifactName, sha256hex } from "./hosted_dot_envelope.mjs";
+import { runnerCodec, artifactName, sha256hex, CLARIFICATION_BINDING } from "./hosted_dot_envelope.mjs";
+import { parseClarificationQuestion, parseClarificationAnswer } from "./hosted_dot_clarification.mjs";
 
 export const REPO = "hoin1357/AutoML";
 export const BRANCH = "ci/automl-hosted-dot-studio";
@@ -39,10 +40,15 @@ export function base64(value, maxBytes) {
 
 export function scopeFrom(config, commit, runId, attempt) {
   const optIn = Object.hasOwn(config ?? {}, "reportDelivery");
-  check(keys(config, `expiresAt,maxCalls,maxOperatorReplies,maxSeconds,nonce,pinned${optIn ? ",reportDelivery" : ""},version`)
-    && (!optIn || typeof config.reportDelivery === "boolean")
+  const clarification = config?.version === "hosted-dot-studio.clarification.v1";
+  check((clarification
+    ? keys(config, "clarificationProjectId,expiresAt,maxCalls,maxClarifications,maxOperatorReplies,maxSeconds,nonce,pinned,version")
+      && config.maxClarifications === 1 && typeof config.clarificationProjectId === "string"
+      && ticketPattern.test(config.clarificationProjectId)
+    : keys(config, `expiresAt,maxCalls,maxOperatorReplies,maxSeconds,nonce,pinned${optIn ? ",reportDelivery" : ""},version`)
+      && config.version === "hosted-dot-studio.v1" && (!optIn || typeof config.reportDelivery === "boolean"))
     && Number.isSafeInteger(config.maxOperatorReplies) && config.maxOperatorReplies >= 0 && config.maxOperatorReplies <= 1
-    && config.version === "hosted-dot-studio.v1" && ticketPattern.test(config.nonce)
+    && ticketPattern.test(config.nonce)
     && Number.isSafeInteger(config.expiresAt) && config.expiresAt > Date.now()
     && config.expiresAt <= Date.now() + 60 * 60_000
     && Number.isSafeInteger(config.maxCalls) && config.maxCalls >= 1 && config.maxCalls <= 18
@@ -50,8 +56,9 @@ export function scopeFrom(config, commit, runId, attempt) {
     && keys(config.pinned, "encryption,signature") && /^[a-f0-9]{40}$/.test(commit)
     && Number.isSafeInteger(runId) && runId > 0 && attempt === 1);
   return { repository: REPO, commit, runId, attempt, nonce: config.nonce,
-    maxCalls: config.maxCalls + config.maxOperatorReplies, expiresAt: config.expiresAt,
-    ...(config.reportDelivery === true ? { reportDelivery: true } : {}) };
+    maxCalls: config.maxCalls + config.maxOperatorReplies + (clarification ? 1 : 0), expiresAt: config.expiresAt,
+    ...(config.reportDelivery === true ? { reportDelivery: true } : {}),
+    ...(clarification ? { clarificationVersion: CLARIFICATION_BINDING, clarificationProjectId: config.clarificationProjectId } : {}) };
 }
 
 export function scopeForEnv(config, env) {
@@ -210,32 +217,43 @@ export function toolkitUploader(client, root = tmpdir()) {
 export function createCarrier(config, scope, { upload, readInbox }) {
   const codec = runnerCodec(scope, config.pinned);
   const deadline = Math.min(scope.expiresAt, Date.now() + config.maxSeconds * 1000);
-  let count = 0, turns = 0, operatorReplies = 0, active = false, failed = false, project, reportExport;
+  const clarificationEnabled = scope.clarificationVersion === CLARIFICATION_BINDING && config.maxClarifications === 1;
+  const init = clarificationEnabled ? Object.freeze({
+    op: "clarification-init", projectId: scope.clarificationProjectId, scope: codec.clarificationScope,
+  }) : undefined;
+  let count = 0, turns = 0, operatorReplies = 0, clarified = false, active = false, failed = false;
+  let project = init?.projectId, reportExport;
   const approvedTurns = new Set();
   return {
     get deadline() { return deadline; },
     get calls() { return turns; },
+    get clarificationInit() { return init; },
     async turn(frame, signal) {
       const operator = frame?.op === "operator-offer";
+      const clarification = frame?.op === "clarification-question";
       check(!active && !failed && !signal.aborted && count < scope.maxCalls
         && keys(frame, "expiresAt,op,requestBase64,requestSha256,ticket")
-        && (operator ? operatorReplies < config.maxOperatorReplies : frame.op === "turn" && turns < config.maxCalls)
+        && (operator ? operatorReplies < config.maxOperatorReplies : clarification
+          ? clarificationEnabled && !clarified && turns > 0
+          : frame.op === "turn" && turns < config.maxCalls)
         && ticketPattern.test(frame.ticket) && hex64.test(frame.requestSha256)
         && Number.isSafeInteger(frame.expiresAt) && frame.expiresAt > Date.now() && frame.expiresAt <= deadline);
       active = true;
       try {
         const raw = base64(frame.requestBase64, MAX_REQUEST);
         check(sha256hex(raw) === frame.requestSha256);
-        const request = operator ? operatorPacket(raw, frame.ticket) : appPacket(raw, frame.ticket);
-        check(frame.expiresAt <= Math.floor(request.expires_at * 1000)
-          && (!project || project === request.project_id));
+        const request = clarification ? parseClarificationQuestion(raw, init.scope, Date.now())
+          : operator ? operatorPacket(raw, frame.ticket) : appPacket(raw, frame.ticket);
+        check(frame.expiresAt <= (clarification ? request.expires_ms : Math.floor(request.expires_at * 1000))
+          && request.ticket === frame.ticket && (!project || project === request.project_id));
         project ??= request.project_id;
         if (operator) {
           check(!approvedTurns.has(request.turn));
           approvedTurns.add(request.turn);
           operatorReplies++;
-        } else turns++;
-        const out = codec.request(frame.ticket, raw, { operator });
+        } else if (clarification) clarified = true; // reserve before any outbound ciphertext
+        else turns++;
+        const out = codec.request(frame.ticket, raw, { operator, clarification });
         const seq = ++count;
         check(out.name === artifactName(scope, seq) && out.blob.length <= OUTBOUND_BYTES
           && Date.now() < frame.expiresAt && !signal.aborted);
@@ -248,7 +266,9 @@ export function createCarrier(config, scope, { upload, readInbox }) {
         check(response.ticket === frame.ticket && response.appRequestSha256 === frame.requestSha256
           && response.raw.length <= MAX_RESPONSE && utf8(response.raw).trim().length > 0);
         if (operator) operatorDecision(request, response.raw);
-        return { op: operator ? "operator-reply" : "reply", ticket: frame.ticket, requestSha256: frame.requestSha256,
+        if (clarification) parseClarificationAnswer(response.raw, raw, init.scope, Date.now());
+        return { op: clarification ? "clarification-reply" : operator ? "operator-reply" : "reply",
+          ticket: frame.ticket, requestSha256: frame.requestSha256,
           responseBase64: response.raw.toString("base64") };
       } catch {
         failed = true;

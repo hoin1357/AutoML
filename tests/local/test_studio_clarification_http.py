@@ -164,3 +164,108 @@ def test_real_authenticated_http_three_parallel_endorsed_replies_only_one_is_wri
     assert studio._status(project)[1]["status"] == "running"
     assert read_json(project / "reply-2.json") == {"text":answer["answer_text"].strip()}
     assert read_json(project / CLAIM)["answer_packet_sha256"] == sha256(raw).hexdigest()
+
+def test_opt_in_private_pipe_to_authenticated_studio_http_preserves_exact_answer(fixture):
+    from base64 import b64decode, b64encode
+    from concurrent.futures import Future
+    from io import BytesIO
+
+    from harness.broker.hosted_dot_sidecar import BridgeStopped, PipeCarrier
+    from harness.hosted_clarification import read_verified_clarification
+    from harness.studio_hosted_clarification_binding import HostedClarificationBinding
+
+    storage, project, _, fixture_context, example_answer, _ = fixture
+    scope = {**fixture_context.expected_scope, "commit": "d" * 40, "run_id": 12291}
+    init = json_bytes({"op": "clarification-init", "projectId": project.name, "scope": scope}) + b"\n"
+    pending = Future()
+
+    class SyntheticParent:
+        """The real private pipe DTO; stand in only for parent decryption/owner proof."""
+
+        def readline(self, amount):
+            if not hasattr(self, "initialized"):
+                self.initialized = True
+                return BytesIO(init).readline(amount)
+            return BytesIO(pending.result(timeout=3)).readline(amount)
+
+        def write(self, frame):
+            decoded = json.loads(frame)
+            raw = b64decode(decoded["requestBase64"], validate=True)
+            question = json.loads(raw)
+            assert decoded["op"] == "clarification-question"
+            assert question["scope"] == scope and question["project_id"] == project.name and question["turn"] == 2
+            assert question["receipt_sha256"] == json.loads(fixture_context.question_raw)["receipt_sha256"]
+            assert question["question_text"] == json.loads(fixture_context.question_raw)["question_text"]
+            assert decoded["requestSha256"] == sha256(raw).hexdigest()
+            assert decoded["expiresAt"] == question["expires_ms"]
+            answer = json_bytes({**example_answer, "scope": scope, "ticket": question["ticket"],
+                                 "question_packet_sha256": sha256(raw).hexdigest()})
+            self.exact_answer = answer
+            pending.set_result(json_bytes({"op": "clarification-reply", "ticket": question["ticket"],
+                                           "requestSha256": decoded["requestSha256"],
+                                           "responseBase64": b64encode(answer).decode("ascii")}) + b"\n")
+
+        def flush(self):
+            pass
+
+    parent = SyntheticParent()
+    transport = PipeCarrier(parent, parent, max_clarifications=1)
+    deadline_ms = scope["expires_ms"] - 1000
+    project_id, trusted_scope = transport.read_clarification_init(deadline_ms)
+    binding = HostedClarificationBinding(project_id, trusted_scope)
+    binding.bind(project, fixture_context.generation)
+    app = studio.create_app(storage, SITE, LAUNCH, dot_only=True, clarification_authority=binding.authority,
+                            clarification_project_id=project.name)
+    with TestClient(app, base_url=SITE) as browser:
+        _unlock(browser)
+        # Cannot race the legacy reply before either the parent response or context is present.
+        assert browser.post(_url(fixture, "reply"), json={"turn": 2, "text": "premature"},
+                            headers=HEADERS).status_code == 409
+        assert browser.post(_url(fixture), content=json_bytes(example_answer), headers=HEADERS).status_code == 409
+        _untouched(project)
+
+        class LocalPost:
+            def reply_to_clarification(self, exact):
+                assert exact == parent.exact_answer
+                response = browser.post(_url(fixture), content=exact, headers=HEADERS)
+                assert response.status_code == 200 and response.json() == {"ok": True}
+                assert example_answer["answer_text"].strip() not in response.text
+
+        client = LocalPost()
+        client.project = project
+        binding.deliver(transport, client, observed_turn=2, deadline=deadline_ms / 1000, should_stop=lambda: False)
+        assert binding.authority(project) is None
+        assert read_verified_clarification(project, 2) == {"text": example_answer["answer_text"].strip()}
+        assert read_json(project / CLAIM)["answer_packet_sha256"] == sha256(parent.exact_answer).hexdigest()
+        assert browser.post(_url(fixture), content=parent.exact_answer, headers=HEADERS).status_code == 409
+        with pytest.raises(BridgeStopped):
+            transport.clarification_reply(fixture_context.question_raw, should_stop=lambda: False)
+
+
+@pytest.mark.parametrize("wrong", ["wrong_kind", "duplicate_key", "foreign_run_shape", "expired", "zero_cap"])
+def test_private_clarification_bootstrap_is_exact_and_fails_closed(fixture, wrong):
+    from io import BytesIO
+    from harness.broker.hosted_dot_sidecar import BridgeStopped, PipeCarrier
+
+    _, project, _, context, _, _ = fixture
+    scope = context.expected_scope.copy()
+    init = {"op": "clarification-init", "projectId": project.name, "scope": scope}
+    deadline = scope["expires_ms"] - 1000
+    if wrong == "wrong_kind":
+        init["op"] = "operator-offer"
+    elif wrong == "foreign_run_shape":
+        scope["attempt"] = 2
+    elif wrong == "expired":
+        deadline = time_ns() // 1_000_000 - 1
+    raw = json_bytes(init)
+    if wrong == "duplicate_key":
+        raw = b'{"op":"clarification-init",' + raw[1:]
+    stream = BytesIO(raw + b"\n")
+    pipe = PipeCarrier(stream, BytesIO(), max_clarifications=0 if wrong == "zero_cap" else 1)
+    if wrong == "zero_cap":
+        assert pipe.read_clarification_init(deadline) is None and stream.tell() == 0
+        return
+    with pytest.raises(BridgeStopped):
+        pipe.read_clarification_init(deadline)
+    with pytest.raises(BridgeStopped):
+        pipe.read_clarification_init(deadline)
