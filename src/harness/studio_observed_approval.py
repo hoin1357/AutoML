@@ -15,13 +15,15 @@ import stat
 from time import time
 from typing import Annotated, Literal, Protocol
 
-from pydantic import Field, model_validator
+from pydantic import Field, TypeAdapter, model_validator
 
 from . import studio_lifecycle
 from ._append_ledger import ledger_lock
 from ._artifact_io import json_bytes, read_artifact_bytes, require_plain, sha256, write_atomic_bytes
 from .contracts.common import Contract, SHA256, canonical_sha256
-from .observed_association import AggregateObserved, MAX_BYTES, ObservedViewAuthority, aggregate_observed
+from .observed_association import AggregateObserved, MAX_BYTES, ObservedViewAuthority, ReportObserved, aggregate_observed
+from .observed_grouped_summary import (AggregateGroupedObserved, GroupedObservedAuthority,
+                                      aggregate_grouped_observed, select_grouped_observed_evidence)
 
 _RECORD = "observed-association-approval.json"
 _MAX_RECORD = 16_384
@@ -30,6 +32,8 @@ _HEX32 = re.compile(r"[0-9a-f]{32}")
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 ProjectID = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
 Turn = Annotated[int, Field(ge=1, le=1_000_000)]
+ObservedPlan = Annotated[AggregateObserved | AggregateGroupedObserved, Field(discriminator="action")]
+_PLAN = TypeAdapter(ObservedPlan)
 
 
 class DescriptionSourceProof(Contract, frozen=True):
@@ -52,7 +56,7 @@ class ObservedRoleSelection(Contract, frozen=True):
     """Private host input, to be built from an authenticated accepted role receipt."""
     request_sha256: SHA256
     response_sha256: SHA256
-    plan: AggregateObserved
+    plan: ObservedPlan
 
 
 class ObservedOffer(Contract, frozen=True):
@@ -61,7 +65,7 @@ class ObservedOffer(Contract, frozen=True):
     expires_at: int
     offer_sha256: SHA256
     token: SHA256
-    plan: AggregateObserved
+    plan: ObservedPlan
 
 
 class _Record(Contract, frozen=True):
@@ -204,21 +208,43 @@ class ObservedApproval:
             self._source(current.source.view_sha256, current.source)
             self._save(current, status="approved", consent_sha256=current.acceptance_sha256)
 
-    def execute(self, *, turn: int, offer_sha256: str, plan: AggregateObserved, view: bytes, check_limits):
+    def execute(self, *, turn: int, offer_sha256: str, plan: ObservedPlan, view: bytes, check_limits):
         """Consume before aggregating, never return a reusable work authority to the caller."""
-        if type(plan) is not AggregateObserved:
+        if type(plan) not in {AggregateObserved, AggregateGroupedObserved}:
             raise ValueError("observed_role_selection_required")
-        plan = AggregateObserved.model_validate_json(plan.model_dump_json())
+        plan = _PLAN.validate_json(plan.model_dump_json())
         check_limits()
         with self._locked():
             current = self._active(status="approved", turn=turn, offer_sha256=offer_sha256)
             if plan != current.selection.plan or _view_digest(view) != current.source.view_sha256:
                 raise PermissionError("observed_approval_scope_mismatch")
             source = self._source(current.source.view_sha256, current.source)
-            authority = ObservedViewAuthority(scope=source.scope, project_id=source.project_id,
-                                              claim_sha256=source.claim_sha256, consent_sha256=current.consent_sha256,
-                                              view_sha256=source.view_sha256, clock=plan.clock, measure=plan.measure,
-                                              start=plan.start, end=plan.end, basis=plan.basis)
+            authority, perform = self._execution_binding(current, source, plan)
             self._save(current, status="consumed")
-        return aggregate_observed(plan, authority=authority, project_id=self.project.name,
-                                  view=view, check_limits=check_limits)
+        return perform(plan, authority=authority, project_id=self.project.name, view=view, check_limits=check_limits)
+
+    @staticmethod
+    def _execution_binding(current, source, plan):
+        facts = dict(scope=source.scope, project_id=source.project_id, claim_sha256=source.claim_sha256,
+                     consent_sha256=current.consent_sha256, view_sha256=source.view_sha256)
+        if type(plan) is AggregateGroupedObserved:
+            authority = GroupedObservedAuthority(**facts, plan_sha256=canonical_sha256(plan.model_dump(mode="json")))
+            return authority, aggregate_grouped_observed
+        authority = ObservedViewAuthority(**facts, clock=plan.clock, measure=plan.measure,
+                                          start=plan.start, end=plan.end, basis=plan.basis)
+        return authority, aggregate_observed
+
+    def select_grouped_report(self, *, turn: int, offer_sha256: str, request: ReportObserved, records):
+        """Read a completed host record, never retry or re-open a study."""
+        if type(request) is not ReportObserved:
+            raise ValueError("observed_role_selection_required")
+        request = ReportObserved.model_validate_json(request.model_dump_json())
+        with self._locked():
+            current = self._load()
+            if (current is None or current.status != "consumed" or type(turn) is not int or current.turn != turn
+                    or not _exact_hex(offer_sha256) or not compare_digest(current.offer_sha256, offer_sha256)
+                    or type(current.selection.plan) is not AggregateGroupedObserved):
+                raise PermissionError("observed_group_report_not_bound")
+            source = self._source(current.source.view_sha256, current.source)
+            authority, _ = self._execution_binding(current, source, current.selection.plan)
+        return select_grouped_observed_evidence(request, authority=authority, records=records)
