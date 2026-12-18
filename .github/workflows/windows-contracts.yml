@@ -2,6 +2,7 @@
 name: Windows contracts
 'on':
   push:
+    branches-ignore: ['qa/ubuntu-stock-guard-preflight']
   pull_request:
   workflow_dispatch:
 
