@@ -14,10 +14,11 @@ from pathlib import Path
 import re
 import stat
 from tempfile import NamedTemporaryFile
+from threading import Lock
 from time import time_ns
 
 from ._append_ledger import ledger_lock
-from ._artifact_io import json_bytes, require_plain
+from ._artifact_io import json_bytes, read_artifact_bytes, read_json, require_plain
 
 VERSION = "studio-clarification.v1"
 MAX_QUESTION = 32_768
@@ -120,6 +121,11 @@ class PendingClarification:
 
 def _publish_new(path, raw):
     """Publish a complete 0600 file without replacing an existing path."""
+    if os.name == "nt":
+        from . import dot_windows_private
+
+        dot_windows_private.write_new_bytes(path, raw)
+        return
     temporary = None
     try:
         with NamedTemporaryFile(dir=path.parent, prefix=".clarification-", delete=False) as stream:
@@ -137,6 +143,65 @@ def _publish_new(path, raw):
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
+
+
+@dataclass(frozen=True)
+class _ReleasedClarification:
+    turn: int
+    expires_ms: int
+    claim_sha256: str
+    reply_sha256: str
+    consumed: bool = False
+
+
+# Intentionally not persisted: the opted-in Dot server and its worker must
+# be co-located. A restart loses release authority rather than trusting a file
+# that could have been published just before an error or cancellation.
+_release_lock = Lock()
+_released: dict[Path, _ReleasedClarification] = {}
+
+
+def clear_clarification_release(project: Path):
+    with _release_lock:
+        _released.pop(project, None)
+
+
+def _read_clarification_record(path):
+    if os.name == "nt":
+        from . import dot_windows_private
+
+        return dot_windows_private.read_bytes(path, limit=16_384)
+    return read_artifact_bytes(path, limit=16_384)
+
+
+def read_verified_clarification(project: Path, turn: int):
+    """Worker-side release fence; must not treat an unverified file as a reply."""
+    with ledger_lock(project / "hosted-clarification"):
+        with _release_lock:
+            release = _released.get(project)
+        if release is None:
+            return None
+        if (project / "cancel").exists() or (not release.consumed and time_ns() // 1_000_000 >= release.expires_ms):
+            clear_clarification_release(project)
+            return None
+        _check(_sha(_read_clarification_record(project / CLAIM)) == release.claim_sha256)
+        reply = project / f"reply-{turn}.json"
+        if release.turn < turn:
+            # A previously consumed clarification cannot grant, replace or
+            # reinterpret a distinct subsequent ordinary/approval reply.
+            _check(release.consumed)
+            return read_json(reply)
+        _check(turn == release.turn and not release.consumed)
+        raw = _read_clarification_record(reply)
+        _check(_sha(raw) == release.reply_sha256)
+        answer = _object(raw)
+        _check(_keys(answer, ("text",)) and _text(answer["text"], MAX_ANSWER))
+        with _release_lock:
+            _check(_released.get(project) is release)
+            _released[project] = _ReleasedClarification(
+                release.turn, release.expires_ms, release.claim_sha256, release.reply_sha256, consumed=True)
+        return answer
+
 
 
 def submit_clarification(project: Path, *, question_raw: bytes, answer_raw: bytes, expected_scope: dict,
@@ -177,7 +242,7 @@ def submit_clarification(project: Path, *, question_raw: bytes, answer_raw: byte
         # Scope/run/question/answer and human identity proof must all match; no default verifier.
         _check(verify_authenticated_answer(question_raw, answer_raw, expected_scope) is True)
         # Recheck expiry after external authentication, before publishing any file.
-        parse_question(question_raw, expected_scope=expected_scope, now_ms=time_ns() // 1_000_000)
+        question = parse_question(question_raw, expected_scope=expected_scope, now_ms=time_ns() // 1_000_000)
         _check(read_pending() == pending)
         destination = project / f"reply-{received['turn']}.json"
         try:
@@ -193,9 +258,15 @@ def submit_clarification(project: Path, *, question_raw: bytes, answer_raw: byte
                  "answer_packet_sha256": _sha(answer_raw),
                  "human_authorization_sha256": received["human_authorization_sha256"],
                  "posted_text_sha256": _sha(text.encode("utf-8")), "turn": received["turn"]}
+        claim_raw, reply_raw = json_bytes(claim), json_bytes({"text": text})
         try:
-            _publish_new(project / CLAIM, json_bytes(claim))
-            # Any failure after the claim is ambiguous and permanent for this project.
-            _publish_new(destination, json_bytes({"text": text}))
+            _publish_new(project / CLAIM, claim_raw)
+            # Failure after the claim is ambiguous and permanent for the project.
+            _publish_new(destination, reply_raw)
         except OSError:
             raise ClarificationRejected("Hosted consultation clarification publication uncertain; do not retry.") from None
+        _check(not (project / "cancel").exists() and time_ns() // 1_000_000 < question["expires_ms"])
+        with _release_lock:
+            _check(project not in _released)
+            _released[project] = _ReleasedClarification(received["turn"], question["expires_ms"],
+                                                       _sha(claim_raw), _sha(reply_raw))

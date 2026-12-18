@@ -204,8 +204,21 @@ class _Session:
         self.publish(status="waiting", turn=turn, waiting_since=time(), **changes)
         waiting = monotonic()
         reply = self.project / f"reply-{turn}.json"
-        while not reply.exists():
+        from .hosted_clarification import CLAIM, read_verified_clarification
+
+        verified = None
+        while True:
             self.check_cancel()
+            if reply.exists():
+                # A typed claim exists before its reply is ever published.
+                # The old reader cannot consume that reply during ACL checks.
+                if not os.path.lexists(self.project / CLAIM):
+                    break
+                if type(self) is not _DotSearchSession:
+                    raise _Stopped("확인된 상담 답변은 원래 Dot 실행에서만 받을 수 있어요.")
+                verified = read_verified_clarification(self.project, turn)
+                if verified is not None:
+                    break
             sleep(0.2)
         self.check_cancel()
         paused = monotonic() - waiting
@@ -213,7 +226,7 @@ class _Session:
             self.deadline += paused
         self.publish(status="running", offer=False, waiting_since=None,
                      waited_seconds=self.state.get("waited_seconds", 0) + paused)
-        return read_json(reply)
+        return read_json(reply) if verified is None else verified
 
     def overview(self, tables, feedback="", *, confirmed_history=False):
         self.publish(reviewing=True)
@@ -587,6 +600,10 @@ def run(project, settings, *, prior_intake=None, dot_transport=None):
                 # Reporting must not mask the original failure, including disk exhaustion.
                 state["diagnostic"]["report_error"] = type(report_error).__name__
     state.update(ended=time(), offer=False)
+    if dot_transport is not None:
+        from .hosted_clarification import clear_clarification_release
+
+        clear_clarification_release(project)
     atomic_json(project / "state.json", state)
     return 1 if state["status"] == "failed" else 0
 

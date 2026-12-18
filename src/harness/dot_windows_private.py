@@ -287,6 +287,36 @@ def write_bytes(path, data):
             staging.unlink(missing_ok=True)
 
 
+def write_new_bytes(path, data):
+    """Publish a protected NTFS record atomically, without replacing any path."""
+    if type(data) is not bytes or not data:
+        raise ValueError("A private Dot record must contain bytes.")
+    path = _local(path)
+    with private_directory(path.parent):
+        staging = path.with_name(".clarification-" + uuid4().hex)
+        created = False
+        try:
+            # CREATE_NEW sets TokenUser and a protected user/SYSTEM DACL.
+            # The stock opener verifies ACL, file type and link count on this
+            # handle before any bytes are written or a target is published.
+            with _open_private_file(staging, new=True) as (stream, _):
+                created = True
+                if stream.write(data) != len(data):
+                    raise _winerror()
+                stream.flush()
+                os.fsync(stream.fileno())
+            # A hard link preserves the verified file object and DACL. It
+            # never replaces an existing name. Do not retry a failed link.
+            os.link(staging, path)
+        finally:
+            if created:
+                staging.unlink(missing_ok=True)
+        # The stock reader requires one remaining link and the protected DACL.
+        # Never erase the target if verification/cleanup failed: it may be a claim.
+        if read_bytes(path, limit=len(data)) != data:
+            raise _winerror()
+
+
 @contextmanager
 def pin_lock(path):
     if not os.path.lexists(path):

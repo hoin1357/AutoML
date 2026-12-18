@@ -14,7 +14,7 @@ import secrets
 import socket
 import sys
 import tempfile
-from threading import Barrier, Thread
+from threading import Barrier, Event, Thread
 from time import monotonic, sleep, time_ns
 from unittest.mock import patch
 from uuid import uuid4
@@ -68,6 +68,9 @@ def _probe_native(base):
         ordinary = native / "inherited"
         ordinary.mkdir()
         _denied(lambda: _verify_inherited(ordinary))
+        inherited_record = native / "inherited-record.json"
+        inherited_record.write_bytes(b'{"authorized":false}')
+        assert not _strict_acl(inherited_record, b'{"authorized":false}')
         original = native / "reply-probe.json"
         events = []
         fsync = os.fsync
@@ -79,6 +82,7 @@ def _probe_native(base):
 
         def publish(source, target):
             assert events[-1] == "real-file-fsync"
+            assert _strict_acl(source, source.read_bytes())
             events.append("real-ntfs-link")
             link(source, target)
 
@@ -204,7 +208,27 @@ def _probe_http(storage, project):
                 together.wait(timeout=5)
                 return _http(port, route, raw=answer_raw, cookie=value)
 
-            results = list(pool.map(deliver, range(3)))
+            at_final_check, allow_final_check = Event(), Event()
+            checked_read = private.read_bytes
+            reply_path = project / "reply-2.json"
+
+            def block_final_acl(path, *, limit):
+                if path == reply_path and not at_final_check.is_set():
+                    at_final_check.set()
+                    assert allow_final_check.wait(5)
+                return checked_read(path, limit=limit)
+
+            # The actual name is already visible while the publisher's final
+            # checker is blocked. The worker must remain in the same wait.
+            with patch.object(private, "read_bytes", block_final_acl):
+                pending_http = [pool.submit(deliver, index) for index in range(3)]
+                try:
+                    assert at_final_check.wait(5) and reply_path.exists()
+                    sleep(0.35)
+                    assert not ready.done()
+                finally:
+                    allow_final_check.set()
+                results = [result.result(timeout=8) for result in pending_http]
             assert sorted(result[0] for result in results) == [200, 409, 409]
             assert json.loads(next(result[2] for result in results if result[0] == 200)) == {"ok": True}
             expected = answer["answer_text"].strip()
@@ -223,9 +247,49 @@ def _probe_http(storage, project):
             server.should_exit = True
             thread.join(timeout=8)
         assert not thread.is_alive()
+    lane.clear_clarification_release(project)
     _status("stock worker wait, authenticated loopback: one physical reply, two denials, no model or evaluation")
     claim, reply = project / lane.CLAIM, project / "reply-2.json"
     return _strict_acl(claim, claim.read_bytes()), _strict_acl(reply, reply.read_bytes())
+
+
+def _probe_failed_claim(project, *, leave_visible_reply):
+    _, context, _, answer_raw = _question(project, "8" * 32)
+    pending = lane.PendingClarification(context.question_raw, "waiting", False, "ask_questions")
+    reply = project / "reply-2.json"
+    claim = project / lane.CLAIM
+
+    def submit():
+        lane.submit_clarification(
+            project, question_raw=context.question_raw, answer_raw=answer_raw,
+            expected_scope=context.expected_scope, read_pending=lambda: pending,
+            verify_authenticated_answer=context.verify_authenticated_answer, max_clarifications=1,
+        )
+
+    publish = lane._publish_new
+
+    def interrupt(path, raw):
+        if path != reply:
+            return publish(path, raw)
+        assert _strict_acl(claim, claim.read_bytes())
+        if leave_visible_reply:
+            publish(path, raw)
+        raise OSError("Synthetic interruption around reply publication, after the actual native claim")
+
+    with patch.object(lane, "_publish_new", interrupt):
+        _denied(submit, lane.ClarificationRejected)
+    before = claim.stat()
+    raw = claim.read_bytes()
+    assert read_json(claim)["answer_packet_sha256"] == _sha(answer_raw)
+    assert _strict_acl(claim, raw)
+    assert reply.exists() is leave_visible_reply
+    if leave_visible_reply:
+        assert _strict_acl(reply, reply.read_bytes())
+    assert lane.read_verified_clarification(project, 2) is None
+    _denied(submit, lane.ClarificationRejected)
+    assert os.path.samestat(before, claim.stat()) and claim.read_bytes() == raw
+    assert not list(project.glob(".clarification-*"))
+    _status("uncertain reply retains native protected claim and cannot release or reapply")
 
 
 def main():
@@ -246,6 +310,10 @@ def main():
                 with private.private_directory(root / "projects", create=True, parent_private=True) as storage:
                     with private.private_directory(storage / uuid4().hex, create=True, parent_private=True) as project:
                         claim_acl, reply_acl = _probe_http(storage, project)
+                    stage = "failed-claim retention and final verification fence"
+                    for visible in (False, True):
+                        with private.private_directory(storage / uuid4().hex, create=True, parent_private=True) as project:
+                            _probe_failed_claim(project, leave_visible_reply=visible)
             if not all((fs_acl, claim_acl, reply_acl)):
                 print("GATE: strict private file ACL probe/link/claim/reply must use the stock protected file policy.", flush=True)
                 print(f"verified protected ACL: link={fs_acl} claim={claim_acl} reply={reply_acl}", flush=True)
