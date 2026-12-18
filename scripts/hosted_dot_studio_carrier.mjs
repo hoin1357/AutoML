@@ -15,6 +15,8 @@ export const MAX_RESPONSE = 262_144;
 export const OUTBOUND_BYTES = 705_024;
 export const INBOUND_BYTES = 354_304;
 export const MAX_FRAME = OUTBOUND_BYTES + 4096;
+const MAX_REPORT_FILE = 131_072;
+const MAX_REPORT_ARCHIVE = 352_000;
 const allowedRoles = new Set(["consultation", "ontology", "ontology_preview", "split_designer",
   "ontology_search_eda", "model_design", "model_lab_advisor", "customer_report"]);
 const stopReasons = new Set(["startup_failed", "await_operator", "operator_declined", "deadline",
@@ -36,7 +38,9 @@ export function base64(value, maxBytes) {
 }
 
 export function scopeFrom(config, commit, runId, attempt) {
-  check(keys(config, "expiresAt,maxCalls,maxOperatorReplies,maxSeconds,nonce,pinned,version")
+  const optIn = Object.hasOwn(config ?? {}, "reportDelivery");
+  check(keys(config, `expiresAt,maxCalls,maxOperatorReplies,maxSeconds,nonce,pinned${optIn ? ",reportDelivery" : ""},version`)
+    && (!optIn || typeof config.reportDelivery === "boolean")
     && Number.isSafeInteger(config.maxOperatorReplies) && config.maxOperatorReplies >= 0 && config.maxOperatorReplies <= 1
     && config.version === "hosted-dot-studio.v1" && ticketPattern.test(config.nonce)
     && Number.isSafeInteger(config.expiresAt) && config.expiresAt > Date.now()
@@ -46,7 +50,8 @@ export function scopeFrom(config, commit, runId, attempt) {
     && keys(config.pinned, "encryption,signature") && /^[a-f0-9]{40}$/.test(commit)
     && Number.isSafeInteger(runId) && runId > 0 && attempt === 1);
   return { repository: REPO, commit, runId, attempt, nonce: config.nonce,
-    maxCalls: config.maxCalls + config.maxOperatorReplies, expiresAt: config.expiresAt };
+    maxCalls: config.maxCalls + config.maxOperatorReplies, expiresAt: config.expiresAt,
+    ...(config.reportDelivery === true ? { reportDelivery: true } : {}) };
 }
 
 export function scopeForEnv(config, env) {
@@ -108,6 +113,31 @@ function reportFacts(evidence) {
       value === null || (Number.isSafeInteger(value) && value >= 0 && value <= 1_000_000));
 }
 
+// Reusable at both ends. Returns exact bytes, never rendered/reserialized reports.
+export function reportPacket(raw, reportSha256, reportBytes) {
+  check(Buffer.isBuffer(raw) && raw.length > 0 && raw.length <= MAX_REPORT_ARCHIVE);
+  const packet = JSON.parse(utf8(raw));
+  check(Buffer.from(JSON.stringify(packet)).equals(raw)
+    && keys(packet, "files,version") && packet.version === "hosted-studio-report.v1"
+    && keys(packet.files, "customer_report.json,customer_report.md"));
+  const decoded = {};
+  for (const name of ["customer_report.json", "customer_report.md"]) {
+    const file = packet.files[name];
+    check(keys(file, "base64,bytes,sha256") && Number.isSafeInteger(file.bytes)
+      && file.bytes > 0 && file.bytes <= MAX_REPORT_FILE && hex64.test(file.sha256));
+    const payload = base64(file.base64, MAX_REPORT_FILE);
+    check(payload.length === file.bytes && sha256hex(payload) === file.sha256);
+    utf8(payload); // Exact byte preservation with a text-only delivery boundary.
+    if (name === "customer_report.json") {
+      check(file.sha256 === reportSha256 && file.bytes === reportBytes);
+      const original = JSON.parse(utf8(payload));
+      check(original && typeof original === "object" && !Array.isArray(original));
+    }
+    decoded[name] = payload;
+  }
+  return decoded;
+}
+
 function searchFacts(search) {
   return keys(search, "completed_search_fits,completed_search_folds,last_search_attempt,selected_candidate")
     && typeof search.selected_candidate === "boolean" && searchAttempts.has(search.last_search_attempt)
@@ -162,7 +192,7 @@ export function githubInbox(scope, token, fetcher = fetch, pauseMs = 2500) {
 
 export function toolkitUploader(client, root = tmpdir()) {
   return async (name, cipher) => {
-    check(/^dot-[a-f0-9]{32}-a1-[1-9][0-9]*$/.test(name) && Buffer.isBuffer(cipher)
+    check(/^dot-[a-f0-9]{32}-a1-(?:[1-9][0-9]*|report)$/.test(name) && Buffer.isBuffer(cipher)
       && cipher.length > 0 && cipher.length <= OUTBOUND_BYTES);
     const dir = await mkdtemp(join(root, "dot-cipher-"));
     try {
@@ -170,6 +200,7 @@ export function toolkitUploader(client, root = tmpdir()) {
       await writeFile(fullPath, cipher, { flag: "wx", mode: 0o600 });
       const receipt = await client.uploadArtifact(name, [fullPath], dir, { retentionDays: 1, compressionLevel: 0 });
       check(Number.isSafeInteger(receipt.id) && receipt.id > 0 && hex64.test(receipt.digest ?? ""));
+      return { id: receipt.id, digest: receipt.digest };
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -179,7 +210,7 @@ export function toolkitUploader(client, root = tmpdir()) {
 export function createCarrier(config, scope, { upload, readInbox }) {
   const codec = runnerCodec(scope, config.pinned);
   const deadline = Math.min(scope.expiresAt, Date.now() + config.maxSeconds * 1000);
-  let count = 0, turns = 0, operatorReplies = 0, active = false, failed = false, project;
+  let count = 0, turns = 0, operatorReplies = 0, active = false, failed = false, project, reportExport;
   const approvedTurns = new Set();
   return {
     get deadline() { return deadline; },
@@ -229,7 +260,8 @@ export function createCarrier(config, scope, { upload, readInbox }) {
     finish(frame) {
       const reason = Object.hasOwn(frame ?? {}, "stopReason");
       const search = Object.hasOwn(frame ?? {}, "search");
-      const fields = `calls,evidence,officialEvaluation,op,operatorReplies,phase,reportCreated${search ? ",search" : ""},status${reason ? ",stopReason" : ""}`;
+      const report = Object.hasOwn(frame ?? {}, "reportArchiveBase64");
+      const fields = `calls,evidence,officialEvaluation,op,operatorReplies,phase${report ? ",reportArchiveBase64" : ""},reportCreated${search ? ",search" : ""},status${reason ? ",stopReason" : ""}`;
       check(!active && !failed && keys(frame, fields)
         && (!reason || (frame.status !== "reported" && stopReasons.has(frame.stopReason)))
         && (!search || searchFacts(frame.search))
@@ -237,12 +269,38 @@ export function createCarrier(config, scope, { upload, readInbox }) {
         && frame.officialEvaluation === false && (frame.evidence === null || (frame.reportCreated && reportFacts(frame.evidence)))
         && typeof frame.reportCreated === "boolean" && ["reported", "stopped", "failed"].includes(frame.status)
         && ["startup", "intake", "consultation", "awaiting_user", "ontology", "split", "search", "report", "unknown"].includes(frame.phase)
-        && (frame.status !== "reported" || (turns > 0 && frame.reportCreated)));
+        && (frame.status !== "reported" || (turns > 0 && frame.reportCreated))
+        && (!report || (scope.reportDelivery && frame.status === "reported" && frame.evidence !== null)));
       failed = true; // Terminal; never reopen.
+      if (report) {
+        try {
+          const raw = base64(frame.reportArchiveBase64, MAX_REPORT_ARCHIVE);
+          const { report_sha256, report_bytes } = frame.evidence;
+          reportPacket(raw, report_sha256, report_bytes);
+          reportExport = codec.sealReport(raw, report_sha256);
+        } catch {
+          // Malformed delivery cannot change the valid app terminal verdict or escape by stdout.
+          reportExport = undefined;
+        }
+      }
       return { calls: turns, operatorReplies, status: frame.status, phase: frame.phase,
         reportCreated: frame.reportCreated, evidence: frame.evidence, officialEvaluation: false,
         actualModelVerified: false, usageVerified: false,
         ...(reason ? { stopReason: frame.stopReason } : {}), ...(search ? { search: frame.search } : {}) };
+    },
+    async publishReport() {
+      if (!scope.reportDelivery) return null;
+      const packet = reportExport;
+      reportExport = null; // Any outcome consumes the one upload opportunity.
+      if (!packet || Date.now() + 5000 >= deadline) return { status: "not_delivered" };
+      try {
+        const result = await upload(packet.name, packet.blob);
+        check(Date.now() < deadline && Number.isSafeInteger(result?.id) && result.id > 0 && hex64.test(result.digest));
+        return { status: "encrypted", name: packet.name, artifactId: result.id,
+          archiveSha256: result.digest, envelopeSha256: sha256hex(packet.blob) };
+      } catch {
+        return { status: "not_delivered" };
+      }
     },
   };
 }

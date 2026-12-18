@@ -160,3 +160,21 @@ def test_terminal_rejects_new_raw_fields_and_unverified_types_before_output():
         with pytest.raises(BridgeStopped):
             carrier.finish(calls=0, status="failed", report_created=False, **invalid)
     assert output.getvalue() == b""
+
+
+def test_optional_report_archive_only_passes_private_pipe_of_an_actual_report_frame():
+    output = BytesIO()
+    carrier = PipeCarrier(BytesIO(), output)
+    synthetic = b'{"private_fixture":"preserved only inside the input pipe"}'
+    facts = {"report_sha256": "a" * 64, "report_bytes": 24, "holdout_scored": False, "selected_candidate": False,
+             "completed_search_fits": None, "completed_search_folds": None}
+    for status, created, evidence, raw in (
+            ("stopped", False, None, synthetic), ("reported", True, None, synthetic),
+            ("reported", True, facts, b"x" * 352_001)):
+        with pytest.raises(BridgeStopped):
+            carrier.finish(calls=1, status=status, report_created=created, evidence=evidence, report_archive=raw)
+    assert output.getvalue() == b""
+    carrier.finish(calls=1, status="reported", phase="report", report_created=True, evidence=facts,
+                   report_archive=synthetic)
+    frame = json.loads(output.getvalue())
+    assert frame["evidence"] == facts and base64.b64decode(frame["reportArchiveBase64"], validate=True) == synthetic

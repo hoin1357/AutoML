@@ -1,6 +1,7 @@
 """Credential-free child: one bounded, development-only run of actual Studio."""
 
 import argparse
+from base64 import b64encode
 from concurrent.futures import Future
 from contextlib import redirect_stderr, redirect_stdout, suppress
 from http.cookiejar import CookieJar
@@ -11,6 +12,7 @@ import os
 from pathlib import Path
 from queue import Empty, Queue
 import re
+import stat
 import sys
 from threading import Thread
 from time import monotonic, time
@@ -32,6 +34,7 @@ _GOAL = (
 )
 _MAX_CALLS, _MAX_SECONDS, _FINALIZE_SECONDS = 18, 900, 15
 _MAX_OFFER_BYTES, _MAX_REPORT_BYTES = 32_768, 4_000_000
+_REPORT_DELIVERY_LIMIT = 128 * 1024
 _CREDENTIALS = frozenset({
     "GITHUB_TOKEN", "GH_TOKEN", "GITHUB_PAT", "ACTIONS_RUNTIME_TOKEN",
     "ACTIONS_ID_TOKEN_REQUEST_TOKEN", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "CODEX_ACCESS_TOKEN",
@@ -271,6 +274,42 @@ def _report_evidence(project, search):
                 "selected_candidate", "completed_search_fits", "completed_search_folds")}}
 
 
+def _report_archive(project, *, status, report_created, evidence):
+    """Only opt in to an exact app-produced pair; never rerender or expose paths."""
+    if (os.environ.get("AUTOML_HOSTED_REPORT_DELIVERY") != "1" or status != "reported"
+            or report_created is not True or not isinstance(evidence, dict)
+            or evidence.get("holdout_scored") is not False):
+        return None
+    size, digest = evidence.get("report_bytes"), evidence.get("report_sha256")
+    if (type(size) is not int or not 0 < size <= _REPORT_DELIVERY_LIMIT
+            or not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)):
+        return None
+
+    from harness._artifact_io import ArtifactIntegrityError, read_artifact_bytes, require_plain
+
+    run = project / "run"
+    report = run / "08_report"
+    try:
+        for folder in (project, run, report):
+            if not stat.S_ISDIR(require_plain(folder).st_mode):
+                return None
+        app_json = read_artifact_bytes(report / "customer_report.json", limit=_REPORT_DELIVERY_LIMIT)
+        if len(app_json) != size or sha256(app_json).hexdigest() != digest:
+            return None
+        app_md = read_artifact_bytes(report / "customer_report.md", limit=_REPORT_DELIVERY_LIMIT)
+        # Validate text without altering app bytes, including newline or spacing.
+        app_json.decode("utf-8", errors="strict")
+        app_md.decode("utf-8", errors="strict")
+    except (OSError, ValueError, ArtifactIntegrityError):
+        return None
+    files = {
+        name: {"sha256": sha256(raw).hexdigest(), "bytes": len(raw), "base64": b64encode(raw).decode("ascii")}
+        for name, raw in (("customer_report.md", app_md), ("customer_report.json", app_json))
+    }
+    return json.dumps({"version": "hosted-studio-report.v1", "files": files},
+                      sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
 def _stop_reason(status, *, host, pipeline, search):
     if status == "reported":
         return None
@@ -335,24 +374,61 @@ def _verdict(project, *, awaiting_user=False):
     return status, False, phase
 
 
-def _run(carrier, source, directory, limits):
+_UCI = "uci-dry-bean"
+_EIA = "eia-hst-retrospective"
+_EIA_GOAL = (
+    "공개된 EIA HST 과거 기록 안에서 날짜·시각과 당시 기록된 Demand 사이의 관계만 개발 자료로 알아보고 싶어요. "
+    "입력은 달력·시각 정보만 써 주세요. 같은 시간의 다른 실측값이나 정정값은 입력으로 사용하지 않아요. "
+    "미래 수요나 운영 상황을 예측하거나 공식 평가 점수를 내는 목적이 아니에요."
+)
+
+def _verify_eia_input(project):
+    import csv
+    import hosted_dot_eia_source as eia
+    from harness.studio_desktop import input_name
+
+    meta = _read_object(project / "meta.json")
+    p = meta.get("profile", {})
+    table = project / "input.csv"
+    if (meta.get("provider") != "dot_assisted" or meta.get("search_only") is not True
+            or meta.get("public_research") is not False or meta.get("max_tokens") is not None
+            or meta.get("model") != "gpt-6.2-astra" or meta.get("effort") != "ultra"
+            or meta.get("message") != _EIA_GOAL or p.get("filename") != eia.CSV_NAME
+            or input_name(p) != "input.csv" or p.get("rows") != eia.ROWS or p.get("warnings") != []
+            or file_digest(table, exact_size=eia.CSV_BYTES) != eia.CSV_SHA256):
+        raise ValueError("Studio import did not preserve the pinned retrospective view and customer scope.")
+    with table.open("r", encoding="utf-8", newline="") as stream:
+        header = next(csv.reader(stream, strict=True))
+    if len(header) != eia.WIDTH or header != p.get("columns"):
+        raise ValueError("Unexpected retrospective table schema.")
+
+def _approved_study(study):
+    if study == _UCI:
+        return approve_source, _verify_application_input, _GOAL
+    if study == _EIA:
+        from hosted_dot_eia_source import approve_source as approve_eia
+        return approve_eia, _verify_eia_input, _EIA_GOAL
+    raise ValueError("No approved hosted study.")
+
+def _run(carrier, source, directory, limits, *, study=_UCI):
     from harness.broker import dot_assisted_transport as mailbox_io
     from harness.broker.hosted_dot_sidecar import supervise
     from harness.studio_dot_assisted import run
 
     calls, expiry, seconds, operator_limit = limits
+    _, verify_input, customer_goal = _approved_study(study)
     ready = Queue(maxsize=1)
 
     def on_ready(origin, launch, project, mailbox):
         # This runs before the worker can emit its first RoleContext.
-        _verify_application_input(project)
+        verify_input(project)
         ready.put_nowait((origin, launch, project, mailbox))
 
     task = Future()
 
     def execute():
         try:
-            task.set_result(run(directory, source, _GOAL, max_calls=calls, max_seconds=seconds, on_ready=on_ready))
+            task.set_result(run(directory, source, customer_goal, max_calls=calls, max_seconds=seconds, on_ready=on_ready))
         except BaseException as error:
             task.set_exception(error)
 
@@ -413,13 +489,16 @@ def _run(carrier, source, directory, limits):
     evidence = _report_evidence(project, search) if report_created else None
     if host is not None and status != "reported":
         status = "stopped"
+    archive = _report_archive(project, status=status, report_created=report_created, evidence=evidence)
     carrier.finish(calls=summary.calls, status=status, report_created=report_created,
                    phase=phase, official_evaluation=False, evidence=evidence,
-                   stop_reason=_stop_reason(status, host=host, pipeline=pipeline, search=search), search=search)
+                   stop_reason=_stop_reason(status, host=host, pipeline=pipeline, search=search), search=search,
+                   **({"report_archive": archive} if archive is not None else {}))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--study", choices=(_UCI, _EIA), default=_UCI)
     parser.add_argument("--source", required=True, type=Path)
     parser.add_argument("--work-dir", required=True, type=Path)
     args = parser.parse_args()
@@ -436,7 +515,8 @@ def main():
             return 2
         try:
             limits = _runtime_limits()
-            source = approve_source(args.source)
+            verifier, _, _ = _approved_study(args.study)
+            source = verifier(args.source)
             directory = args.work_dir
             if (not directory.is_absolute() or directory.parent.resolve(strict=True) != directory.parent
                     or os.path.lexists(directory)):
@@ -446,7 +526,7 @@ def main():
                            official_evaluation=False, stop_reason="startup_failed")
             return 0
         try:
-            _run(carrier, source, directory, limits)
+            _run(carrier, source, directory, limits, study=args.study)
         except Exception:
             # On an unknown relay failure, do not invent a usage or reply count.
             return 2

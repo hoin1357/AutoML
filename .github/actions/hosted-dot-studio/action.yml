@@ -4,6 +4,10 @@ inputs:
   python:
     description: Path to the workflow's verified Windows Python in RUNNER_TEMP
     required: true
+  study:
+    description: Code-reviewed hosted study; not free-form URLs or prompts
+    required: false
+    default: uci-dry-bean
   source:
     description: Workflow-pinned verified staged source workbook or CSV in RUNNER_TEMP
     required: true

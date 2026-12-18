@@ -1,14 +1,14 @@
 // Trusted root only: the GitHub operator verifies exact independent run/artifact receipts before opening.
 // Plain app requests and raw model replies are never printed; keep them in the private host directory.
 import { constants as C } from "node:fs";
-import { lstat, open, realpath, writeFile } from "node:fs/promises";
+import { lstat, mkdir, open, realpath, writeFile } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { frames } from "../.github/actions/hosted-dot-studio/index.mjs";
-import { artifactName, prepareRoot, sha256hex } from "./hosted_dot_envelope.mjs";
+import { artifactName, prepareRoot, reportArtifactName, sha256hex } from "./hosted_dot_envelope.mjs";
 import { BRANCH, REPO, WORKFLOW, INBOUND_BYTES, OUTBOUND_BYTES, MAX_RESPONSE, appPacket, check,
-  inboxPath, operatorPacket, operatorDecision, scopeFrom } from "./hosted_dot_studio_carrier.mjs";
+  inboxPath, operatorPacket, operatorDecision, reportPacket, scopeFrom } from "./hosted_dot_studio_carrier.mjs";
 
 async function rawFile(path, cap) {
   const file = await open(path, C.O_RDONLY | C.O_NOFOLLOW | C.O_NONBLOCK);
@@ -26,12 +26,12 @@ async function rawFile(path, cap) {
 }
 
 export function rootHost(config, prepared) {
-  let scope, codec, current, count = 0, llmTurns = 0, operatorReplies = 0, project;
+  let scope, codec, current, count = 0, llmTurns = 0, operatorReplies = 0, project, reportOpened = false;
   const operatorTurns = new Set();
   return {
     open(receipt, blob) {
       const nextScope = scopeFrom(config, receipt.commit, receipt.runId, receipt.attempt);
-      check(!current && receipt.repository === REPO && receipt.branch === BRANCH
+      check(!current && !reportOpened && receipt.repository === REPO && receipt.branch === BRANCH
         && receipt.workflow === WORKFLOW && receipt.event === "push" && receipt.attempt === 1
         && /^[a-f0-9]{64}$/.test(receipt.archiveSha256) && /^[a-f0-9]{64}$/.test(receipt.envelopeSha256)
         && Buffer.isBuffer(blob) && blob.length <= OUTBOUND_BYTES && receipt.envelopeSha256 === sha256hex(blob)
@@ -57,6 +57,23 @@ export function rootHost(config, prepared) {
         appRequestSha256: opened.appRequestSha256, ticket: opened.ticket,
         ...(opened.operator ? { kind: "operator-offer", turn: app.turn, offerSha256: app.offer_sha256 }
           : { kind: "model-turn", role: app.role, schemaName: app.schema_name }) };
+    },
+    openReport(receipt, blob, expected) {
+      check(scope?.reportDelivery && !reportOpened && !current && llmTurns > 0
+        && expected?.status === "reported" && expected.reportCreated === true && expected.officialEvaluation === false
+        && expected.reportDelivery?.status === "encrypted" && expected.evidence?.holdout_scored === false
+        && receipt.repository === REPO && receipt.branch === BRANCH && receipt.workflow === WORKFLOW
+        && receipt.event === "push" && receipt.attempt === 1 && receipt.runId === scope.runId && receipt.commit === scope.commit
+        && receipt.name === reportArtifactName(scope) && expected.reportDelivery.name === receipt.name
+        && Number.isSafeInteger(receipt.artifactId) && receipt.artifactId > 0
+        && receipt.artifactId === expected.reportDelivery.artifactId
+        && /^[a-f0-9]{64}$/.test(receipt.archiveSha256) && receipt.archiveSha256 === expected.reportDelivery.archiveSha256
+        && /^[a-f0-9]{64}$/.test(receipt.envelopeSha256) && receipt.envelopeSha256 === expected.reportDelivery.envelopeSha256
+        && Buffer.isBuffer(blob) && blob.length <= OUTBOUND_BYTES && receipt.envelopeSha256 === sha256hex(blob));
+      reportOpened = true;
+      const { report_sha256, report_bytes } = expected.evidence;
+      const raw = codec.acceptReport(blob, receipt, report_sha256);
+      return reportPacket(raw, report_sha256, report_bytes);
     },
     reply(seq, raw) {
       check(current && !current.offer);
@@ -84,7 +101,8 @@ export function rootHost(config, prepared) {
 }
 
 async function main() {
-  check(process.platform === "linux" && [5, 6].includes(process.argv.length));
+  check(process.platform === "linux" && [5, 6, 7].includes(process.argv.length)
+    && (process.argv.length < 7 || process.argv[6] === "report"));
   const dir = resolve(process.argv[2]);
   const st = await lstat(dir);
   check(st.isDirectory() && st.uid === process.getuid() && !(st.mode & 0o077) && dir === await realpath(dir));
@@ -92,7 +110,8 @@ async function main() {
   const prepared = prepareRoot(nonce);
   const config = { version: "hosted-dot-studio.v1", nonce, expiresAt: Date.now() + 30 * 60_000,
     maxCalls: Number(process.argv[3]), maxSeconds: Number(process.argv[4]),
-    maxOperatorReplies: Number(process.argv[5] ?? "0"), pinned: prepared.pinned };
+    maxOperatorReplies: Number(process.argv[5] ?? "0"), pinned: prepared.pinned,
+    ...(process.argv[6] === "report" ? { reportDelivery: true } : {}) };
   // Validate run-level config before printing the only pushable object. No private keys on disk.
   scopeFrom(config, "a".repeat(40), 1, 1);
   const host = rootHost(config, prepared);
@@ -109,6 +128,14 @@ async function main() {
         const response = summary.kind === "model-turn" ? join(dir, `response-${seq}.raw`) : undefined;
         await writeFile(request, raw, { flag: "wx", mode: 0o600 });
         console.log(JSON.stringify({ ...summary, request, response }));
+      } else if (frame.op === "open-report") {
+        const blob = await rawFile(join(dir, "out-report.cipher"), OUTBOUND_BYTES);
+        const files = host.openReport(frame.receipt, blob, frame.expected);
+        const output = join(dir, "verified-app-report");
+        await mkdir(output, { mode: 0o700 });
+        for (const [name, bytes] of Object.entries(files))
+          await writeFile(join(output, name), bytes, { flag: "wx", mode: 0o600 });
+        console.log(JSON.stringify({ kind: "verified-app-report", directory: output }));
       } else if (frame.op === "operator-decision") {
         check(frame.seq === seq);
         console.log(JSON.stringify(host.decision(seq++, frame.offerSha256, frame.choice)));

@@ -12,8 +12,7 @@ from time import monotonic, sleep, time
 from uuid import uuid4
 
 from ._artifact_io import ArtifactIntegrityError, require_plain, write_atomic_bytes, json_bytes
-from .studio_data import prepare_data
-from . import dot_windows_private, studio, studio_lifecycle, studio_worker
+from . import dot_windows_private, studio, studio_desktop, studio_lifecycle, studio_worker
 
 
 def _fresh_private_directory(path):
@@ -63,7 +62,8 @@ def _run(directory, source, goal, max_calls, max_seconds, on_ready):
     project = storage / project_id
     _new_child(storage)
     _new_child(project)
-    profile = prepare_data(source, project / "input.csv")
+    # Use the same bounded CSV/XLSX intake and storage decision as Studio web upload.
+    profile = studio_desktop.prepare_upload([source], project, desktop=False)
     profile.update(filename=source.name[:150], id=project_id)
     generation = uuid4().hex
     meta = dict(id=project_id, name="Dot 지원 · 개발 검증", filename=profile["filename"], profile=profile,

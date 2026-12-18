@@ -16,6 +16,8 @@ jobs:
       run:
         shell: pwsh
     env:
+      # Fixed in reviewed code (never a dispatch/request parameter). UCI remains the default.
+      AUTOML_APPROVED_STUDY: eia-hst-retrospective
       HARNESS_KITCHEN_BACKEND: windows_guarded
       PIP_CONFIG_FILE: 'nul'
       NPM_CONFIG_UPDATE_NOTIFIER: 'false'
@@ -73,13 +75,22 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & $python -I -m pip --isolated --disable-pip-version-check check
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-      - name: Stage only the exact approved UCI workbook, without publishing files
+      - name: Stage only the exact reviewed source, without publishing files
         id: source
         run: |
           $root = Join-Path $env:RUNNER_TEMP 'ds-live'
           $python = Join-Path $root 'venv/Scripts/python.exe'
-          $source = Join-Path $root 'Dry_Bean_Dataset.xlsx'
-          & $python -I -B scripts/hosted_dot_uci_source.py --output $source
+          switch ($env:AUTOML_APPROVED_STUDY) {
+            'uci-dry-bean' {
+              $source = Join-Path $root 'Dry_Bean_Dataset.xlsx'
+              & $python -I -B scripts/hosted_dot_uci_source.py --output $source
+            }
+            'eia-hst-retrospective' {
+              $source = Join-Path $root 'EIA-HST.Published-Hourly-Data.csv'
+              & $python -I -B scripts/hosted_dot_eia_source.py --output $source
+            }
+            default { throw 'No approved hosted study.' }
+          }
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "python=$python"
           Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "source=$source"
@@ -94,5 +105,6 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         with:
           python: ${{ steps.source.outputs.python }}
+          study: ${{ env.AUTOML_APPROVED_STUDY }}
           source: ${{ steps.source.outputs.source }}
           work-dir: ${{ steps.source.outputs.work_dir }}

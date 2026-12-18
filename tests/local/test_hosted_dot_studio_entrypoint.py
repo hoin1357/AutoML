@@ -179,3 +179,92 @@ def test_stop_reason_reports_actual_host_cutoff_not_an_inferred_fit_failure():
                                search=None) == "unknown"
     assert worker._stop_reason("failed", host=None, pipeline={"stages": {"design_run": {"status": "failed"}}},
                                search={"last_search_attempt": "failed"}) == "search_candidate_failed"
+
+
+def _fixture_report(project):
+    from hashlib import sha256
+
+    folder = project / "run" / "08_report"
+    folder.mkdir(parents=True)
+    body = b'{"recommendation_code":"search_only","holdout_scored":false}\r\n'
+    md = "# 합성 앱 보고서\r\n\r\n".encode("utf-8")
+    (folder / "customer_report.json").write_bytes(body)
+    (folder / "customer_report.md").write_bytes(md)
+    evidence = {"holdout_scored": False, "report_bytes": len(body), "report_sha256": sha256(body).hexdigest()}
+    return folder, body, md, evidence
+
+
+def test_hosted_report_archive_keeps_exact_app_bytes_and_bound_digest(tmp_path, monkeypatch):
+    import base64
+    import json
+    from hashlib import sha256
+
+    folder, body, md, evidence = _fixture_report(tmp_path)
+    # The app's other emitted assets must never be included in this delivery.
+    (folder / "customer_report.html").write_bytes(b"<html>not transported</html>")
+    monkeypatch.setenv("AUTOML_HOSTED_REPORT_DELIVERY", "1")
+    raw = worker._report_archive(tmp_path, status="reported", report_created=True, evidence=evidence)
+    archive = json.loads(raw)
+    assert set(archive) == {"version", "files"}
+    assert archive["version"] == "hosted-studio-report.v1"
+    assert set(archive["files"]) == {"customer_report.json", "customer_report.md"}
+    for name, exact in (("customer_report.json", body), ("customer_report.md", md)):
+        file = archive["files"][name]
+        assert set(file) == {"sha256", "bytes", "base64"}
+        assert file["bytes"] == len(exact)
+        assert file["sha256"] == sha256(exact).hexdigest()
+        assert base64.b64decode(file["base64"], validate=True) == exact
+
+
+@pytest.mark.parametrize("enabled,status,created", [(None, "reported", True), ("0", "reported", True),
+                                                    ("true", "reported", True), ("1", "stopped", True),
+                                                    ("1", "reported", False)])
+def test_hosted_report_archive_does_not_read_if_not_enabled_and_reported(tmp_path, monkeypatch, enabled, status, created):
+    from harness import _artifact_io
+
+    _, _, _, evidence = _fixture_report(tmp_path)
+    if enabled is None:
+        monkeypatch.delenv("AUTOML_HOSTED_REPORT_DELIVERY", raising=False)
+    else:
+        monkeypatch.setenv("AUTOML_HOSTED_REPORT_DELIVERY", enabled)
+
+    def unexpected_read(*_args, **_kwargs):
+        raise AssertionError("Report files must remain untouched.")
+
+    monkeypatch.setattr(_artifact_io, "read_artifact_bytes", unexpected_read)
+    assert worker._report_archive(tmp_path, status=status, report_created=created, evidence=evidence) is None
+
+
+@pytest.mark.parametrize("damage", ("json_digest", "json_over_cap", "md_over_cap", "md_missing",
+                                    "md_non_utf8", "non_development_evidence", "bool_size"))
+def test_hosted_report_archive_omits_partial_corrupted_or_unbound_pair(tmp_path, monkeypatch, damage):
+    folder, body, _, evidence = _fixture_report(tmp_path)
+    monkeypatch.setenv("AUTOML_HOSTED_REPORT_DELIVERY", "1")
+    if damage == "json_digest":
+        (folder / "customer_report.json").write_bytes(body.replace(b"false", b"true "))
+    elif damage == "json_over_cap":
+        evidence["report_bytes"] = worker._REPORT_DELIVERY_LIMIT + 1
+    elif damage == "md_over_cap":
+        (folder / "customer_report.md").write_bytes(b"A" * (worker._REPORT_DELIVERY_LIMIT + 1))
+    elif damage == "md_missing":
+        (folder / "customer_report.md").unlink()
+    elif damage == "md_non_utf8":
+        (folder / "customer_report.md").write_bytes(b"\xff")
+    elif damage == "non_development_evidence":
+        evidence["holdout_scored"] = True
+    else:
+        evidence["report_bytes"] = True
+    assert worker._report_archive(tmp_path, status="reported", report_created=True, evidence=evidence) is None
+
+
+def test_hosted_report_archive_rejects_indirect_report_directory(tmp_path, monkeypatch):
+    import os
+
+    if os.name != "posix":
+        pytest.skip("Synthetic link setup uses POSIX symlink fixture.")
+    folder, _, _, evidence = _fixture_report(tmp_path)
+    original = folder.with_name("not-the-app-report")
+    folder.rename(original)
+    folder.symlink_to(original, target_is_directory=True)
+    monkeypatch.setenv("AUTOML_HOSTED_REPORT_DELIVERY", "1")
+    assert worker._report_archive(tmp_path, status="reported", report_created=True, evidence=evidence) is None
