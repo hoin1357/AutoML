@@ -26,17 +26,26 @@ async function rawFile(path, cap) {
   }
 }
 
-export function rootHost(config, prepared, { verifyDirectOwnerAuthorization } = {}) {
-  // This private callback must inspect actual authenticated owner-message provenance.
-  // An answer body/hash, signed ciphertext or guessed decision is not human authority.
-  if (config?.version === "hosted-dot-studio.clarification.v1") {
-    check(typeof verifyDirectOwnerAuthorization === "function");
-  } else check(verifyDirectOwnerAuthorization === undefined);
+export function rootHost(config, prepared, { expectedRun, verifyDirectOwnerAuthorization } = {}) {
+  // The root must supply the independently verified authorized launch, not
+  // select a run by whichever same-repo artifact is opened first.
+  const liveClarification = config?.version === "hosted-dot-studio.clarification.v1";
+  let approvedRun;
+  if (liveClarification) {
+    check(expectedRun && typeof expectedRun === "object" && !Array.isArray(expectedRun)
+      && Object.keys(expectedRun).sort().join(",") === "attempt,commit,runId"
+      && typeof expectedRun.commit === "string" && /^[a-f0-9]{40}$/.test(expectedRun.commit)
+      && Number.isSafeInteger(expectedRun.runId) && expectedRun.runId > 0 && expectedRun.attempt === 1
+      && typeof verifyDirectOwnerAuthorization === "function");
+    approvedRun = Object.freeze({ commit: expectedRun.commit, runId: expectedRun.runId, attempt: 1 });
+  } else check(expectedRun === undefined && verifyDirectOwnerAuthorization === undefined);
   let scope, codec, current, count = 0, llmTurns = 0, operatorReplies = 0, project, reportOpened = false;
   let clarified = false;
   const operatorTurns = new Set();
   return {
     open(receipt, blob) {
+      if (approvedRun) check(receipt && receipt.commit === approvedRun.commit
+        && receipt.runId === approvedRun.runId && receipt.attempt === approvedRun.attempt);
       const nextScope = scopeFrom(config, receipt.commit, receipt.runId, receipt.attempt);
       check(!current && !reportOpened && receipt.repository === REPO && receipt.branch === BRANCH
         && receipt.workflow === WORKFLOW && receipt.event === "push" && receipt.attempt === 1

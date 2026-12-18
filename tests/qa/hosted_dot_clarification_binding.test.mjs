@@ -28,22 +28,35 @@ const proof = { author: "owner-fixture", channel: "private-fixture", replyTo: "q
 function harness(evidence) {
   const keys = prepareRoot(NONCE), config = configFor(keys, true), scope = scopeFrom(config, COMMIT, RUN, 1);
   assert.throws(() => rootHost(config, keys));
+  assert.throws(() => rootHost(config, keys, { verifyDirectOwnerAuthorization: () => true }));
+  const expectedRun = { commit: COMMIT, runId: RUN, attempt: 1 };
   const published = [];
   let answers, exactPrompt;
   const root = rootHost(config, keys, {
+    expectedRun,
     verifyDirectOwnerAuthorization(question, answer, binding, digest) {
       return evidence.author === proof.author && evidence.channel === proof.channel && evidence.replyTo === proof.replyTo
         && question.equals(exactPrompt) && digest === sha256hex(exactPrompt) && answer.equals(answers)
         && binding.commit === COMMIT && binding.run_id === RUN;
     },
   });
+  // Later mutation cannot change the independently pinned root launch.
+  expectedRun.runId += 1;
   const carrier = createCarrier(config, scope, {
     upload: async (name, blob) => published.push({ name, blob }),
     readInbox: async (seq) => {
       const { name, blob } = published[seq - 1];
-      const r = root.open({ name, repository: REPO, branch: BRANCH, workflow: WORKFLOW, event: "push",
+      const receipt = { name, repository: REPO, branch: BRANCH, workflow: WORKFLOW, event: "push",
         attempt: 1, runId: RUN, commit: COMMIT, archiveSha256: "f".repeat(64),
-        envelopeSha256: sha256hex(blob) }, blob);
+        envelopeSha256: sha256hex(blob) };
+      if (seq === 1) {
+        // Reject plausible same-repo selectors before key binding. The original
+        // allowed receipt must still open with the one-use runner key afterwards.
+        for (const changed of [{ commit: "a".repeat(40) }, { runId: RUN + 1 }, { attempt: 2 }]) {
+          assert.throws(() => root.open({ ...receipt, ...changed }, blob));
+        }
+      }
+      const r = root.open(receipt, blob);
       if (r.kind === "model-turn") return Buffer.from(root.reply(seq, Buffer.from('{"answer":"synthetic"}')).content);
       if (r.kind === "operator-offer") return Buffer.from(root.decision(seq, r.offerSha256, "decline").content);
       assert.equal(r.kind, "clarification-question");
@@ -104,4 +117,16 @@ test("legacy config remains strict and versioned candidate rejects missing or wi
     { ...legacy, maxClarifications: 1 }, { ...configFor(keys, true), reportDelivery: true },
     { ...configFor(keys, true), maxClarifications: 2 }, { ...configFor(keys, true), clarificationProjectId: "wrong" },
   ]) assert.throws(() => scopeFrom(candidate, COMMIT, RUN, 1));
+});
+
+test("run pin is required only in the explicit clarification version", () => {
+  const keys = prepareRoot(NONCE);
+  const legacy = configFor(keys);
+  assert.doesNotThrow(() => rootHost(legacy, keys));
+  assert.throws(() => rootHost(legacy, keys, { expectedRun: { commit: COMMIT, runId: RUN, attempt: 1 } }));
+  const config = configFor(keys, true), verifyDirectOwnerAuthorization = () => false;
+  for (const expectedRun of [
+    {}, { commit: COMMIT, runId: String(RUN), attempt: 1 }, { commit: COMMIT, runId: RUN, attempt: 2 },
+    { commit: COMMIT, runId: RUN, attempt: 1, repository: "unapproved" },
+  ]) assert.throws(() => rootHost(config, keys, { expectedRun, verifyDirectOwnerAuthorization }));
 });

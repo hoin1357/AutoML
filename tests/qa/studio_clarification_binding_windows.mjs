@@ -25,6 +25,7 @@ async function main() {
   const artifacts = [];
   let qRaw, aRaw, exactOwnerProofUsed = false;
   const root = rootHost(config, keys, {
+    expectedRun: { commit, runId, attempt: 1 },
     verifyDirectOwnerAuthorization(question, answer, binding, questionDigest) {
       const authorizedFixture = qRaw?.equals(question) && aRaw?.equals(answer)
         && binding.commit === commit && binding.run_id === runId && questionDigest === sha256hex(qRaw);
