@@ -87,6 +87,28 @@ def normalize_transport_result(result: TransportResult) -> TransportResult:
 
 _attempt_observer = ContextVar("attempt_observer", default=None)
 _wire_sizes = ContextVar("wire_sizes", default=None)
+_dot_search_session = ContextVar("dot_search_session", default=None)
+
+
+@contextmanager
+def _bounded_dot_search(session):
+    """Private Studio worker scope, never inferred from a transport's wire fields."""
+    from .dot_assisted_transport import DotAssistedTransport
+
+    if (type(session.transport) is not DotAssistedTransport
+            or session.meta.get("provider") != "dot_assisted"
+            or session.meta.get("search_only") is not True
+            or not session.live):
+        raise ValueError("Invalid bounded Dot Search transport.")
+    token = _dot_search_session.set(session)
+    try:
+        yield
+    finally:
+        _dot_search_session.reset(token)
+
+
+def _is_bounded_dot_search(session):
+    return session is not None and _dot_search_session.get() is session
 
 
 def note_studio_codex(project_id: str, model: str, effort: str | None):
@@ -158,7 +180,8 @@ def send_attempt(transport: APITransport, context: RoleContext) -> TransportResu
             response = TransportResult("unavailable")
         result = normalize_transport_result(response)
         if (context.role == "model_design" and transport.live and result.status == "completed"
-                and None in (result.input_tokens, result.output_tokens)):
+                and None in (result.input_tokens, result.output_tokens)
+                and not _is_bounded_dot_search(transport)):
             # A delivered answer is not authorization to execute. Withhold the
             # action, but preserve known usage and the provider receipt for the audit.
             result = replace(result, status="usage_unconfirmed", output=None)

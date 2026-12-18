@@ -15,7 +15,7 @@ from harness.broker import APITransport, RoleContext
 from harness.broker.injection_guard import InjectionBlocked, validate_output
 from harness.broker.release import autonomous_model_design_instruction, canonical_json
 from harness.broker.transport import (
-    TRANSIENT_TRANSPORT_STATUSES, send_attempt, transport_retry_delay,
+    TRANSIENT_TRANSPORT_STATUSES, send_attempt, transport_retry_delay, _is_bounded_dot_search,
 )
 from harness.contracts.common import canonical_sha256
 
@@ -190,6 +190,10 @@ class IterativeDesignController:
         development_path, output_dir = Path(development_path).resolve(), Path(output_dir).resolve()
         from . import rule_selection
         strict_rule = self.llm_owned_research is True
+        dot_assisted = _is_bounded_dot_search(self.transport)
+        if dot_assisted and (not self.budget.search_only or self.budget.reserve_finalization
+                             or not strict_rule or self.budget.max_tokens is not None):
+            raise ValueError("Bounded Dot assistance cannot enable Confirmation or token accounting.")
         rule_policy = (package.decision_terms or {}).get("rule_policy")
         instruction = autonomous_model_design_instruction(self.prompts_dir)
         # Hash bytes locally; neither the bytes nor their path enter an LLM request.
@@ -762,7 +766,7 @@ class IterativeDesignController:
                         elif self.transport.live and response.output:
                             usage["estimated_tokens"] += len(response.output.encode("utf-8"))
                         state["transport_status"] = response.status
-                        if strict_rule and response.status == "completed" and self.transport.live and None in (
+                        if strict_rule and not dot_assisted and response.status == "completed" and self.transport.live and None in (
                                 response.input_tokens, response.output_tokens):
                             state.update(status="transport_failed", stop_reason="transport_usage_unknown")
                             record_search_evidence()

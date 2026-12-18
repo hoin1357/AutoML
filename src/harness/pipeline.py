@@ -442,6 +442,9 @@ def _finish_pipeline(output, summary, status, build_report, pdf, *, service_clie
             step.update(llm_usage=prior_report_usage, recovered=True)
         report_dir.mkdir()
         report = build_report()
+        if summary.get("dot_assisted_search") is True:
+            report.recommendation_headline = "Dot 지원 · 개발 자료 검증만"
+            report.limitations.insert(0, "Dot 사용량과 비용은 확인되지 않았습니다. 최종 독립평가·배포·새 자료 예측은 하지 않았습니다.")
         if advice := summary.get("study_decision"):
             report.study_decision = advice
             if summary.get("deployment_recommendation") in {"deploy_ml", "deploy_rule"}:
@@ -598,9 +601,13 @@ def run_pipeline(
     from .model_lab.split_designer import UnresolvedEvaluationCriteria, design_splits_with_llm
     from .reporting.customer_report import build_consultation_report, build_report_from_run
     from .service_ontology.search_eda import explore_search
+    from .broker.transport import _is_bounded_dot_search
 
     if type(llm_owned_research) is not bool:
         raise ValueError("The app research policy must be a boolean.")
+    dot_assisted = _is_bounded_dot_search(service_client)
+    if dot_assisted and (evaluate_holdout is not False or not llm_owned_research or not no_public_data):
+        raise ValueError("Dot assistance cannot authorize external research or final evaluation.")
     config = _config_object(config)
     from .studio_composite_contract import reject_unapproved_composite_options
     # Preserve the existing, explicit duplicate-row constraint. It is not the new opt-in route.
@@ -634,6 +641,8 @@ def run_pipeline(
                "output_dir": str(output), "stages": {}}
     if llm_owned_research:
         summary["research_execution_policy"] = "llm-owned-v1"
+    if dot_assisted:
+        summary["dot_assisted_search"] = True
     summary_path = output / "pipeline_summary.json"
     # Claim this output directory once, including when two backend requests arrive together.
     try:
@@ -833,6 +842,8 @@ def run_pipeline(
             package_path, contract_path, development_path, run_dir, search_eda_dir=eda_path.parent, resume=resume,
             skip_remaining_comparisons=resume and prior.get("skip_remaining_comparisons") is True,
         )
+        if dot_assisted:
+            design["tokens_used"] = design["token_usage"] = None
         finished_design = monotonic()
         atomic_json(run_dir / "design_result.json", design)
         step.update(outcome=design["status"], selected_bundle_id=design.get("selected_bundle_id"),
@@ -878,5 +889,5 @@ def run_pipeline(
         run_dir, design_package_path=package_path, ontology_path=eda_path,
         operator_requests_path=intake.operator_requests_path,
     ), pdf, service_client=service_client, prompts_dir=root / "prompts",
-        supplement=(supplement if not review_phase and not choice_required
+        supplement=(supplement if not dot_assisted and not review_phase and not choice_required
                     and (package.decision_terms or {}).get("alternative_outcomes") else None))

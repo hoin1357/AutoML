@@ -241,6 +241,8 @@ def _registered_study(folder, prefix):
 
 def _consultation_checkpoint(folder, meta, state):
     """Resume a verified interview or restart accepted research before confirmation."""
+    if meta.get("provider") == "dot_assisted":
+        return None  # The bounded host approval cannot be restored or spent twice.
     from .studio_grouped_preview import INTENT, BOUND, FROZEN
     if any((folder / marker).exists() for marker in (INTENT, BOUND, FROZEN)):
         return None
@@ -635,7 +637,8 @@ class RunSupervisor:
             with suppress(*_RECOVERY_ERRORS):
                 require_plain(folder)
                 meta = read_json(folder / "meta.json")
-                if meta.get("id") != folder.name or meta.get("resume_contract") != lifecycle.resume_contract():
+                if (meta.get("id") != folder.name or meta.get("resume_contract") != lifecycle.resume_contract()
+                        or meta.get("provider") == "dot_assisted"):
                     continue
                 with ledger_lock(folder / "supervisor"):
                     lifecycle.reconcile_restart(folder)
@@ -702,7 +705,21 @@ class RunSupervisor:
         return self.visible(folder, _details)
 
 
-def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None):
+class _DotOnlyConnection:
+    """No provider settings, credential vault or alternate provider in this private Studio instance."""
+
+    @staticmethod
+    def public():
+        return {"provider": "dot_assisted", "model": "gpt-6.2-astra", "effort": "ultra",
+                "ready": False, "has_key": False, "saved": False, "codex": False,
+                "note": "Dot 지원 개발 검증입니다. 일반 LLM 연결과 독립 평가는 꺼져 있어요."}
+
+    @staticmethod
+    def settings():
+        raise ValueError("Dot 전용 Studio에서는 일반 LLM 연결을 사용하지 않아요.")
+
+
+def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None, dot_only=False):
     root = root or project_root()
     web = root / "web" / "public"
     storage.mkdir(parents=True, exist_ok=True)
@@ -717,10 +734,10 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None)
                 require_plain(draft)
                 if require_plain(draft / "profile.json").st_mtime < time.time() - 86400:
                     _discard_draft(draft)
-    native = os.getenv("AUTOML_DESKTOP") == "1"
+    native = not dot_only and os.getenv("AUTOML_DESKTOP") == "1"
     picker = desktop.Picker(drops) if native else None
     uploads = Uploads()
-    conn = Connection(root)
+    conn = _DotOnlyConnection() if dot_only else Connection(root)
     if native and conn.provider == "codex-cli" and conn.public()["codex"]:
         conn.connect("codex-cli")
     lock = threading.Lock()
@@ -757,6 +774,11 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None)
                 return JSONResponse({"detail": "허용된 파일 크기나 요청 형식을 확인하세요."}, 400)
             if path != "/api/session" and not secrets.compare_digest(request.cookies.get(cookie, ""), session):
                 return JSONResponse({"detail": "시작 창의 주소로 다시 열어 주세요."}, 401)
+            if dot_only and request.method not in {"GET", "HEAD"} and not (
+                request.method == "POST" and (path == "/api/session" or
+                    re.fullmatch(r"/api/projects/[a-f0-9]{32}/(?:reply|cancel)", path))
+            ):
+                return JSONResponse({"detail": "Dot 전용 Studio에서는 승인된 상담과 중지만 할 수 있어요."}, 403)
             if request.method == "POST" and int(length) > 71_000_000:
                 if not re.fullmatch(r"/api/projects/[a-f0-9]{32}/predict", path):
                     return JSONResponse({"detail": "허용된 파일 크기를 확인하세요."}, 400)
@@ -1009,7 +1031,8 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None)
         with lock:
             if supervisor.visible(folder, lambda project: _status(project)[1])["status"] in ("running", "waiting", "recovering"):
                 (folder / "cancel").touch()
-                threading.Thread(target=_stop, args=(folder,), daemon=True).start()
+                if not dot_only:  # The bounded Dot worker is the loopback server's own process.
+                    threading.Thread(target=_stop, args=(folder,), daemon=True).start()
         return _details(folder)
 
     @app.post("/api/projects/{ident}/delete")
@@ -1056,6 +1079,8 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None)
 
     def copy_for_retry(folder):
         meta, state = _status(folder)
+        if meta.get("provider") == "dot_assisted":
+            raise HTTPException(409, "Dot 지원 작업은 자동으로 다시 시작할 수 없어요. 별도 승인이 필요해요.")
         if state["status"] not in ("failed", "cancelled"):
             raise HTTPException(409, "중단된 의뢰만 다시 준비할 수 있습니다.")
         profile = meta.get("source_profile", meta["profile"]).copy()

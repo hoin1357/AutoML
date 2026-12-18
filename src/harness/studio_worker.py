@@ -1,6 +1,7 @@
 """Run one local Studio project. Only the launch pipe carries provider credentials."""
 
 from dataclasses import replace
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -13,7 +14,7 @@ from .broker import BrokerError
 from .broker.codex_transport import CodexCLITransport
 from .broker.transport import (
     OpenAIResponsesTransport, TransportFailure, TransportResult, normalize_transport_result, note_studio_codex,
-    observe_attempts,
+    observe_attempts, _bounded_dot_search,
 )
 from .model_lab.kitchen import worker_deadline
 from .model_lab.orchestration import DesignBudget
@@ -249,6 +250,8 @@ class _Session:
         while True:
             review = self.overview(tables, feedback, confirmed_history=confirmed)
             if review and (review.get("options", {}).get("mode") == "composite" or "composite" in review):
+                if self.meta.get("provider") == "dot_assisted":
+                    raise _Stopped("Dot 지원 작업은 일반 개발 검증만 지원해요. 복합 평가를 시작하지 않았어요.")
                 if repairing or required_join:
                     raise _Stopped("기존 선택을 복합 단위로 바꾸지 않았어요. 별도 프로젝트에서 다시 확인해 주세요.")
                 grouped_preview.ask_for_approval(self, review, source)
@@ -439,7 +442,60 @@ def review_completed_prediction(project, settings):
         atomic_json(output / "pipeline_summary.json", summary)
 
 
-def run(project, settings, *, prior_intake=None):
+class _DotSearchSession(_Session):
+    """Approved invocation count and wall deadline, not provider billing evidence."""
+
+    def __init__(self, project, meta, transport, state):
+        super().__init__(project, meta, transport, state, allow_brief_effort=False)
+        self.hard_deadline = self.deadline
+
+    def check_cancel(self):
+        super().check_cancel()
+        if monotonic() >= self.hard_deadline:
+            raise _BudgetExhausted("runtime_exhausted")
+
+    def remaining(self):
+        self.check_cancel()
+        if self.state.get("llm_in_flight"):
+            raise _Stopped("처리 중인 Dot 요청이 있어 두 번째 요청을 열지 않았어요.")
+        return self.hard_deadline - monotonic(), None
+
+    def send(self, context):
+        if self.state.get("llm_calls", 0) >= self.meta["dot_max_calls"]:
+            raise _Stopped("승인된 Dot 요청 횟수에 도달했어요. 추가 호출을 열지 않았어요.")
+        result = super().send(context)
+        if result.status != "completed":
+            error = _Stopped("Dot 응답을 확인하지 못했어요. 자동 재호출하지 않았어요.")
+            error.settled_result = result
+            raise error
+        return result
+
+
+def _validate_dot_search(project, meta, settings, prior_intake, transport):
+    from .broker.dot_assisted_transport import DotAssistedTransport
+
+    if (type(transport) is not DotAssistedTransport or prior_intake is not None
+            or settings.get("provider") != "dot_assisted" or meta.get("provider") != "dot_assisted"
+            or meta.get("id") != project.name or meta.get("model") != "gpt-6.2-astra" or meta.get("effort") != "ultra"
+            or meta.get("reasoning_effort_policy") != "as_selected" or meta.get("search_only") is not True
+            or meta.get("public_research") is not False or meta.get("max_tokens") is not None
+            or meta.get("input_price") is not None or meta.get("output_price") is not None
+            or type(meta.get("max_seconds")) is not int or not 1 <= meta["max_seconds"] <= 3_600
+            or type(meta.get("dot_max_calls")) is not int or not 1 <= meta["dot_max_calls"] <= 24
+            or any((project / name).exists() for name in ("run", "state.json", "restart.pending.json",
+                                                        grouped_preview.INTENT, grouped_preview.BOUND,
+                                                        grouped_preview.FROZEN))):
+        raise ValueError("Dot 지원은 별도로 승인된 새 개발용 작업에서만 실행할 수 있어요.")
+    mailbox = transport.initial_state()
+    if (mailbox.get("project_id") != project.name or mailbox.get("max_calls") != meta["dot_max_calls"]
+            or mailbox.get("max_seconds") != meta["max_seconds"] or mailbox.get("calls") != 0
+            or mailbox.get("active") is not None or mailbox.get("cancel_path") != str(project / "cancel")):
+        raise ValueError("Dot 요청 승인과 현재 Studio 작업이 일치하지 않아요.")
+
+
+def run(project, settings, *, prior_intake=None, dot_transport=None):
+    if dot_transport is not None:
+        _validate_dot_search(project, read_json(project / "meta.json"), settings, prior_intake, dot_transport)
     state = dict(status="running", messages=[], turn=0, offer=False, tokens=0, waited_seconds=0,
                  error="", started=time(), ended=None)
     if prior_intake:
@@ -449,8 +505,9 @@ def run(project, settings, *, prior_intake=None):
     atomic_json(project / "state.json", state)
     try:
         meta = read_json(project / "meta.json")
-        session = _Session(project, meta, _transport(settings), state,
-                           allow_brief_effort=settings.get("allow_brief_effort", True))
+        session = (_DotSearchSession(project, meta, dot_transport, state) if dot_transport is not None
+                   else _Session(project, meta, _transport(settings), state,
+                                 allow_brief_effort=settings.get("allow_brief_effort", True)))
         session.check_cancel()
         # Classify before partitioning and include these calls in the intake budget.
         intake_attempts = []
@@ -485,12 +542,13 @@ def run(project, settings, *, prior_intake=None):
             # Reduce simultaneous allocations. The final training and evaluation rows stay fixed.
             plan = replace(plan, threads=1, screen_rows=min(plan.screen_rows, plan.batch_rows))
         with (worker_thread_budget(plan.threads), screen_training_limit(plan.screen_rows),
-              worker_deadline(lambda: session.deadline)):
+              worker_deadline(lambda: session.hard_deadline if dot_transport is not None else session.deadline),
+              _bounded_dot_search(session) if dot_transport is not None else nullcontext()):
             summary = run_pipeline(
                 data=data, output_dir=project / "run", config=meta.get("config"),
                 customer_client=session.answer, service_client=session,
                 design_budget=session.design_budget, no_public_data=not public_research,
-                evaluate_holdout=not meta.get("search_only", False), llm_owned_research=True,
+                evaluate_holdout=dot_transport is None and not meta.get("search_only", False), llm_owned_research=True,
                 ontology_options={"public_research": public_research},
                 intake_attempts=intake_attempts, max_consultation_turns=None,
             )
