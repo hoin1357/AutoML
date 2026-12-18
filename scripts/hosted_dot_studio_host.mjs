@@ -1,0 +1,128 @@
+// Trusted root only: the GitHub operator verifies exact independent run/artifact receipts before opening.
+// Plain app requests and raw model replies are never printed; keep them in the private host directory.
+import { constants as C } from "node:fs";
+import { lstat, open, realpath, writeFile } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { frames } from "../.github/actions/hosted-dot-studio/index.mjs";
+import { artifactName, prepareRoot, sha256hex } from "./hosted_dot_envelope.mjs";
+import { BRANCH, REPO, WORKFLOW, INBOUND_BYTES, OUTBOUND_BYTES, MAX_RESPONSE, appPacket, check,
+  inboxPath, operatorPacket, operatorDecision, scopeFrom } from "./hosted_dot_studio_carrier.mjs";
+
+async function rawFile(path, cap) {
+  const file = await open(path, C.O_RDONLY | C.O_NOFOLLOW | C.O_NONBLOCK);
+  try {
+    const st = await file.stat();
+    check(st.isFile() && st.nlink === 1 && st.uid === process.getuid() && !(st.mode & 0o077)
+      && st.size > 0 && st.size <= cap);
+    const bytes = Buffer.alloc(cap + 1);
+    const { bytesRead } = await file.read(bytes, 0, cap + 1);
+    check(bytesRead === st.size);
+    return bytes.subarray(0, bytesRead);
+  } finally {
+    await file.close();
+  }
+}
+
+export function rootHost(config, prepared) {
+  let scope, codec, current, count = 0, llmTurns = 0, operatorReplies = 0, project;
+  const operatorTurns = new Set();
+  return {
+    open(receipt, blob) {
+      const nextScope = scopeFrom(config, receipt.commit, receipt.runId, receipt.attempt);
+      check(!current && receipt.repository === REPO && receipt.branch === BRANCH
+        && receipt.workflow === WORKFLOW && receipt.event === "push" && receipt.attempt === 1
+        && /^[a-f0-9]{64}$/.test(receipt.archiveSha256) && /^[a-f0-9]{64}$/.test(receipt.envelopeSha256)
+        && Buffer.isBuffer(blob) && blob.length <= OUTBOUND_BYTES && receipt.envelopeSha256 === sha256hex(blob)
+        && count < nextScope.maxCalls && receipt.name === artifactName(nextScope, count + 1));
+      if (!scope) {
+        scope = nextScope;
+        codec = prepared.bind(scope);
+      } else {
+        check(nextScope.runId === scope.runId && nextScope.commit === scope.commit);
+      }
+      const opened = codec.accept(blob, receipt);
+      const app = opened.operator ? operatorPacket(opened.raw, opened.ticket) : appPacket(opened.raw, opened.ticket);
+      check(Date.now() < Math.floor(app.expires_at * 1000) && (!project || project === app.project_id));
+      project ??= app.project_id;
+      if (opened.operator) {
+        check(operatorReplies < config.maxOperatorReplies && !operatorTurns.has(app.turn));
+        operatorTurns.add(app.turn);
+        operatorReplies++;
+      } else check(llmTurns++ < config.maxCalls);
+      current = { seq: ++count, expiresAt: Math.min(Math.floor(app.expires_at * 1000), scope.expiresAt),
+        ...(opened.operator ? { offer: app } : {}) };
+      return { seq: current.seq, expiresAt: current.expiresAt, raw: opened.raw,
+        appRequestSha256: opened.appRequestSha256, ticket: opened.ticket,
+        ...(opened.operator ? { kind: "operator-offer", turn: app.turn, offerSha256: app.offer_sha256 }
+          : { kind: "model-turn", role: app.role, schemaName: app.schema_name }) };
+    },
+    reply(seq, raw) {
+      check(current && !current.offer);
+      return send(seq, raw);
+    },
+    decision(seq, offerSha256, choice) {
+      check(current?.offer && seq === current.seq && offerSha256 === current.offer.offer_sha256
+        && ["accept", "decline"].includes(choice));
+      const { ticket, project_id, turn, offer_sha256 } = current.offer;
+      const raw = Buffer.from(JSON.stringify({ ticket, project_id, turn, offer_sha256, choice }));
+      operatorDecision(current.offer, raw);
+      return send(seq, raw);
+    },
+  };
+
+  function send(seq, raw) {
+      check(current && seq === current.seq && Date.now() < current.expiresAt
+        && Buffer.isBuffer(raw) && raw.length > 0 && raw.length <= MAX_RESPONSE
+        && new TextDecoder("utf-8", { fatal: true }).decode(raw).trim().length > 0);
+      current = null;
+      const encrypted = codec.reply(raw);
+      check(encrypted.length <= INBOUND_BYTES);
+      return { path: inboxPath(scope, seq), ref: BRANCH, content: encrypted.toString("utf8") };
+  }
+}
+
+async function main() {
+  check(process.platform === "linux" && [5, 6].includes(process.argv.length));
+  const dir = resolve(process.argv[2]);
+  const st = await lstat(dir);
+  check(st.isDirectory() && st.uid === process.getuid() && !(st.mode & 0o077) && dir === await realpath(dir));
+  const nonce = randomBytes(16).toString("hex");
+  const prepared = prepareRoot(nonce);
+  const config = { version: "hosted-dot-studio.v1", nonce, expiresAt: Date.now() + 30 * 60_000,
+    maxCalls: Number(process.argv[3]), maxSeconds: Number(process.argv[4]),
+    maxOperatorReplies: Number(process.argv[5] ?? "0"), pinned: prepared.pinned };
+  // Validate run-level config before printing the only pushable object. No private keys on disk.
+  scopeFrom(config, "a".repeat(40), 1, 1);
+  const host = rootHost(config, prepared);
+  const expiry = setTimeout(() => process.exit(1), config.expiresAt - Date.now()).unref();
+  console.log(JSON.stringify({ config }));
+  let seq = 1;
+  try {
+    for await (const frame of frames(process.stdin, 4096)) {
+      if (frame.op === "stop") return;
+      if (frame.op === "open") {
+        const blob = await rawFile(join(dir, `out-${seq}.cipher`), OUTBOUND_BYTES);
+        const { raw, ...summary } = host.open(frame.receipt, blob);
+        const request = join(dir, `request-${seq}.raw`);
+        const response = summary.kind === "model-turn" ? join(dir, `response-${seq}.raw`) : undefined;
+        await writeFile(request, raw, { flag: "wx", mode: 0o600 });
+        console.log(JSON.stringify({ ...summary, request, response }));
+      } else if (frame.op === "operator-decision") {
+        check(frame.seq === seq);
+        console.log(JSON.stringify(host.decision(seq++, frame.offerSha256, frame.choice)));
+      } else {
+        check(frame.op === "reply" && frame.seq === seq);
+        const raw = await rawFile(join(dir, `response-${seq}.raw`), MAX_RESPONSE);
+        console.log(JSON.stringify(host.reply(seq++, raw)));
+      }
+    }
+  } finally {
+    clearTimeout(expiry);
+  }
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch(() => { console.error("Hosted Studio relay stopped without retry."); process.exitCode = 1; });
+}

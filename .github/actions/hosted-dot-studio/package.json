@@ -1,0 +1,1 @@
+{"name":"automl-hosted-dot-studio","version":"0.0.1","private":true,"description":"Isolated encrypted app-owned Dot relay for GitHub-hosted Studio Search","dependencies":{"@actions/artifact":"2.3.2"}}

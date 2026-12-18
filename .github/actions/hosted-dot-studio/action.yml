@@ -1,0 +1,15 @@
+name: Hosted Studio ciphertext bridge
+description: Run the bounded provisional Studio Search worker without handing it GitHub credentials
+inputs:
+  python:
+    description: Path to the workflow's verified Windows Python in RUNNER_TEMP
+    required: true
+  source:
+    description: Workflow-pinned verified staged source workbook or CSV in RUNNER_TEMP
+    required: true
+  work-dir:
+    description: New workspace path under RUNNER_TEMP
+    required: true
+runs:
+  using: node24
+  main: index.mjs
