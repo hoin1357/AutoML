@@ -60,7 +60,9 @@ def _publish_new(path, raw):
     if os.name == "nt":
         from . import dot_windows_private as private
 
-        private.write_new_bytes(path, raw)
+        # Keep every ancestor pinned through the NTFS rename and DACL validation.
+        with private.private_directory(path.parent):
+            private.write_new_bytes(path, raw)
         return
     staged = None
     try:
@@ -84,7 +86,8 @@ def _read_private(path):
     if os.name == "nt":
         from . import dot_windows_private as private
 
-        return private.read_bytes(path, limit=_LIMIT)
+        with private.private_directory(path.parent):
+            return private.read_bytes(path, limit=_LIMIT)
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(stream.fileno())

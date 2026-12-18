@@ -265,6 +265,15 @@ def read_bytes(path, *, limit):
 
 def write_bytes(path, data):
     """Create the staging record with an explicit owner/DACL before publishing."""
+    _write_bytes(path, data, replace=True)
+
+
+def write_new_bytes(path, data):
+    """Publish an immutable record once, preserving its private NTFS DACL."""
+    _write_bytes(path, data, replace=False)
+
+
+def _write_bytes(path, data, *, replace):
     staging = path.with_name(".dot-" + uuid4().hex)
     created = False
     try:
@@ -275,10 +284,16 @@ def write_bytes(path, data):
             os.fsync(stream.fileno())
         # The directory was opened and pinned by the caller. Another SID
         # cannot introduce or modify a record. A same-SID process is trusted.
-        if os.path.lexists(path):
-            with _open_private_file(path):
-                pass
-        _retry_windows_lock(lambda: os.replace(staging, path), retries=12)
+        if replace:
+            if os.path.lexists(path):
+                with _open_private_file(path):
+                    pass
+            _retry_windows_lock(lambda: os.replace(staging, path), retries=12)
+        else:
+            # On Windows rename without replacement fails if another same-account
+            # publisher already reserved this record. The caller verifies that
+            # pre-existing record; it is never overwritten here.
+            _retry_windows_lock(lambda: staging.rename(path), retries=12)
         created = False
         with _open_private_file(path):
             pass

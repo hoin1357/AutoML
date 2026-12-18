@@ -108,10 +108,8 @@ def _proposal(tmp_path, *, action="propose", unlisted_option=False):
         end = monotonic() + 15
         pending = None
         while monotonic() < end and not running.done():
-            try:
+            if (mailbox / "run.json").is_file():
                 pending = relay.pending(mailbox)
-            except FileNotFoundError:
-                pass
             if pending:
                 break
             sleep(.03)

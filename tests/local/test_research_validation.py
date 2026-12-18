@@ -204,3 +204,17 @@ def test_qa_studio_development_cv_deterministic_join_windows(capsys, tmp_path):
     with capsys.disabled():
         print("\nAUTOML_QA_STUDIO_CV_JOIN_PASS mode=scripted approval=qa_policy human=0 actual_llm=0 "
               "features=2 candidates=2 folds=2 scores=4 metric=mae official=0", flush=True)
+
+
+def test_qa_studio_development_cv_report_join_windows(capsys, tmp_path):
+    if (os.environ.get('GITHUB_ACTIONS') != 'true'
+            or os.environ.get('GITHUB_WORKFLOW') != 'Windows contracts'
+            or os.environ.get('GITHUB_JOB') != 'contracts'
+            or os.environ.get('GITHUB_EVENT_NAME') != 'push'
+            or os.environ.get('GITHUB_REF') != 'refs/heads/qa/studio-development-cv-report-join'):
+        pytest.skip('dedicated synthetic Studio report proof branch only')
+    from test_studio_development_report_join import genuine_windows_report_join
+    genuine_windows_report_join(tmp_path)
+    with capsys.disabled():
+        print('\nAUTOML_QA_STUDIO_CV_REPORT_JOIN_PASS mode=scripted approval=qa_policy human=0 actual_llm=0 '
+              'dev_measurements=4 report_selected=2 unchanged_reopen=1 official=0', flush=True)

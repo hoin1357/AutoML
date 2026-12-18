@@ -497,7 +497,14 @@ def _validate_dot_search(project, meta, settings, prior_intake, transport):
         raise ValueError("Dot 요청 승인과 현재 Studio 작업이 일치하지 않아요.")
 
 
-def run(project, settings, *, prior_intake=None, dot_transport=None, _synthetic_development_cv=None):
+def run(project, settings, *, prior_intake=None, dot_transport=None, _synthetic_development_cv=None,
+        _synthetic_development_report=None):
+    if _synthetic_development_report is not None:
+        if prior_intake is not None or dot_transport is not None or _synthetic_development_cv is not None:
+            raise PermissionError("synthetic_development_report_unavailable")
+        from .studio_development_report_replay import replay
+
+        return replay(project, settings, _synthetic_development_report)
     if _synthetic_development_cv is not None:
         if prior_intake is not None or dot_transport is not None:
             raise PermissionError("synthetic_cv_host_only")
