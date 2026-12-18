@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from ._artifact_io import ArtifactIntegrityError, require_plain, write_atomic_bytes, json_bytes
 from . import dot_windows_private, studio, studio_desktop, studio_lifecycle, studio_worker
+from .contracts.common import canonical_sha256
 
 
 def _fresh_private_directory(path):
@@ -43,16 +44,27 @@ def _new_child(path):
         path.mkdir(mode=0o700)
 
 
-def run(directory, source, goal, *, max_calls, max_seconds, on_ready=None):
+def run(directory, source, goal, *, max_calls, max_seconds, on_ready=None, autonomous_research_intake=False,
+        _observed_calculation=None, _intake_transmission=None):
     """Keep Windows credentials/settings/paths private; on_ready is an in-process relay hook."""
     if (not source.is_absolute() or source.suffix.casefold() not in {".csv", ".xlsx"} or source.resolve() != source
             or not 1 <= len(goal.strip()) <= 1_000 or not 1 <= max_calls <= 24 or not 30 <= max_seconds <= 3_600):
         raise ValueError("Choose one local CSV or XLSX, a study goal, and bounded calls and time.")
+    from .studio_intake_custody import IntakeTransmissionPermit
+
+    if (autonomous_research_intake is True) != (type(_intake_transmission) is IntakeTransmissionPermit):
+        raise PermissionError("explicit_metadata_transmission_scope_required")
+    if type(autonomous_research_intake) is not bool or (_observed_calculation is not None and (
+            autonomous_research_intake is not True or max_calls < 2
+    )):
+        raise ValueError("Autonomous intake and its role budget must be explicitly set by the local host.")
     with _execution_directory(directory) as private:
-        return _run(private, source, goal, max_calls, max_seconds, on_ready)
+        return _run(private, source, goal, max_calls, max_seconds, on_ready,
+                    autonomous_research_intake, _observed_calculation, _intake_transmission)
 
 
-def _run(directory, source, goal, max_calls, max_seconds, on_ready):
+def _run(directory, source, goal, max_calls, max_seconds, on_ready, autonomous_research_intake=False,
+         _observed_calculation=None, _intake_transmission=None):
     import uvicorn
     from .broker.dot_assisted_transport import DotAssistedTransport
 
@@ -71,6 +83,9 @@ def _run(directory, source, goal, max_calls, max_seconds, on_ready):
                 effort="ultra", reasoning_effort_policy="as_selected", research_mode="guided", public_research=False,
                 search_only=True, max_tokens=None, max_seconds=max_seconds, dot_max_calls=max_calls,
                 input_price=None, output_price=None, resume_contract=studio_lifecycle.resume_contract())
+    if autonomous_research_intake:
+        meta["autonomous_research_intake"] = "v1"
+    origin_meta_sha256 = canonical_sha256(meta) if autonomous_research_intake else None
     write_atomic_bytes(project / "meta.json", json_bytes(meta))
     mailbox = directory / "mailbox"
     _new_child(mailbox)
@@ -97,7 +112,9 @@ def _run(directory, source, goal, max_calls, max_seconds, on_ready):
             elif os.name == "posix":
                 print(f"STATUS {origin}/#launch={launch}\nPROJECT {project_id}\nMAILBOX {mailbox}", flush=True)
             return studio_worker.run(project, {"provider": "dot_assisted", "generation": generation},
-                                     dot_transport=transport)
+                                     dot_transport=transport, _observed_calculation=_observed_calculation,
+                                     _intake_transmission=_intake_transmission,
+                                     _intake_origin_meta_sha256=origin_meta_sha256)
         finally:
             server.should_exit = True
             thread.join(timeout=10)

@@ -204,3 +204,50 @@ def test_qa_studio_development_cv_deterministic_join_windows(capsys, tmp_path):
     with capsys.disabled():
         print("\nAUTOML_QA_STUDIO_CV_JOIN_PASS mode=scripted approval=qa_policy human=0 actual_llm=0 "
               "features=2 candidates=2 folds=2 scores=4 metric=mae official=0", flush=True)
+
+
+def test_qa_studio_autonomous_intake_calendar_windows(capsys, tmp_path):
+    """Exercise the native entry points, not a mocked Windows identity."""
+    if (os.environ.get("GITHUB_ACTIONS") != "true"
+            or os.environ.get("GITHUB_WORKFLOW") != "Windows contracts"
+            or os.environ.get("GITHUB_JOB") != "contracts"
+            or os.environ.get("GITHUB_EVENT_NAME") != "push"
+            or os.environ.get("GITHUB_REF") != "refs/heads/qa/studio-autonomous-intake-calendar"):
+        pytest.skip("dedicated synthetic intake/calendar proof branch only")
+
+    from collections import Counter
+    from subprocess import DEVNULL, run
+    import sys
+    from xml.etree import ElementTree
+    from harness.model_lab.runtime import select_backend
+
+    assert os.name == "nt" and os.environ.get("RUNNER_OS") == "Windows"
+    assert select_backend() == "windows_guarded"
+    expected = {
+        "test_studio_autonomous_intake_entry": 7,
+        "test_studio_observed_calculation_entry": 14,
+        "test_studio_observed_calendar_catalog": 3,
+        "test_observed_local_slots": 15,
+    }
+    # Keep credentials and parent pytest hooks out of the nested, fixed-fixture run.
+    platform_vars = {"SYSTEMROOT", "WINDIR", "COMSPEC", "PATH", "PATHEXT", "USERPROFILE",
+                     "LOCALAPPDATA", "TEMP", "TMP", "TZDIR", "PROGRAMDATA",
+                     "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS"}
+    env = {key: value for key, value in os.environ.items() if key.upper() in platform_vars}
+    env.update(HARNESS_KITCHEN_BACKEND="windows_guarded", PYTEST_DISABLE_PLUGIN_AUTOLOAD="1")
+    receipt = tmp_path / "synthetic-suite.xml"
+    cases = [f"tests/local/{module}.py" for module in expected]
+    result = run([sys.executable, "-X", "utf8", "-B", "-m", "pytest", "-p", "no:cacheprovider", "-q",
+                  f"--junitxml={receipt}", *cases], cwd=project_root(), env=env,
+                 stdout=DEVNULL, stderr=DEVNULL, timeout=360, check=False)
+    # Never emit the child's artifact bytes or output. Count exact completed cases only.
+    assert receipt.is_file(), f"Synthetic intake/calendar suite did not generate a test receipt (exit={result.returncode})"
+    records = ElementTree.parse(receipt).findall(".//testcase")
+    counts = Counter(case.attrib["classname"].rsplit(".", 1)[-1] for case in records)
+    states = Counter(child.tag for case in records for child in case
+                     if child.tag in {"failure", "error", "skipped"})
+    assert counts == expected and not states and result.returncode == 0, (dict(counts), dict(states), result.returncode)
+    with capsys.disabled():
+        print("\nAUTOML_QA_STUDIO_AUTONOMOUS_INTAKE_CALENDAR_PASS mode=scripted synthetic=1 cases=39 "
+              "metadata_only=1 calendar_plan_or_hold=1 calendar_execution_in_roles=0 "
+              "kernel_fixture_tests=15 human=0 actual_llm=0 fits=0 official=0", flush=True)

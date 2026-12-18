@@ -76,6 +76,11 @@ class _Session:
         self.reply_reserve = 2048
         self.first_message = meta["message"]
         self.consultation_hint = None
+        self.autonomous_research_intake = (meta.get("autonomous_research_intake") == "v1"
+                                           and meta.get("provider") == "dot_assisted")
+        self.intake_only_reason = None
+        self.observed_calculation = None
+        self.intake_custody = None
 
     def run_spec(self):
         return {**self.transport.run_spec(), "brief_roles": ["ontology_preview", "consultation", "ontology_prediction"]
@@ -249,6 +254,30 @@ class _Session:
         required_join = False
         while True:
             review = self.overview(tables, feedback, confirmed_history=confirmed)
+            if self.autonomous_research_intake:
+                if not review:
+                    raise _Stopped("AI did not return an accepted research choice; no automatic fallback was used.")
+                if review["options"].get("id") and review["options"]["id"] not in tables[0]["ids"]:
+                    raise _Stopped("The AI-selected identity column is unavailable; no column was substituted.")
+                intent = review["research_intent"]
+                self.publish(research_intake={
+                    "contract": "autonomous_research_intake.v1", "intent": intent,
+                    "reason": review["intent_reason"], "direction": review["direction"],
+                    "table_strategy": review["strategy"], "approved_for_fitting": False,
+                    "intake_pins_sha256": self.intake_custody.pins_sha256,
+                    "first_intent_sha256": review["first_intent_sha256"],
+                })
+                # The local metadata-only capability permits no row analysis,
+                # splitting or training even if prediction was selected. A
+                # separately and genuinely approved run may later act on intent.
+                self.intake_only_reason = intent
+                messages.append({"role": "assistant", "text": review["direction"]})
+                if intent == "observed_association" and self.observed_calculation is not None:
+                    from .studio_observed_calculation_plan import propose_observed_calculation
+
+                    self.publish(observed_calculation=propose_observed_calculation(
+                        self, self.observed_calculation, review, custody=self.intake_custody))
+                return
             if review and (review.get("options", {}).get("mode") == "composite" or "composite" in review):
                 if self.meta.get("provider") == "dot_assisted":
                     raise _Stopped("Dot 지원 작업은 일반 개발 검증만 지원해요. 복합 평가를 시작하지 않았어요.")
@@ -467,7 +496,14 @@ class _DotSearchSession(_Session):
     def send(self, context):
         if self.state.get("llm_calls", 0) >= self.meta["dot_max_calls"]:
             raise _Stopped("승인된 Dot 요청 횟수에 도달했어요. 추가 호출을 열지 않았어요.")
+        custody = self.intake_custody
+        if custody is not None and not custody.current():
+            raise _Stopped("The frozen input, schema, build or metadata permission changed.")
         result = super().send(context)
+        if custody is not None and not custody.current():
+            error = _Stopped("The frozen intake scope changed before the reply was received.")
+            error.settled_result = result
+            raise error
         if result.status != "completed":
             error = _Stopped("Dot 응답을 확인하지 못했어요. 자동 재호출하지 않았어요.")
             error.settled_result = result
@@ -497,7 +533,16 @@ def _validate_dot_search(project, meta, settings, prior_intake, transport):
         raise ValueError("Dot 요청 승인과 현재 Studio 작업이 일치하지 않아요.")
 
 
-def run(project, settings, *, prior_intake=None, dot_transport=None, _synthetic_development_cv=None):
+def run(project, settings, *, prior_intake=None, dot_transport=None, _synthetic_development_cv=None,
+        _observed_calculation=None, _intake_transmission=None, _intake_origin_meta_sha256=None):
+    if _observed_calculation is not None:
+        from .studio_observed_calculation_plan import ObservedCalculationCapability
+
+        if (type(_observed_calculation) is not ObservedCalculationCapability or dot_transport is None
+                or prior_intake is not None or _synthetic_development_cv is not None
+                or read_json(project / "meta.json").get("autonomous_research_intake") != "v1"
+                or _intake_transmission is None):
+            raise PermissionError("observed_calculation_host_only")
     if _synthetic_development_cv is not None:
         if prior_intake is not None or dot_transport is not None:
             raise PermissionError("synthetic_cv_host_only")
@@ -518,6 +563,25 @@ def run(project, settings, *, prior_intake=None, dot_transport=None, _synthetic_
         session = (_DotSearchSession(project, meta, dot_transport, state) if dot_transport is not None
                    else _Session(project, meta, _transport(settings), state,
                                  allow_brief_effort=settings.get("allow_brief_effort", True)))
+        session.observed_calculation = _observed_calculation
+        if (session.autonomous_research_intake != (_intake_transmission is not None)
+                or session.autonomous_research_intake != (_intake_origin_meta_sha256 is not None)):
+            raise PermissionError("autonomous_intake_marker_or_host_scope_changed")
+        if session.autonomous_research_intake:
+            from .studio_intake_custody import seal_intake
+
+            def current_catalog():
+                if _observed_calculation is None:
+                    return None
+                from .studio_observed_calculation_plan import observed_catalog_sha256
+
+                return observed_catalog_sha256(_observed_calculation)
+
+            session.intake_custody = seal_intake(project, settings.get("generation"), _intake_transmission,
+                                                current_catalog_sha256=current_catalog,
+                                                origin_meta_sha256=_intake_origin_meta_sha256)
+            if not meta.get("profile", {}).get("columns"):
+                raise PermissionError("Missing admitted source schema; fallback is disabled.")
         session.check_cancel()
         # Classify before partitioning and include these calls in the intake budget.
         intake_attempts = []
@@ -537,6 +601,10 @@ def run(project, settings, *, prior_intake=None, dot_transport=None, _synthetic_
         elif meta.get("source_profile") or meta.get("profile", {}).get("columns"):
             with observe_attempts(lambda *attempt: intake_attempts.append(attempt)):
                 session.select_tables()
+            if session.intake_only_reason:
+                session.publish(status="completed", ended=time(), offer=False,
+                                intake_only=True, intake_stop_reason=session.intake_only_reason)
+                return 0
             session.remaining()
         if (project / grouped_preview.INTENT).exists():
             grouped_preview.complete_preview(session, intake_attempts)
