@@ -23,9 +23,13 @@ _PRIVATE_FILES = {"meta.json", "worker.json"}
 _HEX32 = re.compile("[a-f0-9]{32}")
 _HEX64 = re.compile("[a-f0-9]{64}")
 _MAX_WALL_SECONDS = 120
-# These pins admit only the one generated fixture; they grant no model, fold or metric choices.
-_SYNTHETIC_SOURCE_SHA256 = "8e14a3112ffb6602bac0b82ef52c37b749bbc9665caffadcd9dff107a86d11b6"
-_SYNTHETIC_VIEW_SHA256 = "b6ad8f78a9ee8f74e03ee0d5f42f981e010915e08f929e2165a0d5805a73bef9"
+# These exact source/view pairs grant no model, fold or metric choices.
+_SYNTHETIC_SNAPSHOT_PINS = frozenset({
+    ("8e14a3112ffb6602bac0b82ef52c37b749bbc9665caffadcd9dff107a86d11b6",
+     "b6ad8f78a9ee8f74e03ee0d5f42f981e010915e08f929e2165a0d5805a73bef9"),
+    ("a681ec4d2bff31bafbe25b53968ea686c7bc5ddb2477819c587645741a7381ec",
+     "3abac54efef3783e2d77394b33df85ee2c41eeb7d88d5fe75f5bee023c5399be"),
+})
 
 
 @dataclass(frozen=True)
@@ -88,7 +92,7 @@ def run_synthetic_development_cv(project, settings, job) -> DevelopmentEvidence:
     bound_build = studio_lifecycle.resume_contract()
     if (plan.project_id != project.name or plan.generation != int(job.worker_generation, 16)
             or plan.build_sha256 != bound_build or job.accepted_plan_sha256 != plan.digest()
-            or plan.source_sha256 != _SYNTHETIC_SOURCE_SHA256 or plan.view_sha256 != _SYNTHETIC_VIEW_SHA256):
+            or (plan.source_sha256, plan.view_sha256) not in _SYNTHETIC_SNAPSHOT_PINS):
         raise PermissionError("synthetic_cv_context_mismatch")
     wall_seconds = len(plan.folds) * len(plan.candidate_sha256s) * plan.timeout_seconds
     if wall_seconds > _MAX_WALL_SECONDS:

@@ -189,3 +189,18 @@ def test_qa_studio_development_cv_genuine_windows_guard(capsys, tmp_path):
     assert {path.name for path in project.iterdir()} == {"meta.json", "worker.json"}
     with capsys.disabled():
         print("\nAUTOML_QA_STUDIO_DEV_CV_GUARDED_PASS candidates=2 folds=2 scores=4 metric=mae", flush=True)
+
+
+def test_qa_studio_development_cv_deterministic_join_windows(capsys, tmp_path):
+    if (os.environ.get("GITHUB_ACTIONS") != "true"
+            or os.environ.get("GITHUB_WORKFLOW") != "Windows contracts"
+            or os.environ.get("GITHUB_JOB") != "contracts"
+            or os.environ.get("GITHUB_EVENT_NAME") != "push"
+            or os.environ.get("GITHUB_REF") != "refs/heads/qa/studio-development-cv-deterministic-join"):
+        pytest.skip("dedicated Studio deterministic QA join proof branch only")
+
+    from test_studio_development_cv_join import genuine_windows_join
+    genuine_windows_join(tmp_path)
+    with capsys.disabled():
+        print("\nAUTOML_QA_STUDIO_CV_JOIN_PASS mode=scripted approval=qa_policy human=0 actual_llm=0 "
+              "features=2 candidates=2 folds=2 scores=4 metric=mae official=0", flush=True)
