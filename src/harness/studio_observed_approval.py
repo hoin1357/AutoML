@@ -234,7 +234,8 @@ class ObservedApproval:
                                           start=plan.start, end=plan.end, basis=plan.basis)
         return authority, aggregate_observed
 
-    def select_grouped_report(self, *, turn: int, offer_sha256: str, request: ReportObserved, records):
+    def select_grouped_report(self, *, turn: int, offer_sha256: str, request: ReportObserved, records,
+                              expected_source_claim_sha256=None):
         """Read a completed host record, never retry or re-open a study."""
         if type(request) is not ReportObserved:
             raise ValueError("observed_role_selection_required")
@@ -246,5 +247,7 @@ class ObservedApproval:
                     or type(current.selection.plan) is not AggregateGroupedObserved):
                 raise PermissionError("observed_group_report_not_bound")
             source = self._source(current.source.view_sha256, current.source)
+            if expected_source_claim_sha256 is not None and source.claim_sha256 != expected_source_claim_sha256:
+                raise PermissionError("observed_group_report_source_not_bound")
             authority, _ = self._execution_binding(current, source, current.selection.plan)
         return select_grouped_observed_evidence(request, authority=authority, records=records)

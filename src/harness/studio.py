@@ -719,27 +719,24 @@ class _DotOnlyConnection:
         raise ValueError("Dot 전용 Studio에서는 일반 LLM 연결을 사용하지 않아요.")
 
 
-def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None, dot_only=False):
+def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None, dot_only=False,
+               observed_report_store=None, observed_pilot=None):
+    if observed_pilot is not None:
+        from .studio_observed_pilot_app import ObservedPilotRoutes
+
+        if (type(observed_pilot) is not ObservedPilotRoutes or observed_pilot.storage != storage
+                or dot_only or observed_report_store is not None or drops is not None):
+            raise ValueError("Observed-only pilot requires its isolated server capability.")
+    if observed_report_store is not None:
+        from .studio_observed_report_store import ObservedPilotReportStore
+
+        if (type(observed_report_store) is not ObservedPilotReportStore
+                or storage != observed_report_store.storage or storage.resolve(strict=True) != storage):
+            raise ValueError("Observed report requires the exact synthetic pilot storage.")
     root = root or project_root()
     web = root / "web" / "public"
     storage.mkdir(parents=True, exist_ok=True)
     session = secrets.token_urlsafe(32)
-    drafts = storage / ".drafts"
-    drafts.mkdir(exist_ok=True)
-    require_plain(drafts)
-    # Expire abandoned uploads without touching saved projects.
-    for draft in drafts.iterdir():
-        if re.fullmatch("[a-f0-9]{32}", draft.name):
-            with suppress(OSError, ValueError, ArtifactIntegrityError):
-                require_plain(draft)
-                if require_plain(draft / "profile.json").st_mtime < time.time() - 86400:
-                    _discard_draft(draft)
-    native = not dot_only and os.getenv("AUTOML_DESKTOP") == "1"
-    picker = desktop.Picker(drops) if native else None
-    uploads = Uploads()
-    conn = _DotOnlyConnection() if dot_only else Connection(root)
-    if native and conn.provider == "codex-cli" and conn.public()["codex"]:
-        conn.connect("codex-cli")
     lock = threading.Lock()
     pdf_lock = threading.Lock()
     in_use = set()
@@ -774,6 +771,8 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
                 return JSONResponse({"detail": "허용된 파일 크기나 요청 형식을 확인하세요."}, 400)
             if path != "/api/session" and not secrets.compare_digest(request.cookies.get(cookie, ""), session):
                 return JSONResponse({"detail": "시작 창의 주소로 다시 열어 주세요."}, 401)
+            if observed_pilot is not None and request.method == "POST" and int(length) > 16_384:
+                return JSONResponse({"detail": "Synthetic pilot request too large."}, 413)
             if dot_only and request.method not in {"GET", "HEAD"} and not (
                 request.method == "POST" and (path == "/api/session" or
                     re.fullmatch(r"/api/projects/[a-f0-9]{32}/(?:reply|cancel)", path))
@@ -801,14 +800,20 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
 
     @app.get("/")
     def index():
+        if observed_pilot is not None:
+            return JSONResponse({"mode": "synthetic_observed_only", "official_evaluation": False})
         return FileResponse(web / "index.html")
 
     @app.get("/app.js")
     def script():
+        if observed_pilot is not None:
+            raise HTTPException(404)
         return FileResponse(web / "app.js", media_type="text/javascript")
 
     @app.get("/app.css")
     def style():
+        if observed_pilot is not None:
+            raise HTTPException(404)
         return FileResponse(web / "app.css", media_type="text/css")
 
     @app.post("/api/session")
@@ -819,6 +824,28 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
         response.set_cookie(cookie, session, httponly=True, samesite="strict")
         return response
 
+    if observed_pilot is not None:
+        from ._artifact_io import sha256
+
+        observed_pilot.mount_authenticated(app, principal=sha256(b"studio-observed-pilot:" + session.encode("ascii")))
+        return app  # No ordinary upload, provider settings, projects, predictions or file routes.
+
+    drafts = storage / ".drafts"
+    drafts.mkdir(exist_ok=True)
+    require_plain(drafts)
+    # Expire abandoned uploads without touching saved projects.
+    for draft in drafts.iterdir():
+        if re.fullmatch("[a-f0-9]{32}", draft.name):
+            with suppress(OSError, ValueError, ArtifactIntegrityError):
+                require_plain(draft)
+                if require_plain(draft / "profile.json").st_mtime < time.time() - 86400:
+                    _discard_draft(draft)
+    native = not dot_only and os.getenv("AUTOML_DESKTOP") == "1"
+    picker = desktop.Picker(drops) if native else None
+    uploads = Uploads()
+    conn = _DotOnlyConnection() if dot_only else Connection(root)
+    if native and conn.provider == "codex-cli" and conn.public()["codex"]:
+        conn.connect("codex-cli")
     @app.get("/api/settings")
     def settings():
         return conn.public()
@@ -1130,6 +1157,15 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
 
     @app.get("/api/projects/{ident}/files/{kind}")
     def download(ident: str, kind: str, inline: bool = False):
+        if kind == "observed-report" and observed_report_store is not None:
+            from fastapi.responses import Response
+
+            try:
+                body = observed_report_store.download(_checked(storage, ident))
+            except (OSError, ValueError, TypeError, KeyError, ArtifactIntegrityError):
+                raise HTTPException(404, "관측 자료 요약을 찾지 못했습니다.") from None
+            return Response(body, media_type="text/plain",
+                            headers={"Content-Disposition": 'attachment; filename="observed-report.txt"'})
         folder, detail, directory = report_files(ident)
         if kind == "report":
             return FileResponse(directory / "customer_report.html", media_type="text/html",
