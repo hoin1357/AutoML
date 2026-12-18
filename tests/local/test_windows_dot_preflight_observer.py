@@ -159,3 +159,88 @@ def test_windows_preflight_reads_current_process_token_and_releases_it(probe, mo
     with pytest.raises(OSError, match="size failed"):
         observer.read_token_user()
     assert closed == [fake_token, fake_token]
+
+
+def _observation(probe):
+    user = "S-1-5-21-1-2-3-1001"
+    return {
+        "token_user": user, "file_system": "NTFS", "drive_type": 3,
+        "entries": {
+            key: {"owner": user, "attrs": 16 if directory else 0, "control": 4100 if directory else 4,
+                  "aces": [{"sid": "S-1-3-4", "type": 0, "flags": 3 if directory else 16, "mask": 0x1F01FF}]}
+            for key, directory in probe._POSITIONS.items()
+        },
+    }
+
+
+def test_windows_acl_default_token_owner_explains_but_never_approves(probe):
+    observation = _observation(probe)
+    assert probe.verify_observation(observation)
+    alternate_owner = "S-1-5-32-544"
+    observation["entries"]["run"]["owner"] = alternate_owner
+    with pytest.raises(probe._AclRejection) as error:
+        probe.verify_observation(observation)
+    assert probe._classify_rejection(error.value, observation["entries"], lambda: alternate_owner) == (
+        "reject:run:owner-default-token"
+    )
+    assert probe._classify_rejection(error.value, observation["entries"], lambda: observation["token_user"]) == (
+        "reject:run:owner-mismatch"
+    )
+
+    def unavailable():
+        raise OSError("data that must not be reported")
+
+    assert probe._classify_rejection(error.value, observation["entries"], unavailable) == "reject:run:owner-mismatch"
+    with pytest.raises(probe._AclRejection):
+        probe.verify_observation(observation)
+
+
+@pytest.mark.parametrize(
+    ("key", "target", "field", "bad", "expected"),
+    (
+        ("mailbox", "object", "control", 4, "dacl-control"),
+        ("mailbox_record", "ace", "flags", 3, "ace-inheritance"),
+        ("mailbox_record", "ace", "mask", 1, "ace-mask"),
+        ("project", "ace", "sid", "S-1-1-0", "ace-trustee"),
+        ("run", "ace", "type", 1, "ace-type"),
+        ("run", "object", "attrs", 0x410, "attributes"),
+    ),
+)
+def test_windows_acl_policy_never_echoes_the_rejected_observation(probe, key, target, field, bad, expected):
+    observation = _observation(probe)
+    item = observation["entries"][key]
+    (item if target == "object" else item["aces"][0])[field] = bad
+    with pytest.raises(probe._AclRejection) as caught:
+        probe.verify_observation(observation)
+    assert (caught.value.scope, caught.value.reason) == (key, expected)
+
+
+def test_windows_acl_duplicate_is_reported_without_using_default_owner(probe):
+    v = _observation(probe)
+    record = v["entries"]["mailbox_record"]
+    record["aces"].append(record["aces"][0].copy())
+    with pytest.raises(probe._AclRejection) as caught:
+        probe.verify_observation(v)
+
+    def unexpected():
+        raise AssertionError("Default-owner check must be limited to owner failure.")
+
+    assert probe._classify_rejection(caught.value, v["entries"], unexpected) == "reject:mailbox_record:ace-duplicate"
+
+
+@pytest.mark.parametrize("exit_code", (0, 1))
+def test_windows_acl_logged_reason_requires_complete_observation_and_remains_a_failure(probe, monkeypatch, capsys, exit_code):
+    monkeypatch.setenv("SystemRoot", r"C:\Windows")
+    prefix = b"".join(f"stage:{stage}\n".encode("ascii") for stage in probe._STAGES[:probe._LAST_OBSERVATION])
+    fixed = b"reject:run:owner-default-token\n"
+    assert probe._transcript(prefix + fixed) == (probe._LAST_OBSERVATION, True, "run:owner-default-token")
+    for invalid in [fixed, prefix + b"reject:run:raw-sensitive-data\n", prefix + fixed + b"unexpected\n"]:
+        assert probe._transcript(invalid)[1:] == (False, None)
+
+    monkeypatch.setattr(probe.subprocess, "run", lambda *_args, **_kwargs: SimpleNamespace(stdout=prefix + fixed,
+                                                                                        returncode=exit_code))
+    with pytest.raises(ValueError):
+        probe.run_acl()
+    logged = capsys.readouterr().out
+    assert "ACL rejection: run:owner-default-token." in logged
+    assert "PASS:" not in logged

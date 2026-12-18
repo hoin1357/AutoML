@@ -1,7 +1,7 @@
-name: Isolated Windows guarded preflight v2
+name: Isolated Windows guarded preflight verdict
 'on':
   push:
-    branches: ['qa/windows-guarded-preflight-v2']
+    branches: ['qa/windows-guarded-preflight-verdict']
 
 permissions:
   contents: read

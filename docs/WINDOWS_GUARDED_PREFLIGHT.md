@@ -1,9 +1,9 @@
 # Windows guarded prerequisites, isolated QA
 
 This QA carrier starts from the released feature commit, not a product or transport
-candidate. It requires an approved push to the exact `qa/windows-guarded-preflight-v2`
+candidate. It requires an approved push to the exact `qa/windows-guarded-preflight-verdict`
 ref. It does not run on PRs, tags, scheduled wakes, or other pushes. The existing
-broad Windows workflow skips only pushes to the original and v2 preflight branches. Do not merge the
+broad Windows workflow skips only pushes to the dedicated preflight branches. Do not merge the
 carrier or treat a green run as a production release gate.
 
 The workflow uses GitHub-hosted Windows Server 2025 x64 (the image is maintained by
@@ -31,6 +31,14 @@ missing phase distinguishes a timeout while observing an object from a verdict
 on its ACL. Passing requires a complete ordered record and a zero process
 exit; a crash, unknown output, partial result, or timeout is not a pass. The ACL
 allowlist and owner check are unchanged.
+
+If the observer reaches the last object but verification rejects it, this carrier
+reports only the first failing rule and a fixed synthetic fixture label (run,
+mailbox, project, or mailbox record). `owner-default-token` means the observed
+owner did not equal the process user but did equal the token's separate Windows
+default owner; it is still a failure. The CPython mkdir DACL does not explicitly
+set the object owner. No identity, rights masks, paths, or arbitrary child output
+are reported. If there is no known verdict, keep the existing failure closed.
 
 | Wheels failed | Exact dependencies were not installed. The guarded inventory step is not run. |
 | Guarded imports passed | Unmodified stock code spawned a guarded Windows Job Object child and loaded the three fixed libraries in it. It did not execute a model or exercise the Studio UI or Dot transport. |

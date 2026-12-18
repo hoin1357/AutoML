@@ -39,6 +39,10 @@ class _TokenUser(C.Structure):
     _fields_ = [("sid", _PTR), ("attributes", _DWORD)]
 
 
+class _TokenOwner(C.Structure):
+    _fields_ = [("sid", _PTR)]
+
+
 class _WinObserver:
     """Read Windows security metadata from this QA process's fresh fixtures only."""
 
@@ -89,22 +93,29 @@ class _WinObserver:
         finally:
             self.local_free(text)
 
-    def read_token_user(self):
+    def _read_token_sid(self, kind, structure):
         token, length = _PTR(), _DWORD()
         if not self.open_token(self.current_process(), 0x8, C.byref(token)):  # TOKEN_QUERY
             raise OSError("OpenProcessToken failed.")
         try:
-            # TokenUser, not account text, group membership or an elevated role name.
-            if (self.token_info(token, 1, None, 0, C.byref(length)) or C.get_last_error() != 122
-                    or not C.sizeof(_TokenUser) <= length.value <= 4096):
+            if (self.token_info(token, kind, None, 0, C.byref(length)) or C.get_last_error() != 122
+                    or not C.sizeof(structure) <= length.value <= 4096):
                 raise OSError("GetTokenInformation size failed.")
             size = length.value
             buffer = C.create_string_buffer(size)
-            if not self.token_info(token, 1, buffer, size, C.byref(length)) or not C.sizeof(_TokenUser) <= length.value <= size:
+            if (not self.token_info(token, kind, buffer, size, C.byref(length))
+                    or not C.sizeof(structure) <= length.value <= size):
                 raise OSError("GetTokenInformation failed.")
-            return self._read_sid(_TokenUser.from_buffer(buffer).sid)
+            return self._read_sid(structure.from_buffer(buffer).sid)
         finally:
             self.close_handle(token)
+
+    def read_token_user(self):
+        return self._read_token_sid(1, _TokenUser)
+
+    def read_token_default_owner(self):
+        # Diagnostic only. TokenOwner never substitutes for TokenUser.
+        return self._read_token_sid(4, _TokenOwner)
 
     def _read_aces(self, acl):
         info = _AclSize()
@@ -157,43 +168,91 @@ def _stage(name):
     print(f"stage:{name}", flush=True)
 
 
+_OBJECT_REJECTIONS = (
+    "owner-mismatch", "owner-default-token", "attributes", "dacl-control", "dacl-entries",
+    "ace-type", "ace-mask", "ace-trustee", "ace-duplicate", "ace-inheritance", "owner-grant",
+)
+_REJECTION_TAGS = {
+    **{f"reject:fixture:{reason}".encode("ascii"): f"fixture:{reason}"
+       for reason in ("token-user", "fixed-ntfs", "object-set")},
+    **{f"reject:{key}:{reason}".encode("ascii"): f"{key}:{reason}"
+       for key in _POSITIONS for reason in _OBJECT_REJECTIONS},
+}
+_LAST_OBSERVATION = _STAGES.index("mailbox_record-observed") + 1
+
+
+class _AclRejection(ValueError):
+    def __init__(self, scope, reason):
+        super().__init__("Synthetic NTFS policy rejected the observation.")
+        self.scope, self.reason = scope, reason
+
+
 def _transcript(output):
-    """Accept only an exact known prefix. Never echo subprocess output."""
+    """Accept only a known prefix followed by at most one allowlisted rejection."""
     wire = tuple((output or b"").splitlines())
     expected = tuple(f"stage:{name}".encode("ascii") for name in _STAGES)
     for index, line in enumerate(wire):
         if index >= len(expected) or line != expected[index]:
-            return index, False
-    return len(wire), True
+            tag = _REJECTION_TAGS.get(line)
+            if tag and index == _LAST_OBSERVATION and index == len(wire) - 1:
+                return index, True, tag
+            return index, False, None
+    return len(wire), True, None
 
 
 def verify_observation(value):
     """Recognize the narrow expected fixture; never grant runtime permissions."""
     user = value.get("token_user")
     entries = value.get("entries")
-    if (not isinstance(user, str) or not user.startswith("S-1-") or user in {"S-1-5-18", "S-1-5-32-544", "S-1-3-4"}
-            or value.get("file_system") != "NTFS" or value.get("drive_type") != 3
-            or not isinstance(entries, dict) or set(entries) != _POSITIONS.keys()):
-        raise ValueError("Expected a local NTFS synthetic workspace.")
+    if not isinstance(user, str) or not user.startswith("S-1-") or user in {"S-1-5-18", "S-1-5-32-544", "S-1-3-4"}:
+        raise _AclRejection("fixture", "token-user")
+    if value.get("file_system") != "NTFS" or value.get("drive_type") != 3:
+        raise _AclRejection("fixture", "fixed-ntfs")
+    if not isinstance(entries, dict) or set(entries) != _POSITIONS.keys():
+        raise _AclRejection("fixture", "object-set")
     owner_grants = {user, "S-1-3-4"}  # CPython can install an Owner Rights ACE.
     allowed = owner_grants | {"S-1-5-18", "S-1-5-32-544"}
     for key, directory in _POSITIONS.items():
         item = entries[key]
         attrs, control, aces = item["attrs"], item["control"], item["aces"]
-        if (item["owner"] != user or attrs & (0x400 | 0x1000 | 0x40000 | 0x400000) or bool(attrs & 16) != directory
-                or not control & _PRESENT or (directory and not control & _PROTECTED)
-                or not isinstance(aces, list) or not aces):
-            raise ValueError("Unexpected owner, filesystem attributes, or absent ACL.")
+        if item["owner"] != user:
+            raise _AclRejection(key, "owner-mismatch")
+        if attrs & (0x400 | 0x1000 | 0x40000 | 0x400000) or bool(attrs & 16) != directory:
+            raise _AclRejection(key, "attributes")
+        if not control & _PRESENT or (directory and not control & _PROTECTED):
+            raise _AclRejection(key, "dacl-control")
+        if not isinstance(aces, list) or not aces:
+            raise _AclRejection(key, "dacl-entries")
         seen = set()
         for a in aces:
-            flags = a["flags"]
-            if (a["type"] != 0 or a["mask"] not in _FULL or a["sid"] not in allowed
-                    or a["sid"] in seen or flags not in ({_INHERIT} if directory else {0, _INHERITED})):
-                raise ValueError("Unexpected ACL entry.")
+            if a["type"] != 0:
+                raise _AclRejection(key, "ace-type")
+            if a["mask"] not in _FULL:
+                raise _AclRejection(key, "ace-mask")
+            if a["sid"] not in allowed:
+                raise _AclRejection(key, "ace-trustee")
+            if a["sid"] in seen:
+                raise _AclRejection(key, "ace-duplicate")
+            if a["flags"] not in ({_INHERIT} if directory else {0, _INHERITED}):
+                raise _AclRejection(key, "ace-inheritance")
             seen.add(a["sid"])
         if not seen & owner_grants:
-            raise ValueError("Missing owner grant.")
+            raise _AclRejection(key, "owner-grant")
     return True
+
+
+def _classify_rejection(error, observed, read_token_default_owner):
+    scope, reason = error.scope, error.reason
+    if reason == "owner-mismatch":
+        try:
+            if observed[scope]["owner"] == read_token_default_owner():
+                reason = "owner-default-token"
+        except (OSError, ValueError):
+            pass  # An unavailable diagnostic can never override the original rejection.
+    tag = f"reject:{scope}:{reason}"
+    if tag.encode("ascii") not in _REJECTION_TAGS:
+        raise ValueError("Unrecognized synthetic ACL verdict.")
+    return tag
 
 
 def _observe_synthetic_acl():
@@ -240,8 +299,12 @@ def _observe_synthetic_acl():
         for key, path in objects.items():
             entries[key] = observer.read_object(path)
             _stage(f"{key}-observed")
-        verify_observation({"token_user": user, "drive_type": drive_type, "file_system": file_system,
-                            "entries": entries})
+        try:
+            verify_observation({"token_user": user, "drive_type": drive_type, "file_system": file_system,
+                                "entries": entries})
+        except _AclRejection as error:
+            print(_classify_rejection(error, entries, observer.read_token_default_owner), flush=True)
+            raise
         _stage("acl-verified")
     _stage("fixture-cleaned")
 
@@ -256,13 +319,15 @@ def run_acl():
                                 stderr=subprocess.DEVNULL, shell=False, env=env, check=False,
                                 timeout=_ACL_TIMEOUT_S)
         outcome = "ok" if result.returncode == 0 else "child-failed"
-        progress, valid = _transcript(result.stdout)
+        progress, valid, rejection = _transcript(result.stdout)
     except subprocess.TimeoutExpired as exc:
         outcome = "timeout"
-        progress, valid = _transcript(exc.output)
+        progress, valid, rejection = _transcript(exc.output)
     last = _STAGES[progress - 1] if progress else "not-started"
     print(f"ACL probe: outcome={outcome}; observed={last}; transcript={'valid' if valid else 'invalid'}.", flush=True)
-    if outcome != "ok" or not valid or progress != len(_STAGES):
+    if rejection:
+        print(f"ACL rejection: {rejection}.", flush=True)
+    if outcome != "ok" or not valid or rejection or progress != len(_STAGES):
         raise ValueError("The Win32 observation and verification did not complete.")
     print("PASS: four local NTFS owner/DACL objects, existing-record replacement and replacement ACL.")
 
