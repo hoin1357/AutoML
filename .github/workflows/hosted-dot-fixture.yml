@@ -1,0 +1,58 @@
+name: Hosted Dot ciphertext fixture
+on:
+  push:
+    branches:
+      - ci/automl-hosted-dot-fixture
+    paths:
+      - .github/dot-relay-smoke.public.json
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hosted-dot-ciphertext-fixture
+  cancel-in-progress: false
+
+jobs:
+  ciphertext-carrier:
+    if: github.repository == 'hoin1357/AutoML' && github.event_name == 'push' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+      - id: fixture
+        name: Prepare one encrypted synthetic request
+        shell: bash
+        run: |
+          umask 077
+          out="$RUNNER_TEMP/automl-hosted-dot-fixture"
+          mkdir -m 700 "$out"
+          nohup node scripts/hosted_dot_fixture.mjs runner "$out" </dev/null >/dev/null 2>&1 &
+          for _ in {1..80}; do
+            if [ -f "$out/artifact-name" ] && [ -f "$out/request.ciphertext.json" ]; then
+              name="$(cat "$out/artifact-name")"
+              [[ "$name" =~ ^dot-[a-f0-9]{32}-a1-1$ ]]
+              printf 'artifact_name=%s\n' "$name" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            sleep 0.1
+          done
+          echo 'Fixture request was not published.' >&2
+          exit 1
+      - name: Upload encrypted bytes only
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ steps.fixture.outputs.artifact_name }}
+          path: ${{ runner.temp }}/automl-hosted-dot-fixture/request.ciphertext.json
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+      - name: Poll for one authenticated encrypted fixture reply
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/hosted_dot_fixture.mjs poll "$RUNNER_TEMP/automl-hosted-dot-fixture"
