@@ -17,7 +17,7 @@ jobs:
         shell: pwsh
     env:
       # Fixed in reviewed code (never a dispatch/request parameter). UCI remains the default.
-      AUTOML_APPROVED_STUDY: eia-hst-retrospective
+      AUTOML_APPROVED_STUDY: uci-accelerometer-development
       HARNESS_KITCHEN_BACKEND: windows_guarded
       PIP_CONFIG_FILE: 'nul'
       NPM_CONFIG_UPDATE_NOTIFIER: 'false'

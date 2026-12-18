@@ -719,7 +719,10 @@ class _DotOnlyConnection:
         raise ValueError("Dot 전용 Studio에서는 일반 LLM 연결을 사용하지 않아요.")
 
 
-def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None, dot_only=False):
+def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None, dot_only=False,
+               clarification_authority=None):
+    if clarification_authority is not None and (not dot_only or not callable(clarification_authority)):
+        raise ValueError("Hosted clarification requires a trusted Dot-only server authority.")
     root = root or project_root()
     web = root / "web" / "public"
     storage.mkdir(parents=True, exist_ok=True)
@@ -776,7 +779,9 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
                 return JSONResponse({"detail": "시작 창의 주소로 다시 열어 주세요."}, 401)
             if dot_only and request.method not in {"GET", "HEAD"} and not (
                 request.method == "POST" and (path == "/api/session" or
-                    re.fullmatch(r"/api/projects/[a-f0-9]{32}/(?:reply|cancel)", path))
+                    re.fullmatch(r"/api/projects/[a-f0-9]{32}/(?:reply|cancel)", path)
+                    or clarification_authority is not None
+                    and re.fullmatch(r"/api/projects/[a-f0-9]{32}/clarification-reply", path))
             ):
                 return JSONResponse({"detail": "Dot 전용 Studio에서는 승인된 상담과 중지만 할 수 있어요."}, 403)
             if request.method == "POST" and int(length) > 71_000_000:
@@ -1017,6 +1022,8 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
         folder = _checked(storage, ident)
         with lock:
             _, state = _status(folder)
+            if clarification_authority is not None and clarification_authority(folder) is not None:
+                raise HTTPException(409, "이 상담 답변은 확인된 연결로만 받을 수 있어요.")
             answer = {"text": body.text.strip()}
             if state["status"] != "waiting" or body.turn != state["turn"] or not answer["text"]:
                 raise HTTPException(409, "이미 답한 질문이거나 빈 답변입니다. 최신 질문을 확인하세요.")
@@ -1024,6 +1031,49 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
                 raise HTTPException(409, "다른 프로젝트가 처리 중이에요. 답변 대기 상태가 되거나 작업이 끝나면 보내세요.")
             _save(folder / f"reply-{body.turn}.json", answer)
         return {"ok": True}
+
+    if clarification_authority is not None:
+        from .hosted_clarification import MAX_PACKET, ClarificationRejected, submit_clarification
+        from .studio_clarification_http import StudioClarificationContext, load_pending_clarification
+
+        def submit_verified_reply(ident, raw):
+            with lock:
+                folder = _checked(storage, ident)
+                if ident in in_use or any(p["id"] != ident and p["status"] in ("running", "recovering")
+                                         for p in projects()):
+                    raise HTTPException(409, "다른 프로젝트를 처리 중이에요.")
+                with ledger_lock(folder / "supervisor"):
+                    context = clarification_authority(folder)
+                    if type(context) is not StudioClarificationContext:
+                        raise ClarificationRejected("No authorized Studio clarification.")
+                    def pending():
+                        if clarification_authority(folder) != context:
+                            raise ClarificationRejected("The Studio clarification authority changed.")
+                        return load_pending_clarification(folder, context, read_status=_status)
+
+                    submit_clarification(
+                        folder, question_raw=context.question_raw, answer_raw=raw,
+                        expected_scope=context.expected_scope, max_clarifications=context.max_clarifications,
+                        read_pending=pending,
+                        verify_authenticated_answer=context.verify_authenticated_answer,
+                    )
+
+        @app.post("/api/projects/{ident}/clarification-reply")
+        async def clarification_reply(ident: str, request: Request):
+            if request.headers.get("content-type", "").split(";", 1)[0].lower() != "application/json":
+                raise HTTPException(415, "상담 답변 형식을 확인하세요.")
+            if int(request.headers["content-length"]) > MAX_PACKET:
+                raise HTTPException(413, "상담 답변이 너무 커요.")
+            raw = bytearray()
+            async for chunk in request.stream():
+                if len(raw) + len(chunk) > MAX_PACKET:
+                    raise HTTPException(413, "상담 답변이 너무 커요.")
+                raw.extend(chunk)
+            try:
+                await asyncio.to_thread(submit_verified_reply, ident, bytes(raw))
+            except (OSError, ValueError, ArtifactIntegrityError, KeyError, TypeError, psutil.Error):
+                raise HTTPException(409, "현재 상담 질문에 답변을 전달하지 못했어요. 같은 요청은 다시 보내지 마세요.") from None
+            return {"ok": True}
 
     @app.post("/api/projects/{ident}/cancel")
     def cancel(ident: str):

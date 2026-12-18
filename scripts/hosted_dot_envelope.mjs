@@ -4,6 +4,9 @@ import {
   generateKeyPairSync, hkdfSync, randomBytes, sign, verify,
 } from "node:crypto";
 
+import { parseClarificationAnswer, parseClarificationQuestion } from "./hosted_dot_clarification.mjs";
+
+const REHEARSAL = "studio-clarification.v1";
 const json = value => Buffer.from(JSON.stringify(value), "utf8");
 const b64 = value => value.toString("base64url");
 const hash = value => createHash("sha256").update(value).digest();
@@ -35,17 +38,41 @@ function scopeOf(scope) {
   check(repository === "hoin1357/AutoML" && /^[a-f0-9]{40}$/.test(commit)
     && Number.isSafeInteger(runId) && runId > 0 && attempt === 1 && ticketPattern.test(nonce)
     && Number.isSafeInteger(expiresAt) && expiresAt > Date.now() && expiresAt <= Date.now() + 7_200_000
-    && Number.isSafeInteger(maxCalls) && maxCalls > 0 && maxCalls <= 80);
+    && Number.isSafeInteger(maxCalls) && maxCalls > 0 && maxCalls <= 80
+    // The production scope parser does not admit this rehearsal-only opt-in.
+    && ((!Object.hasOwn(scope, "clarificationRehearsal") && !Object.hasOwn(scope, "clarificationProjectId"))
+      || (scope.clarificationRehearsal === REHEARSAL && scope.reportDelivery !== true
+        && typeof scope.clarificationProjectId === "string" && ticketPattern.test(scope.clarificationProjectId))));
   return Object.freeze({ repository, commit, runId, attempt, nonce, expiresAt, maxCalls,
-    ...(scope.reportDelivery === true ? { reportDelivery: true } : {}) });
+    ...(scope.reportDelivery === true ? { reportDelivery: true } : {}),
+    ...(scope.clarificationRehearsal === REHEARSAL ? { clarificationRehearsal: REHEARSAL, clarificationProjectId: scope.clarificationProjectId } : {}) });
 }
 
 function header(scope, direction, ticket, seq, runner, request = null) {
   check(ticketPattern.test(ticket) && Number.isSafeInteger(seq) && (direction === "report"
     ? scope.reportDelivery === true && seq === 0 : seq > 0 && seq <= scope.maxCalls));
-  if (["reply", "operator-reply", "report"].includes(direction)) check(hex64.test(request));
-  return { version: "automl-dot-hosted.v1", scope, direction, ticket, seq, runner, request };
+  if (["reply", "operator-reply", "clarification-reply", "report"].includes(direction)) check(hex64.test(request));
+  const version = scope.clarificationRehearsal === REHEARSAL
+    ? "automl-dot-hosted-clarification-rehearsal.v1" : "automl-dot-hosted.v1";
+  return { version, scope, direction, ticket, seq, runner, request };
 }
+
+function clarificationScope(scope, runner) {
+  check(scope.clarificationRehearsal === REHEARSAL);
+  return Object.freeze({
+    repository: scope.repository, branch: "ci/automl-hosted-dot-studio", workflow: "hosted-dot-studio.yml",
+    commit: scope.commit, run_id: scope.runId, attempt: scope.attempt, nonce: scope.nonce,
+    runner_sha256: sha256hex(decode(runner, 64)), expires_ms: scope.expiresAt,
+  });
+}
+
+function checkClarificationQuestion(raw, ticket, scope, runner) {
+  const question = parseClarificationQuestion(raw, clarificationScope(scope, runner), Date.now());
+  check(question.ticket === ticket && question.project_id === scope.clarificationProjectId);
+}
+
+const replyDirection = current => current.clarificationRaw ? "clarification-reply"
+  : current.operator ? "operator-reply" : "reply";
 
 function symmetric(privateKey, peer, header) {
   const shared = diffieHellman({ privateKey, publicKey: peer });
@@ -86,6 +113,7 @@ function open(body, expected, privateKey, peer, signer = null) {
 
 function checkAppRequest(raw, ticket, operator = false) {
   const request = JSON.parse(raw.toString("utf8"));
+  check(request?.kind !== "clarification-question" && request?.kind !== "clarification-answer");
   if (operator) {
     check(request?.ticket === ticket && request.kind === "operator-offer");
     return;
@@ -123,7 +151,8 @@ export function prepareRoot(nonce) {
 
 function rootCodec(scope, x, signature) {
   const seen = new Set();
-  let next = 1, active = null, answered = null, boundRunner = null, reportOpened = false;
+  let next = 1, active = null, answered = null, boundRunner = null, reportOpened = false, clarificationUsed = false;
+  let clarificationFailed = false;
   return {
     // The caller must construct artifact evidence from an independently verified GitHub
     // run/artifact and extracted ciphertext. No metadata from the application is authoritative.
@@ -134,26 +163,60 @@ function rootCodec(scope, x, signature) {
         && artifact.name === artifactName(scope, next) && artifact.envelopeSha256 === sha256hex(blob));
       const body = parse(blob);
       const { ticket, runner, direction } = body.header;
-      check(!reportOpened && (direction === "request" || direction === "operator-offer"));
-      if (scope.reportDelivery && boundRunner) check(runner === boundRunner);
+      const clarification = direction === "clarification-question";
+      check(!clarificationFailed && !reportOpened && (direction === "request" || direction === "operator-offer"
+        || (clarification && scope.clarificationRehearsal === REHEARSAL && !clarificationUsed)));
+      const pinRunner = scope.reportDelivery || scope.clarificationRehearsal === REHEARSAL;
+      if (pinRunner && boundRunner) check(runner === boundRunner);
       const operator = direction === "operator-offer";
       check(!seen.has(ticket));
       const expected = header(scope, direction, ticket, next, runner);
       const peer = publicKey(runner, "x25519");
       const raw = open(body, expected, x.privateKey, peer);
-      checkAppRequest(raw, ticket, operator);
-      if (scope.reportDelivery) boundRunner ??= runner;
+      if (clarification) {
+        checkClarificationQuestion(raw, ticket, scope, runner);
+        clarificationUsed = true;
+      } else {
+        checkAppRequest(raw, ticket, operator);
+        if (scope.clarificationRehearsal === REHEARSAL) {
+          check(JSON.parse(raw.toString("utf8")).project_id === scope.clarificationProjectId);
+        }
+      }
+      if (pinRunner) boundRunner ??= runner;
       seen.add(ticket); // Reserve before exposing plaintext to the caller; do not reopen.
-      active = { ticket, runner, peer, seq: next++, request: sha256hex(blob), operator };
-      return { ticket, appRequestSha256: sha256hex(raw), raw, ...(operator ? { operator: true } : {}) };
+      active = { ticket, runner, peer, seq: next++, request: sha256hex(blob), operator,
+        ...(clarification ? { clarificationRaw: Buffer.from(raw) } : {}) };
+      return { ticket, appRequestSha256: sha256hex(raw), raw, ...(operator ? { operator: true } : {}),
+        ...(clarification ? { clarification: true } : {}) };
     },
-    reply(raw) {
-      check(active && Date.now() < scope.expiresAt);
+    reply(raw, { verifyHumanAuthorization } = {}) {
+      check(active && (active.clarificationRaw || Date.now() < scope.expiresAt));
       const current = active;
       active = null; // Even a failure of the caller's single reply does not authorize a repeat.
-      const h = header(scope, current.operator ? "operator-reply" : "reply",
+      if (current.clarificationRaw) {
+        clarificationFailed = true;
+        check(Date.now() < scope.expiresAt);
+      }
+      if (current.clarificationRaw) {
+        check(Buffer.isBuffer(raw) && raw.length <= MAX_RAW);
+        raw = Buffer.from(raw);
+        const innerScope = clarificationScope(scope, current.runner);
+        parseClarificationAnswer(raw, current.clarificationRaw, innerScope, Date.now());
+        check(typeof verifyHumanAuthorization === "function"
+          && verifyHumanAuthorization(Buffer.from(current.clarificationRaw), Buffer.from(raw), innerScope) === true);
+        // Authentication must not extend the exact question's deadline.
+        parseClarificationQuestion(current.clarificationRaw, innerScope, Date.now());
+      } else {
+        check(verifyHumanAuthorization === undefined);
+        if (scope.clarificationRehearsal === REHEARSAL) {
+          check(Buffer.isBuffer(raw) && raw.length <= MAX_RAW
+            && JSON.parse(raw.toString("utf8"))?.kind !== "clarification-answer");
+        }
+      }
+      const h = header(scope, replyDirection(current),
         current.ticket, current.seq, current.runner, current.request);
       const blob = seal(raw, h, x.privateKey, current.peer, signature.privateKey);
+      if (current.clarificationRaw) clarificationFailed = false;
       answered = current;
       return blob;
     },
@@ -176,26 +239,51 @@ export function runnerCodec(unverifiedScope, pinnedRoot) {
   const x = generateKeyPairSync("x25519");
   const runner = keyBytes(x.publicKey);
   const seen = new Set();
-  let next = 1, active = null, answered = null, reportSealed = false;
+  let next = 1, active = null, answered = null, reportSealed = false, clarificationUsed = false;
+  let clarificationFailed = false;
   return {
-    request(ticket, raw, { operator = false } = {}) {
-      check(!active && !reportSealed && Date.now() < scope.expiresAt && !seen.has(ticket));
-      checkAppRequest(raw, ticket, operator);
+    // Only the test-only scope exposes the scope for its actual fresh runner key.
+    ...(scope.clarificationRehearsal === REHEARSAL ? { clarificationScope: clarificationScope(scope, runner) } : {}),
+    request(ticket, raw, { operator = false, clarification = false } = {}) {
+      check(!clarificationFailed && !active && !reportSealed && Date.now() < scope.expiresAt && !seen.has(ticket)
+        && typeof operator === "boolean" && typeof clarification === "boolean" && !(operator && clarification));
+      if (clarification) {
+        check(!clarificationUsed);
+        checkClarificationQuestion(raw, ticket, scope, runner);
+      } else {
+        checkAppRequest(raw, ticket, operator);
+        if (scope.clarificationRehearsal === REHEARSAL) {
+          check(JSON.parse(raw.toString("utf8")).project_id === scope.clarificationProjectId);
+        }
+      }
       const seq = next;
-      const h = header(scope, operator ? "operator-offer" : "request", ticket, seq, runner);
+      const direction = clarification ? "clarification-question" : operator ? "operator-offer" : "request";
+      const h = header(scope, direction, ticket, seq, runner);
       const blob = seal(raw, h, x.privateKey, rootEncryption);
+      if (clarification) clarificationUsed = true;
       seen.add(ticket);
-      active = { ticket, seq, request: sha256hex(blob), appRequestSha256: sha256hex(raw), operator };
+      active = { ticket, seq, request: sha256hex(blob), appRequestSha256: sha256hex(raw), operator,
+        ...(clarification ? { clarificationRaw: Buffer.from(raw) } : {}) };
       next++;
       return { name: artifactName(scope, seq), blob };
     },
     acceptReply(blob) {
-      check(active && Date.now() < scope.expiresAt);
-      const h = header(scope, active.operator ? "operator-reply" : "reply",
-        active.ticket, active.seq, runner, active.request);
+      check(active && (active.clarificationRaw || Date.now() < scope.expiresAt));
+      const current = active;
+      // An invalid/uncertain clarification delivery cannot be tried again.
+      if (current.clarificationRaw) {
+        active = null;
+        clarificationFailed = true;
+        check(Date.now() < scope.expiresAt);
+      }
+      const h = header(scope, replyDirection(current), current.ticket, current.seq, runner, current.request);
       const raw = open(parse(blob), h, x.privateKey, rootEncryption, rootSignature);
-      const { ticket, appRequestSha256 } = active;
-      answered = active;
+      if (current.clarificationRaw) {
+        parseClarificationAnswer(raw, current.clarificationRaw, clarificationScope(scope, runner), Date.now());
+        clarificationFailed = false;
+      }
+      const { ticket, appRequestSha256 } = current;
+      answered = current;
       active = null; // A valid reply can be consumed exactly once.
       return { ticket, appRequestSha256, raw };
     },
