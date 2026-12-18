@@ -367,3 +367,24 @@ test("measured verdict survives a pending optional archive without claiming deli
     () => assert.fail("default-off logs must not change"));
   assert.deepEqual(unchanged, final);
 });
+
+
+test("the hosted carrier emits the typed split hold without a report or Search", async () => {
+  const { config, scope } = fixture(0, true);
+  const carrier = createCarrier(config, scope, { upload: () => assert.fail(), readInbox: () => assert.fail() });
+  const terminal = { op: "finish", calls: 0, operatorReplies: 0, status: "stopped", phase: "split",
+    reportCreated: false, officialEvaluation: false, evidence: null, stopReason: "static_active_date_inputs" };
+  const search = { completed_search_fits: null, completed_search_folds: null,
+    selected_candidate: false, last_search_attempt: "unknown" };
+  for (const changed of [{ phase: "report" }, { status: "failed" }, { reportCreated: true }, { search },
+    { stopReason: "unrecognized_private_reason" }, { reportArchiveBase64: "c2VjcmV0" }]) {
+    assert.throws(() => carrier.finish({ ...terminal, ...changed }));
+  }
+  const { op, ...publicVerdict } = terminal;
+  const accepted = carrier.finish(terminal);
+  assert.deepEqual(accepted, { ...publicVerdict, actualModelVerified: false, usageVerified: false });
+  const lines = [];
+  assert.deepEqual(await finishDelivery(accepted, carrier, true, line => lines.push(line)),
+    { ...accepted, reportDelivery: { status: "not_delivered" } });
+  assert.deepEqual(lines, [`Studio measured: ${JSON.stringify(accepted)}\n`]);
+});

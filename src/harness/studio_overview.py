@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
 from . import _llm_json
 from ._artifact_io import require_plain
+from ._pipeline_split_scope import dated_input_constraints
 from .broker.capabilities import _column_name, reserved_identifier
 from .broker.context import RoleContext
 from .broker.injection_guard import validate_output
@@ -142,6 +143,8 @@ def review_tables(session, tables, feedback="", *, confirmed_history=False):
     hints = ["predict" if hint == "ambiguous" else hint for hint in hints]
     goal = session.first_message
     request = {"goal": goal, "tables": list(_schema_summary(tables, hints))}
+    if len(tables) == 1 and (limits := dated_input_constraints(request["tables"][0]["dates"])):
+        request["evaluation_constraints"] = limits
     if feedback:
         request["retry"] = feedback
     try:

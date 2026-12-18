@@ -310,18 +310,43 @@ def _report_archive(project, *, status, report_created, evidence):
                       sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
+# Stock app order: before a failure receipt can append a customer_report stage.
+_PHASES = (
+    ("reserve_data", "split"), ("intake", "consultation"), ("build_package", "ontology"),
+    ("design_splits", "split"), ("search_eda", "search"), ("design_run", "search"),
+    ("customer_report", "report"),
+)
+
+
+def _failure_stage(stages):
+    return next((stage for stage, _ in _PHASES if stages.get(stage, {}).get("status") == "failed"), None)
+
+
+def _static_split_hold(pipeline):
+    """Trust only the stock app's exact pre-Search limitation tuple."""
+    stages = pipeline.get("stages", {})
+    design = stages.get("design_splits", {})
+    outcome = "evaluation_criteria_unresolved"
+    return (pipeline.get("status") == outcome and design.get("status") == "completed"
+            and design.get("outcome") == outcome and design.get("reason_code") == "static_active_date_inputs"
+            and pipeline.get("holdout") == {"status": "skipped", "reason": outcome}
+            and not ({"search_eda", "design_run"} & stages.keys()))
+
+
 def _stop_reason(status, *, host, pipeline, search):
     if status == "reported":
         return None
     if host is not None:
         return host
+    if status == "stopped" and _static_split_hold(pipeline):
+        return "static_active_date_inputs"
     stages = pipeline.get("stages", {})
-    design, report = stages.get("design_run", {}), stages.get("customer_report", {})
+    design = stages.get("design_run", {})
     if design and (pipeline.get("status") == "runtime_exhausted" or design.get("outcome") == "runtime_exhausted"):
         return "search_runtime_exhausted"
     if design and (pipeline.get("status") == "transport_failed" or design.get("outcome") == "transport_failed"):
         return "search_transport_failed"
-    if report.get("status") == "failed":
+    if _failure_stage(stages) == "customer_report":
         return "report_failed"
     if (design.get("status") == "failed" and (search or {}).get("last_search_attempt") == "failed"):
         return "search_candidate_failed"
@@ -364,34 +389,74 @@ def _verdict(project, *, awaiting_user=False):
         run_status = state.get("status")
         return ("reported" if run_status == "completed" else
                 "stopped" if run_status in {"running", "cancelled"} else "failed"), True, "report"
-    phase = next((label for stage, label in (
-        ("customer_report", "report"), ("design_run", "search"), ("search_eda", "search"),
-        ("design_splits", "split"), ("build_package", "ontology"), ("intake", "consultation"),
-    ) if stage in stages), "intake")
+    if _static_split_hold(pipeline) and not awaiting_user:
+        # A limitation summary can leave a completed customer_report stage,
+        # but it never proves that Search fitted a candidate or that a model report exists.
+        return "stopped", False, "split"
+    failed_stage = _failure_stage(stages)
+    phase = (dict(_PHASES)[failed_stage] if failed_stage
+             else next((label for stage, label in reversed(_PHASES) if stage in stages), "intake"))
     if awaiting_user:
         return "stopped", False, "awaiting_user"
     status = "stopped" if state.get("status") == "cancelled" else "failed"
     return status, False, phase
 
 
-def _run(carrier, source, directory, limits):
+_UCI = "uci-dry-bean"
+_EIA = "eia-hst-retrospective"
+_EIA_GOAL = (
+    "공개된 EIA HST 과거 기록 안에서 날짜·시각과 당시 기록된 Demand 사이의 관계만 개발 자료로 알아보고 싶어요. "
+    "입력은 달력·시각 정보만 써 주세요. 같은 시간의 다른 실측값이나 정정값은 입력으로 사용하지 않아요. "
+    "미래 수요나 운영 상황을 예측하거나 공식 평가 점수를 내는 목적이 아니에요."
+)
+
+def _verify_eia_input(project):
+    import csv
+    import hosted_dot_eia_source as eia
+    from harness.studio_desktop import input_name
+
+    meta = _read_object(project / "meta.json")
+    p = meta.get("profile", {})
+    table = project / "input.csv"
+    if (meta.get("provider") != "dot_assisted" or meta.get("search_only") is not True
+            or meta.get("public_research") is not False or meta.get("max_tokens") is not None
+            or meta.get("model") != "gpt-6.2-astra" or meta.get("effort") != "ultra"
+            or meta.get("message") != _EIA_GOAL or p.get("filename") != eia.CSV_NAME
+            or input_name(p) != "input.csv" or p.get("rows") != eia.ROWS or p.get("warnings") != []
+            or file_digest(table, exact_size=eia.CSV_BYTES) != eia.CSV_SHA256):
+        raise ValueError("Studio import did not preserve the pinned retrospective view and customer scope.")
+    with table.open("r", encoding="utf-8", newline="") as stream:
+        header = next(csv.reader(stream, strict=True))
+    if len(header) != eia.WIDTH or header != p.get("columns"):
+        raise ValueError("Unexpected retrospective table schema.")
+
+def _approved_study(study):
+    if study == _UCI:
+        return approve_source, _verify_application_input, _GOAL
+    if study == _EIA:
+        from hosted_dot_eia_source import approve_source as approve_eia
+        return approve_eia, _verify_eia_input, _EIA_GOAL
+    raise ValueError("No approved hosted study.")
+
+def _run(carrier, source, directory, limits, *, study=_UCI):
     from harness.broker import dot_assisted_transport as mailbox_io
     from harness.broker.hosted_dot_sidecar import supervise
     from harness.studio_dot_assisted import run
 
     calls, expiry, seconds, operator_limit = limits
+    _, verify_input, customer_goal = _approved_study(study)
     ready = Queue(maxsize=1)
 
     def on_ready(origin, launch, project, mailbox):
         # This runs before the worker can emit its first RoleContext.
-        _verify_application_input(project)
+        verify_input(project)
         ready.put_nowait((origin, launch, project, mailbox))
 
     task = Future()
 
     def execute():
         try:
-            task.set_result(run(directory, source, _GOAL, max_calls=calls, max_seconds=seconds, on_ready=on_ready))
+            task.set_result(run(directory, source, customer_goal, max_calls=calls, max_seconds=seconds, on_ready=on_ready))
         except BaseException as error:
             task.set_exception(error)
 
@@ -461,6 +526,7 @@ def _run(carrier, source, directory, limits):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--study", choices=(_UCI, _EIA), default=_UCI)
     parser.add_argument("--source", required=True, type=Path)
     parser.add_argument("--work-dir", required=True, type=Path)
     args = parser.parse_args()
@@ -477,7 +543,8 @@ def main():
             return 2
         try:
             limits = _runtime_limits()
-            source = approve_source(args.source)
+            verifier, _, _ = _approved_study(args.study)
+            source = verifier(args.source)
             directory = args.work_dir
             if (not directory.is_absolute() or directory.parent.resolve(strict=True) != directory.parent
                     or os.path.lexists(directory)):
@@ -487,7 +554,7 @@ def main():
                            official_evaluation=False, stop_reason="startup_failed")
             return 0
         try:
-            _run(carrier, source, directory, limits)
+            _run(carrier, source, directory, limits, study=args.study)
         except Exception:
             # On an unknown relay failure, do not invent a usage or reply count.
             return 2

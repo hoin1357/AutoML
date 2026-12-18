@@ -66,10 +66,10 @@ export async function finishDelivery(final, carrier, enabled, write = safeOut) {
   return delivery ? { ...final, reportDelivery: delivery } : final;
 }
 
-async function runWorker(python, source, directory, workspace, carrier, config) {
+async function runWorker(python, source, directory, workspace, carrier, config, study) {
   const controller = new AbortController();
   const worker = spawn(python, ["-I", "-B", resolve(workspace, "scripts/hosted_dot_studio_worker.py"),
-    "--source", source, "--work-dir", directory], {
+    "--study", study, "--source", source, "--work-dir", directory], {
     cwd: workspace, env: workerEnv(process.env, { maxCalls: config.maxCalls,
       maxOperatorReplies: config.maxOperatorReplies, deadline: carrier.deadline, reportDelivery: config.reportDelivery }),
     shell: false, windowsHide: true, stdio: ["pipe", "pipe", "ignore"],
@@ -123,6 +123,8 @@ async function main() {
   const config = JSON.parse(await readFile(configFile, "utf8"));
   const scope = scopeForEnv(config, process.env);
   const python = await approvedPath(temp, process.env.INPUT_PYTHON, { suffix: "\\python.exe" });
+  const study = process.env.INPUT_STUDY ?? "uci-dry-bean";
+  check(["uci-dry-bean", "eia-hst-retrospective"].includes(study));
   const sourceInput = process.env.INPUT_SOURCE;
   const suffix = sourceInput?.toLowerCase().endsWith(".xlsx") ? ".xlsx" : ".csv";
   const source = await approvedPath(temp, sourceInput, { suffix });
@@ -138,7 +140,7 @@ async function main() {
     upload: toolkitUploader(new DefaultArtifactClient(), temp),
     readInbox: githubInbox(scope, process.env.GITHUB_TOKEN),
   });
-  const final = await runWorker(python, source, directory, workspace, carrier, config);
+  const final = await runWorker(python, source, directory, workspace, carrier, config, study);
   safeOut(`Studio provisional: ${JSON.stringify(final)}\n`);
   if (final.status !== "reported") process.exitCode = 1;
 }

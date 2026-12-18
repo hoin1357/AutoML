@@ -10,6 +10,7 @@ from pathlib import Path
 from time import monotonic
 
 from . import _dashboard
+from ._pipeline_split_scope import DATED_INPUT_CONFLICT, DATE_SCOPE_UNRESOLVED, has_fixed_dated_input_conflict
 from ._artifact_io import ArtifactIntegrityError, read_json, require_plain
 from .broker import BrokerError
 from .broker.transport import TRANSIENT_TRANSPORT_STATUSES, TransportFailure, observe_attempts
@@ -75,6 +76,19 @@ def _infer_task(path, target, kind, classes):
     if labels == {0, 1} or (categorical and len(labels) == 2):
         return "binary"
     return "multiclass" if categorical else "regression"
+
+
+def _declared_source_columns(config):
+    """Protect explicit physical fields from unshareable-header projection."""
+    for key in ("target_col", "row_id_col", "group_col", "origin_col", "cohort_on_col", "target_on_col",
+                "available_on_col"):
+        if isinstance(value := config.get(key), str):
+            yield value
+    for key in ("feature_cols", "history_feature_cols", "auxiliary_target_cols"):
+        if isinstance(values := config.get(key), (tuple, list)):
+            yield from (name for name in values if isinstance(name, str))
+    if isinstance(clocks := config.get("feature_available_on"), dict):
+        yield from (name for name in (*clocks.keys(), *clocks.values()) if isinstance(name, str))
 
 
 def _execution_config(config, package, partition, development_path, *, profile=None, automatic_static=False):
@@ -583,6 +597,7 @@ def run_pipeline(
     ontology_options=None, design_budget=None, max_attempts=3, intake_max_attempts=4, search_eda_max_turns=None,
     split_min_train_rows=20, split_min_val_rows=5, root=None, intake_attempts=(), max_consultation_turns=8,
     llm_owned_research: bool = False,
+    dated_candidate_columns=(),
 ) -> dict:
     """Run one new forecast case and return the persisted JSON summary.
 
@@ -713,6 +728,11 @@ def run_pipeline(
             source_clocks={primary_table: {"origin": partition.metadata["origin_column"],
                                            "target_on": partition.metadata["target_on_column"],
                                            "available_on": config.get("available_on_col")}},
+            required_source_columns=_declared_source_columns(config),
+            derived_source_columns=(partition.metadata.get("observation_key"),
+                                    *partition.metadata.get("calendar_inputs", {})),
+            dated_candidate_columns=dated_candidate_columns,
+            registered_split_mode=partition.metadata["strategy"],
             intake_max_attempts=intake_max_attempts, max_consultation_turns=max_consultation_turns,
         )
         step.update(profile="01_profile", consultation="02_consultation")
@@ -754,6 +774,9 @@ def run_pipeline(
         if holdout_identity != partition.holdout_sha256 or partition.metadata.get("duplicate_unit_col"):
             atomic_json(split_dir / "modeling_partition.json", partition.metadata)
         try:
+            if not registration and has_fixed_dated_input_conflict(development_path, base, dated_candidate_columns):
+                step["reason_code"] = DATED_INPUT_CONFLICT
+                raise UnresolvedEvaluationCriteria(DATED_INPUT_CONFLICT, DATE_SCOPE_UNRESOLVED)
             result = design_splits_with_llm(
                 service_client, package=package, data_path=development_path, base_config=base,
                 prompts_dir=root / "prompts", max_attempts=max_attempts,

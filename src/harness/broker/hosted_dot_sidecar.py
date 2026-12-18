@@ -19,7 +19,8 @@ MAX_REPORT_ARCHIVE = 352_000
 _FRAME_BYTES = MAX_RESPONSE * 2 + 1024
 _STOP_REASONS = {
     "startup_failed", "await_operator", "operator_declined", "deadline", "search_runtime_exhausted",
-    "search_transport_failed", "search_candidate_failed", "search_complete_no_report", "report_failed", "unknown",
+    "search_transport_failed", "search_candidate_failed", "search_complete_no_report", "report_failed",
+    "static_active_date_inputs", "unknown",
 }
 _SEARCH_ATTEMPTS = {"reserved", "completed", "failed", "runtime_exhausted", "unknown"}
 
@@ -126,6 +127,9 @@ class PipeCarrier:
                 or (evidence is not None and (not report_created or not _report_facts(evidence)))
                 or (stop_reason is not None and (not isinstance(stop_reason, str) or stop_reason not in _STOP_REASONS
                                                 or status == "reported"))
+                or (stop_reason == "static_active_date_inputs" and (
+                    status != "stopped" or phase != "split" or report_created or evidence is not None
+                    or search is not None))
                 or (search is not None and not _search_facts(search))
                 or (report_archive is not None and (status != 'reported' or evidence is None
                     or type(report_archive) is not bytes or not 0 < len(report_archive) <= MAX_REPORT_ARCHIVE))):
