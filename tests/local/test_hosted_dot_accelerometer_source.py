@@ -2,6 +2,7 @@
 from hashlib import sha256
 import io
 from pathlib import Path
+import subprocess
 import sys
 from zipfile import ZipFile
 
@@ -27,6 +28,32 @@ def pin(mp, z, raw, rows=2):
 
 
 DATA = b"wconfid,pctid,x,y,z\n1,12,0,1,-0.5\n1,13,1,0,2\n"
+
+
+def test_isolated_cli_entrypoint(tmp_path):
+    script = Path(accel.__file__).resolve()
+    command = [sys.executable, "-I", "-B", str(script)]
+    help_page = subprocess.run(
+        [*command, "--help"], cwd=tmp_path, check=True, capture_output=True, text=True, timeout=15,
+    )
+    assert "--output" in help_page.stdout
+    # An invalid destination fails before attempting any source download.
+    invalid = tmp_path / "wrong.csv"
+    rejected = subprocess.run(
+        [*command, "--output", str(invalid)], cwd=tmp_path, capture_output=True, text=True, timeout=15,
+    )
+    assert rejected.returncode == 2 and "(ValueError)" in rejected.stderr
+    assert not invalid.exists()
+
+
+def test_digest_does_not_accept_directory_or_wrong_size(tmp_path):
+    with pytest.raises(ValueError):
+        accel.file_digest(tmp_path, exact_size=0)
+    artifact = tmp_path / "payload"
+    artifact.write_bytes(b"abc")
+    with pytest.raises(ValueError):
+        accel.file_digest(artifact, exact_size=4)
+    assert accel.file_digest(artifact, exact_size=3) == sha256(b"abc").hexdigest()
 
 
 def test_verified_original_flows_through_ordinary_intake(tmp_path, monkeypatch):
