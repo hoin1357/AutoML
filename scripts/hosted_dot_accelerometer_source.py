@@ -10,8 +10,6 @@ from time import monotonic
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
-from hosted_dot_uci_source import file_digest
-
 SOURCE_URL = "https://archive.ics.uci.edu/static/public/846/accelerometer.zip"
 SOURCE_DOI = "10.24432/C5Q61V"
 ZIP_BYTES = 770_989
@@ -28,6 +26,19 @@ APP_SHA256 = "8851ca357fdeb17e45269f4e7333da6b8234a118cf0bf7e17b357e46ca617807"
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         raise ValueError("The approved source redirected.")
+
+
+def file_digest(path, *, exact_size):
+    """Validate a regular, non-reparse file without importing neighboring scripts."""
+    st = path.lstat()
+    if (not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode)
+            or getattr(st, "st_file_attributes", 0) & 0x400 or st.st_size != exact_size):
+        raise ValueError("A pinned artifact does not have the expected physical shape.")
+    with path.open("rb") as stream:
+        raw = stream.read(exact_size + 1)
+    if len(raw) != exact_size:
+        raise ValueError("A pinned artifact changed size.")
+    return sha256(raw).hexdigest()
 
 
 def _download():
