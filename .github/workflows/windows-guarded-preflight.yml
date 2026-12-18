@@ -1,0 +1,102 @@
+name: Isolated Windows guarded preflight
+'on':
+  push:
+    branches: ['qa/windows-guarded-preflight']
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    name: Windows Server 2025 x64, CPython ${{ matrix.python }}
+    runs-on: windows-2025
+    timeout-minutes: 12
+    defaults:
+      run:
+        shell: pwsh
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python: '3.11.14'
+            release: '20251014'
+            sha256: '80022423ca581c88d5bb7beb889f10c12d3d8d2e5cc6422fd2b060b52e45aa05'
+          - python: '3.12.16'
+            release: '20261211'
+            sha256: 'f9dad5bbd14035202bf9598e2032ac15d3036b6ab3e1acaaa13d3f9986168b82'
+    env:
+      HARNESS_KITCHEN_BACKEND: windows_guarded
+      PIP_CONFIG_FILE: 'nul'
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Prepare exact hashed Windows Python and fresh environment
+        id: python
+        env:
+          EXACT_PYTHON: ${{ matrix.python }}
+          PYTHON_RELEASE: ${{ matrix.release }}
+          EXPECTED_SHA256: ${{ matrix.sha256 }}
+        run: |
+          if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'Unexpected QA checkout.' }
+          $root = Join-Path $env:RUNNER_TEMP 'automl-win-preflight'
+          New-Item -ItemType Directory -Path $root -ErrorAction Stop | Out-Null
+          $archive = Join-Path $root 'python.tar.gz'
+          $url = 'https://github.com/astral-sh/python-build-standalone/releases/download/{0}/cpython-{1}+{0}-x86_64-pc-windows-msvc-install_only.tar.gz' -f $env:PYTHON_RELEASE,$env:EXACT_PYTHON
+          Invoke-WebRequest -Uri $url -OutFile $archive -ErrorAction Stop
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash.ToLowerInvariant() -ne $env:EXPECTED_SHA256) {
+            throw 'Python archive digest mismatch.'
+          }
+          tar.exe -xf $archive -C $root
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $python = Join-Path $root 'python/python.exe'
+          & $python -I -c 'import os,platform,struct; assert platform.python_version()==os.environ["EXACT_PYTHON"] and platform.system()=="Windows" and platform.machine().upper() in {"AMD64","X86_64"} and struct.calcsize("P")==8; print(platform.python_version(),platform.machine())'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $python -I -m venv (Join-Path $root 'venv')
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Check real local NTFS owner, DACL and mailbox replacement
+        id: acl
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'automl-win-preflight'
+          $env:TEMP = $env:TMP = $root
+          $python = Join-Path $root 'venv/Scripts/python.exe'
+          & $python -I -B tests/qa/windows_dot_mailbox_preflight.py --probe acl
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Install only locked Windows wheels; no build/install of the app
+        id: wheels
+        if: ${{ !cancelled() && steps.python.outcome == 'success' }}
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'automl-win-preflight'
+          $env:TEMP = $env:TMP = $root
+          $python = Join-Path $root 'venv/Scripts/python.exe'
+          & $python -I -m pip --isolated --disable-pip-version-check install --no-input --no-index --no-deps --no-cache-dir --only-binary=:all: --require-hashes -r tests/qa/windows_guarded_wheels.txt
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $python -I -m pip --isolated --disable-pip-version-check check
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Run stock guarded library inventory, without model code or dataset
+        id: guarded
+        if: ${{ !cancelled() && steps.wheels.outcome == 'success' }}
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'automl-win-preflight'
+          $env:TEMP = $env:TMP = $root
+          $python = Join-Path $root 'venv/Scripts/python.exe'
+          & $python -I -B tests/qa/windows_dot_mailbox_preflight.py --probe guarded
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Summarize independent results, without uploading files
+        if: always()
+        env:
+          PYTHON_RESULT: ${{ steps.python.outcome }}
+          ACL_RESULT: ${{ steps.acl.outcome }}
+          WHEELS_RESULT: ${{ steps.wheels.outcome }}
+          GUARDED_RESULT: ${{ steps.guarded.outcome }}
+        run: |
+          Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value @"
+          - Exact x64 Python: $env:PYTHON_RESULT
+          - Synthetic NTFS ACL and atomic replacement: $env:ACL_RESULT
+          - Locked libraries installed: $env:WHEELS_RESULT
+          - Stock Windows guarded imports: $env:GUARDED_RESULT
+
+          Preflight only. No Dot/LLM, user workspace, model fitting, report or scoring was tested.
+          "@
