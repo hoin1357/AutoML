@@ -1,0 +1,95 @@
+name: Isolated Windows stock guarded Studio Search
+'on':
+  push:
+    branches: ['qa/windows-stock-guarded-search']
+
+permissions:
+  contents: read
+
+jobs:
+  stock-search:
+    if: >-
+      github.repository == 'hoin1357/AutoML' &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/qa/windows-stock-guarded-search'
+    runs-on: windows-2025
+    timeout-minutes: 17
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      BASE_SHA: a999af0db3f6fb6d735da01a900378a2044bd42b
+      BASE_TREE: 5a9881086c762cbebadc1dc50ef9a3680c427e9f
+      PYTHON_ARCHIVE_SHA: 80022423ca581c88d5bb7beb889f10c12d3d8d2e5cc6422fd2b060b52e45aa05
+      PYTHONUTF8: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONNOUSERSITE: '1'
+      PIP_CONFIG_FILE: 'nul'
+      HARNESS_KITCHEN_BACKEND: windows_guarded
+      OPENAI_API_KEY: ''
+      AUTOML_PROVIDER: ''
+      AUTOML_MODEL: ''
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Require the reviewed product code
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse HEAD) -cne $env:GITHUB_SHA -or
+              (git rev-parse HEAD~1) -cne $env:BASE_SHA -or
+              (git rev-parse "${env:BASE_SHA}^{tree}") -cne $env:BASE_TREE) {
+            throw 'The QA-only commit must be a direct child of the pinned stock tree.'
+          }
+          $allow = @(
+            "M`t.github/workflows/windows-contracts.yml",
+            "A`t.github/workflows/windows-stock-guarded-search.yml",
+            "A`tdocs/WINDOWS_STOCK_GUARDED_SEARCH_QA.md",
+            "A`ttests/qa/studio_stock_guarded_search_probe.py"
+          )
+          $diff = @(git diff --name-status --no-renames $env:BASE_SHA HEAD)
+          if ($LASTEXITCODE -or @(Compare-Object $allow $diff -CaseSensitive).Count) {
+            throw 'The QA commit changed paths outside the fixture and workflow.'
+          }
+      - name: Prepare exact x64 Python and constrained Windows wheels
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'automl-guarded-search-qa'
+          New-Item -ItemType Directory -Path $root | Out-Null
+          $archive = Join-Path $root 'python.tar.gz'
+          $url = 'https://github.com/astral-sh/python-build-standalone/releases/download/20251014/cpython-3.11.14+20251014-x86_64-pc-windows-msvc-install_only.tar.gz'
+          Invoke-WebRequest -Uri $url -OutFile $archive
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash.ToLowerInvariant() -cne $env:PYTHON_ARCHIVE_SHA) {
+            throw 'Unexpected CPython archive SHA-256.'
+          }
+          tar.exe -xf $archive -C $root
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & (Join-Path $root 'python/python.exe') -I -m venv (Join-Path $root 'venv')
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $python = Join-Path $root 'venv/Scripts/python.exe'
+          & $python -I -m pip --isolated --disable-pip-version-check install --no-input --no-cache-dir --only-binary=:all: --index-url https://pypi.org/simple -c scripts/desktop-requirements.txt pandas numpy scipy scikit-learn pytest pydantic linkml-runtime PyYAML duckdb pyarrow psutil fastapi uvicorn python-multipart python-dotenv httpx pandera
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $python -I -m pip --isolated check
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $python -I -c 'import importlib.metadata as m, platform,struct; assert platform.system()=="Windows" and struct.calcsize("P")==8 and platform.machine().upper() in {"AMD64","X86_64"} and platform.python_version()=="3.11.14"; pairs={"pandas":"2.3.3","numpy":"2.4.6","scipy":"1.17.1","scikit-learn":"1.9.1"}; actual={p:m.version(p) for p in pairs}; assert actual==pairs; print(platform.python_version(), actual)'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Fit the fixed synthetic candidate and serve the Search-only report
+        id: probe
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'automl-guarded-search-qa'
+          $env:TEMP = $env:TMP = $root
+          $env:PYTHONPATH = Join-Path $env:GITHUB_WORKSPACE 'src'
+          & (Join-Path $root 'venv/Scripts/python.exe') -B tests/qa/studio_stock_guarded_search_probe.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Summarize scope without uploading reports or data
+        if: always()
+        env:
+          PROBE_RESULT: ${{ steps.probe.outcome }}
+        run: |
+          Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value @"
+          - Authenticated Studio HTTP / stock guarded fit / Search-only report: $env:PROBE_RESULT
+          - Test-only role and customer fixtures; no actual LLM, Dot transport, published report, or campaign count.
+          - No official evaluation or prediction authorized. App runtime unchanged.
+          "@
