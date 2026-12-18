@@ -354,3 +354,84 @@ def test_static_active_date_limit_is_not_a_completed_research_report(tmp_path, i
         assert worker._stop_reason(status, host="deadline", pipeline=pipeline, search=None) == "deadline"
     else:
         assert reason != "static_active_date_inputs"
+
+
+def test_hosted_accelerometer_study_is_explicit_and_does_not_change_defaults():
+    import hosted_dot_accelerometer_source as accel
+    import yaml
+
+    assert worker._approved_study(worker._UCI) == (origin.approve_source, worker._verify_application_input, worker._GOAL)
+    assert worker._approved_study(worker._EIA)[1:] == (worker._verify_eia_input, worker._EIA_GOAL)
+    assert worker._approved_study(worker._ACCEL) == (accel.approve_source, worker._verify_accelerometer_input,
+                                                    worker._ACCEL_GOAL)
+    for unknown in ("", accel.CSV_NAME, "https://example.invalid/", "uci-accelerometer"):
+        with pytest.raises(ValueError, match="No approved hosted study"):
+            worker._approved_study(unknown)
+    workflow = yaml.load((SCRIPTS.parent / ".github/workflows/hosted-dot-studio.yml").read_text(encoding="utf-8"),
+                         Loader=yaml.BaseLoader)
+    assert workflow["permissions"] == {"contents": "read"}
+    assert workflow["on"]["push"] == {"branches": ["ci/automl-hosted-dot-studio"],
+                                     "paths": [".github/dot-relay-studio.public.json"]}
+    action = yaml.load((SCRIPTS.parent / ".github/actions/hosted-dot-studio/action.yml").read_text(encoding="utf-8"),
+                       Loader=yaml.BaseLoader)
+    assert action["inputs"]["study"]["default"] == worker._UCI
+
+
+def _accelerometer_meta():
+    import hosted_dot_accelerometer_source as accel
+
+    return {
+        "message": worker._ACCEL_GOAL, "filename": accel.CSV_NAME, "config": {},
+        "provider": "dot_assisted", "model": "gpt-6.2-astra", "effort": "ultra",
+        "search_only": True, "public_research": False, "max_tokens": None,
+        "profile": {"filename": accel.CSV_NAME, "rows": accel.ROWS, "columns": list(accel.HEADER), "warnings": []},
+    }
+
+
+def test_hosted_accelerometer_pre_role_checks_actual_intake_validator(tmp_path, monkeypatch):
+    from harness._artifact_io import json_bytes
+    import hosted_dot_accelerometer_source as accel
+
+    monkeypatch.setattr(accel, "file_digest", lambda path, *, exact_size:
+                        accel.APP_SHA256 if path == tmp_path / "input.csv" and exact_size == accel.APP_BYTES else None)
+    meta_path = tmp_path / "meta.json"
+    base = _accelerometer_meta()
+
+    def verify(update):
+        meta_path.write_bytes(json_bytes(update))
+        worker._verify_accelerometer_input(tmp_path)
+
+    verify(base)
+    for field, value in (("message", "different scope"), ("filename", "other.csv"), ("provider", "openai"),
+                         ("public_research", True), ("search_only", False), ("max_tokens", 5),
+                         ("model", "another-model"), ("effort", "max"), ("config", {"target_col": "x"})):
+        with pytest.raises(ValueError, match="development scope"):
+            verify({**base, field: value})
+    for field, value in (("filename", "guest.csv"), ("rows", 10), ("columns", ["different"]),
+                         ("warnings", ["unexpected"]), ("storage", "parquet")):
+        with pytest.raises(ValueError, match="ordinary CSV projection"):
+            verify({**base, "profile": {**base["profile"], field: value}})
+    monkeypatch.setattr(accel, "file_digest", lambda *_a, **_kw: "0" * 64)
+    with pytest.raises(ValueError, match="ordinary CSV projection"):
+        verify(base)
+
+
+def test_hosted_accelerometer_worker_cli_blocks_nonapproved_source_before_app(tmp_path, monkeypatch):
+    from io import BytesIO
+    import json
+    from types import SimpleNamespace
+    import hosted_dot_accelerometer_source as accel
+
+    source = tmp_path / accel.CSV_NAME
+    source.write_bytes(b"not the approved publisher bytes")
+    output = BytesIO()
+    monkeypatch.setattr(sys, "argv", ["worker", "--study", worker._ACCEL, "--source", str(source),
+                                       "--work-dir", str(tmp_path / "not-created")])
+    monkeypatch.setattr(worker, "sys", SimpleNamespace(stdin=SimpleNamespace(buffer=BytesIO()),
+                                                        stdout=SimpleNamespace(buffer=output)))
+    monkeypatch.setattr(worker, "_runtime_limits", lambda: (1, 2, 3, 0))
+    monkeypatch.setattr(worker, "_run", lambda *_a, **_kw: pytest.fail("unverified source reached app"))
+    assert worker.main() == 0
+    terminal = json.loads(output.getvalue())
+    assert terminal["phase"] == "startup" and terminal["stopReason"] == "startup_failed"
+    assert terminal["calls"] == 0 and terminal["reportCreated"] is False

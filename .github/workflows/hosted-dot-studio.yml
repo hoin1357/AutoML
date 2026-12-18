@@ -89,6 +89,10 @@ jobs:
               $source = Join-Path $root 'EIA-HST.Published-Hourly-Data.csv'
               & $python -I -B scripts/hosted_dot_eia_source.py --output $source
             }
+            'uci-accelerometer-development' {
+              $source = Join-Path $root 'accelerometer (1).csv'
+              & $python -I -B scripts/hosted_dot_accelerometer_source.py --output $source
+            }
             default { throw 'No approved hosted study.' }
           }
           if ($LASTEXITCODE) { exit $LASTEXITCODE }

@@ -112,6 +112,12 @@ async function runWorker(python, source, directory, workspace, carrier, config, 
   }
 }
 
+export function approvedStudy(env) {
+  const study = env.INPUT_STUDY ?? "uci-dry-bean";
+  check(["uci-dry-bean", "eia-hst-retrospective", "uci-accelerometer-development"].includes(study));
+  return study;
+}
+
 async function main() {
   const workspace = await realpath(process.env.GITHUB_WORKSPACE);
   check(process.platform === "win32" && process.env.RUNNER_ENVIRONMENT === "github-hosted");
@@ -123,8 +129,7 @@ async function main() {
   const config = JSON.parse(await readFile(configFile, "utf8"));
   const scope = scopeForEnv(config, process.env);
   const python = await approvedPath(temp, process.env.INPUT_PYTHON, { suffix: "\\python.exe" });
-  const study = process.env.INPUT_STUDY ?? "uci-dry-bean";
-  check(["uci-dry-bean", "eia-hst-retrospective"].includes(study));
+  const study = approvedStudy(process.env);
   const sourceInput = process.env.INPUT_SOURCE;
   const suffix = sourceInput?.toLowerCase().endsWith(".xlsx") ? ".xlsx" : ".csv";
   const source = await approvedPath(temp, sourceInput, { suffix });

@@ -6,7 +6,7 @@ import { BRANCH, REPO, WORKFLOW, createCarrier, githubInbox, scopeForEnv, toolki
   from "../../scripts/hosted_dot_studio_carrier.mjs";
 import { prepareRoot, sha256hex } from "../../scripts/hosted_dot_envelope.mjs";
 import { rootHost } from "../../scripts/hosted_dot_studio_host.mjs";
-import { finishDelivery, frames, workerEnv } from "../../.github/actions/hosted-dot-studio/index.mjs";
+import { approvedStudy, finishDelivery, frames, workerEnv } from "../../.github/actions/hosted-dot-studio/index.mjs";
 
 function fixture(maxOperatorReplies = 0, reportDelivery = false) {
   const nonce = "a".repeat(32);
@@ -387,4 +387,20 @@ test("the hosted carrier emits the typed split hold without a report or Search",
   assert.deepEqual(await finishDelivery(accepted, carrier, true, line => lines.push(line)),
     { ...accepted, reportDelivery: { status: "not_delivered" } });
   assert.deepEqual(lines, [`Studio measured: ${JSON.stringify(accepted)}\n`]);
+});
+
+
+test("reviewed Accelerometer selector does not broaden worker credentials or default", () => {
+  assert.equal(approvedStudy({}), "uci-dry-bean");
+  assert.equal(approvedStudy({ INPUT_STUDY: "eia-hst-retrospective" }), "eia-hst-retrospective");
+  assert.equal(approvedStudy({ INPUT_STUDY: "uci-accelerometer-development" }), "uci-accelerometer-development");
+  for (const value of ["", "accelerometer (1).csv", "uci-accelerometer", "https://example.invalid/"]) {
+    assert.throws(() => approvedStudy({ INPUT_STUDY: value }));
+  }
+  const result = workerEnv({ INPUT_STUDY: "uci-accelerometer-development", OPENAI_API_KEY: "fixture",
+    GITHUB_TOKEN: "fixture", ACTIONS_RUNTIME_TOKEN: "fixture", PATH: "system" }, { maxCalls: 1, deadline: 2 });
+  assert.equal(result.PATH, "system");
+  for (const name of ["INPUT_STUDY", "OPENAI_API_KEY", "GITHUB_TOKEN", "ACTIONS_RUNTIME_TOKEN"]) {
+    assert(!Object.hasOwn(result, name));
+  }
 });
