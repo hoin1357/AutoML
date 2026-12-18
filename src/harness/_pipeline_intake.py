@@ -16,7 +16,8 @@ from time import sleep
 from ._artifact_io import json_bytes, read_artifact_bytes, require_plain
 from ._pipeline_partition import ReservedDataset, _csv_bytes
 from .broker import APITransport, AutoMessageBroker, BrokerError, PromptRelease, RoleArtifact, RoleScope
-from .broker.capabilities import reserved_identifier
+from .broker.capabilities import _column_name, reserved_identifier
+from .broker.column_eligibility import LABEL_COLUMN
 from .broker.consultation_intent import stop_command
 from .broker.context import _VALIDATION_REASONS, _validation_feedback
 from .broker.injection_guard import validate_output
@@ -327,7 +328,7 @@ def _identity_register(decision, profile, local_tables, source_clocks=None) -> d
 
 def _run_consultation(*, card, profile_artifact, source_register, profile, directory, root, service_client,
                       customer_client, case_id, episode_id, max_consultation_turns, intake_max_attempts, local_tables,
-                      public_research=None, source_clocks=None):
+                      public_research=None, source_clocks=None, omitted_column_count=0):
     interactive = callable(customer_client)
     semantic = interactive and bool(getattr(service_client, "semantic_consultation", False))
     if not interactive and (not isinstance(card, dict) or not card):
@@ -421,9 +422,13 @@ def _run_consultation(*, card, profile_artifact, source_register, profile, direc
         else:
             inputs = (transcript(), profile_artifact)
             # A one-time Studio hint is neither customer testimony nor a data source.
-            if index == 1 and interactive and (hint := getattr(service_client, "consultation_hint", None)):
-                inputs += (RoleArtifact.freeze("ontology-hint", "ontology_hint", case_id, episode_id,
-                                               frozenset({"consultation"}), hint),)
+            if index == 1:
+                hint = dict(getattr(service_client, "consultation_hint", None) or {}) if interactive else {}
+                if omitted_column_count:
+                    hint["omitted_column_count"] = omitted_column_count
+                if hint:
+                    inputs += (RoleArtifact.freeze("ontology-hint", "ontology_hint", case_id, episode_id,
+                                                   frozenset({"consultation"}), hint),)
             adviser_envelope, _ = _dispatch(
                 adviser, adviser_scope, inputs, audit_dir=service_attempts,
                 max_attempts=intake_max_attempts, turn_count=len(turns), awaiting_offer=True,
@@ -493,6 +498,31 @@ def _profile_development(source_paths, local_tables, primary_table, *, stream=Fa
         table["external"] = True
         table["published_at_column"] = approval.published_at_col or approval.received_at_col
     return profile
+
+
+def _role_visible_source_profile(profile):
+    """Project host-profiled physical headers without renaming or weakening the broker."""
+    visible, omitted = [], set()
+    for table in profile["tables"]:
+        columns = []
+        for field in table["columns"]:
+            name = field["name"]
+            if not isinstance(name, str):
+                # A broken profile is different from a real, unshareable physical header.
+                raise ValueError("A physical source profile needs string column names.")
+            try:
+                _column_name(name)
+            except ValueError:
+                omitted.add((table["table_id"], name))
+            else:
+                columns.append(field)
+        visible.append({**table, "columns": columns})
+    return {**profile, "tables": visible}, omitted
+
+
+def _require_role_column_visibility(omitted, required):
+    if omitted.intersection(required):
+        raise BrokerError("LLM_INPUT_INVALID", reason="required_role_column_omitted")
 
 
 def _key_frame(path, expected, columns):
@@ -632,7 +662,8 @@ def _verify_development_keys(ontology, source_paths, local_tables, *, stream_tab
 def run_intake(*, source_paths, primary_table, output_dir, root, service_client, customer_client=None,
                agreement=None, customer_card=None, offline=False, ontology_options=None, source_register=None,
                max_consultation_turns=8, intake_max_attempts=4, case_id=None, episode_id=None,
-               reserved_source_paths=(), has_decision_clock=True, source_clocks=None) -> IntakeResult | IntakeConclusion:
+               reserved_source_paths=(), has_decision_clock=True, source_clocks=None,
+               required_source_columns=(), derived_source_columns=()) -> IntakeResult | IntakeConclusion:
     """Use development-only source paths and issue an ontology from a receipt-backed agreement."""
     _validate_consultation_source(agreement, customer_card, customer_client)
     if service_client is None:
@@ -693,13 +724,22 @@ def run_intake(*, source_paths, primary_table, output_dir, root, service_client,
     stream = bool(reserved_source_paths and reserved_source_paths[0].suffix.casefold() == ".parquet")
     profile = _profile_development(source_paths, local_tables, primary_table, stream=stream)
     _write_json(profile_dir / "source_profile.json", profile)
+    role_profile, omitted_columns = _role_visible_source_profile(profile)
+    if omitted_columns:
+        _write_json(profile_dir / "role_column_visibility.json",
+                    {"schema_version": "role-column-visibility.v1", "omitted_column_count": len(omitted_columns)})
+        _require_role_column_visibility(omitted_columns, ((primary_table, name) for name in required_source_columns))
+        if not any(
+                col["name"] not in derived_source_columns and not reserved_identifier(LABEL_COLUMN.sub("_", col["name"]))
+                for table in role_profile["tables"] if table["table_id"] == primary_table for col in table["columns"]):
+            raise BrokerError("LLM_INPUT_INVALID", reason="no_role_visible_columns")
     profile_artifact = RoleArtifact.freeze("data-profile", "data_profile", case_id, episode_id,
-                                          frozenset({"consultation", "ontology"}), profile)
+                                          frozenset({"consultation", "ontology"}), role_profile)
     if agreement is None:
         consultation_profile = profile_artifact
         if consultation_clocks is not None:
             consultation_profile = RoleArtifact.freeze(
-                "data-profile", "data_profile", case_id, episode_id, frozenset({"consultation"}), profile,
+                "data-profile", "data_profile", case_id, episode_id, frozenset({"consultation"}), role_profile,
                 verified_source_metadata=consultation_clocks,
             )
         agreement = _run_consultation(card=card, profile_artifact=consultation_profile,
@@ -707,16 +747,22 @@ def run_intake(*, source_paths, primary_table, output_dir, root, service_client,
                                       directory=consult_dir, root=root, service_client=service_client,
                                       customer_client=customer_client, case_id=case_id, episode_id=episode_id,
                                       max_consultation_turns=max_consultation_turns, intake_max_attempts=intake_max_attempts,
-                                      local_tables=local_tables, public_research=public_research, source_clocks=source_clocks)
+                                      local_tables=local_tables, public_research=public_research, source_clocks=source_clocks,
+                                      omitted_column_count=len(omitted_columns))
         if isinstance(agreement, IntakeConclusion):
             return agreement
     else:
         agreement = _prepared_agreement(agreement)
         _write_json(consult_dir / "transcript.json", agreement["transcript"])
         _write_json(consult_dir / "consultation_receipt.json", agreement["consultation_receipt"])
-    _write_json(consult_dir / "design_agreement.json", agreement)
     decision = bind_studio_customer_decision(agreement.get("handoff"), consultation_receipt=agreement["consultation_receipt"],
                                       transcript=agreement["transcript"])
+    _require_role_column_visibility(omitted_columns, (
+        (ref["table_id"], ref["column"])
+        for field in ("grain_columns", "signal_columns", "outcome_columns", "alternative_outcomes")
+        for ref in decision.terms.get(field) or ()
+    ))
+    _write_json(consult_dir / "design_agreement.json", agreement)
     track = decision.handoff.get("recommended_track")
     if track in {"rule_first", "blocked_needs_data"}:
         return IntakeConclusion(track, decision.handoff)

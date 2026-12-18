@@ -268,3 +268,48 @@ def test_hosted_report_archive_rejects_indirect_report_directory(tmp_path, monke
     folder.symlink_to(original, target_is_directory=True)
     monkeypatch.setenv("AUTOML_HOSTED_REPORT_DELIVERY", "1")
     assert worker._report_archive(tmp_path, status="reported", report_created=True, evidence=evidence) is None
+
+
+def test_app_preconsultation_failure_keeps_split_phase_after_interruption_report(tmp_path):
+    """Run the real reserve stage and recovery receipt, never a model or consult."""
+    from harness._artifact_io import json_bytes, read_json
+    from harness.pipeline import run_pipeline
+    from harness.studio_worker import _report_interruption
+
+    source = tmp_path / "development.csv"
+    source.write_bytes(b"feature,target\n1,2\n")
+    output = tmp_path / "run"
+    state = {"status": "failed", "tokens": 0, "error": "Synthetic intake test"}
+    (tmp_path / "state.json").write_bytes(json_bytes(state))
+
+    def no_consult(*_a, **_kw):
+        pytest.fail("Stock pipeline must stop before consultation")
+
+    with pytest.raises(ValueError, match="at least two distinct split units") as failure:
+        run_pipeline(data=source, output_dir=output, service_client=object(), customer_client=no_consult,
+                     root=tmp_path, evaluate_holdout=False, no_public_data=True, llm_owned_research=True)
+    assert worker._verdict(tmp_path) == ("failed", False, "split")
+    _report_interruption(tmp_path, state, failure.value)
+
+    summary = read_json(output / "pipeline_summary.json")
+    assert summary["stages"]["reserve_data"]["status"] == "failed"
+    assert summary["stages"]["customer_report"]["status"] == "completed"
+    assert summary["holdout"]["status"] == "skipped"
+    assert worker._verdict(tmp_path) == ("failed", False, "split")
+    assert worker._stop_reason("failed", host=None, pipeline=summary, search=None) != "report_failed"
+
+
+def test_a_secondary_failed_interruption_report_does_not_mask_first_failure(tmp_path):
+    from harness._artifact_io import json_bytes
+
+    output = tmp_path / "run"
+    output.mkdir()
+    pipeline = {"status": "failed", "stages": {"intake": {"status": "failed"}, "customer_report": {"status": "failed"}}}
+    (output / "pipeline_summary.json").write_bytes(json_bytes(pipeline))
+    assert worker._verdict(tmp_path) == ("failed", False, "consultation")
+    assert worker._stop_reason("failed", host=None, pipeline=pipeline, search=None) != "report_failed"
+
+    pipeline["stages"]["intake"]["status"] = "completed"
+    (output / "pipeline_summary.json").write_bytes(json_bytes(pipeline))
+    assert worker._verdict(tmp_path) == ("failed", False, "report")
+    assert worker._stop_reason("failed", host=None, pipeline=pipeline, search=None) == "report_failed"

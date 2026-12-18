@@ -77,6 +77,19 @@ def _infer_task(path, target, kind, classes):
     return "multiclass" if categorical else "regression"
 
 
+def _declared_source_columns(config):
+    """Protect explicit physical fields from unshareable-header projection."""
+    for key in ("target_col", "row_id_col", "group_col", "origin_col", "cohort_on_col", "target_on_col",
+                "available_on_col"):
+        if isinstance(value := config.get(key), str):
+            yield value
+    for key in ("feature_cols", "history_feature_cols", "auxiliary_target_cols"):
+        if isinstance(values := config.get(key), (tuple, list)):
+            yield from (name for name in values if isinstance(name, str))
+    if isinstance(clocks := config.get("feature_available_on"), dict):
+        yield from (name for name in (*clocks.keys(), *clocks.values()) if isinstance(name, str))
+
+
 def _execution_config(config, package, partition, development_path, *, profile=None, automatic_static=False):
     from .model_lab._referee_data import ROLLING_OBSERVED, validate_static_ranking_split
     from .model_lab.design_package import _target_type
@@ -713,6 +726,9 @@ def run_pipeline(
             source_clocks={primary_table: {"origin": partition.metadata["origin_column"],
                                            "target_on": partition.metadata["target_on_column"],
                                            "available_on": config.get("available_on_col")}},
+            required_source_columns=_declared_source_columns(config),
+            derived_source_columns=(partition.metadata.get("observation_key"),
+                                    *partition.metadata.get("calendar_inputs", {})),
             intake_max_attempts=intake_max_attempts, max_consultation_turns=max_consultation_turns,
         )
         step.update(profile="01_profile", consultation="02_consultation")

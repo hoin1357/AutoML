@@ -339,6 +339,10 @@ def _error_message(error, project):
             "rejected": "AI 요청이 거절됐습니다. 선택한 모델과 추론 설정을 확인해 주세요.",
         }.get(status, "AI 응답을 받지 못했습니다. 연결 설정을 확인해 주세요.")
     if isinstance(error, BrokerError):
+        if error.reason == "no_role_visible_columns":
+            return "안전하게 전달할 수 있는 열 이름이 없어 상담을 시작하지 못했어요. 원본은 그대로 보관했어요."
+        if error.reason == "required_role_column_omitted":
+            return "필수 결과나 입력에 사용한 열 이름을 안전하게 전달할 수 없어 연구를 보류했어요. 임의로 다른 열을 쓰지 않았어요."
         if error.reason == "no_eligible_inputs":
             return "예측 시점에 사용할 수 있는 입력을 확인하지 못했어요. 결과가 나온 뒤의 값은 학습에서 제외했어요."
         if (project / "run/02_consultation/design_agreement.json").exists():

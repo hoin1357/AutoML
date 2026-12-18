@@ -310,18 +310,30 @@ def _report_archive(project, *, status, report_created, evidence):
                       sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
+# Stock app order: before a failure receipt can append a customer_report stage.
+_PHASES = (
+    ("reserve_data", "split"), ("intake", "consultation"), ("build_package", "ontology"),
+    ("design_splits", "split"), ("search_eda", "search"), ("design_run", "search"),
+    ("customer_report", "report"),
+)
+
+
+def _failure_stage(stages):
+    return next((stage for stage, _ in _PHASES if stages.get(stage, {}).get("status") == "failed"), None)
+
+
 def _stop_reason(status, *, host, pipeline, search):
     if status == "reported":
         return None
     if host is not None:
         return host
     stages = pipeline.get("stages", {})
-    design, report = stages.get("design_run", {}), stages.get("customer_report", {})
+    design = stages.get("design_run", {})
     if design and (pipeline.get("status") == "runtime_exhausted" or design.get("outcome") == "runtime_exhausted"):
         return "search_runtime_exhausted"
     if design and (pipeline.get("status") == "transport_failed" or design.get("outcome") == "transport_failed"):
         return "search_transport_failed"
-    if report.get("status") == "failed":
+    if _failure_stage(stages) == "customer_report":
         return "report_failed"
     if (design.get("status") == "failed" and (search or {}).get("last_search_attempt") == "failed"):
         return "search_candidate_failed"
@@ -364,10 +376,9 @@ def _verdict(project, *, awaiting_user=False):
         run_status = state.get("status")
         return ("reported" if run_status == "completed" else
                 "stopped" if run_status in {"running", "cancelled"} else "failed"), True, "report"
-    phase = next((label for stage, label in (
-        ("customer_report", "report"), ("design_run", "search"), ("search_eda", "search"),
-        ("design_splits", "split"), ("build_package", "ontology"), ("intake", "consultation"),
-    ) if stage in stages), "intake")
+    failed_stage = _failure_stage(stages)
+    phase = (dict(_PHASES)[failed_stage] if failed_stage
+             else next((label for stage, label in reversed(_PHASES) if stage in stages), "intake"))
     if awaiting_user:
         return "stopped", False, "awaiting_user"
     status = "stopped" if state.get("status") == "cancelled" else "failed"
