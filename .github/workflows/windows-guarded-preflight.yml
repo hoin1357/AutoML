@@ -1,7 +1,7 @@
-name: Isolated Windows guarded preflight
+name: Isolated Windows guarded preflight v2
 'on':
   push:
-    branches: ['qa/windows-guarded-preflight']
+    branches: ['qa/windows-guarded-preflight-v2']
 
 permissions:
   contents: read
@@ -56,7 +56,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & $python -I -m venv (Join-Path $root 'venv')
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-      - name: Check real local NTFS owner, DACL and mailbox replacement
+      - name: Check NTFS ACL and replacement via bounded Win32 observer
         id: acl
         run: |
           $root = Join-Path $env:RUNNER_TEMP 'automl-win-preflight'
