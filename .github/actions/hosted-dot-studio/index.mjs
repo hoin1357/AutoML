@@ -14,12 +14,13 @@ const equivalent = (a, b) => a.toLowerCase() === b.toLowerCase();
 const contained = (root, path) => isAbsolute(path) && !!relative(root, path)
   && !relative(root, path).split(sep).includes("..") && !isAbsolute(relative(root, path));
 
-export function workerEnv(env, { maxCalls, maxOperatorReplies = 0, deadline, reportDelivery = false }) {
+export function workerEnv(env, { maxCalls, maxOperatorReplies = 0, deadline, reportDelivery = false, clarification = false }) {
   const out = Object.fromEntries(Object.entries(env).filter(([key]) => trustedEnv.has(key.toUpperCase())));
   out.AUTOML_HOSTED_MAX_CALLS = String(maxCalls);
   out.AUTOML_HOSTED_MAX_OPERATOR_REPLIES = String(maxOperatorReplies);
   out.AUTOML_HOSTED_EXPIRES_AT = String(deadline);
   if (reportDelivery === true) out.AUTOML_HOSTED_REPORT_DELIVERY = "1";
+  if (clarification === true) out.AUTOML_HOSTED_MAX_CLARIFICATIONS = "1";
   out.HARNESS_KITCHEN_BACKEND = "windows_guarded";
   out.PYTHONDONTWRITEBYTECODE = "1";
   return out;
@@ -68,10 +69,12 @@ export async function finishDelivery(final, carrier, enabled, write = safeOut) {
 
 async function runWorker(python, source, directory, workspace, carrier, config, study) {
   const controller = new AbortController();
+  const init = carrier.clarificationInit;
   const worker = spawn(python, ["-I", "-B", resolve(workspace, "scripts/hosted_dot_studio_worker.py"),
     "--study", study, "--source", source, "--work-dir", directory], {
     cwd: workspace, env: workerEnv(process.env, { maxCalls: config.maxCalls,
-      maxOperatorReplies: config.maxOperatorReplies, deadline: carrier.deadline, reportDelivery: config.reportDelivery }),
+      maxOperatorReplies: config.maxOperatorReplies, deadline: carrier.deadline, reportDelivery: config.reportDelivery,
+      clarification: init !== undefined }),
     shell: false, windowsHide: true, stdio: ["pipe", "pipe", "ignore"],
   });
   worker.stdin.on("error", () => controller.abort());
@@ -87,6 +90,10 @@ async function runWorker(python, source, directory, workspace, carrier, config, 
   }, Math.max(1, carrier.deadline - Date.now()));
   let final = null;
   try {
+    // Parent-owned child pipe only; never a credential, app-supplied header, log or artifact.
+    if (init !== undefined) await new Promise((done, reject) => {
+      worker.stdin.write(JSON.stringify(init) + "\n", err => err ? reject(err) : done());
+    });
     for await (const frame of frames(worker.stdout)) {
       check(!final);
       if (frame.op === "finish") {

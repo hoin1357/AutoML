@@ -1,0 +1,117 @@
+name: Isolated Windows Studio clarification QA
+'on':
+  push:
+    branches: ['qa/windows-studio-clarification']
+    paths:
+      - '.github/workflows/qa-windows-studio-clarification.yml'
+      - 'tests/qa/studio_clarification_windows_smoke.py'
+      - 'tests/qa/studio_clarification_binding_windows.py'
+      - 'tests/qa/studio_clarification_binding_windows.mjs'
+
+permissions:
+  contents: read
+
+jobs:
+  clarification:
+    name: Native ACL and stock Studio clarification, no provider
+    runs-on: windows-2025
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      HARNESS_KITCHEN_BACKEND: windows_guarded
+      PIP_CONFIG_FILE: 'nul'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Prepare exact hashed Windows Python
+        env:
+          EXACT_PYTHON: '3.11.14'
+          PYTHON_RELEASE: '20251014'
+          EXPECTED_SHA256: '80022423ca581c88d5bb7beb889f10c12d3d8d2e5cc6422fd2b060b52e45aa05'
+        run: |
+          if ($env:GITHUB_REF -cne 'refs/heads/qa/windows-studio-clarification' -or
+              $env:GITHUB_EVENT_NAME -cne 'push' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
+              $env:GITHUB_RUN_ATTEMPT -cne '1' -or (git rev-parse HEAD) -ne $env:GITHUB_SHA) {
+            throw 'Unexpected native QA checkout or scope.'
+          }
+          $root = Join-Path $env:RUNNER_TEMP 'ds-clarification-qa'
+          New-Item -ItemType Directory -Path $root -ErrorAction Stop | Out-Null
+          $archive = Join-Path $root 'python.tar.gz'
+          $url = 'https://github.com/astral-sh/python-build-standalone/releases/download/{0}/cpython-{1}+{0}-x86_64-pc-windows-msvc-install_only.tar.gz' -f $env:PYTHON_RELEASE,$env:EXACT_PYTHON
+          Invoke-WebRequest -Uri $url -OutFile $archive -ErrorAction Stop
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash.ToLowerInvariant() -ne $env:EXPECTED_SHA256) {
+            throw 'Python archive digest mismatch.'
+          }
+          tar.exe -xf $archive -C $root
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $python = Join-Path $root 'python/python.exe'
+          & $python -I -c 'import os,platform,struct; assert platform.python_version()==os.environ["EXACT_PYTHON"] and platform.system()=="Windows" and platform.machine().upper() in {"AMD64","X86_64"} and struct.calcsize("P")==8'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $python -I -m venv (Join-Path $root 'venv')
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Install constrained binary dependencies, no user settings
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'ds-clarification-qa'
+          $python = Join-Path $root 'venv/Scripts/python.exe'
+          # LinkML's prefixcommons dependency pins one source-only pytest plugin.
+          # Build only its audited release with a hashed backend and no network resolver.
+          $wheelhouse = Join-Path $root 'wheelhouse'
+          New-Item -ItemType Directory -Path $wheelhouse -ErrorAction Stop | Out-Null
+          $backend = Join-Path $root 'setuptools-80.9.0-py3-none-any.whl'
+          $source = Join-Path $root 'pytest-logging-2015.11.4.tar.gz'
+          Invoke-WebRequest -Uri 'https://files.pythonhosted.org/packages/a3/dc/17031897dae0efacfea57dfd3a82fdd2a2aeb58e0ff71b77b87e44edc772/setuptools-80.9.0-py3-none-any.whl' -OutFile $backend -ErrorAction Stop
+          Invoke-WebRequest -Uri 'https://files.pythonhosted.org/packages/dc/1e/fb11174c9eaebcec27d36e9e994b90ffa168bc3226925900b9dbbf16c9da/pytest-logging-2015.11.4.tar.gz' -OutFile $source -ErrorAction Stop
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $backend).Hash.ToLowerInvariant() -ne '062d34222ad13e0cc312a4c02d73f059e86a4acbfbdea8f8f76b28c99f306922' -or
+              (Get-FileHash -Algorithm SHA256 -LiteralPath $source).Hash.ToLowerInvariant() -ne 'cec5c85ecf18aab7b2ead5498a31b9f758680ef5a902b9054ab3f2bdbb77c896') {
+            throw 'Allowlisted build source/backend digest mismatch.'
+          }
+          & $python -I -m pip --isolated --disable-pip-version-check install --no-input --no-cache-dir --no-index --no-deps $backend
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $python -I -m pip --isolated --disable-pip-version-check wheel --no-input --no-cache-dir --no-index --no-deps --no-build-isolation --wheel-dir $wheelhouse $source
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (-not (Test-Path -LiteralPath (Join-Path $wheelhouse 'pytest_logging-2015.11.4-py3-none-any.whl') -PathType Leaf)) {
+            throw 'Expected the single pure-Python wheel.'
+          }
+          & $python -I -m pip --isolated --disable-pip-version-check install --no-input --no-cache-dir --only-binary=:all: --find-links $wheelhouse --index-url https://pypi.org/simple -c scripts/desktop-requirements.txt fastapi uvicorn psutil pydantic python-multipart linkml-runtime pyyaml duckdb pyarrow pandas scikit-learn
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $python -I -m pip --isolated --disable-pip-version-check check
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Exercise native reply files through credential-free stock Studio
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'ds-clarification-qa'
+          $request = [System.Diagnostics.ProcessStartInfo]::new()
+          $request.FileName = Join-Path $root 'venv/Scripts/python.exe'
+          $request.WorkingDirectory = $env:GITHUB_WORKSPACE
+          $request.UseShellExecute = $false
+          $request.Environment.Clear()
+          foreach ($name in @('COMSPEC','HOMEDRIVE','LOCALAPPDATA','NUMBER_OF_PROCESSORS','OS','PATH',
+              'PATHEXT','PROCESSOR_ARCHITECTURE','PROGRAMDATA','PROGRAMFILES','PROGRAMFILES(X86)',
+              'SYSTEMDRIVE','SYSTEMROOT','USERPROFILE','WINDIR')) {
+            $value = [Environment]::GetEnvironmentVariable($name)
+            if ($null -ne $value) { $request.Environment[$name] = $value }
+          }
+          $request.Environment['TEMP'] = $root
+          $request.Environment['TMP'] = $root
+          $request.Environment['RUNNER_ENVIRONMENT'] = $env:RUNNER_ENVIRONMENT
+          $request.Environment['HARNESS_KITCHEN_BACKEND'] = 'windows_guarded'
+          foreach ($arg in @('-I','-B','tests/qa/studio_clarification_windows_smoke.py')) {
+            $request.ArgumentList.Add($arg)
+          }
+          $process = [System.Diagnostics.Process]::Start($request)
+          if (-not $process.WaitForExit(120000)) {
+            $process.Kill($true)
+            throw 'Native clarification QA exceeded its two-minute runtime.'
+          }
+          if ($process.ExitCode -ne 0) { exit $process.ExitCode }
+      - name: Exercise real encrypted pipe to stock loopback Studio, synthetic only
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'ds-clarification-qa'
+          $env:TEMP = $root
+          $env:TMP = $root
+          $python = Join-Path $root 'venv/Scripts/python.exe'
+          & node tests/qa/studio_clarification_binding_windows.mjs $python
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }

@@ -1,0 +1,62 @@
+{
+  "answer": {
+    "answer_sha256": "4cb636358069bed6acf554afeb694be0fc42b2551aae20dc7fcab3331e08e8c0",
+    "answer_text": "  관측된 기록만 비교해 주세요.\n기록 시각은 확인하지 못했어요.  ",
+    "human_authorization_sha256": "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c",
+    "kind": "clarification-answer",
+    "project_id": "dddddddddddddddddddddddddddddddd",
+    "question_packet_sha256": "c6e3974ad7e952aa605afea3793710740c60b1aa3cf5232f926c89bd33cea190",
+    "question_sha256": "15c89604802f284f31811ec486a8650c450daf18f4dd54cae61dcf039e84fe03",
+    "scope": {
+      "attempt": 1,
+      "branch": "ci/automl-hosted-dot-studio",
+      "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "expires_ms": 2000,
+      "nonce": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "repository": "hoin1357/AutoML",
+      "run_id": 123456,
+      "runner_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "workflow": "hosted-dot-studio.yml"
+    },
+    "ticket": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "turn": 2,
+    "version": "studio-clarification.v1"
+  },
+  "answer_packet_sha256": "3c003bce648a62e20bccc1ecf88ae210d5dc5cd1fdde1f558bc182a52daf94a4",
+  "now_ms": 1000,
+  "question": {
+    "app_action": "ask_questions",
+    "expires_ms": 1750,
+    "kind": "clarification-question",
+    "project_id": "dddddddddddddddddddddddddddddddd",
+    "question_sha256": "15c89604802f284f31811ec486a8650c450daf18f4dd54cae61dcf039e84fe03",
+    "question_text": "어떤 범위를 확인할까요?\n측정 시각의 근거도 있나요?",
+    "receipt_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "scope": {
+      "attempt": 1,
+      "branch": "ci/automl-hosted-dot-studio",
+      "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "expires_ms": 2000,
+      "nonce": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "repository": "hoin1357/AutoML",
+      "run_id": 123456,
+      "runner_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "workflow": "hosted-dot-studio.yml"
+    },
+    "ticket": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "turn": 2,
+    "version": "studio-clarification.v1"
+  },
+  "question_packet_sha256": "c6e3974ad7e952aa605afea3793710740c60b1aa3cf5232f926c89bd33cea190",
+  "scope": {
+    "attempt": 1,
+    "branch": "ci/automl-hosted-dot-studio",
+    "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "expires_ms": 2000,
+    "nonce": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "repository": "hoin1357/AutoML",
+    "run_id": 123456,
+    "runner_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "workflow": "hosted-dot-studio.yml"
+  }
+}

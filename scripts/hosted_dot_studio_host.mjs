@@ -6,7 +6,8 @@ import { randomBytes } from "node:crypto";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { frames } from "../.github/actions/hosted-dot-studio/index.mjs";
-import { artifactName, prepareRoot, reportArtifactName, sha256hex } from "./hosted_dot_envelope.mjs";
+import { artifactName, prepareRoot, reportArtifactName, sha256hex, CLARIFICATION_BINDING } from "./hosted_dot_envelope.mjs";
+import { parseClarificationQuestion } from "./hosted_dot_clarification.mjs";
 import { BRANCH, REPO, WORKFLOW, INBOUND_BYTES, OUTBOUND_BYTES, MAX_RESPONSE, appPacket, check,
   inboxPath, operatorPacket, operatorDecision, reportPacket, scopeFrom } from "./hosted_dot_studio_carrier.mjs";
 
@@ -25,11 +26,26 @@ async function rawFile(path, cap) {
   }
 }
 
-export function rootHost(config, prepared) {
+export function rootHost(config, prepared, { expectedRun, verifyDirectOwnerAuthorization } = {}) {
+  // The root must supply the independently verified authorized launch, not
+  // select a run by whichever same-repo artifact is opened first.
+  const liveClarification = config?.version === "hosted-dot-studio.clarification.v1";
+  let approvedRun;
+  if (liveClarification) {
+    check(expectedRun && typeof expectedRun === "object" && !Array.isArray(expectedRun)
+      && Object.keys(expectedRun).sort().join(",") === "attempt,commit,runId"
+      && typeof expectedRun.commit === "string" && /^[a-f0-9]{40}$/.test(expectedRun.commit)
+      && Number.isSafeInteger(expectedRun.runId) && expectedRun.runId > 0 && expectedRun.attempt === 1
+      && typeof verifyDirectOwnerAuthorization === "function");
+    approvedRun = Object.freeze({ commit: expectedRun.commit, runId: expectedRun.runId, attempt: 1 });
+  } else check(expectedRun === undefined && verifyDirectOwnerAuthorization === undefined);
   let scope, codec, current, count = 0, llmTurns = 0, operatorReplies = 0, project, reportOpened = false;
+  let clarified = false;
   const operatorTurns = new Set();
   return {
     open(receipt, blob) {
+      if (approvedRun) check(receipt && receipt.commit === approvedRun.commit
+        && receipt.runId === approvedRun.runId && receipt.attempt === approvedRun.attempt);
       const nextScope = scopeFrom(config, receipt.commit, receipt.runId, receipt.attempt);
       check(!current && !reportOpened && receipt.repository === REPO && receipt.branch === BRANCH
         && receipt.workflow === WORKFLOW && receipt.event === "push" && receipt.attempt === 1
@@ -43,19 +59,27 @@ export function rootHost(config, prepared) {
         check(nextScope.runId === scope.runId && nextScope.commit === scope.commit);
       }
       const opened = codec.accept(blob, receipt);
-      const app = opened.operator ? operatorPacket(opened.raw, opened.ticket) : appPacket(opened.raw, opened.ticket);
-      check(Date.now() < Math.floor(app.expires_at * 1000) && (!project || project === app.project_id));
+      const app = opened.clarification ? parseClarificationQuestion(opened.raw, opened.clarificationScope, Date.now())
+        : opened.operator ? operatorPacket(opened.raw, opened.ticket) : appPacket(opened.raw, opened.ticket);
+      const expiresAt = opened.clarification ? app.expires_ms : Math.floor(app.expires_at * 1000);
+      check(Date.now() < expiresAt && (!project || project === app.project_id));
       project ??= app.project_id;
       if (opened.operator) {
         check(operatorReplies < config.maxOperatorReplies && !operatorTurns.has(app.turn));
         operatorTurns.add(app.turn);
         operatorReplies++;
+      } else if (opened.clarification) {
+        check(scope.clarificationVersion === CLARIFICATION_BINDING && !clarified && llmTurns > 0);
+        clarified = true;
       } else check(llmTurns++ < config.maxCalls);
-      current = { seq: ++count, expiresAt: Math.min(Math.floor(app.expires_at * 1000), scope.expiresAt),
-        ...(opened.operator ? { offer: app } : {}) };
+      current = { seq: ++count, expiresAt: Math.min(expiresAt, scope.expiresAt),
+        ...(opened.operator ? { offer: app } : {}),
+        ...(opened.clarification ? { clarification: app, questionPacketSha256: opened.appRequestSha256 } : {}) };
       return { seq: current.seq, expiresAt: current.expiresAt, raw: opened.raw,
         appRequestSha256: opened.appRequestSha256, ticket: opened.ticket,
         ...(opened.operator ? { kind: "operator-offer", turn: app.turn, offerSha256: app.offer_sha256 }
+          : opened.clarification ? { kind: "clarification-question", turn: app.turn,
+            questionPacketSha256: opened.appRequestSha256, questionSha256: app.question_sha256 }
           : { kind: "model-turn", role: app.role, schemaName: app.schema_name }) };
     },
     openReport(receipt, blob, expected) {
@@ -76,8 +100,14 @@ export function rootHost(config, prepared) {
       return reportPacket(raw, report_sha256, report_bytes);
     },
     reply(seq, raw) {
-      check(current && !current.offer);
+      check(current && !current.offer && !current.clarification);
       return send(seq, raw);
+    },
+    clarification(seq, raw) {
+      check(current?.clarification && seq === current.seq && Date.now() < current.expiresAt);
+      const questionPacketSha256 = current.questionPacketSha256;
+      return send(seq, raw, { verifyHumanAuthorization: (question, answer, binding) =>
+        verifyDirectOwnerAuthorization(question, answer, binding, questionPacketSha256) === true });
     },
     decision(seq, offerSha256, choice) {
       check(current?.offer && seq === current.seq && offerSha256 === current.offer.offer_sha256
@@ -89,12 +119,12 @@ export function rootHost(config, prepared) {
     },
   };
 
-  function send(seq, raw) {
+  function send(seq, raw, authority) {
       check(current && seq === current.seq && Date.now() < current.expiresAt
         && Buffer.isBuffer(raw) && raw.length > 0 && raw.length <= MAX_RESPONSE
         && new TextDecoder("utf-8", { fatal: true }).decode(raw).trim().length > 0);
       current = null;
-      const encrypted = codec.reply(raw);
+      const encrypted = codec.reply(raw, authority);
       check(encrypted.length <= INBOUND_BYTES);
       return { path: inboxPath(scope, seq), ref: BRANCH, content: encrypted.toString("utf8") };
   }

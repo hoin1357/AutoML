@@ -16,7 +16,7 @@ import stat
 import sys
 from threading import Thread
 from time import monotonic, time
-from urllib.request import HTTPCookieProcessor, ProxyHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, HTTPCookieProcessor, ProxyHandler, Request, build_opener
 
 _SCRIPT_ROOT = Path(__file__).resolve().parent
 sys.path[:0] = [str(_SCRIPT_ROOT), str(_SCRIPT_ROOT.parent / "src")]
@@ -78,15 +78,20 @@ def _verify_application_input(project):
         raise ValueError("Studio import did not preserve the approved workbook view.")
 
 
+class _NoLocalRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 class _LocalStudio:
     def __init__(self, origin, launch, project):
         if not origin.startswith("http://127.0.0.1:") or not origin.rsplit(":", 1)[-1].isdecimal():
             raise ValueError("Studio must be available only via loopback.")
         self.origin, self.project = origin, project
-        self.browser = build_opener(ProxyHandler({}), HTTPCookieProcessor(CookieJar()))
+        self.browser = build_opener(ProxyHandler({}), _NoLocalRedirect(), HTTPCookieProcessor(CookieJar()))
         self._get("/api/session", post=True, launch=launch)
 
-    def _get(self, path, *, post=False, launch=None, payload=None):
+    def _get(self, path, *, post=False, launch=None, payload=None, raw_payload=None):
         headers = {"x-studio": "1"} if post else {}
         if launch:
             headers["x-launch"] = launch
@@ -94,6 +99,11 @@ class _LocalStudio:
         if payload is not None:
             headers["Content-Type"] = "application/json"
             raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        if raw_payload is not None:
+            if not post or payload is not None or type(raw_payload) is not bytes:
+                raise ValueError("An exact private Studio reply body is required.")
+            headers["Content-Type"] = "application/json"
+            raw = raw_payload
         request = Request(self.origin + path, headers=headers, data=raw)
         with self.browser.open(request, timeout=5) as response:
             if response.status != 200 or response.geturl() != self.origin + path:
@@ -108,6 +118,11 @@ class _LocalStudio:
                            payload={"turn": turn, "text": "수락"})
         if result != {"ok": True}:
             raise ValueError("The local Studio did not take the signed offer acceptance.")
+
+    def reply_to_clarification(self, raw):
+        result = self._get("/api/projects/" + self.project.name + "/clarification-reply", post=True, raw_payload=raw)
+        if result != {"ok": True}:
+            raise ValueError("Studio did not acknowledge the exact clarification reply.")
 
     def cancel(self):
         self._get("/api/projects/" + self.project.name + "/cancel", post=True)
@@ -137,8 +152,9 @@ def _current_offer(details, project_id):
 class _OperatorOffer:
     """A signed human authorization is distinct from an app LLM turn."""
 
-    def __init__(self, studio, carrier, project, max_replies, deadline):
+    def __init__(self, studio, carrier, project, max_replies, deadline, clarification=None):
         self.studio, self.carrier, self.project = studio, carrier, project
+        self.clarification = clarification
         self.limit, self.deadline = max_replies, deadline
         self.count = 0
         self.awaiting_user = self.declined = False
@@ -149,6 +165,19 @@ class _OperatorOffer:
             return True
         details = self.studio.project_status()
         if details.get("status") != "waiting":
+            return True
+        if details.get("offer") is False and self.clarification is not None:
+            turn = details.get("turn")
+            if type(turn) is not int or turn < 1 or should_stop():
+                self.awaiting_user = True
+                return False
+            if self.clarification.turn is not None:
+                if turn == self.clarification.turn:  # successful delivery; wait for the worker to proceed
+                    return True
+                self.awaiting_user = True
+                return False
+            self.clarification.deliver(self.carrier, self.studio, observed_turn=turn,
+                                       deadline=self.deadline, should_stop=should_stop)
             return True
         scoped = _current_offer(details, self.project.name)
         if scoped is None or self.count >= self.limit or should_stop():
@@ -467,7 +496,7 @@ def _approved_study(study):
         return approve_accel, _verify_accelerometer_input, _ACCEL_GOAL
     raise ValueError("No approved hosted study.")
 
-def _run(carrier, source, directory, limits, *, study=_UCI):
+def _run(carrier, source, directory, limits, *, study=_UCI, clarification=None):
     from harness.broker import dot_assisted_transport as mailbox_io
     from harness.broker.hosted_dot_sidecar import supervise
     from harness.studio_dot_assisted import run
@@ -485,7 +514,8 @@ def _run(carrier, source, directory, limits, *, study=_UCI):
 
     def execute():
         try:
-            task.set_result(run(directory, source, customer_goal, max_calls=calls, max_seconds=seconds, on_ready=on_ready))
+            task.set_result(run(directory, source, customer_goal, max_calls=calls, max_seconds=seconds, on_ready=on_ready,
+                                **({"clarification": clarification} if clarification is not None else {})))
         except BaseException as error:
             task.set_exception(error)
 
@@ -507,7 +537,7 @@ def _run(carrier, source, directory, limits, *, study=_UCI):
 
     studio = _LocalStudio(origin, launch, project)
     del launch
-    approval = _OperatorOffer(studio, carrier, project, operator_limit, expiry)
+    approval = _OperatorOffer(studio, carrier, project, operator_limit, expiry, clarification=clarification)
     host = None
 
     def should_stop():
@@ -567,11 +597,18 @@ def main():
 
         try:
             limit = int(os.environ.get("AUTOML_HOSTED_MAX_OPERATOR_REPLIES", "0"))
-            carrier = PipeCarrier(input_pipe, output_pipe, max_operator_replies=limit)
+            clarification_cap = int(os.environ.get("AUTOML_HOSTED_MAX_CLARIFICATIONS", "0"))
+            carrier = PipeCarrier(input_pipe, output_pipe, max_operator_replies=limit, max_clarifications=clarification_cap)
         except Exception:
             return 2
         try:
             limits = _runtime_limits()
+            clarification = None
+            if clarification_cap:
+                from harness.studio_hosted_clarification_binding import HostedClarificationBinding
+
+                project_id, scope = carrier.read_clarification_init(int(os.environ["AUTOML_HOSTED_EXPIRES_AT"]))
+                clarification = HostedClarificationBinding(project_id, scope)
             verifier, _, _ = _approved_study(args.study)
             source = verifier(args.source)
             directory = args.work_dir
@@ -583,7 +620,7 @@ def main():
                            official_evaluation=False, stop_reason="startup_failed")
             return 0
         try:
-            _run(carrier, source, directory, limits, study=args.study)
+            _run(carrier, source, directory, limits, study=args.study, clarification=clarification)
         except Exception:
             # On an unknown relay failure, do not invent a usage or reply count.
             return 2

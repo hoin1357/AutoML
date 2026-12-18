@@ -3,6 +3,7 @@
 import argparse
 from contextlib import contextmanager
 import os
+import re
 from pathlib import Path
 import secrets
 import socket
@@ -43,22 +44,28 @@ def _new_child(path):
         path.mkdir(mode=0o700)
 
 
-def run(directory, source, goal, *, max_calls, max_seconds, on_ready=None):
+def run(directory, source, goal, *, max_calls, max_seconds, on_ready=None, clarification=None):
     """Keep Windows credentials/settings/paths private; on_ready is an in-process relay hook."""
     if (not source.is_absolute() or source.suffix.casefold() not in {".csv", ".xlsx"} or source.resolve() != source
             or not 1 <= len(goal.strip()) <= 1_000 or not 1 <= max_calls <= 24 or not 30 <= max_seconds <= 3_600):
         raise ValueError("Choose one local CSV or XLSX, a study goal, and bounded calls and time.")
+    if clarification is not None:
+        from .studio_hosted_clarification_binding import HostedClarificationBinding
+        if type(clarification) is not HostedClarificationBinding or on_ready is None:
+            raise ValueError("An exact private clarification binding is required.")
     with _execution_directory(directory) as private:
-        return _run(private, source, goal, max_calls, max_seconds, on_ready)
+        return _run(private, source, goal, max_calls, max_seconds, on_ready, clarification)
 
 
-def _run(directory, source, goal, max_calls, max_seconds, on_ready):
+def _run(directory, source, goal, max_calls, max_seconds, on_ready, clarification=None):
     import uvicorn
     from .broker.dot_assisted_transport import DotAssistedTransport
 
     os.environ["HARNESS_REFEREE_LEDGER"] = str(directory / "development-only-ledger")
     storage = directory / "projects"
-    project_id = uuid4().hex
+    project_id = uuid4().hex if clarification is None else clarification.project_id
+    if not re.fullmatch(r"[a-f0-9]{32}", project_id):
+        raise ValueError("Invalid approved Studio project.")
     project = storage / project_id
     _new_child(storage)
     _new_child(project)
@@ -78,7 +85,13 @@ def _run(directory, source, goal, max_calls, max_seconds, on_ready):
         sock.bind(("127.0.0.1", 0))
         origin = f"http://127.0.0.1:{sock.getsockname()[1]}"
         launch = secrets.token_urlsafe(32)
-        app = studio.create_app(storage, origin, launch, dot_only=True)
+        if clarification is None:
+            app = studio.create_app(storage, origin, launch, dot_only=True)
+        else:
+            clarification.bind(project, generation)
+            app = studio.create_app(storage, origin, launch, dot_only=True,
+                                    clarification_authority=clarification.authority,
+                                    clarification_project_id=project_id)
         server = uvicorn.Server(uvicorn.Config(app, log_level="warning", access_log=False))
         thread = Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
         thread.start()
