@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -156,3 +157,19 @@ def test_a_failed_receipt_does_not_skip_later_cases_or_rerun_a_model(tmp_path, m
     assert report["failed"] == ["bad"] and report["passed"] == 1
     retry, = json.loads((output / "retry.json").read_bytes())["cases"]
     assert retry["run"] == str(tmp_path / "bad")
+
+
+def test_qa_synthetic_cv_explicit_windows_proof(capsys):
+    if (os.environ.get("GITHUB_ACTIONS") != "true"
+            or os.environ.get("GITHUB_WORKFLOW") != "Windows contracts"
+            or os.environ.get("GITHUB_EVENT_NAME") != "push"
+            or os.environ.get("GITHUB_REF") != "refs/heads/qa/synthetic-development-cv-guarded-proof"):
+        pytest.skip("dedicated Windows guarded CV proof branch only")
+    from harness.model_lab.runtime import select_backend
+    from test_synthetic_development_cv_seam import assert_actual_guarded_development_cv
+
+    assert os.environ.get("HARNESS_KITCHEN_BACKEND") == "windows_guarded"
+    assert select_backend() == "windows_guarded"
+    assert_actual_guarded_development_cv()
+    with capsys.disabled():
+        print("\nAUTOML_QA_SYNTHETIC_CV_GUARDED_PASS candidates=2 folds=2 scores=4", flush=True)
