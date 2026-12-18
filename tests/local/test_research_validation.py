@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -156,3 +157,35 @@ def test_a_failed_receipt_does_not_skip_later_cases_or_rerun_a_model(tmp_path, m
     assert report["failed"] == ["bad"] and report["passed"] == 1
     retry, = json.loads((output / "retry.json").read_bytes())["cases"]
     assert retry["run"] == str(tmp_path / "bad")
+
+
+def test_qa_studio_development_cv_genuine_windows_guard(capsys, tmp_path):
+    if (os.environ.get("GITHUB_ACTIONS") != "true"
+            or os.environ.get("GITHUB_WORKFLOW") != "Windows contracts"
+            or os.environ.get("GITHUB_JOB") != "contracts"
+            or os.environ.get("GITHUB_EVENT_NAME") != "push"
+            or os.environ.get("GITHUB_REF") != "refs/heads/qa/studio-development-cv-guarded-proof"):
+        pytest.skip("dedicated Studio guarded development CV proof branch only")
+
+    from harness.model_lab.runtime import select_backend
+
+    assert os.environ.get("HARNESS_KITCHEN_BACKEND") == "windows_guarded"
+    assert select_backend() == "windows_guarded"
+
+    from harness import studio_worker
+    from harness.model_lab.development_cv import DevelopmentEvidence
+    from test_studio_synthetic_development_cv import _settings, _setup
+
+    project, job, host = _setup(tmp_path, timeout_seconds=25)
+    # No worker or runtime patch: this is Studio dispatch into the native Job Object guard.
+    evidence = studio_worker.run(project, _settings(), _synthetic_development_cv=job)
+    assert type(evidence) is DevelopmentEvidence
+    assert host.spent and evidence.proposal_sha256 == job.accepted_plan_sha256
+    assert [(r.candidate_sha256, r.fold_id, r.train_rows, r.validation_rows, r.metric_id)
+            for r in evidence.observations] == [
+        (candidate, fold.fold_id, 3, 3, "mae")
+        for candidate in job.plan.candidate_sha256s for fold in job.plan.folds]
+    assert [r.value for r in evidence.observations] == pytest.approx([3, 3, 6, 6], rel=0, abs=1.e-12)
+    assert {path.name for path in project.iterdir()} == {"meta.json", "worker.json"}
+    with capsys.disabled():
+        print("\nAUTOML_QA_STUDIO_DEV_CV_GUARDED_PASS candidates=2 folds=2 scores=4 metric=mae", flush=True)
