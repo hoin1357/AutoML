@@ -10,6 +10,7 @@ from pathlib import Path
 from time import monotonic
 
 from . import _dashboard
+from ._pipeline_split_scope import DATED_INPUT_CONFLICT, DATE_SCOPE_UNRESOLVED, has_fixed_dated_input_conflict
 from ._artifact_io import ArtifactIntegrityError, read_json, require_plain
 from .broker import BrokerError
 from .broker.transport import TRANSIENT_TRANSPORT_STATUSES, TransportFailure, observe_attempts
@@ -596,6 +597,7 @@ def run_pipeline(
     ontology_options=None, design_budget=None, max_attempts=3, intake_max_attempts=4, search_eda_max_turns=None,
     split_min_train_rows=20, split_min_val_rows=5, root=None, intake_attempts=(), max_consultation_turns=8,
     llm_owned_research: bool = False,
+    dated_candidate_columns=(),
 ) -> dict:
     """Run one new forecast case and return the persisted JSON summary.
 
@@ -729,6 +731,8 @@ def run_pipeline(
             required_source_columns=_declared_source_columns(config),
             derived_source_columns=(partition.metadata.get("observation_key"),
                                     *partition.metadata.get("calendar_inputs", {})),
+            dated_candidate_columns=dated_candidate_columns,
+            registered_split_mode=partition.metadata["strategy"],
             intake_max_attempts=intake_max_attempts, max_consultation_turns=max_consultation_turns,
         )
         step.update(profile="01_profile", consultation="02_consultation")
@@ -770,6 +774,9 @@ def run_pipeline(
         if holdout_identity != partition.holdout_sha256 or partition.metadata.get("duplicate_unit_col"):
             atomic_json(split_dir / "modeling_partition.json", partition.metadata)
         try:
+            if not registration and has_fixed_dated_input_conflict(development_path, base, dated_candidate_columns):
+                step["reason_code"] = DATED_INPUT_CONFLICT
+                raise UnresolvedEvaluationCriteria(DATED_INPUT_CONFLICT, DATE_SCOPE_UNRESOLVED)
             result = design_splits_with_llm(
                 service_client, package=package, data_path=development_path, base_config=base,
                 prompts_dir=root / "prompts", max_attempts=max_attempts,

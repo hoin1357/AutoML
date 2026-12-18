@@ -322,11 +322,24 @@ def _failure_stage(stages):
     return next((stage for stage, _ in _PHASES if stages.get(stage, {}).get("status") == "failed"), None)
 
 
+def _static_split_hold(pipeline):
+    """Trust only the stock app's exact pre-Search limitation tuple."""
+    stages = pipeline.get("stages", {})
+    design = stages.get("design_splits", {})
+    outcome = "evaluation_criteria_unresolved"
+    return (pipeline.get("status") == outcome and design.get("status") == "completed"
+            and design.get("outcome") == outcome and design.get("reason_code") == "static_active_date_inputs"
+            and pipeline.get("holdout") == {"status": "skipped", "reason": outcome}
+            and not ({"search_eda", "design_run"} & stages.keys()))
+
+
 def _stop_reason(status, *, host, pipeline, search):
     if status == "reported":
         return None
     if host is not None:
         return host
+    if status == "stopped" and _static_split_hold(pipeline):
+        return "static_active_date_inputs"
     stages = pipeline.get("stages", {})
     design = stages.get("design_run", {})
     if design and (pipeline.get("status") == "runtime_exhausted" or design.get("outcome") == "runtime_exhausted"):
@@ -376,6 +389,10 @@ def _verdict(project, *, awaiting_user=False):
         run_status = state.get("status")
         return ("reported" if run_status == "completed" else
                 "stopped" if run_status in {"running", "cancelled"} else "failed"), True, "report"
+    if _static_split_hold(pipeline) and not awaiting_user:
+        # A limitation summary can leave a completed customer_report stage,
+        # but it never proves that Search fitted a candidate or that a model report exists.
+        return "stopped", False, "split"
     failed_stage = _failure_stage(stages)
     phase = (dict(_PHASES)[failed_stage] if failed_stage
              else next((label for stage, label in reversed(_PHASES) if stage in stages), "intake"))
@@ -387,11 +404,37 @@ def _verdict(project, *, awaiting_user=False):
 
 _UCI = "uci-dry-bean"
 _EIA = "eia-hst-retrospective"
+_ACCEL = "uci-accelerometer-development"
 _EIA_GOAL = (
     "공개된 EIA HST 과거 기록 안에서 날짜·시각과 당시 기록된 Demand 사이의 관계만 개발 자료로 알아보고 싶어요. "
     "입력은 달력·시각 정보만 써 주세요. 같은 시간의 다른 실측값이나 정정값은 입력으로 사용하지 않아요. "
     "미래 수요나 운영 상황을 예측하거나 공식 평가 점수를 내는 목적이 아니에요."
 )
+
+_ACCEL_GOAL = (
+    "실험실 팬 한 대의 가속도 기록으로 무엇을 알아볼 수 있는지 이 개발 자료 범위에서 살펴보고 싶어요. "
+    "자료는 연속된 51개 설정 구간에서 반복 측정한 진동 기록이에요. "
+    "UCI 자료 설명에 따르면 pctid는 실제 RPM 측정값이 아니라 팬 속도의 설정 백분율이고, "
+    "wconfid는 실제 고장 진단이 아니라 날개에 무게추를 배치한 세 가지 방식이에요. "
+    "관측 시각, 각 값이 사용 가능해진 시각, 개별 장비 식별자, 실제 고장 기록은 확인되지 않았어요. "
+    "이 자료가 뒷받침하는 범위와 한계만 설명해 주세요. 새 장비나 미래에 적용하거나 고장을 예측하는 것, "
+    "배포와 공식 평가 점수는 이번 범위가 아니에요."
+)
+
+
+def _verify_accelerometer_input(project):
+    import hosted_dot_accelerometer_source as accel
+
+    meta = _read_object(project / "meta.json")
+    profile = meta.get("profile")
+    if (meta.get("provider") != "dot_assisted" or meta.get("search_only") is not True
+            or meta.get("public_research") is not False or meta.get("max_tokens") is not None
+            or meta.get("model") != "gpt-6.2-astra" or meta.get("effort") != "ultra"
+            or meta.get("message") != _ACCEL_GOAL or meta.get("config") != {}
+            or meta.get("filename") != accel.CSV_NAME or not isinstance(profile, dict)):
+        raise ValueError("Studio did not preserve the approved Accelerometer development scope.")
+    accel.verify_intake(profile, project)
+
 
 def _verify_eia_input(project):
     import csv
@@ -419,6 +462,9 @@ def _approved_study(study):
     if study == _EIA:
         from hosted_dot_eia_source import approve_source as approve_eia
         return approve_eia, _verify_eia_input, _EIA_GOAL
+    if study == _ACCEL:
+        from hosted_dot_accelerometer_source import approve_source as approve_accel
+        return approve_accel, _verify_accelerometer_input, _ACCEL_GOAL
     raise ValueError("No approved hosted study.")
 
 def _run(carrier, source, directory, limits, *, study=_UCI):
@@ -509,7 +555,7 @@ def _run(carrier, source, directory, limits, *, study=_UCI):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--study", choices=(_UCI, _EIA), default=_UCI)
+    parser.add_argument("--study", choices=(_UCI, _EIA, _ACCEL), default=_UCI)
     parser.add_argument("--source", required=True, type=Path)
     parser.add_argument("--work-dir", required=True, type=Path)
     args = parser.parse_args()

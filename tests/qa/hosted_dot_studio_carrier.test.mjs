@@ -6,7 +6,7 @@ import { BRANCH, REPO, WORKFLOW, createCarrier, githubInbox, scopeForEnv, toolki
   from "../../scripts/hosted_dot_studio_carrier.mjs";
 import { prepareRoot, sha256hex } from "../../scripts/hosted_dot_envelope.mjs";
 import { rootHost } from "../../scripts/hosted_dot_studio_host.mjs";
-import { finishDelivery, frames, workerEnv } from "../../.github/actions/hosted-dot-studio/index.mjs";
+import { approvedStudy, finishDelivery, frames, workerEnv } from "../../.github/actions/hosted-dot-studio/index.mjs";
 
 function fixture(maxOperatorReplies = 0, reportDelivery = false) {
   const nonce = "a".repeat(32);
@@ -366,4 +366,41 @@ test("measured verdict survives a pending optional archive without claiming deli
   const unchanged = await finishDelivery(final, { publishReport: async () => null }, false,
     () => assert.fail("default-off logs must not change"));
   assert.deepEqual(unchanged, final);
+});
+
+
+test("the hosted carrier emits the typed split hold without a report or Search", async () => {
+  const { config, scope } = fixture(0, true);
+  const carrier = createCarrier(config, scope, { upload: () => assert.fail(), readInbox: () => assert.fail() });
+  const terminal = { op: "finish", calls: 0, operatorReplies: 0, status: "stopped", phase: "split",
+    reportCreated: false, officialEvaluation: false, evidence: null, stopReason: "static_active_date_inputs" };
+  const search = { completed_search_fits: null, completed_search_folds: null,
+    selected_candidate: false, last_search_attempt: "unknown" };
+  for (const changed of [{ phase: "report" }, { status: "failed" }, { reportCreated: true }, { search },
+    { stopReason: "unrecognized_private_reason" }, { reportArchiveBase64: "c2VjcmV0" }]) {
+    assert.throws(() => carrier.finish({ ...terminal, ...changed }));
+  }
+  const { op, ...publicVerdict } = terminal;
+  const accepted = carrier.finish(terminal);
+  assert.deepEqual(accepted, { ...publicVerdict, actualModelVerified: false, usageVerified: false });
+  const lines = [];
+  assert.deepEqual(await finishDelivery(accepted, carrier, true, line => lines.push(line)),
+    { ...accepted, reportDelivery: { status: "not_delivered" } });
+  assert.deepEqual(lines, [`Studio measured: ${JSON.stringify(accepted)}\n`]);
+});
+
+
+test("reviewed Accelerometer selector does not broaden worker credentials or default", () => {
+  assert.equal(approvedStudy({}), "uci-dry-bean");
+  assert.equal(approvedStudy({ INPUT_STUDY: "eia-hst-retrospective" }), "eia-hst-retrospective");
+  assert.equal(approvedStudy({ INPUT_STUDY: "uci-accelerometer-development" }), "uci-accelerometer-development");
+  for (const value of ["", "accelerometer (1).csv", "uci-accelerometer", "https://example.invalid/"]) {
+    assert.throws(() => approvedStudy({ INPUT_STUDY: value }));
+  }
+  const result = workerEnv({ INPUT_STUDY: "uci-accelerometer-development", OPENAI_API_KEY: "fixture",
+    GITHUB_TOKEN: "fixture", ACTIONS_RUNTIME_TOKEN: "fixture", PATH: "system" }, { maxCalls: 1, deadline: 2 });
+  assert.equal(result.PATH, "system");
+  for (const name of ["INPUT_STUDY", "OPENAI_API_KEY", "GITHUB_TOKEN", "ACTIONS_RUNTIME_TOKEN"]) {
+    assert(!Object.hasOwn(result, name));
+  }
 });

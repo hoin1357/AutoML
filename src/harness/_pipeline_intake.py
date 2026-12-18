@@ -15,6 +15,7 @@ from time import sleep
 
 from ._artifact_io import json_bytes, read_artifact_bytes, require_plain
 from ._pipeline_partition import ReservedDataset, _csv_bytes
+from ._pipeline_split_scope import dated_input_constraints
 from .broker import APITransport, AutoMessageBroker, BrokerError, PromptRelease, RoleArtifact, RoleScope
 from .broker.capabilities import _column_name, reserved_identifier
 from .broker.column_eligibility import LABEL_COLUMN
@@ -328,7 +329,7 @@ def _identity_register(decision, profile, local_tables, source_clocks=None) -> d
 
 def _run_consultation(*, card, profile_artifact, source_register, profile, directory, root, service_client,
                       customer_client, case_id, episode_id, max_consultation_turns, intake_max_attempts, local_tables,
-                      public_research=None, source_clocks=None, omitted_column_count=0):
+                      public_research=None, source_clocks=None, omitted_column_count=0, split_constraints=None):
     interactive = callable(customer_client)
     semantic = interactive and bool(getattr(service_client, "semantic_consultation", False))
     if not interactive and (not isinstance(card, dict) or not card):
@@ -426,6 +427,8 @@ def _run_consultation(*, card, profile_artifact, source_register, profile, direc
                 hint = dict(getattr(service_client, "consultation_hint", None) or {}) if interactive else {}
                 if omitted_column_count:
                     hint["omitted_column_count"] = omitted_column_count
+                if split_constraints:
+                    hint["evaluation_constraints"] = split_constraints
                 if hint:
                     inputs += (RoleArtifact.freeze("ontology-hint", "ontology_hint", case_id, episode_id,
                                                    frozenset({"consultation"}), hint),)
@@ -663,7 +666,8 @@ def run_intake(*, source_paths, primary_table, output_dir, root, service_client,
                agreement=None, customer_card=None, offline=False, ontology_options=None, source_register=None,
                max_consultation_turns=8, intake_max_attempts=4, case_id=None, episode_id=None,
                reserved_source_paths=(), has_decision_clock=True, source_clocks=None,
-               required_source_columns=(), derived_source_columns=()) -> IntakeResult | IntakeConclusion:
+               required_source_columns=(), derived_source_columns=(), dated_candidate_columns=(),
+               registered_split_mode=None) -> IntakeResult | IntakeConclusion:
     """Use development-only source paths and issue an ontology from a receipt-backed agreement."""
     _validate_consultation_source(agreement, customer_card, customer_client)
     if service_client is None:
@@ -748,7 +752,9 @@ def run_intake(*, source_paths, primary_table, output_dir, root, service_client,
                                       customer_client=customer_client, case_id=case_id, episode_id=episode_id,
                                       max_consultation_turns=max_consultation_turns, intake_max_attempts=intake_max_attempts,
                                       local_tables=local_tables, public_research=public_research, source_clocks=source_clocks,
-                                      omitted_column_count=len(omitted_columns))
+                                      omitted_column_count=len(omitted_columns),
+                                      split_constraints=dated_input_constraints(
+                                          dated_candidate_columns, registered_mode=registered_split_mode))
         if isinstance(agreement, IntakeConclusion):
             return agreement
     else:

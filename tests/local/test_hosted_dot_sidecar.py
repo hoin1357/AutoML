@@ -178,3 +178,24 @@ def test_optional_report_archive_only_passes_private_pipe_of_an_actual_report_fr
                    report_archive=synthetic)
     frame = json.loads(output.getvalue())
     assert frame["evidence"] == facts and base64.b64decode(frame["reportArchiveBase64"], validate=True) == synthetic
+
+
+def test_static_date_split_terminal_is_only_a_redacted_stop():
+    output = BytesIO()
+    carrier = PipeCarrier(BytesIO(), output)
+    terminal = {"calls": 4, "phase": "split", "status": "stopped", "report_created": False,
+                "stop_reason": "static_active_date_inputs"}
+    facts = {"completed_search_fits": None, "completed_search_folds": None,
+             "selected_candidate": False, "last_search_attempt": "unknown"}
+    for wrong in ({"phase": "report"}, {"status": "failed"}, {"report_created": True},
+                  {"stop_reason": "unrecognized_private_reason"}, {"search": facts},
+                  {"report_archive": b"not a verified report"}):
+        with pytest.raises(BridgeStopped):
+            carrier.finish(**{**terminal, **wrong})
+    assert not output.getvalue()
+    carrier.finish(**terminal)
+    assert json.loads(output.getvalue()) == {
+        "op": "finish", "calls": 4, "operatorReplies": 0, "phase": "split", "status": "stopped",
+        "reportCreated": False, "stopReason": "static_active_date_inputs",
+        "officialEvaluation": False, "evidence": None,
+    }

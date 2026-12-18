@@ -555,6 +555,7 @@ def run(project, settings, *, prior_intake=None, dot_transport=None):
                 evaluate_holdout=dot_transport is None and not meta.get("search_only", False), llm_owned_research=True,
                 ontology_options={"public_research": public_research},
                 intake_attempts=intake_attempts, max_consultation_turns=None,
+                dated_candidate_columns=tuple(profile.get("dates") or ()),
             )
         session.check_cancel()
         if summary["status"] == "transport_failed":

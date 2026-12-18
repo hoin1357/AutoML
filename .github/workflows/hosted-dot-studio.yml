@@ -17,7 +17,7 @@ jobs:
         shell: pwsh
     env:
       # Fixed in reviewed code (never a dispatch/request parameter). UCI remains the default.
-      AUTOML_APPROVED_STUDY: eia-hst-retrospective
+      AUTOML_APPROVED_STUDY: uci-accelerometer-development
       HARNESS_KITCHEN_BACKEND: windows_guarded
       PIP_CONFIG_FILE: 'nul'
       NPM_CONFIG_UPDATE_NOTIFIER: 'false'
@@ -88,6 +88,10 @@ jobs:
             'eia-hst-retrospective' {
               $source = Join-Path $root 'EIA-HST.Published-Hourly-Data.csv'
               & $python -I -B scripts/hosted_dot_eia_source.py --output $source
+            }
+            'uci-accelerometer-development' {
+              $source = Join-Path $root 'accelerometer (1).csv'
+              & $python -I -B scripts/hosted_dot_accelerometer_source.py --output $source
             }
             default { throw 'No approved hosted study.' }
           }

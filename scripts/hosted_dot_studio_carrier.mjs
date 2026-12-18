@@ -21,7 +21,7 @@ const allowedRoles = new Set(["consultation", "ontology", "ontology_preview", "s
   "ontology_search_eda", "model_design", "model_lab_advisor", "customer_report"]);
 const stopReasons = new Set(["startup_failed", "await_operator", "operator_declined", "deadline",
   "search_runtime_exhausted", "search_transport_failed", "search_candidate_failed", "search_complete_no_report",
-  "report_failed", "unknown"]);
+  "report_failed", "static_active_date_inputs", "unknown"]);
 const searchAttempts = new Set(["reserved", "completed", "failed", "runtime_exhausted", "unknown"]);
 const hex64 = /^[a-f0-9]{64}$/;
 const ticketPattern = /^[a-f0-9]{32}$/;
@@ -264,6 +264,8 @@ export function createCarrier(config, scope, { upload, readInbox }) {
       const fields = `calls,evidence,officialEvaluation,op,operatorReplies,phase${report ? ",reportArchiveBase64" : ""},reportCreated${search ? ",search" : ""},status${reason ? ",stopReason" : ""}`;
       check(!active && !failed && keys(frame, fields)
         && (!reason || (frame.status !== "reported" && stopReasons.has(frame.stopReason)))
+        && (frame.stopReason !== "static_active_date_inputs" || (frame.status === "stopped"
+          && frame.phase === "split" && frame.reportCreated === false && frame.evidence === null && !search))
         && (!search || searchFacts(frame.search))
         && frame.op === "finish" && frame.calls === turns && frame.operatorReplies === operatorReplies
         && frame.officialEvaluation === false && (frame.evidence === null || (frame.reportCreated && reportFacts(frame.evidence)))
