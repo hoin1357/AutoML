@@ -46,9 +46,9 @@ def _new_child(path):
 
 def run(directory, source, goal, *, max_calls, max_seconds, on_ready=None):
     """Keep Windows credentials/settings/paths private; on_ready is an in-process relay hook."""
-    if (not source.is_absolute() or source.suffix.casefold() != ".csv" or source.resolve() != source
+    if (not source.is_absolute() or source.suffix.casefold() not in {".csv", ".xlsx"} or source.resolve() != source
             or not 1 <= len(goal.strip()) <= 1_000 or not 1 <= max_calls <= 24 or not 30 <= max_seconds <= 3_600):
-        raise ValueError("Choose one local CSV, a study goal, and bounded calls and time.")
+        raise ValueError("Choose one local CSV or XLSX, a study goal, and bounded calls and time.")
     with _execution_directory(directory) as private:
         return _run(private, source, goal, max_calls, max_seconds, on_ready)
 
