@@ -1,0 +1,120 @@
+name: Cloud first-run isolated guest (synthetic)
+
+'on':
+  push:
+    branches:
+      - qa/cloud-first-run-qemu
+    paths:
+      - .github/workflows/cloud-first-run-qemu.yml
+      - tests/qa/studio_qemu_fixture_image.py
+      - tests/qa/cloud_first_run_qemu.lock
+
+permissions:
+  contents: read
+
+concurrency:
+  group: automl-cloud-first-run-qemu
+  cancel-in-progress: false
+
+jobs:
+  invented-no-network-guest:
+    if: github.repository == 'hoin1357/AutoML' && github.ref == 'refs/heads/qa/cloud-first-run-qemu'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      PIP_NO_INPUT: '1'
+      PIP_NO_CACHE_DIR: '1'
+    steps:
+      - name: Begin bounded hosted job and prepare signed distro VM tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -m 700 "$RUNNER_TEMP/automl-qemu-fixture"
+          python3 -c 'import time; print(time.monotonic_ns())' > "$RUNNER_TEMP/automl-qemu-fixture/start"
+          # Install ordinary signed distro packages on the throwaway hosted VM only.
+          # Do not run the failed host namespace probe, change policy, or use /dev/kvm.
+          sudo -n apt-get update -qq
+          sudo -n apt-get install -y --no-install-recommends qemu-system-x86 bubblewrap zstd
+          qemu-system-x86_64 --version | sed -n '1p'
+          dpkg-query -W bubblewrap qemu-system-x86 zstd
+
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Bind the exact unchanged 80-row Studio probe
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=aeddd6b70f4808668cdbfe624f2b08881793645d
+          test "$(git rev-parse HEAD^)" = "$base"
+          git diff --name-status "$base" HEAD | diff -u <(
+            printf 'A\t.github/workflows/cloud-first-run-qemu.yml\nA\ttests/qa/cloud_first_run_qemu.lock\nA\ttests/qa/studio_qemu_fixture_image.py\n'
+          ) -
+          test "$(git hash-object src/harness/studio.py)" = 4b97cdd659ebf50eeef3a943edb34aa56291e697
+          test "$(git hash-object tests/qa/studio_cloud_first_run_probe.py)" = bf9830f35a867db7755370e5e335cf807be16392
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12.12'
+
+      - name: Build exact invented-only guest image from hash-locked inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/automl-qemu-fixture"
+          # Digests from a Debian Trixie Release/Packages chain previously authenticated
+          # with the Debian archive keyring. Fixed files only; no moving package names.
+          debian_pool=https://deb.debian.org/debian/pool/main
+          curl -fLsS --retry 1 --max-time 90 \
+            "$debian_pool/l/linux-signed-amd64/linux-image-6.12.117+deb13-amd64_6.12.117-1_amd64.deb" \
+            -o "$d/kernel.deb"
+          curl -fLsS --retry 1 --max-time 40 \
+            "$debian_pool/b/busybox/busybox-static_1.37.0-6+b9_amd64.deb" -o "$d/busybox.deb"
+          (
+            cd "$d"
+            sha256sum -c - <<'SHA'
+          ca712d36790184f6ac125ce2b20ea4e2202ae6bb7817b7de268f1f0115ccda73  kernel.deb
+          598a3fd92bdafc34cd81196b2952ad36e910e47a4ecf162f8ce5e8e262598e53  busybox.deb
+          SHA
+            dpkg-deb --fsys-tarfile kernel.deb | tar xOf - ./boot/vmlinuz-6.12.117+deb13-amd64 > kernel
+            dpkg-deb --fsys-tarfile busybox.deb | tar xOf - ./usr/bin/busybox > busybox
+            chmod 755 busybox
+          )
+          python -m venv "$d/python"
+          grep -E '^(setuptools|wheel|packaging) @ ' tests/qa/cloud_first_run_qemu.lock > "$d/bootstrap.lock"
+          "$d/python/bin/python" -m pip install --require-hashes --no-deps -r "$d/bootstrap.lock"
+          "$d/python/bin/python" -m pip install --require-hashes --no-deps --no-build-isolation \
+            -r tests/qa/cloud_first_run_qemu.lock
+          "$d/python/bin/python" -m pip check
+          "$d/python/bin/python" -B tests/qa/studio_qemu_fixture_image.py build "$d/busybox" "$d/initrd.zst"
+
+      - name: Fit in a separate ordinary offline TCG guest, then verify only invented receipts
+        shell: bash
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/automl-qemu-fixture"
+          # No NIC, drive, host share, KVM, monitor, QMP, passthrough, credentials or guest agent.
+          env -i PATH=/usr/bin:/bin HOME="$d" timeout --kill-after=8s 430s \
+            /usr/bin/qemu-system-x86_64 -accel tcg,thread=multi -cpu max -smp 2 -m 3072 \
+            -nodefaults -no-user-config -display none -monitor none -nic none -no-reboot \
+            -serial "file:$d/serial.txt" -kernel "$d/kernel" -initrd "$d/initrd.zst" \
+            -append 'console=ttyS0 rdinit=/init panic=1 quiet'
+          # Serial log stays on the ephemeral runner; print only the known safe receipt and its hash.
+          python -B tests/qa/studio_qemu_fixture_image.py verify "$d/serial.txt"
+          python - "$d/start" <<'LIFETIME'
+          import sys
+          import time
+          from pathlib import Path
+
+          started = int(Path(sys.argv[1]).read_text())
+          remain = 306 - (time.monotonic_ns() - started) / 1e9
+          if remain > 0:
+              time.sleep(remain)
+          elapsed = (time.monotonic_ns() - started) / 1e9
+          if elapsed <= 300:
+              raise SystemExit("Same hosted job did not outlive five minutes.")
+          print(f"Invented-only QEMU lifecycle receipt: exact guarded Studio fit, same hosted job {elapsed:.0f}s")
+          LIFETIME
