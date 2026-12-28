@@ -293,13 +293,15 @@ def _phase(pipe, deadline, mode, phase, data, artifact, r, b, a, ledger, root, p
             _check_manifest, _frozen, score_actual_frozen, ActualEquivalenceMeasurement, _parse_measurement)
 
 def _run_numeric_phase(pipe,deadline,mode,phase,data,artifact,r,b,a,ledger,root,prev,
-                       check_manifest, frozen_for, score_frozen, receipt_type, parse_receipt, *, on_committed=None):
+                       check_manifest, frozen_for, score_frozen, receipt_type, parse_receipt, *, before_reserve=None, on_committed=None):
     """Ledger spend and score are inseparable; codec/record types set by trusted child."""
     g = _wire_grant(_llm_json.loads(_recv(pipe,_GRANT_LIMIT,deadline)),phase,r,prev)
     if phase == "confirmation":
         artifact = _recv(pipe,_ARTIFACT_LIMIT,deadline)
     m = check_manifest(artifact,g,r,b)
     if phase == "final": _confirmed(m,prev)
+    if before_reserve is not None:
+        before_reserve(phase,m,g,prev)  # v2 recovery: inspect operator readback, not scoring data
     if phase == "confirmation":
         _write_once(root/"artifact.json",artifact)
     frozen = frozen_for(phase,r,m,g,a)
@@ -464,6 +466,21 @@ class _NativeNumericEvaluator:
             self._shutdown()
             self._state = "closed"
 
+    def _before_source(self, binding):
+        # Legacy wire formats never acquire a source on a marked recovery store.
+        # v2 overrides this hook; do not reinterpret old receipts or decisions.
+        from harness.recovery_runtime_gate import require_gate_context
+        require_gate_context(self._registry, None, source=self._source)
+
+    def _before_search_release(self, receipt):
+        pass
+
+    def _before_score_reservation(self, phase, grant, artifact, prev):
+        pass
+
+    def _after_score_commit(self, result, frozen):
+        pass
+
     def acquire(self, *, binding):
         self._own()
         with self._lock:
@@ -477,6 +494,8 @@ class _NativeNumericEvaluator:
                 self._binding = binding
                 doc = self._config_doc(binding)
                 _need(len(doc) <= _CONFIG_LIMIT)
+                self._before_source(binding)
+                self._check()
                 ctx = multiprocessing.get_context("spawn")
                 self._pipe, remote = ctx.Pipe(duplex=True)
                 try:
@@ -493,6 +512,8 @@ class _NativeNumericEvaluator:
                     self._pipe.send_bytes(self._test)
                     self._test = None
                 receipt = self._intake_readback(binding)
+                self._before_search_release(receipt)
+                self._check()
                 self._pipe.send_bytes(b"search")
                 result = _search(receipt,self._receive(_FOLDS_LIMIT),self._receive(MAX_DATA_BYTES),
                                  release_type=self._release_type,commit_for=self._commit_for)
@@ -548,6 +569,8 @@ class _NativeNumericEvaluator:
                 prev = None if phase == "confirmation" else self.verify_measurement(self._receipts["confirmation"][0])
                 g = _wire_grant(permit.verify_live(phase,evaluator_session=self,release=self._release),phase,r,prev)
                 _need(g["artifact_sha256"] == sha256(artifact), "artifact_scope")
+                frozen = self._before_score_reservation(phase,g,artifact,prev)
+                self._check()
                 self._pipe.send_bytes(json_bytes(g))
                 if phase == "confirmation":
                     self._pipe.send_bytes(artifact)
@@ -556,6 +579,8 @@ class _NativeNumericEvaluator:
                 self._pipe.send_bytes(b"score")
                 result = self._parse_measurement(self._receive(_RECEIPT_LIMIT))
                 _verify_measured(result,r,g,self._claim,self._mode)
+                self._after_score_commit(result,frozen)
+                self._check()
                 self._receipts[phase] = (result,result.receipt_sha256)
                 self._state = "final" if phase == "confirmation" else "done"
                 if phase == "final": self._shutdown()

@@ -8,7 +8,7 @@ import {Budget,Composer,FileInfo,FilePicker,Help,Intake,Modal,ProjectEntry,Setti
 import {dropped,FolderPicker,importProfile,picked,tables,UploadProgress,useNativePicker,type TableFile,type NativeSelection} from './folder'
 import {Elapsed,Hardware,LegacyProgress} from './large'
 import {FileChart,Turn} from './consultation'
-import {CombinedEntry} from './combined'
+import {CombinedEntry,RecoveryCheckpointStatus} from './combined'
 
 function Mark(){
   return <svg className="mark" viewBox="0 0 32 32" fill="currentColor" aria-hidden>
@@ -173,6 +173,7 @@ function Results({job,reload,desktop,recovery}:{job:Project,reload:()=>void,desk
     {score?.score!=null&&<div className="scores"><div>{fixture?'합성 평가':'최종 독립 평가'} · {metric(score.primary_metric)}<b>{nice(score.score)}</b></div>
       {score.baseline_score!=null&&<div>같은 조건의 비교 규칙<b>{nice(score.baseline_score)}</b></div>}
       {reduction!=null&&Math.abs(reduction)>=0.05&&<div>규칙 대비 {reduction>0?'감소':'증가'}<b className={reduction>0?'gain':''}>{Math.abs(reduction).toFixed(1)}%</b></div>}</div>}
+    <RecoveryCheckpointStatus view={job}/>
     {job.native_loop_version==='studio-native-research-loop.v2'&&<NativeTrials rows={job.native_experiments||[]}/>}
     {bundle&&job.assessment_verified&&<p className="well">{job.lookup_feature_selected?'동결 모델의 참조표 입력: '+job.selected_features?.filter(x=>x.source==='lookup').map(x=>x.feature+' ('+x.member+' / '+x.column+')').join(', '):'결합은 수행했지만 동결 모델은 사실표의 특성만 사용합니다.'}</p>}
     {job.assessment_source_kind==='full-predictor-equivalence'&&<p className="well">전체 입력 튜플이 겹치지 않는 평가입니다. 개체·시간·통계적 독립성을 입증하지 않습니다.</p>}
@@ -309,7 +310,7 @@ function Workspace({job,reload,apply,retry,desktop}:{job:Project,reload:()=>void
     <div className="mainpane">{tab==='report'?<Results job={job} reload={reload} desktop={desktop} recovery={recovery}/>:tab==='trials'?<Experiments job={job}/>:<>
       <div className="scroll"><div className="thread">
         {(job.study_mode==='full_predictor_tuple_equivalence'||job.study_mode==='static_lookup_bundle'||job.study_mode==='native_research_loop')?<section className="well">
-          <strong>{job.filename}</strong><p>원본 행은 평가자가 보관합니다. 앱의 승인된 입력 설명만 표시합니다.</p>
+          <strong>{job.filename}</strong><p>원본 행은 평가자가 보관합니다. 앱의 승인된 입력 설명만 표시합니다.</p><RecoveryCheckpointStatus view={job}/>
           {job.status==='research_stopped'&&<p>연구 역할이 {job.assessment_status==='reported'?'개발 결과 보고를 선택':'진행을 보류'}했습니다. 검증된 최종 보고서나 저장 모델 예측은 없습니다.</p>}
         </section>:<FileInfo profile={job.source_profile??{...job.profile,filename:job.filename}}/>}
         {job.messages.map((m,i)=><div key={i} className={m.role} ref={i===job.messages.length-1?last:null}>

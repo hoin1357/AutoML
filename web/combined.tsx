@@ -2,13 +2,13 @@ import {useEffect,useRef,useState} from 'react'
 import {LoaderCircle,Table2} from 'lucide-react'
 import {api,effortName} from './api'
 import {Modal} from './controls'
-import type {ResearchMode} from './api'
+import type {ResearchMode,RecoveryCheckpointView} from './api'
 
 export type CombinedSourceCard={
   handle:string,name:string,message:string,research_mode:ResearchMode,fixture_only:boolean,
-  model:string,effort:string,max_calls:number,max_seconds:number,available:boolean,source_kind?:'bundle'|'equivalence'
+  model:string,effort:string,max_calls:number,max_seconds:number,available:boolean,source_kind?:'bundle'|'equivalence',recovery_guarded?:boolean
 }
-type AdmissionStatus={
+type AdmissionStatus=RecoveryCheckpointView & {
   id:string,status:'planning'|'acquiring'|'staging'|'started'|'deferred'|'failed'|'cancelled'|'reported',
   reason:string|null,reason_message?:string,calls_consumed:number,cancel_requested:boolean,project_id:string|null
 }
@@ -28,6 +28,25 @@ const statusText:Record<AdmissionStatus['status'],string>={
   reported:'연구 역할이 추가 평가를 요청하지 않았어요.',
   cancelled:'접수를 중단했어요. 이미 사용한 접수 권한은 다시 쓰지 않아요.'
 }
+const checkpointLabels:Record<string,string>={
+  source:'원본 취득 권한',intake_committed:'원본 취득 기록',
+  confirmation:'확인 평가 권한',confirmation_committed:'확인 평가 기록',
+  final:'최종 평가 권한',final_committed:'최종 평가 기록',
+  completed:'보고서·새 입력 예측·재시작 확인 기록',closed:'접수 종료 기록'
+}
+export function RecoveryCheckpointStatus({view}:{view?:RecoveryCheckpointView}){
+  if(view?.recovery_guarded!==true)return null
+  const label=(phase?:string|null)=>phase&&Object.prototype.hasOwnProperty.call(checkpointLabels,phase)?checkpointLabels[phase]:null
+  const wait=label(view.checkpoint_waiting_phase)
+  const latest=label(view.checkpoint_phase)
+  return <div role="status" className="well">
+    {view.checkpoint_blocked===true?<p>독립 저장 확인이 불확실하여 중단했어요. 같은 권한을 다시 요청하지 않습니다.</p>:
+      wait?<p>{wait}의 독립 저장 확인을 기다리고 있어요.</p>:
+      <p>독립 저장 확인 뒤에만 원본 취득과 평가를 실행합니다.</p>}
+    <small>마지막으로 확인된 독립 기록: {latest||'없음'}</small>
+    {view.checkpoint_phase==='final_committed'&&<p>최종평가 기록은 확인되었습니다. 보고서, 실제 새 입력 예측과 재시작 검증은 별도로 확인해야 합니다.</p>}
+  </div>
+}
 export function combinedStartBody(source:CombinedSourceCard){
   // No caller-selected split, locator, model or evaluator authority.
   return {name:source.name,message:source.message,research_mode:source.research_mode,consent:true}
@@ -37,7 +56,7 @@ export function CombinedCardList({cards,disabled,select,kind='combined'}:{cards:
     <h3><Table2 aria-hidden/>{kind==='native-loop'?'승인된 반복 탐색 연구':kind==='bundle'?'승인된 정적 참조표 결합 연구':kind==='equivalence'?'승인된 예측 입력 튜플 연구':kind==='archive'?'승인된 회고적 시계열 원본':'승인된 공개 원본에서 시작'}</h3>
     <p>{kind==='native-loop'?loopScope:kind==='bundle'?bundleScope:kind==='equivalence'?tupleScope:kind==='archive'?archiveScope:'전체 원본은 평가자만 취득해 개발 자료와 독립평가 자료로 분리합니다.'}</p>
     {cards.map(card=><div className="combined-card" key={card.handle}>
-      <div><strong>{card.name}</strong>{kind==='native-loop'&&<small>{card.source_kind==='bundle'?'정적 참조표 결합':'전체 입력 튜플 분리'} · 반복 탐색 v2</small>}<small>{card.fixture_only?'합성 검증용 · 실제 데이터 아님':'승인된 원본'}</small></div>
+      <div><strong>{card.name}</strong>{kind==='native-loop'&&<small>{card.source_kind==='bundle'?'정적 참조표 결합':'전체 입력 튜플 분리'} · 반복 탐색 v2</small>}<small>{card.fixture_only?'합성 검증용 · 실제 데이터 아님':'승인된 원본'}</small>{card.recovery_guarded===true&&<small>복구 세대 · 독립 저장 확인 필수</small>}</div>
       <button type="button" className="soft" disabled={disabled||!card.available} onClick={()=>select(card)}>
         {card.available?'연구 범위 확인':'접수 권한 사용됨'}
       </button>
@@ -132,7 +151,7 @@ export function CombinedEntry({disabled,onProject,kind='combined'}:{disabled:boo
       select={card=>{setSelected(card);setConsent(false);setFailure('')}}/>}
     {(admission||admissionId)&&<section className="well combined-progress" aria-live="polite">
       <strong>{admission&&((kind==='bundle'||kind==='equivalence'||kind==='native-loop')&&admission.status==='deferred'?'연구 역할이 보류했습니다. 사용한 접수는 다시 열지 않습니다.':(kind==='bundle'||kind==='equivalence'||kind==='native-loop')&&admission.status==='staging'?'같은 동결 계획 안에서 상담·연구·검증을 진행하고 있어요.':statusText[admission.status])||'승인된 접수 상태를 확인하고 있어요.'}</strong>
-      <AdmissionReason admission={admission}/>
+      <AdmissionReason admission={admission}/><RecoveryCheckpointStatus view={admission}/>
       {!!admissionId&&<div className="row wrap"><LoaderCircle className="spin"/>
         <button type="button" className="soft" disabled={busy||!!admission?.cancel_requested} onClick={cancel}>
           {admission?.cancel_requested?'중단 요청됨':'접수 중단'}
@@ -145,6 +164,7 @@ export function CombinedEntry({disabled,onProject,kind='combined'}:{disabled:boo
         <small>{selected.model} · {effortName(selected.effort)} · 최대 {selected.max_calls}회 / {Math.floor(selected.max_seconds/60)}분</small>
         {selected.fixture_only&&<p>이 카드는 합성 검증용입니다. 실제 데이터 평가로 집계되지 않아요.</p>}
       </div>
+      {selected.recovery_guarded===true&&<p className="well">독립 저장소가 각 단계의 시작 권한을 확인하지 못하면 진행하지 않아요. 불확실한 권한은 다시 쓰지 않습니다.</p>}
       {kind!=='combined'&&<p className="well">{kind==='native-loop'?loopScope:kind==='bundle'?bundleScope:kind==='equivalence'?tupleScope:archiveScope}</p>}
       {kind==='native-loop'&&<p>{selected.source_kind==='bundle'?bundleScope:tupleScope}</p>}
       <p>앱은 자료 설명으로 먼저 계획을 확정합니다. 전체 원본은 평가자만 취득하며 독립평가용 자료는 모델 설계 역할에 보내지 않아요.</p>

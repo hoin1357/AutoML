@@ -29,6 +29,7 @@ from harness.broker.release import canonical_json
 from harness.broker.transport import wire_schema_json
 from harness.contracts.common import canonical_sha256
 from harness.evaluator_reservation import CustodyContext, FrozenEvaluation, LedgerState
+from harness.legacy_recovery_deny import require_legacy_unmarked_ledgers
 from harness.source_intake_reservation import (
     CombinedDerivation, CombinedSourceIntakeReceipt, SourceIntakeLedger, SourceIntakeReceipt,
 )
@@ -300,6 +301,10 @@ def _evaluate_app_owned_confirmation(*, manifest, approved_manifest_sha256, auth
         custody, confirmation_ledger, development_csv, recipe_bytes, model_bytes, baseline_bytes,
         partition_receipt_sha256, result_path, intake_ledger=None):
     """Private evaluator-process call; no plaintext Confirmation file or role access."""
+    if intake_ledger is not None:
+        require_legacy_unmarked_ledgers(intake_ledger)
+    if type(custody) is CustodyContext:
+        require_legacy_unmarked_ledgers(custody.ledger, confirmation_ledger)
     _verify_app_authority(manifest, authority, intake_receipt)
     combined = type(manifest) is CombinedAppOwnedJudgeManifest
     if combined:
@@ -618,6 +623,9 @@ def _evaluate_sealed_final(*, manifest, binding, approved_final_binding_sha256,
         custody, confirmation_ledger, intake_ledger, intake_receipt, sealed_path, evaluator_key,
         development_csv, recipe_bytes, model_bytes, baseline_bytes, confirmation_receipt_path,
         prefinal_relay, result_path, app_authority):
+    require_legacy_unmarked_ledgers(intake_ledger)
+    if type(custody) is CustodyContext:
+        require_legacy_unmarked_ledgers(custody.ledger, confirmation_ledger)
     native = app_authority is not None
     combined = type(app_authority) is CombinedAssessmentHostAuthority
     binding_type = CombinedAppOwnedFinalBinding if combined else AppOwnedFinalBinding if native else SealedFixtureFinalBinding

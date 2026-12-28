@@ -319,7 +319,12 @@ class AssessmentHostRegistry:
         self._verify_store_files()
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
-            if db.execute("SELECT * FROM identity").fetchall() != [(1, *self._identity())]:
+            identity=db.execute("SELECT * FROM identity").fetchall()
+            expected=(1,*self._identity())
+            columns=[r[1] for r in db.execute("PRAGMA table_info(identity)")]
+            if columns[-1:] == ['recovery_binding_sha256'] and len(identity)==1:
+                expected+=(_digest(identity[0][-1]),)
+            if identity != [expected]:
                 raise ValueError("Host registry pin or evaluator store configuration differs.")
             yield db
 
@@ -408,6 +413,8 @@ class AssessmentHostRegistry:
                 or (custody.family, custody.edition, custody.aliases)
                 != (receipt.source.family, receipt.source.edition, receipt.source.aliases)):
             raise ValueError("Source receipt and pinned final custody identity differ.")
+        from .recovery_runtime_gate import require_legacy_unmarked
+        require_legacy_unmarked(self)
         authority = AssessmentHostAuthority(draft_id, project_id, upload_sha256, development_sha256,
             approved_scope_sha256, receipt, custody.holdout_alias_digests,
             self._intake.store_id, self._confirmation.store_id, self._final.store_id,
@@ -443,6 +450,8 @@ class AssessmentHostRegistry:
         commitment and externally pinned approvals. Parsing a v2 record or
         constructing a scope lock never grants a launch on its own.
         """
+        from .recovery_runtime_gate import require_legacy_unmarked
+        require_legacy_unmarked(self)
         from .combined_assessment_authority import (
             _verify_combined_admission, _reject_registry_source_overlap,
             combined_authority_from_json, combined_authority_json,
@@ -529,6 +538,8 @@ class AssessmentHostRegistry:
         after commit leaves the handle spent. Invalid route/draft bytes are not
         authority and do not consume an unrelated valid handle.
         """
+        from .recovery_runtime_gate import require_legacy_unmarked
+        require_legacy_unmarked(self)
         _hex(draft_id, 32)
         _hex(project_id, 32)
         _digest(approved_scope_sha256)

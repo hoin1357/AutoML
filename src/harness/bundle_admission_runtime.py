@@ -98,6 +98,9 @@ class BundleAdmissionRuntime:
     def __init__(self, private_root, registry, *, sources=(), initialize=False, enable_live_sources=False):
         _need(type(registry) is AssessmentHostRegistry and type(sources) is tuple and
               type(initialize) is bool and type(enable_live_sources) is bool)
+        from .recovery_runtime_gate import require_legacy_unmarked
+        if sources or initialize:
+            require_legacy_unmarked(registry)
         self.private_root = _private(Path(private_root).absolute())
         self.registry = registry
         registry._verify_store_identities()
@@ -194,6 +197,8 @@ class BundleAdmissionRuntime:
                 db.execute("INSERT INTO bundle15_failures VALUES (?,?)", (ident,reason))
 
     def begin(self,handle,*,name,message,research_mode,consent,storage):
+        from .recovery_runtime_gate import require_legacy_unmarked
+        require_legacy_unmarked(self.registry)
         from . import studio_lifecycle as life
         _need(type(handle) is str and type(name) is str and 0<len(name.strip())<=80 and consent is True)
         card=self._cards.get(handle)

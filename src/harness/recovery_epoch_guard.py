@@ -57,6 +57,14 @@ def _identifier(v):
 
 def _identity_keys(v):
     v=_identifier(v); out={'id:'+v, 'id:'+v.casefold()}
+    # Optional explicit documentary metadata, never mistaken for a
+    # digest of a file the publisher did not actually identify. The synthetic
+    # spelling is reserved for fixtures and maps to the same identity namespace.
+    label=v.removeprefix('synthetic:')
+    for prefix in ('recovery-bundle-edition:', 'recovery-promised-content:'):
+        if label.casefold().startswith(prefix):
+            _need(label.startswith(prefix),'Noncanonical recovery identity type.')
+            out.add('id:'+prefix+_digest(label[len(prefix):]))
     # Match the source ledger's exact URL locator hash symmetrically.
     if v.startswith('https://'):
         out.add('locator:'+sha256(v.encode('utf-8')).hexdigest())
@@ -65,16 +73,35 @@ def _identity_keys(v):
     m=re.fullmatch(r'(uci|openml)[\s:#-]*(\d+)',d)
     if m:out.add('id:'+m.group(1)+':'+str(int(m.group(2))))
     if v.startswith('https://'):
+        from urllib.parse import unquote
         u=urlsplit(v)
+        path=unquote(u.path)
         if u.hostname in ('archive.ics.uci.edu','www.archive.ics.uci.edu','archive-beta.ics.uci.edu'):
-            m=re.match(r'/(?:dataset|static/public)/(\d+)(?:/|$)',u.path)
+            m=re.match(r'/(?:dataset|static/public)/(\d+)(?:/|$)',path,re.I)
             if m:out.add('id:uci:'+str(int(m.group(1))))
-    for p in ('https://doi.org/','uci:doi:','doi:'):
-        if d.startswith(p):d=d[len(p):];break
+        if u.hostname in ('openml.org','www.openml.org','api.openml.org'):
+            # /data/v1/download/N is a *file* ID, not a dataset ID.
+            m=re.fullmatch(r'/(?:d|dataset|api/v1/(?:json|xml)/data)/(\d+)/?',path,re.I)
+            if m:out.add('id:openml:'+str(int(m.group(1))))
+        if u.hostname in ('doi.org','www.doi.org','dx.doi.org'):
+            d=path[1:].casefold()
+    for p in ('uci:doi:','doi:'):
+        if d.startswith(p):d=d[len(p):].strip();break
     if _DOI.fullmatch(d):
         out.update('id:'+p+d for p in ('','doi:','uci:doi:','https://doi.org/'))
         out.add('locator:'+sha256(('https://doi.org/'+d).encode()).hexdigest())
     return out
+
+
+def _source_identity_keys(source):
+    # Generic edition labels ("v1", a year, etc.) aren't global identities.
+    # A standardized dataset ID or DOI in the edition field still identifies
+    # the publisher family even when labels/locator differ.
+    keys=set().union(*(_identity_keys(v) for v in (source.family,*source.aliases,source.locator)))
+    edition_keys=_identity_keys(source.edition)
+    if any(re.fullmatch(r'id:(?:uci|openml):\d+|id:doi:10\.\d{4,9}/\S+',v) for v in edition_keys):
+        keys.update(edition_keys)
+    return keys
 
 
 @dataclass(frozen=True)
@@ -136,18 +163,27 @@ class RecoveryEpochManifest:
         return m
     @property
     def keys(self):
-        keys=set();hashes=set()
+        keys=set()
         for r in self.records:
             for v in (r.family,*r.aliases):keys.update(_identity_keys(v))
-            hashes.update(r.source_content_sha256)
-        keys.update('content:'+h for h in hashes)
+        keys.update('content:'+h for h in self.hashes)
         return frozenset(keys)
     @property
-    def hashes(self):return frozenset(h for r in self.records for h in r.source_content_sha256)
+    def hashes(self):
+        # A known historical publisher promise is conservative exclusion
+        # metadata, not proof the previous epoch opened that body.
+        declared=set(h for r in self.records for h in r.source_content_sha256)
+        prefix='id:recovery-promised-content:'
+        for r in self.records:
+            for v in (r.family,*r.aliases):
+                declared.update(k[len(prefix):] for k in _identity_keys(v) if k.startswith(prefix))
+        return frozenset(declared)
     def require_new_source(self,source,*,expected_manifest_sha256):
         _need(self.sha256==_digest(expected_manifest_sha256),'Recovery history pin differs.')
-        keys=set()
-        for v in (source.family,*source.aliases,source.locator):keys.update(_identity_keys(v))
+        keys=_source_identity_keys(source)
+        promised='id:recovery-promised-content:'
+        _need(not {k[len(promised):] for k in keys if k.startswith(promised)}.intersection(self.hashes),
+              'Previously observed content excluded.')
         _need(not keys.intersection(self.keys),'Previously used or uncertain source identity excluded.')
     def require_new_content(self,hashes,*,expected_manifest_sha256):
         _need(self.sha256==_digest(expected_manifest_sha256),'Recovery history pin differs.')

@@ -217,13 +217,25 @@ def _registry_config(registry):
         "ledgers": [{"path": str(ledger.path), "store_id": ledger.store_id} for ledger in registry._ledgers()]}
 
 
-def _open_registry(config):
+def _open_registry(config, *, recovery_binding_sha256=None):
     intake = SourceIntakeLedger(**config["ledgers"][0])
     confirmation = CustodyLedger(**config["ledgers"][1])
     final = CustodyLedger(**config["ledgers"][2])
     registry = AssessmentHostRegistry(config["registry_path"], config["registry_id"],
         intake_ledger=intake, confirmation_ledger=confirmation, final_ledger=final)
     registry._verify_store_identities()
+    # A marked store is never a destination for the v1/source-separated,
+    # combined, archive or temporal child protocols. The v2 child receives
+    # the independently pinned binding from its native owner, not HTTP input.
+    from harness.recovery_runtime_gate import recovery_marked
+    if recovery_marked(registry):
+        if (type(recovery_binding_sha256) is not str or len(recovery_binding_sha256)!=64):
+            raise ValueError("Recovery store requires a bound native evaluator.")
+        with registry._transaction(False) as db:
+            if db.execute("SELECT recovery_binding_sha256 FROM identity").fetchall()!=[(recovery_binding_sha256,)]:
+                raise ValueError("Recovery store binding mismatch.")
+    elif recovery_binding_sha256 is not None:
+        raise ValueError("Recovery marker missing.")
     return registry, intake, confirmation, final
 
 

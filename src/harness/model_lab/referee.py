@@ -1886,6 +1886,8 @@ def _isolated_ticket(ticket, files, recipe, context):
 
     if not isinstance(context, CustodyContext) or pinned != context.ledger.store_id:
         raise ValueError("Isolated evaluator custody must match the deployment store pin.")
+    from harness.legacy_recovery_deny import require_legacy_unmarked_ledgers
+    require_legacy_unmarked_ledgers(context.ledger)
     if recipe.release_error_examples or recipe.release_regression_holdout_rows:
         raise ValueError("Isolated evaluation requires aggregate-only Holdout reporting.")
     # Include both original and materialized digests from the frozen recipe,
@@ -1964,6 +1966,13 @@ def freeze_and_evaluate_holdout(run_dir, holdout_path, *, approve_rule=False, _f
                                 _deferred_partition=None, isolated_custody=None,
                                 extra_allowed_modules: Iterable[str] = ()):
     """Verify the frozen run, claim a preregistered holdout once and report aggregate scores."""
+    if isolated_custody is not None:
+        from harness.evaluator_reservation import CustodyContext
+        from harness.legacy_recovery_deny import require_legacy_unmarked_ledgers
+        if (not isinstance(isolated_custody, CustodyContext)
+                or os.environ.get("HARNESS_ISOLATED_EVALUATOR_STORE_ID") != isolated_custody.ledger.store_id):
+            raise ValueError("Isolated evaluator custody must match the deployment store pin.")
+        require_legacy_unmarked_ledgers(isolated_custody.ledger)
     run_dir = Path(run_dir)
     ticket, files, recipe, report, decision = _verified_holdout_run(run_dir, approve_rule)
     ticket, custody = _isolated_ticket(ticket, files, recipe, isolated_custody)

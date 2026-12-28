@@ -31,7 +31,11 @@ export type NativeTrial = {
   feature_origins?:{feature:string,source:'fact'|'lookup',member:string,column:string}[],
   seed:number,recipe:{estimator_id:string|null,objective:string|null,feature_cols:string[],params:Record<string,unknown>,preprocessing:unknown}
 }
-export type Project = Summary & {
+export type RecoveryCheckpointView = {
+  recovery_guarded?:boolean,checkpoint_phase?:string|null,
+  checkpoint_waiting_phase?:string|null,checkpoint_blocked?:boolean
+}
+export type Project = Summary & RecoveryCheckpointView & {
   native_loop_version?:string,native_experiments?:NativeTrial[],
 
   study_mode?:string, assessment_status?:string, development_report_verified?:boolean, development_action?:DevelopmentAction,

@@ -11,9 +11,9 @@ from dataclasses import asdict, dataclass
 from hashlib import sha256
 import json
 from typing import Protocol
-from .recovery_epoch_guard import RecoveryEpochManifest, _id, _digest, _identifier, _identity_keys, _need
+from .recovery_epoch_guard import RecoveryEpochManifest, _id, _digest, _identifier, _source_identity_keys, _need
 
-_PHASES=('source','intake_committed','confirmation','confirmation_committed','final','completed','closed')
+_PHASES=('source','intake_committed','confirmation','confirmation_committed','final','final_committed','completed','closed')
 _AUTHORIZATION_PHASES=('source','confirmation','final')
 _MAX_EVENTS=1200
 _ZERO='0'*64
@@ -32,6 +32,25 @@ def _unique(pairs):
         if k in result:raise ValueError('Duplicate checkpoint field.')
         result[k]=v
     return result
+
+
+def _reviewed_bundle_keys(keys):
+    """Only documented publisher fingerprints carried as explicit source aliases.
+
+    Synthetic fixture aliases share the same digest namespace in a journal;
+    the marker is not a way to manufacture or distinguish an observed hash.
+    """
+    editions=set();promises=set()
+    for k in keys:
+        for prefix,out in (('id:recovery-bundle-edition:',editions),
+                           ('id:recovery-promised-content:',promises),
+                           ('id:synthetic:recovery-bundle-edition:',editions),
+                           ('id:synthetic:recovery-promised-content:',promises)):
+            if k.casefold().startswith(prefix):
+                _need(k.startswith(prefix),'Reserved source identity must be canonical.')
+                out.add(_digest(k[len(prefix):]))
+                break
+    return editions,promises
 
 
 @dataclass(frozen=True)
@@ -57,7 +76,10 @@ class CheckpointEvent:
         _need(bool(self.source_identity_keys)==(self.phase=='source'),'Only source reservation records identities.')
         _need(type(self.observed_content_sha256) is tuple and len(set(self.observed_content_sha256))==len(self.observed_content_sha256) and len(self.observed_content_sha256)<=100)
         for h in self.observed_content_sha256:_digest(h)
-        _need(bool(self.observed_content_sha256)==(self.phase=='intake_committed'),'Only a verified intake outcome records content digests.')
+        if self.phase=='intake_committed':
+            _need(bool(self.observed_content_sha256),'A verified intake must record observed content.')
+        elif self.phase!='closed':
+            _need(not self.observed_content_sha256,'Only a verified intake or terminal close records observed content.')
         object.__setattr__(self,'source_identity_keys',tuple(sorted(self.source_identity_keys)))
         object.__setattr__(self,'observed_content_sha256',tuple(sorted(self.observed_content_sha256)))
     @property
@@ -70,23 +92,44 @@ class RecoveryCheckpointJournal:
     history_manifest_sha256:str
     store_identity_sha256:str
     events:tuple[CheckpointEvent,...]=()
-    schema_version:str='recovery-checkpoint-journal.v1'
+    schema_version:str='recovery-checkpoint-journal.v2'
     def __post_init__(self):
         _id(self.epoch_id);_digest(self.history_manifest_sha256);_digest(self.store_identity_sha256)
-        _need(self.schema_version=='recovery-checkpoint-journal.v1' and type(self.events) is tuple and len(self.events)<=_MAX_EVENTS)
+        _need(self.schema_version in ('recovery-checkpoint-journal.v1','recovery-checkpoint-journal.v2') and type(self.events) is tuple and len(self.events)<=_MAX_EVENTS)
+        legacy=self.schema_version=='recovery-checkpoint-journal.v1'
         by_family={}; seen_keys=set(); seen_content=set(); previous=_ZERO
+        seen_editions=set(); seen_promises=set(); family_promises={}
         for i,event in enumerate(self.events,1):
             _need(type(event) is CheckpointEvent and event.sequence==i and event.previous_sha256==previous,'Checkpoint chain differs.')
             prior=by_family.get(event.family)
+            if legacy:
+                _need(event.phase!='final_committed' and not (event.phase=='closed' and event.observed_content_sha256),'Invalid legacy journal phase or metadata.')
             if event.phase=='source':
+                if not legacy:
+                    _need(all(x.phase in ('completed','closed') for x in by_family.values()),'Prior family unresolved; no new source.')
                 _need(prior is None and not seen_keys.intersection(event.source_identity_keys),'Source already checkpointed; do not replay.')
+                if not legacy:
+                    editions,promises=_reviewed_bundle_keys(event.source_identity_keys)
+                    _need(not seen_editions.intersection(editions),'Reviewed bundle edition already checkpointed.')
+                    _need(not seen_promises.intersection(promises),'Promised content already checkpointed.')
+                    _need(not seen_content.intersection(promises),'Promised content already observed in this epoch.')
+                    seen_editions.update(editions);seen_promises.update(promises)
+                    family_promises[event.family]=promises
                 seen_keys.update(event.source_identity_keys)
             else:
                 _need(prior is not None and prior.source_binding_sha256==event.source_binding_sha256,'Checkpoint source identity differs.')
-                allowed={'source':('intake_committed','closed'),'intake_committed':('confirmation','closed'),'confirmation':('confirmation_committed','closed'),'confirmation_committed':('final','closed'),'final':('completed','closed'),'completed':(),'closed':()}
+                allowed={'source':('intake_committed','closed'),'intake_committed':('confirmation','closed'),'confirmation':('confirmation_committed','closed'),'confirmation_committed':('final','closed'),'final':(('completed','closed') if legacy else ('final_committed','closed')),'final_committed':('completed','closed'),'completed':(),'closed':()}
                 _need(event.phase in allowed[prior.phase],'Checkpoint phase already spent or out of order.')
                 if event.phase=='intake_committed':
                     _need(not seen_content.intersection(event.observed_content_sha256),'Content already checkpointed in this epoch.')
+                    if not legacy:
+                        other_promises=seen_promises-family_promises[event.family]
+                        _need(not other_promises.intersection(event.observed_content_sha256),'Content promised to a prior family already checkpointed.')
+                    seen_content.update(event.observed_content_sha256)
+                elif event.phase=='closed':
+                    # A certified terminal failure may itself have discovered a
+                    # duplicate. Burn every known partial/raw/member digest; a
+                    # collision is not a reason to lose evidence or issue a permit.
                     seen_content.update(event.observed_content_sha256)
             by_family[event.family]=event;previous=event.sha256
     @property
@@ -106,11 +149,13 @@ class RecoveryCheckpointJournal:
         _need(journal.bytes==raw,'Checkpoint must use canonical encoding.')
         return journal
     def next(self,*,manifest,source,phase,evidence_sha256,observed_content_sha256=()):
+        _need(self.schema_version=='recovery-checkpoint-journal.v2','Legacy journals are archival only; never reopen or migrate a spent epoch.')
         _need(type(manifest) is RecoveryEpochManifest and manifest.epoch_id==self.epoch_id and manifest.sha256==self.history_manifest_sha256)
         manifest.require_new_source(source,expected_manifest_sha256=self.history_manifest_sha256)
-        keys=set()
+        keys=_source_identity_keys(source) if phase=='source' else set()
         if phase=='source':
-            for v in (source.family,*source.aliases,source.locator):keys.update(_identity_keys(v))
+            _,promises=_reviewed_bundle_keys(keys)
+            manifest.require_new_content(promises,expected_manifest_sha256=self.history_manifest_sha256)
         if phase=='intake_committed':manifest.require_new_content(observed_content_sha256,expected_manifest_sha256=self.history_manifest_sha256)
         ev=CheckpointEvent(len(self.events)+1,self.events[-1].sha256 if self.events else _ZERO,source.family,source.binding_sha256,phase,evidence_sha256,tuple(keys),observed_content_sha256)
         return RecoveryCheckpointJournal(self.epoch_id,self.history_manifest_sha256,self.store_identity_sha256,(*self.events,ev))

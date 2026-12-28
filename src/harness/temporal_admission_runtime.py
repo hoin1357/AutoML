@@ -120,6 +120,9 @@ class TemporalAdmissionRuntime:
                 or any(type(card) is not TemporalApprovedFixture for card in sources)
                 or type(initialize) is not bool):
             raise ValueError("Require a trusted host and explicitly approved temporal source cards.")
+        from .recovery_runtime_gate import require_legacy_unmarked
+        if sources or initialize:
+            require_legacy_unmarked(registry)
         self.private_root = _private_dir(Path(private_root).absolute())
         self.registry, self.root = registry, None if root is None else Path(root)
         self._cards = {}
@@ -304,6 +307,8 @@ class TemporalAdmissionRuntime:
                        (stage, reason, count, ident))
 
     def begin(self, handle, *, name, message, research_mode, consent, stage_and_start):
+        from .recovery_runtime_gate import require_legacy_unmarked
+        require_legacy_unmarked(self.registry)
         """Called by the already authenticated Studio route under its start lock."""
         import psutil
         from .studio import assessment_scope_sha256

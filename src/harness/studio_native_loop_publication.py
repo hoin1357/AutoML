@@ -7,6 +7,7 @@ from html import escape
 import json
 import math
 import os
+import sqlite3
 from time import time
 from uuid import uuid4
 
@@ -17,7 +18,7 @@ from .model_lab.declarative_limits import MAX_DATA_BYTES, MAX_ROWS
 from .studio_equivalence_publication import EquivalencePublication
 from .studio_bundle_publication import BundlePublication, selected_feature_origins
 
-_MISSING=(ValueError,OSError,KeyError,TypeError,ArtifactIntegrityError)
+_MISSING=(ValueError,OSError,KeyError,TypeError,ArtifactIntegrityError,sqlite3.Error)
 
 
 def _experiment_rows(summary,selected,bundle_binding=None):
@@ -111,6 +112,17 @@ class NativeLoopPublication:
 
     def read(self,pid):
         try:
+            v=self._read_verified_local(pid)
+            self.runtime.require_published_checkpoint(pid,source=v['source_receipt'].source,
+                phase='final_committed',evidence_sha256=v['final'].receipt_sha256)
+            return v
+        except _MISSING:
+            raise ValueError('독립 저장이 확인된 최종평가 기록이 없습니다.') from None
+
+    def _read_verified_local(self,pid):
+        # Host runtime validates before the independent final-committed write.
+        # No HTTP surface may call this local-only verification entry point.
+        try:
             from .model_lab import app_native_loop_process as proc,declarative_native_loop_registry as reg
             from .native_loop_audit import verify_committed_native_loop_decisions
             kind,source,authority,stage=self._intent(pid)
@@ -148,6 +160,11 @@ class NativeLoopPublication:
             v=load_native_loop_development_report(d/'mailbox',d/'evaluator',self.runtime.registry,project_id=pid,bundle=kind=='bundle')
             _need((source,authority,row[0])==(v['source_binding_sha256'],v['planning_sha256'],v['receipt_sha256'])
                   and v['action']=='report_dev_results' and type(v['fixture_only']) is bool)
+            self.runtime.require_published_checkpoint(pid,source=v['source_binding_sha256'],
+                phase='intake_committed',evidence_sha256=v['source_receipt_sha256'])
+            if v['stage']=='prefinal':
+                self.runtime.require_published_checkpoint(pid,source=v['source_binding_sha256'],
+                    phase='confirmation_committed',evidence_sha256=v['confirmation_receipt_sha256'])
             v['native_experiments']=_experiment_rows(v['candidates'],v.get('candidate_id'),v['binding'] if kind=='bundle' else None)
             v['bundle']=kind=='bundle'
             return v
@@ -162,6 +179,12 @@ class NativeLoopPublication:
         phase=status['stage']
         view.update(assessment_stage=phase,assessment_reason=status['reason'],native_loop_version=VERSION,
                     native_experiments=[],native_source_kind=status['source_kind'])
+        if status.get('recovery_guarded') is True:
+            phases=('source','intake_committed','confirmation','confirmation_committed','final','final_committed','completed','closed')
+            view.update(recovery_guarded=True,
+                checkpoint_phase=status.get('checkpoint_phase') if status.get('checkpoint_phase') in phases else None,
+                checkpoint_waiting_phase=status.get('checkpoint_waiting_phase') if status.get('checkpoint_waiting_phase') in phases else None,
+                checkpoint_blocked=status.get('checkpoint_blocked') is True)
         try:
             v=self.read_development(pid)
         except _MISSING:

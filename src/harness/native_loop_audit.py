@@ -166,6 +166,7 @@ def _dev(mailbox,ctx,record,bundle,registry,cdb,fdb):
     # No held scores or prediction capability in a development report.
     return result|dict(status="reported",action="report_dev_results",role_action="report",stage=record.stage,
         source_binding_sha256=b.source_binding_sha256,planning_sha256=b.scope.planning_sha256,receipt_sha256=record.receipt_sha256,
+        source_receipt_sha256=r.receipt_sha256,confirmation_receipt_sha256=record.confirmation_receipt_sha256,
         fixture_only=a.fixture_only,binding=b,metric_id=lock["metric_id"],rule_id=lock["rule_id"])
 
 

@@ -11,7 +11,7 @@ const built=buildSync({entryPoints:[fileURLToPath(new URL('./combined.tsx',impor
   bundle:true,write:false,platform:'node',packages:'external'})
 const module={exports:{}}
 new Function('require','module','exports',built.outputFiles[0].text)(require,module,module.exports)
-const {CombinedCardList,CombinedEntry,combinedStartBody,AdmissionReason}=module.exports
+const {CombinedCardList,CombinedEntry,combinedStartBody,AdmissionReason,RecoveryCheckpointStatus}=module.exports
 const sample={handle:'a'.repeat(64),name:'Invented approved source',message:'Invented accepted goal',
   research_mode:'guided',fixture_only:true,model:'gpt-6.2-astra',effort:'ultra',max_calls:24,
   max_seconds:180,available:true}
@@ -66,4 +66,18 @@ test('bundle card separates the joined dataset from the estimator-selected looku
   assert.match(html,/승인된 정적 참조표 결합 연구/)
   assert.match(html,/동결 모델이 실제 선택한 참조표 특성/)
   assert.match(html,/합성 검증용/)
+})
+
+
+test('checkpoint status has fixed technical labels and hides phase pins and arbitrary strings',()=>{
+  const screen=view=>renderToStaticMarkup(createElement(RecoveryCheckpointStatus,{view}))
+  assert.equal(screen({recovery_guarded:false,checkpoint_waiting_phase:'source'}),'')
+  let html=screen({recovery_guarded:true,checkpoint_waiting_phase:'confirmation',checkpoint_phase:'intake_committed'})
+  assert.match(html,/확인 평가 권한의 독립 저장 확인을 기다리고 있어요/)
+  assert.match(html,/원본 취득 기록/)
+  html=screen({recovery_guarded:true,checkpoint_blocked:true,checkpoint_phase:'PRIVATE_CANARY',checkpoint_waiting_phase:'toString',raw_error:'secret'})
+  assert.match(html,/같은 권한을 다시 요청하지 않습니다/)
+  assert.doesNotMatch(html,/PRIVATE_CANARY|toString|secret/)
+  html=screen({recovery_guarded:true,checkpoint_phase:'final_committed'})
+  assert.match(html,/실제 새 입력 예측과 재시작 검증은 별도로 확인/)
 })

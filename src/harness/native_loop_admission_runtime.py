@@ -18,6 +18,9 @@ from .assessment_host import AssessmentHostRegistry
 from .equivalence_admission_runtime import EquivalenceApprovedSource, _ID, _private
 from .bundle_admission_runtime import BundleApprovedSource
 from .native_admission_intent import native_intent_available, native_intent_keys
+from ._artifact_io import json_bytes, sha256
+from .recovery_runtime_gate import (NativeLoopRecoveryConfig, recovery_marked, require_gate_context,
+                                    _source_keys, _declared_content, arm_reviewed_source, close_prebody_defer, reviewed_card_sha256, _intent_pin)
 
 VERSION = 'studio-native-research-loop.v2'
 ACTIVE = ('planning','acquiring','consultation','ontology','search','freeze','confirmation',
@@ -75,12 +78,20 @@ def _frozen_card(card):
 
 
 class NativeLoopAdmissionRuntime:
-    def __init__(self, private_root, registry, *, sources=(), initialize=False, enable_live_sources=False):
+    def __init__(self, private_root, registry, *, sources=(), initialize=False, enable_live_sources=False, recovery=None):
         _need(type(registry) is AssessmentHostRegistry and type(sources) is tuple
               and type(initialize) is bool and type(enable_live_sources) is bool)
         self.private_root=_private(Path(private_root).absolute())
         self.registry=registry
         registry._verify_store_identities()
+        _need(recovery is None or type(recovery) is NativeLoopRecoveryConfig)
+        self._recovery,self._gates,self._used_pin=recovery,{},False
+        if recovery is not None:
+            recovery.verify_local(registry)
+        elif sources or initialize:
+            _need(not recovery_marked(registry))
+        # No source, file or worker is opened by this constructor. Marked
+        # publication without a fresh external readback never verifies a result.
         self._cards={}
         for original in sources:
             card=_frozen_card(original)
@@ -96,18 +107,32 @@ class NativeLoopAdmissionRuntime:
                     pid INTEGER NOT NULL, born REAL NOT NULL, reason TEXT)''')
                 db.execute('CREATE TABLE loop16_development (project_id TEXT PRIMARY KEY, receipt_sha256 TEXT NOT NULL)')
                 db.execute('CREATE TABLE loop16_aliases (key TEXT PRIMARY KEY, id TEXT NOT NULL)')
+                if recovery is not None:
+                    db.execute('CREATE TABLE loop17_reviewed (project_id TEXT PRIMARY KEY, card_sha256 TEXT NOT NULL)')
             self._check_location(db)
 
     def _check_location(self,db):
         _need(db.execute('SELECT version,private_root FROM loop16_location').fetchall()==
               [(VERSION,str(_private(self.private_root)))])
 
-    @staticmethod
-    def _keys(card):
-        return native_intent_keys(card.base.source,bundle_publisher=card.base.metadata.publisher
-                                  if _kind(card)=='bundle' else None)
+    def _keys(self,card):
+        keys=set(native_intent_keys(card.base.source,bundle_publisher=card.base.metadata.publisher
+                                   if _kind(card)=='bundle' else None))
+        if self._recovery is not None:
+            keys.update(_source_keys(card.base.source))
+            publisher=card.base.metadata.publisher if _kind(card)=='bundle' else None
+            keys.update('content:'+h for h in _declared_content(card.base.source,publisher))
+        return tuple(sorted(keys))
 
     def _available(self,card,db):
+        if self._recovery is not None:
+            if self._used_pin:return False
+            try:
+                self._recovery.check_card(card)
+            except ValueError:
+                return False
+        elif recovery_marked(self.registry):
+            return False
         return native_intent_available(self.registry,db,self._keys(card))
 
     def cards(self):
@@ -116,8 +141,38 @@ class NativeLoopAdmissionRuntime:
             return [dict(schema_version=VERSION,source_kind=_kind(c),handle=h,name=c.base.display_name,
                          message=c.base.accepted_goal,research_mode=c.base.research_mode,fixture_only=c.base.fixture_only,
                          model=c.planning.model,effort=c.planning.effort,max_calls=c.planning.max_calls,
-                         max_seconds=c.planning.max_seconds,available=self._available(c,db))
+                         max_seconds=c.planning.max_seconds,available=self._available(c,db),
+                         recovery_guarded=self._recovery is not None)
                     for h,c in self._cards.items()]
+
+    def _journal_for(self,pid):
+        # Never load untrusted local mailbox responses on restart.
+        gate=self._gates.get(pid)
+        if gate is not None:return gate.journal
+        if self._recovery is None:return None
+        return self._recovery.journal
+
+    def require_published_checkpoint(self,pid,*,source,phase,evidence_sha256):
+        if self._recovery is None:
+            _need(not recovery_marked(self.registry))
+            return
+        from .source_intake_reservation import ApprovedSource
+        from .recovery_runtime_gate import _local
+        _need(type(pid) is str and _ID.fullmatch(pid) and phase in
+              ('final_committed','confirmation_committed','intake_committed'))
+        pin=source.binding_sha256 if type(source) is ApprovedSource else source
+        c=self._recovery
+        _local(self.registry,c.manifest,c.binding,c.expected_manifest_sha256,c.expected_binding_sha256)
+        with self.registry._transaction(False) as db:
+            self._check_location(db)
+            _need(db.execute('SELECT source FROM loop16_runs WHERE id=?',(pid,)).fetchone()==(pin,))
+            reviewed=db.execute('SELECT card_sha256 FROM loop17_reviewed WHERE project_id=?',(pid,)).fetchone()
+            _need(reviewed is not None)
+            intent=_intent_pin(pid,pin,reviewed[0])
+        j=self._journal_for(pid)
+        _need(j is not None and any(e.source_binding_sha256==pin and e.phase=='source'
+                and e.evidence_sha256==intent for e in j.events) and sum(e.source_binding_sha256==pin and e.phase==phase
+                    and e.evidence_sha256==evidence_sha256 for e in j.events)==1)
 
     def _rows(self,db,ident=None,*,reconcile=True):
         self._check_location(db)
@@ -146,8 +201,15 @@ class NativeLoopAdmissionRuntime:
             (key,kind,stage,calls,cancel),=self._rows(db,ident,reconcile=False)
             reason=(validated_intake_reason(db.execute('SELECT reason FROM loop16_runs WHERE id=?',(ident,)).fetchone()[0])
                     if kind=='bundle' and stage=='failed' else None)
+            source=db.execute('SELECT source FROM loop16_runs WHERE id=?',(ident,)).fetchone()[0]
         status='staging' if stage in ACTIVE[2:] else 'started' if stage=='completed' else stage
+        j=self._journal_for(ident)
+        latest=next((e.phase for e in reversed(j.events) if e.source_binding_sha256==source),None) if j else None
+        gate=self._gates.get(ident)
         return dict(schema_version=VERSION,id=key,source_kind=kind,status=status,stage=stage,reason=reason,
+                    recovery_guarded=self._recovery is not None or recovery_marked(self.registry),
+                    checkpoint_phase=latest,checkpoint_blocked=bool(gate and gate.blocked),
+                    checkpoint_waiting_phase=gate.waiting_phase if gate else None,
                     reason_message=intake_reason_message(reason),calls_consumed=calls,cancel_requested=cancel,
                     project_id=key if status in ('started','reported') else None,
                     official_evaluation_authorized=False,provider_verified=False,usage_available=False)
@@ -174,6 +236,10 @@ class NativeLoopAdmissionRuntime:
         _need(wrapper is not None)
         card=wrapper.base
         _need(message==card.accepted_goal and research_mode==card.research_mode)
+        if self._recovery is not None:
+            self._recovery.verify_local(self.registry)
+        else:
+            _need(not recovery_marked(self.registry))
         ident,kind=uuid4().hex,_kind(wrapper)
         with self.registry._transaction(True) as db:
             _need(not any(r[2] in ACTIVE for r in self._rows(db)) and self._available(wrapper,db))
@@ -181,6 +247,11 @@ class NativeLoopAdmissionRuntime:
                        (ident,kind,card.source.binding_sha256,wrapper.expected_planning_sha256,
                         os.getpid(),psutil.Process().create_time()))
             db.executemany('INSERT INTO loop16_aliases VALUES (?,?)',((k,ident) for k in self._keys(wrapper)))
+            # One new project per independently verified opening snapshot.
+            # After failure, even before send, no implicit refresh or retry.
+            if self._recovery is not None:
+                db.execute('INSERT INTO loop17_reviewed VALUES (?,?)',(ident,reviewed_card_sha256(wrapper)))
+                self._used_pin=True
         try:
             folder=Path(storage)/ident
             (self.private_root/ident).mkdir(mode=0o700)
@@ -202,7 +273,7 @@ class NativeLoopAdmissionRuntime:
 
     def _run(self,ident,wrapper,folder):
         from . import studio_lifecycle as life
-        relay=evaluator=None
+        relay=evaluator=gate=None
         card,p,directory=wrapper.base,wrapper.planning,self.private_root/ident
         def cancelled():
             with self.registry._transaction(False) as db:
@@ -217,12 +288,22 @@ class NativeLoopAdmissionRuntime:
             from .model_lab import app_native_loop_process as proc,declarative_native_loop_registry as reg
             from .studio_native_loop_publication import NativeLoopPublication
             bundle=_kind(wrapper)=='bundle'
+            if self._recovery is not None:
+                self._recovery.verify_local(self.registry)
+                self._recovery.check_card(wrapper)
+                gate=self._recovery.open_mailbox(directory/'checkpoint',source=card.source,cancelled=cancelled)
+                self._gates[ident]=gate
+            # No planning role may run before history, current epoch, reviewed
+            # card + constituent roster, and source-pinned journal agree.
+            if gate is None:require_gate_context(self.registry,None,source=card.source)
             transport=DotBundleLoopTransport if bundle else DotEquivalenceLoopTransport
             docs=(dict(metadata=card.metadata) if bundle else
                   dict(publisher_descriptor=card.publisher_descriptor,descriptor=card.descriptor))
             relay=transport(directory/'mailbox',scope=p,expected_planning_sha256=wrapper.expected_planning_sha256,
                             source=card.source,accepted_goal=card.accepted_goal,research_mode=card.research_mode,
                             cancelled=cancelled,**docs)
+            if gate is not None:
+                arm_reviewed_source(self.registry,gate,config=self._recovery,wrapper=wrapper,authority=relay,project_id=ident)
             binding=relay.run_planning()
             relay.check_live()
             stage('acquiring')
@@ -231,7 +312,7 @@ class NativeLoopAdmissionRuntime:
                     dict(normalization=card.normalization))
             evaluator=evaluator_cls(registry=self.registry,state_dir=directory/'evaluator',authority=relay,
                          approved_publisher_host=card.approved_publisher_host,enable_actual=not card.fixture_only,
-                         test_transport=card.fixture_bytes,**inputs)
+                         test_transport=card.fixture_bytes,recovery_gate=gate,**inputs)
             release=evaluator.acquire(binding=binding)
             relay.check_live()
             register=reg.register_bundle_loop if bundle else reg.register_equivalence_loop
@@ -245,12 +326,27 @@ class NativeLoopAdmissionRuntime:
             status=result.public_summary()['status']
             if status=='completed':
                 stage('publication')
-                saved=NativeLoopPublication(self).read(ident)
+                pub=NativeLoopPublication(self)
+                saved=pub._read_verified_local(ident) if gate else pub.read(ident)
                 _need(saved['final']==result.final_receipt and saved['model_bytes']==result.artifact)
+                if gate is not None:
+                    require_gate_context(self.registry,gate,source=card.source,authority=relay)
+                    gate.checkpoint(source=card.source,phase='final_committed',
+                                    evidence_sha256=result.final_receipt.receipt_sha256)
+                    pub.read(ident) # original local publication with external proof; NOT a completion or restart check
             else:
                 _need(status in ('deferred','reported') and result.artifact is None and result.final_receipt is None)
                 if status=='reported':
                     NativeLoopPublication(self).read_development(ident)
+            if gate is not None and status in ('deferred','reported'):
+                latest=next((e for e in reversed(gate.journal.events)
+                             if e.source_binding_sha256==card.source.binding_sha256),None)
+                if latest is not None:
+                    # An explicit role terminal after committed intake, not a
+                    # lost/uncertain source. Unexpected failures stay unresolved.
+                    _need(latest.phase in ('intake_committed','confirmation_committed'))
+                    gate.checkpoint(source=card.source,phase='closed',evidence_sha256=sha256(json_bytes(
+                        dict(kind='native-loop-role-terminal.v1',project_id=ident,outcome=status,previous=latest.sha256))))
             last=status
         except Exception as exc:
             with suppress(Exception):
@@ -259,7 +355,13 @@ class NativeLoopAdmissionRuntime:
                     reason=public_intake_reason(exc)
                 if cancelled():
                     last='cancelled'
-                elif getattr(exc,'code',None)=='equivalence_native_deferred':
+                elif gate is not None and relay is not None and evaluator is None and not gate.blocked:
+                    # Some planning transports hit their bounded phase end
+                    # after an explicit defer. Verify the original settled wire
+                    # rather than treating every planning exception as a defer.
+                    close_prebody_defer(self.registry,gate,authority=relay,project_id=ident)
+                    last='deferred'
+                elif gate is None and getattr(exc,'code',None)=='equivalence_native_deferred':
                     last='deferred'
         finally:
             if evaluator is not None:

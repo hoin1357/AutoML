@@ -115,6 +115,8 @@ def _validate_frozen_host(manifest, approved_manifest_sha256, custody, confirmat
             or type(custody) is not CustodyContext or type(custody.ledger) is not CustodyLedger
             or type(confirmation_ledger) is not CustodyLedger):
         raise ValueError("Exact approved synthetic manifest and pinned host stores required.")
+    from harness.legacy_recovery_deny import require_legacy_unmarked_ledgers
+    require_legacy_unmarked_ledgers(custody.ledger, confirmation_ledger)
     if (os.environ.get("HARNESS_ISOLATED_EVALUATOR_STORE_ID") != manifest.final_store_id
             or custody.ledger.store_id != manifest.final_store_id
             or confirmation_ledger.store_id != manifest.confirmation_store_id
@@ -340,6 +342,8 @@ def _score_bytes(raw, expected_sha256, recipe, info, objective, model_bytes, man
 
 def _evaluate(*, manifest, phase, ledger, recipe, info, objective, minimize, model_bytes,
               fixture, result_path, baseline_bytes=None, proof=None):
+    from harness.legacy_recovery_deny import require_legacy_unmarked_ledgers
+    require_legacy_unmarked_ledgers(ledger)
     result_path = _output_path(result_path)
     if os.name != "posix":
         raise ValueError("Synthetic durable result publication is POSIX-only in this prototype.")

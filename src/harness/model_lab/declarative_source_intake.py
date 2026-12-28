@@ -25,6 +25,7 @@ from harness.contracts.common import canonical_sha256
 from harness.evaluator_failure import COMBINED_ACQUIRE_ERROR_CODES
 from harness.source_intake_reservation import ApprovedSource, CombinedSourceIntakeReceipt, SourceIntakeLedger
 from harness._artifact_io import require_plain
+from harness.legacy_recovery_deny import require_legacy_unmarked_ledgers
 from .declarative_limits import MAX_COLS, MAX_DATA_BYTES, MAX_ROWS, validate_csv_bounds, validate_shape_bounds
 from .declarative_source_vault import seal_combined_source, seal_source, verify_vault_available
 from .declarative_combined_partition import CombinedPartitionRejected, derive_combined_static_partitions
@@ -388,6 +389,7 @@ def _acquire(*, source: ApprovedSource, pinned_source_binding_sha256: str,
             or urlsplit(source.locator).hostname != approved_publisher_host
             or type(evaluator_key) is not bytes or len(evaluator_key) != 32 or os.name != "posix"):
         raise ValueError("Explicit verified source, normalization, evaluator destination and existing store required.")
+    require_legacy_unmarked_ledgers(intake_ledger)
     path = Path(sealed_destination).absolute()
     parent = require_plain(path.parent)
     if not stat.S_ISDIR(parent.st_mode) or parent.st_mode & 0o077:
@@ -622,6 +624,7 @@ def acquire_combined_fixture(*, fixture_bytes: bytes, source: ApprovedSource,
 def _acquire_combined_reserved(*, source, normalization, plan, plan_sha256, role_evidence_sha256,
         intake_ledger, evaluator_key, sealed_destination, fetch, delivery_type, deadline_monotonic=None, verified_diagnostics=False):
     """Single evaluator-owned body consumption, after verified metadata and preflight."""
+    require_legacy_unmarked_ledgers(intake_ledger)
     pins = {"plan_sha256": plan_sha256, "role_evidence_sha256": role_evidence_sha256}
     attempt = None
     stage = "preflight_failed"
@@ -709,6 +712,7 @@ def _acquire_verified_combined(*, fixture_bytes, fixture_only, source, normaliza
             or type(intake_ledger) is not SourceIntakeLedger or intake_ledger.store_id != pinned_store_id
             or type(evaluator_key) is not bytes or len(evaluator_key) != 32 or os.name != "posix"):
         raise ValueError("Require the exact existing evaluator source custody.")
+    require_legacy_unmarked_ledgers(intake_ledger)
     markers = [value.startswith("synthetic:") for value in (source.family, source.edition, *source.aliases)]
     if fixture_only:
         if not all(markers) or type(fixture_bytes) is not bytes or not 0 < len(fixture_bytes) <= MAX_DATA_BYTES:

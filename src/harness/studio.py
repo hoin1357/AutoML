@@ -1202,6 +1202,26 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
     # worker generation before releasing its private launch capability.
     root = root or project_root()
     web = root / "web" / "public"
+    from .assessment_host import AssessmentHostRegistry
+    from .recovery_runtime_gate import recovery_marked
+
+    def marked_registry(registry):
+        return type(registry) is AssessmentHostRegistry and recovery_marked(registry)
+
+    # A new recovery epoch has no legacy launch compatibility. Refuse old
+    # admissions, even synthetic-looking cards on that registry, while the
+    # normal unmarked host and non-assessment Studio have their original flow.
+    legacy_admissions=(combined_admission,temporal_admission,archive_admission,
+                       equivalence_admission,bundle_admission)
+    if ((assessment_launcher is not None and marked_registry(assessment_registry))
+            or any(marked_registry(getattr(rt,"registry",None)) for rt in legacy_admissions if rt is not None)):
+        raise ValueError("Recovery-marked stores require checkpoint-guarded native v2 admission.")
+
+    def reject_legacy_recovery(runtime=None):
+        registry=getattr(runtime,"registry",assessment_registry)
+        if marked_registry(registry):
+            raise HTTPException(409,"복구 세대는 독립 저장 확인이 있는 승인된 반복 탐색 접수만 허용합니다.")
+
     native_loop_publication=None
     if native_loop_admission is not None:
         from .native_loop_admission_runtime import NativeLoopAdmissionRuntime
@@ -1497,6 +1517,7 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
         """Claim one exact normalized draft and pass the private ticket only to the host launcher."""
         from .assessment_host import AssessmentHostRegistry, ClaimedAssessmentHost
         from .combined_assessment_authority import CombinedAssessmentHostAuthority
+        reject_legacy_recovery()
         launcher = assessment_launcher if combined_launcher is None else combined_launcher
         combined = combined_launcher is not None
         # Never allow browser controls to override a prospective host scope.
@@ -1592,6 +1613,8 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
 
     @app.get("/api/combined-sources")
     def combined_sources():
+        if marked_registry(getattr(combined_admission,"registry",None)):
+            return {"enabled":False,"sources":[]}
         if combined_admission is None:
             return {"enabled": False, "sources": []}
         try:
@@ -1601,6 +1624,7 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
 
     @app.post("/api/combined-sources/{handle}/start")
     def combined_source_start(handle: str, body: CombinedStart):
+        reject_legacy_recovery(combined_admission)
         if combined_admission is None:
             raise HTTPException(409, "승인된 단일 원본 평가 연결이 준비되지 않았습니다.")
         try:
@@ -1642,6 +1666,8 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
 
     @app.get("/api/temporal-sources")
     def temporal_sources():
+        if marked_registry(getattr(temporal_admission,"registry",None)):
+            return {"enabled":False,"sources":[]}
         if temporal_admission is None:
             return {"enabled":False,"sources":[]}
         try:return {"enabled":True,"sources":temporal_admission.cards()}
@@ -1649,6 +1675,7 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
 
     @app.post("/api/temporal-sources/{handle}/start")
     def temporal_source_start(handle:str,body:CombinedStart):
+        reject_legacy_recovery(temporal_admission)
         if temporal_admission is None:
             raise HTTPException(409,"승인된 시계열 합성 시험 연결이 준비되지 않았습니다.")
         try:
@@ -1684,6 +1711,8 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
 
     @app.get("/api/archive-sources")
     def archive_sources():
+        if marked_registry(getattr(archive_admission,"registry",None)):
+            return {"enabled":False,"sources":[]}
         if archive_admission is None:
             return {"enabled":False,"sources":[]}
         try:return {"enabled":True,"sources":archive_admission.cards()}
@@ -1691,6 +1720,7 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
 
     @app.post("/api/archive-sources/{handle}/start")
     def archive_source_start(handle:str,body:CombinedStart):
+        reject_legacy_recovery(archive_admission)
         if archive_admission is None:
             raise HTTPException(409,"승인된 회고적 시계열 연결이 준비되지 않았습니다.")
         try:
@@ -1721,6 +1751,8 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
 
     @app.get("/api/bundle-sources")
     def bundle_sources():
+        if marked_registry(getattr(bundle_admission,"registry",None)):
+            return {"enabled":False,"sources":[]}
         if bundle_admission is None:
             return {"enabled":False,"sources":[]}
         try:
@@ -1730,6 +1762,7 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
 
     @app.post("/api/bundle-sources/{handle}/start")
     def bundle_start(handle:str,body:CombinedStart):
+        reject_legacy_recovery(bundle_admission)
         if bundle_admission is None:
             raise HTTPException(409,"승인된 참조표 결합 연구 연결이 없습니다.")
         try:
@@ -1758,6 +1791,8 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
 
     @app.get("/api/equivalence-sources")
     def equivalence_sources():
+        if marked_registry(getattr(equivalence_admission,"registry",None)):
+            return {"enabled":False,"sources":[]}
         if equivalence_admission is None:
             return {"enabled":False,"sources":[]}
         try:
@@ -1767,6 +1802,7 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
 
     @app.post("/api/equivalence-sources/{handle}/start")
     def equivalence_start(handle:str,body:CombinedStart):
+        reject_legacy_recovery(equivalence_admission)
         if equivalence_admission is None:
             raise HTTPException(409,"승인된 튜플 분리 연구 연결이 없습니다.")
         try:

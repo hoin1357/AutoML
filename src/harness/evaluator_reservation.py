@@ -108,7 +108,13 @@ class CustodyLedger:
     def _transaction(self, write):
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
-            if db.execute("SELECT version,id FROM identity").fetchall() != [(1, self.store_id)]:
+            identity=db.execute("SELECT version,id FROM identity").fetchall()
+            if identity==[(2,self.store_id)]:
+                # Fresh-only recovery schema; old binaries only accept v1.
+                if (db.execute("SELECT version,id FROM recovery_seed_identity").fetchall()!=[(1,self.store_id)] or
+                    db.execute("SELECT store_id FROM recovery_epoch_meta").fetchall()!=[(self.store_id,)]):
+                    raise ValueError("Invalid recovery-mode ledger identity.")
+            elif identity != [(1, self.store_id)]:
                 raise ValueError("Evaluation store identity/version does not match its pin.")
             yield db
 
