@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 import hashlib
 import io
 from pathlib import Path
+import re
 
 import pandas as pd
 
@@ -234,6 +235,79 @@ def _write_partitions(run_dir: Path, development: bytes, holdout: bytes) -> tupl
     return development_path, holdout_path
 
 
+def _deferred_external_inputs(partition, holdout_path, recipe, report):
+    """Bind the external source and its exact raw development CSV to the frozen run.
+
+    No sealed input is opened by this check. The raw development bytes are needed
+    for overlap checks even when the frozen policy only retains Search rows.
+    """
+    if (not isinstance(partition, ReservedDataset)
+            or partition.metadata.get("external_holdout_deferred") is not True
+            or partition.holdout_path != Path(holdout_path)
+            or partition.holdout_sha256 != recipe.holdout_sha256
+            or partition.metadata["holdout_sha256"] != recipe.holdout_sha256):
+        raise ValueError("Deferred external Holdout differs from the frozen registration.")
+    if recipe.duplicate_unit_col or recipe.holdout_identity_sha256 not in (None, recipe.holdout_sha256):
+        raise ValueError("A transformed external partition requires separate sealed validation.")
+    strategy = "chronological" if recipe.chronological else "group_kfold" if recipe.split_mode == "group_kfold" else "kfold"
+    if (partition.metadata["strategy"] != strategy
+            or (recipe.chronological and (
+                _timestamp(partition.holdout_start, "holdout_start") != recipe.holdout_start
+                or partition.time_column != recipe.cohort_column))):
+        raise ValueError("Deferred external Holdout has a different frozen split boundary.")
+    development = read_artifact_bytes(partition.development_path)
+    if sha256(development) != report.get("development_sha256") or sha256(development) != partition.metadata["development_sha256"]:
+        raise ValueError("Deferred external Holdout requires the exact frozen development CSV.")
+    return development
+
+
+def _validate_supplied_csv(development, held, header, records, *, auxiliary, row_ids,
+                           row_id_column, strategy, groups, group_column, static_ranking,
+                           times, time_column, cutoff, origin_column, target_on_column, maturity_days):
+    """Shared raw partition checks, independent of the caller's ownership/access policy."""
+    if development == held:
+        raise ValueError("Development input matches the held-out CSV.")
+    held_header, held_records = _parse_csv(held)
+    if set(header) - auxiliary != set(held_header) - auxiliary:
+        raise ValueError("Development and held-out CSVs must have the same columns.")
+    if row_ids is not None and set(row_ids).intersection(_keys(held_header, held_records, row_id_column, unique=True)):
+        raise ValueError("Development and holdout share registered row IDs.")
+    if strategy == "chronological":
+        held_times = _times(held_header, held_records, time_column)
+        _settlement_times(held_header, held_records, origin_column, target_on_column, maturity_days)
+        if cutoff is None:
+            cutoff = held_times.min()
+        if times.ge(cutoff).any() or held_times.lt(cutoff).any():
+            raise ValueError("Supplied CSVs cross the registered holdout time boundary.")
+    elif strategy == "group_kfold":
+        held_groups = _keys(held_header, held_records, group_column)
+        if static_ranking:
+            check_ranking_query_partition(groups, held_groups, boundary="Development and Holdout")
+        elif set(groups).intersection(held_groups):
+            raise ValueError("Development and holdout share registered groups.")
+    elif row_ids is None:
+        comparable = [name for name in header if name not in auxiliary]
+        held_values = set(_input_vectors(held_header, held_records, comparable))
+        if any(row in held_values for row in _input_vectors(header, records, comparable)):
+            raise ValueError("Development and holdout share CSV rows. Register distinct row IDs for repeated observations.")
+    return held_header, held_records, cutoff
+
+
+def _validate_deferred_external(development, held, recipe):
+    """Validate raw partitions using the frozen recipe, after the judge's first-open claim."""
+    header, records = _parse_csv(development)
+    _validate_supplied_csv(
+        development, held, header, records, auxiliary=set(recipe.auxiliary_target_cols),
+        row_ids=_keys(header, records, recipe.row_id_col, unique=True) if recipe.row_id_col else None,
+        row_id_column=recipe.row_id_col, strategy=recipe.split_mode,
+        groups=_keys(header, records, recipe.group_col) if recipe.group_col else None,
+        group_column=recipe.group_col, static_ranking=recipe.static_ranking,
+        times=_times(header, records, recipe.cohort_column) if recipe.chronological else None,
+        time_column=recipe.cohort_column, cutoff=recipe.holdout_start, origin_column=recipe.origin_col,
+        target_on_column=recipe.target_on_col, maturity_days=recipe.target_maturity_days,
+    )
+
+
 def partition_dataset(
     dataset_path: Path,
     run_dir: Path,
@@ -252,9 +326,15 @@ def partition_dataset(
     holdout_sha256: str | None = None,
     split_mode: str | None = None,
     task: str | None = None,
+    defer_external_holdout: bool = False,
 ) -> ReservedDataset:
     """Reserve rows in a CSV or a staged Studio Parquet table before intake."""
     dataset_path = Path(dataset_path)
+    if defer_external_holdout and holdout_path is not None:
+        if not isinstance(holdout_sha256, str) or not re.fullmatch("[0-9a-fA-F]{64}", holdout_sha256):
+            raise ValueError("Deferred external Holdout requires a registered SHA-256 before intake.")
+        if Path(holdout_path).samefile(dataset_path):
+            raise ValueError("Development input matches the sealed holdout.")
     parquet = dataset_path.suffix.casefold() == ".parquet"
     if parquet:
         from ._parquet_partition import parquet_header, partition_parquet
@@ -318,6 +398,14 @@ def partition_dataset(
             raise ValueError("duplicate_group_columns must name unique input columns excluding target and row ID.")
     static_ranking = task == "ranking" and not chronological
     holdout_supplied = holdout_path is not None
+    deferred = holdout_supplied and defer_external_holdout
+    if deferred:
+        if sha256(development) == holdout_sha256.lower():
+            raise ValueError("Development input matches the sealed holdout.")
+        if duplicate_group_columns:
+            raise ValueError("Deferred external Holdout cannot yet transform duplicate-group partitions.")
+        if chronological and holdout_start is None:
+            raise ValueError("Deferred chronological Holdout requires a registered holdout_start.")
     cutoff = None if holdout_start is None else _timestamp(holdout_start, "holdout_start")
     maturity_days = _target_maturity_days(target_maturity_days)
     if chronological:
@@ -351,36 +439,22 @@ def partition_dataset(
         times = _times(header, records, time_column)
         settlements = _settlement_times(header, records, origin_column, target_on_column, maturity_days)
 
-    if holdout_supplied:
+    if deferred:
+        # Never inspect or materialize the external file in the developer's
+        # run directory. The registered digest is verified only by the judge.
+        if chronological and (times.ge(cutoff).any() or settlements.ge(cutoff).any()):
+            raise ValueError("Deferred external development must be partitioned and mature before the registered boundary.")
+        held_records = None
+    elif holdout_supplied:
         holdout = read_artifact_bytes(Path(holdout_path))
         if holdout_sha256 is not None and sha256(holdout) != holdout_sha256.lower():
             raise ValueError("Supplied holdout differs from the registered SHA-256.")
-        if development == holdout:
-            raise ValueError("Development input matches the held-out CSV.")
-        held_header, held_records = _parse_csv(holdout)
-        if set(header) - auxiliary != set(held_header) - auxiliary:
-            raise ValueError("Development and held-out CSVs must have the same columns.")
-        if row_ids is not None and set(row_ids).intersection(_keys(held_header, held_records, row_id_column, unique=True)):
-            raise ValueError("Development and holdout share registered row IDs.")
-        if chronological:
-            held_times = _times(held_header, held_records, time_column)
-            _settlement_times(held_header, held_records, origin_column, target_on_column, maturity_days)
-            if cutoff is None:
-                cutoff = held_times.min()
-            if times.ge(cutoff).any() or held_times.lt(cutoff).any():
-                raise ValueError("Supplied CSVs cross the registered holdout time boundary.")
-        elif strategy == "group_kfold":
-            held_groups = _keys(held_header, held_records, group_column)
-            if static_ranking:
-                check_ranking_query_partition(groups, held_groups, boundary="Development and Holdout")
-            elif set(groups).intersection(held_groups):
-                raise ValueError("Development and holdout share registered groups.")
-        elif row_ids is None:
-            comparable = [name for name in header if name not in auxiliary]
-            held_values = set(_input_vectors(held_header, held_records, comparable))
-            rows = _input_vectors(header, records, comparable) if auxiliary else map(tuple, records)
-            if any(row in held_values for row in rows):
-                raise ValueError("Development and holdout share CSV rows. Register distinct row IDs for repeated observations.")
+        held_header, held_records, cutoff = _validate_supplied_csv(
+            development, holdout, header, records, auxiliary=auxiliary, row_ids=row_ids,
+            row_id_column=row_id_column, strategy=strategy, groups=groups, group_column=group_column,
+            static_ranking=static_ranking, times=times if chronological else None, time_column=time_column,
+            cutoff=cutoff, origin_column=origin_column, target_on_column=target_on_column, maturity_days=maturity_days,
+        )
     else:
         held_header = header
         if chronological:
@@ -411,13 +485,13 @@ def partition_dataset(
         mature = settlements.lt(cutoff)
         crossing_rows = int((~mature).sum())
         records = [row for row, eligible in zip(records, mature, strict=True) if eligible]
-    if not records or not held_records:
+    if not records or (not deferred and not held_records):
         raise ValueError("Reserved development and holdout must both contain eligible rows.")
     if not holdout_supplied or crossing_rows:
         development = _csv_bytes(header, records)
 
     boundary = (holdout_start or cutoff.isoformat()) if chronological else None
-    digest = sha256(holdout)
+    digest = holdout_sha256.lower() if deferred else sha256(holdout)
     metadata = {
         "schema_version": "pipeline-partition.v1",
         "strategy": strategy,
@@ -429,11 +503,21 @@ def partition_dataset(
         "group_column": group_column,
         "holdout_start": boundary,
         "development_rows": len(records),
-        "holdout_rows": len(held_records),
+        "holdout_rows": None if deferred else len(held_records),
         "crossing_rows_excluded": crossing_rows,
         "development_sha256": sha256(development),
         "holdout_sha256": digest,
     }
+    if deferred:
+        split_dir = Path(run_dir) / "05_splits"
+        for directory in (Path(run_dir), split_dir):
+            directory.mkdir(parents=True, exist_ok=True)
+            require_plain(directory)
+        development_path = split_dir / "development.csv"
+        with development_path.open("xb") as stream:
+            stream.write(development)
+        metadata["external_holdout_deferred"] = True
+        return ReservedDataset(development_path, Path(holdout_path), digest, time_column, boundary, metadata)
     if not chronological and (target is not None or duplicate_group_columns):
         hidden = {row_id_column, group_column, target, *auxiliary}
         columns = duplicate_group_columns or [c for c in header if c not in hidden]

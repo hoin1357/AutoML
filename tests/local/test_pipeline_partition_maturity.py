@@ -1,4 +1,6 @@
 import csv
+from hashlib import sha256
+from pathlib import Path
 
 import pytest
 
@@ -7,6 +9,51 @@ from harness.model_lab._referee_data import parse_recipe, prepare_frame
 
 
 pytestmark = pytest.mark.local_contract
+
+
+def test_deferred_external_partition_requires_preexisting_distinct_file_and_hash(tmp_path, monkeypatch):
+    data, held = tmp_path / "dev.csv", tmp_path / "sealed.csv"
+    data.write_bytes(b"x,y\n1,10\n")
+    held.write_bytes(b"x,y\n2,20\n")
+    digest = sha256(held.read_bytes()).hexdigest()
+    original = Path.open
+
+    def no_open(path, *args, **kwargs):
+        if path == held:
+            pytest.fail("Deferred registration opened the sealed CSV")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", no_open)
+    options = dict(target="y", split_mode="kfold", defer_external_holdout=True)
+    with pytest.raises(ValueError, match="registered SHA-256"):
+        partition_dataset(data, tmp_path / "missing-sha", holdout_path=held, **options)
+    with pytest.raises(ValueError, match="matches the sealed holdout"):
+        partition_dataset(held, tmp_path / "same-file", holdout_path=held, holdout_sha256=digest, **options)
+    part = partition_dataset(data, tmp_path / "run", holdout_path=held, holdout_sha256=digest, **options)
+    assert part.holdout_path == held and part.holdout_sha256 == digest
+    assert part.metadata["external_holdout_deferred"] is True and part.metadata["holdout_rows"] is None
+    assert part.development_path.read_bytes() == data.read_bytes()
+    assert not (tmp_path / "run" / "private").exists()
+
+
+@pytest.mark.parametrize(("mode", "row_id_col", "group_col", "match"), [
+    ("kfold", None, None, "share CSV rows"),
+    ("kfold", "id", None, "share registered row IDs"),
+    ("group_kfold", None, "group", "share registered groups"),
+])
+def test_deferred_validation_checks_full_raw_development_against_holdout(mode, row_id_col, group_col, match):
+    from harness._pipeline_partition import _validate_deferred_external
+    from types import SimpleNamespace
+
+    # These raw rows could include Confirmation even if only Search was frozen
+    # for a rule. Compare the entire original development ledger.
+    development = b"id,group,x,y\n1,a,1,1\n2,b,2,2\n"
+    held = b"id,group,x,y\n2,b,2,2\n"
+    recipe = SimpleNamespace(auxiliary_target_cols=[], row_id_col=row_id_col, group_col=group_col,
+                             split_mode=mode, chronological=False, static_ranking=False, cohort_column=None,
+                             holdout_start=None, origin_col=None, target_on_col=None, target_maturity_days=None)
+    with pytest.raises(ValueError, match=match):
+        _validate_deferred_external(development, held, recipe)
 
 
 def test_split_clock_uses_values_and_requires_registration_for_ambiguity(tmp_path):

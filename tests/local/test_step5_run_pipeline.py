@@ -3,6 +3,7 @@
 import csv
 import json
 import pickle
+from pathlib import Path
 from datetime import date, timedelta
 from hashlib import sha256
 from types import SimpleNamespace
@@ -493,7 +494,8 @@ def test_ontology_publication_clock_survives_linkml_and_masks_future_inputs(tmp_
 
 @pytest.mark.parametrize("decision", ["deploy_ml", "deploy_rule"])
 @pytest.mark.parametrize("use_maturity_lag", [False, True])
-def test_run_pipeline_seals_scores_and_exports_a_customer_report(tmp_path, monkeypatch, decision, use_maturity_lag):
+@pytest.mark.parametrize("external", [False, True, "crossed"])
+def test_run_pipeline_seals_scores_and_exports_a_customer_report(tmp_path, monkeypatch, decision, use_maturity_lag, external):
     from harness.pipeline import run_pipeline
 
     model = decision == "deploy_ml"
@@ -533,11 +535,53 @@ def test_run_pipeline_seals_scores_and_exports_a_customer_report(tmp_path, monke
 
     monkeypatch.setattr(kitchen, "_request", dispatch_worker)
     output = tmp_path / "pipeline"
-    summary = run_pipeline(
+    options, opens = {}, []
+    if external:
+        with data.open(encoding="utf-8", newline="") as stream:
+            header, *rows = csv.reader(stream)
+        cutoff = (HOLDOUT_START - date(2025, 1, 1)).days
+        sealed = tmp_path / "sealed.csv"
+        external_rows = rows[cutoff - 1:] if external == "crossed" else rows[cutoff:]
+        for path, records in ((data, rows[:cutoff - 2]), (sealed, external_rows)):
+            with path.open("w", encoding="utf-8", newline="") as stream:
+                writer = csv.writer(stream)
+                writer.writerow(header)
+                writer.writerows(records)
+        digest = sha256(sealed.read_bytes()).hexdigest()
+        options = {"holdout": sealed, "holdout_sha256": digest, "holdout_start": HOLDOUT_START.isoformat()}
+        original_open = Path.open
+
+        def check_open(path, *args, **kwargs):
+            if path == sealed:
+                opens.append(path)
+                ticket = _read_json(tmp_path / "ledger" / "holdouts" / f"{digest}.json")
+                assert ticket["status"] == "pending"
+                assert ticket["seal"]["holdout_sha256"] == digest
+                assert (output / "07_design_run" / ("confirmation" if model else "rule_evaluation") / "manifest.json").exists()
+            return original_open(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", check_open)
+    inputs = dict(
         data=data, agreement=agreement, output_dir=output, service_client=transport,
         config=config, offline=True, max_attempts=1,
         design_budget=DesignBudget(max_turns=2, allow_library_install=False),
+        **options,
     )
+    if external == "crossed":
+        from harness.model_lab import referee
+        monkeypatch.setattr(referee, "_score_holdout", lambda *a, **k: pytest.fail("invalid external partition was scored"))
+        with pytest.raises(ValueError, match="cross the registered holdout time boundary"):
+            run_pipeline(**inputs)
+        assert opens == [sealed]
+        assert not (output / "private" / "holdout.csv").exists()
+        assert _read_json(tmp_path / "ledger" / "holdouts" / f"{digest}.json")["status"] == "pending"
+        frozen = output / "07_design_run" / ("confirmation" if model else "rule_evaluation")
+        assert not (frozen / "holdout.json").exists()
+        with pytest.raises(ValueError, match="outcome is unknown"):
+            referee.freeze_and_evaluate_holdout(frozen, sealed, approve_rule=not model)
+        assert opens == [sealed]
+        return
+    summary = run_pipeline(**inputs)
 
     verdict = "hold_needs_data_or_enrichment" if model else decision
     assert summary["status"] == verdict
@@ -558,19 +602,25 @@ def test_run_pipeline_seals_scores_and_exports_a_customer_report(tmp_path, monke
 
     splits = output / "05_splits"
     private = output / "private" / "holdout.csv"
-    assert b"sealed-item" in private.read_bytes()
+    if external:
+        assert opens == [sealed] and not private.exists()
+        assert _read_json(tmp_path / "ledger" / "holdouts" / f"{digest}.json")["status"] == "committed"
+        assert _read_json(splits / "data_partition.json")["holdout_rows"] is None
+    else:
+        assert b"sealed-item" in private.read_bytes()
     assert b"sealed-item" not in (splits / "development.csv").read_bytes()
     contract = _read_json(splits / "execution_contract.json")
     recipe = _read_json(splits / "recipe.json")
     assert contract["target_source"] == {"table_id": "events", "column": "resolved"}
     assert contract["history_policy"] == recipe["history_policy"] == "rolling_observed"
-    assert recipe["holdout_sha256"] == sha256(private.read_bytes()).hexdigest()
+    assert recipe["holdout_sha256"] == (digest if external else sha256(private.read_bytes()).hexdigest())
     assert recipe["gate"] == {}
-    assert _read_json(splits / "data_partition.json")["crossing_rows_excluded"] == 2
+    assert _read_json(splits / "data_partition.json")["crossing_rows_excluded"] == (0 if external else 2)
     if use_maturity_lag:
         assert contract["target_maturity_days"] == recipe["target_maturity_days"] == 2
         assert "target_on_col" not in recipe
-        assert b"_harness_target_on" not in private.read_bytes()
+        if not external:
+            assert b"_harness_target_on" not in private.read_bytes()
     else:
         assert contract["target_on_col"] == recipe["target_on_col"] == "done_on"
 
@@ -1275,9 +1325,18 @@ def test_cli_keeps_customer_separate_and_leaves_supplied_holdout_unclaimed(tmp_p
     monkeypatch.setattr(design_context, "_runtime_context", lambda: ({}, [], "unavailable"))
     monkeypatch.setenv("HARNESS_REFEREE_LEDGER", str(tmp_path / "ledger"))
     output = tmp_path / "run"
+    digest = sha256(holdout.read_bytes()).hexdigest()
+    original_open = Path.open
+
+    def no_holdout_open(path, *args, **kwargs):
+        if path == holdout:
+            pytest.fail("A skipped external Holdout must not be opened")
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", no_holdout_open)
     assert main([
         "run-pipeline", "--sources", str(manifest), "--config", str(config_path),
-        "--holdout", str(holdout), "--holdout-sha256", sha256(holdout.read_bytes()).hexdigest(),
+        "--holdout", str(holdout), "--holdout-sha256", digest,
         "--customer-card", str(card), "--customer-provider", "openai", "--customer-model", "gpt-6.1-terra",
         "--customer-reasoning-effort", "max", "--provider", "codex-cli", "--model", "gpt-6.2-sol",
         "--reasoning-effort", "ultra", "--output-dir", str(output), "--offline", "--skip-holdout",
@@ -1344,7 +1403,8 @@ def test_cli_keeps_customer_separate_and_leaves_supplied_holdout_unclaimed(tmp_p
     assert len(consultation_receipt["customer_calls"]) == len(consultation_receipt["calls"]) == 2
     ontology_receipt = _read_json(output / "03_ontology" / "ontology_receipt.json")
     assert ontology_receipt["envelope"]["payload"]["entities"][0]["meaning"] == "Queue events by item and date"
-    assert (output / "private" / "holdout.csv").read_bytes() == holdout.read_bytes()
+    assert not (output / "private" / "holdout.csv").exists()
+    assert _read_json(output / "05_splits" / "data_partition.json")["holdout_rows"] is None
     assert _read_json(output / "pipeline_summary.json")["holdout"] == {"status": "skipped", "reason": "disabled"}
     assert not list(output.rglob("holdout.json"))
 

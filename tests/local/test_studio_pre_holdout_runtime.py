@@ -176,7 +176,7 @@ def test_app_policy_controls_real_scorer_dispatch_not_transport(tmp_path, monkey
     record = summary(tmp_path)
     design = {"status": "ready_for_holdout", "selected_bundle_id": ID}
     contract = SimpleNamespace(contract_id="fixed-contract")
-    partition = SimpleNamespace(holdout_sha256=HOLDOUT, holdout_path=tmp_path / "never-open.csv")
+    partition = SimpleNamespace(holdout_sha256=HOLDOUT, holdout_path=tmp_path / "never-open.csv", metadata={})
     status, chose = pipeline._run_holdout(
         tmp_path, record, session, tmp_path, design, contract, partition, evaluate_holdout=True,
         llm_owned_research=True, recipe_path=None, development_path=None, package=None,

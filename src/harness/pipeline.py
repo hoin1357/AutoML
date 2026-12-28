@@ -363,7 +363,10 @@ def _run_holdout(output, summary, service_client, run_dir, design, contract, par
                 if current != bound:
                     raise ValueError("Frozen candidate changed after the pre-assessment choice.")
                 service_client.remaining()
-            receipt = referee.freeze_and_evaluate_holdout(run_dir / "confirmation", partition.holdout_path)
+            receipt = referee.freeze_and_evaluate_holdout(
+                run_dir / "confirmation", partition.holdout_path,
+                **({"_deferred_partition": partition} if partition.metadata.get("external_holdout_deferred") else {}),
+            )
             step["receipt"] = "07_design_run/confirmation/holdout.json"
         elif evaluate_holdout and status == "deploy_rule":
             from .model_lab.orchestration import rule_selection
@@ -380,7 +383,10 @@ def _run_holdout(output, summary, service_client, run_dir, design, contract, par
                 referee.freeze_search_rule(
                     recipe_path, development_path, rule_run, expected_recommendation=design["rule_recommendation"],
                 )
-            receipt = referee.freeze_and_evaluate_holdout(rule_run, partition.holdout_path, approve_rule=True)
+            receipt = referee.freeze_and_evaluate_holdout(
+                rule_run, partition.holdout_path, approve_rule=True,
+                **({"_deferred_partition": partition} if partition.metadata.get("external_holdout_deferred") else {}),
+            )
             step["receipt"] = "07_design_run/rule_evaluation/holdout.json"
         else:
             receipt = {"status": "skipped", "reason": "disabled" if not evaluate_holdout else design["status"]}
@@ -680,6 +686,7 @@ def run_pipeline(
             holdout_start=holdout_start or config.get("holdout_start"), holdout_path=holdout,
             holdout_sha256=holdout_sha256 or config.get("holdout_sha256"), split_mode=config.get("split_mode"),
             task=config.get("task") or _objective_task(config.get("objective_spec")),
+            defer_external_holdout=holdout is not None,
         )
         automatic_observations = getattr(service_client, "derive_observation_fields", False) and holdout is None
         if (automatic_observations

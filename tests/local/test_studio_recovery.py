@@ -186,6 +186,47 @@ def test_restart_after_host_kill_restores_previous_run_and_cancel_marker(tmp_pat
     assert read_json(folder / "state.json") == {"status": "cancelled", "tokens": 413}
 
 
+@pytest.mark.parametrize("receipt,expected", [(None, None), ({"status": "skipped"}, "not_attempted"),
+                                             ({"status": "OFFICIAL_HOLDOUT_SCORED"}, None)])
+def test_studio_only_reports_no_attempt_for_an_explicit_skip(tmp_path, receipt, expected):
+    folder = _folder(tmp_path)
+    summary = {"status": "search_only", "stages": {}, "llm_usage": {"total": {}, "by_schema": {}}}
+    if receipt:
+        summary["holdout"] = receipt
+    (folder / "run").mkdir()
+    lifecycle.save(folder / "run/pipeline_summary.json", summary)
+    lifecycle.save(folder / "state.json", {"status": "completed", "tokens": 0})
+    with TestClient(studio.create_app(folder.parent, ORIGIN, "launch-code", root=tmp_path), base_url=ORIGIN) as client:
+        _unlock(client)
+        response = client.get("/api/projects/" + folder.name)
+        assert response.is_success and response.json()["evaluation_attempt"] == expected
+
+
+@pytest.mark.parametrize("case", ["unclaimed", "digest_only", "committed", "partial_checkpoint", "orphan", "bad_alias"])
+def test_uncertain_ledger_is_not_an_authenticated_scoreless_reservation(tmp_path, monkeypatch, case):
+    monkeypatch.setenv("HARNESS_REFEREE_LEDGER", str(tmp_path / "ledger"))
+    ticket = referee.HoldoutTicket(*[str(n) * 64 for n in range(1, 7)])
+    run = tmp_path / "run"
+    run.mkdir()
+    with ticket.locked():
+        if case != "unclaimed":
+            ticket.reserve(None)
+        if case == "digest_only":
+            ticket.bind_result(None, "0" * 64)
+        elif case == "committed":
+            ticket.commit(None, "0" * 64)
+        elif case == "partial_checkpoint":
+            ticket.checkpoint.parent.mkdir()
+            ticket.checkpoint.touch()
+        elif case == "orphan":
+            (run / "holdout.json").touch()
+        elif case == "bad_alias":
+            next(p for p in ticket.claim_paths if p != ticket.claim_path).unlink()
+        with pytest.raises(ValueError) as caught:
+            referee._publish_holdout(run, ticket, ticket.state(None), None)
+        assert not isinstance(caught.value, referee.ReservedWithoutScoreReceipt)
+
+
 @pytest.mark.parametrize("boundary", ["unknown", "receipt", "snapshot", "advice", "advice_saved"])
 def test_real_worker_kill_never_repeats_scoring_and_sse_stays_open(tmp_path, monkeypatch, boundary):
     folder = _folder(tmp_path)
@@ -215,12 +256,17 @@ def test_real_worker_kill_never_repeats_scoring_and_sse_stays_open(tmp_path, mon
         last = events[-1]
         if boundary == "unknown":
             assert last["status"] == "failed" and not last["can_resume"] and not last["can_predict"]
+            assert last["evaluation_attempt"] == "reserved_score_unconfirmed"
+            assert "공식 점수 기록은 확인되지" in last["error"]
+            assert last["progress"].get("holdout", {}).get("status") != "OFFICIAL_HOLDOUT_SCORED"
+            assert not last.get("report_recovered")
             assert not path.exists()
             return
         if boundary == "receipt":
             assert events[0]["status"] == "recovering" and events[0]["running"]
             assert all(event["status"] != "failed" for event in events)
         assert last["status"] == "completed" and last["report_recovered"] and last["can_predict"]
+        assert last["evaluation_attempt"] == "score_recorded"
         assert last["progress"]["holdout"]["status"] == "OFFICIAL_HOLDOUT_SCORED"
         if boundary == "advice":
             report = read_json(path.with_suffix(".json"))

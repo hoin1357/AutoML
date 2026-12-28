@@ -574,7 +574,17 @@ def _details(folder):
         with suppress(OSError, ArtifactIntegrityError, ValueError, KeyError, TypeError):
             checkpoint = _consultation_checkpoint(folder, meta, state)
     can_resume = checkpoint is not None
+    # A missing result is unknown, not evidence of a skipped evaluation.
+    attempt = None
+    held = snapshot.get("holdout", {})
+    if state.get("evaluation_attempt") == "reserved_score_unconfirmed" and state["status"] == "failed":
+        attempt = "reserved_score_unconfirmed"
+    elif held.get("status") == "OFFICIAL_HOLDOUT_SCORED" and "score" in held:
+        attempt = "score_recorded"  # The dashboard actually read the published numeric result.
+    elif held.get("status") == "skipped":
+        attempt = "not_attempted"
     return {**meta, **state, "progress": snapshot, "report": report, "can_predict": can_predict,
+            "evaluation_attempt": attempt,
             "reasoning_effort_policy": meta.get("reasoning_effort_policy"),
             "can_review_prediction": bool(pending and not review and not state.get("usage_missing")
                                           and not state.get("llm_in_flight")),
@@ -602,10 +612,20 @@ def _finish_interrupted_report(folder):
     output = folder / "run"
     if "holdout" not in _get(output / "pipeline_summary.json", {}).get("stages", {}):
         return False
+    from .model_lab.referee import ReservedWithoutScoreReceipt
     from .report_recovery import recover_report
 
-    summary = recover_report(output, state["tokens"], search_only=meta.get("search_only", False),
-                             unsettled_advice=bool(state.get("llm_in_flight") or state.get("usage_missing")))
+    try:
+        summary = recover_report(output, state["tokens"], search_only=meta.get("search_only", False),
+                                 unsettled_advice=bool(state.get("llm_in_flight") or state.get("usage_missing")))
+    except ReservedWithoutScoreReceipt:
+        # Recovery verified the bound reservation, not whether computation finished.
+        # This is terminal without an official result; never enter worker restart.
+        state.update(status="failed", ended=state.get("ended") or time.time(), offer=False,
+                     evaluation_attempt="reserved_score_unconfirmed",
+                     error="최종 평가 기회 1회를 사용했지만 공식 점수 기록은 확인되지 않았어요. 같은 자료는 다시 채점하지 않아요.")
+        _save(folder / "state.json", state)
+        return True
     if summary is None:
         return False
     state.update(status="completed", ended=time.time(), offer=False, error="", report_recovered=True)

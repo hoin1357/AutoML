@@ -1025,6 +1025,8 @@ def attach_modeling_tables(intake: IntakeResult, partition: ReservedDataset, *, 
     sources = _attachment_sources(intake, set(approved_inputs), decision)
     if not sources:
         return partition
+    if partition.metadata.get("external_holdout_deferred"):
+        raise ValueError("External sealed Holdout attachment requires a judge-side ASOF materializer.")
     origin_column = origin_column or partition.time_column
     if origin_column is None:
         raise ValueError("Approved as-of sources require a registered decision timestamp.")

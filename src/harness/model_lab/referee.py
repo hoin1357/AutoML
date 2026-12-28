@@ -126,6 +126,10 @@ def _engine_digest():
     modules = {path.relative_to(root).as_posix(): _digest(path.read_bytes())
                for pattern in _ENGINE_FILES for path in sorted(root.glob(pattern))}
     modules["mlkit/__init__.py"] = _digest((root.parents[1] / "mlkit" / "__init__.py").read_bytes())
+    # Include trusted helpers used for first-open reservation and raw sealed
+    # partition validation, even though they live outside model_lab.
+    for name in ("_pipeline_partition.py", "_artifact_io.py", "_append_ledger.py"):
+        modules[f"harness/{name}"] = _digest((root.parent / name).read_bytes())
     dependencies = {}
     for name in _ENGINE_DEPENDENCIES:
         try:
@@ -1853,12 +1857,29 @@ def _verified_holdout_run(run_dir, approve_rule):
     return ticket, files, recipe, report, decision
 
 
+class ReservedWithoutScoreReceipt(ValueError):
+    """A verified one-shot attempt was reserved, but its score is not confirmed."""
+
+
 def _publish_holdout(run_dir, ticket, state, forward_binding, *, verify_files=None):
     if state is None:
         raise ValueError("The official Holdout result has no matching claim.")
     if not ticket.checkpoint.is_dir():
-        raise ValueError("This holdout has already been claimed; scoring outcome is unknown. "
-                         "No durable receipt is available; do not rescore.")
+        message = ("This holdout has already been claimed; scoring outcome is unknown. "
+                   "No durable receipt is available; do not rescore.")
+        # A missing or malformed committed receipt is an integrity problem, not an
+        # ordinary consumed reservation. Do not read row artifacts to diagnose it.
+        if state == {"status": "pending", "seal": ticket.seal, "forward_binding": forward_binding}:
+            for path in (ticket.checkpoint, *(run_dir / name for name in
+                         ("holdout.json", "evaluation.json", "holdout_rows.csv"))):
+                try:
+                    path.lstat()
+                except FileNotFoundError:
+                    continue
+                break
+            else:
+                raise ReservedWithoutScoreReceipt(message)
+        raise ValueError(message)
     if verify_files is not None:
         for name in ("development.pkl", "policy.pkl", "candidate_pipeline.py", "model.joblib"):
             if name in verify_files:
@@ -1880,6 +1901,7 @@ def recover_holdout_receipt(run_dir, *, approve_rule=False):
 @_module_scope
 def freeze_and_evaluate_holdout(run_dir, holdout_path, *, approve_rule=False, _forward_evidence=None,
                                 _forward_binding=None, _reuse_committed=False,
+                                _deferred_partition=None,
                                 extra_allowed_modules: Iterable[str] = ()):
     """Verify the frozen run, claim a preregistered holdout once and report aggregate scores."""
     run_dir = Path(run_dir)
@@ -1914,6 +1936,9 @@ def freeze_and_evaluate_holdout(run_dir, holdout_path, *, approve_rule=False, _f
                     source, model_bytes, batches, recipe.target_col, timeout=recipe.timeout, **_module_kwargs(),
                 )
                 _restore_order(parts, positions, recipe)
+        if _deferred_partition is not None:
+            from harness._pipeline_partition import _deferred_external_inputs, _validate_deferred_external
+            raw_development = _deferred_external_inputs(_deferred_partition, holdout_path, recipe, report)
         # Opening the sealed input consumes this first attempt, even if reading,
         # digest verification or parsing fails. Verify every claim alias under
         # the existing lock before the first read, not just before scoring.
@@ -1921,9 +1946,12 @@ def freeze_and_evaluate_holdout(run_dir, holdout_path, *, approve_rule=False, _f
         if ticket.state(_forward_binding) != {"status": "pending", "seal": ticket.seal,
                                              "forward_binding": _forward_binding}:
             raise ValueError("The one-time holdout reservation could not be verified.")
-        held = Path(holdout_path).read_bytes()
+        held = (read_artifact_bytes(Path(holdout_path)) if _deferred_partition is not None
+                else Path(holdout_path).read_bytes())
         if _digest(held) != recipe.holdout_sha256:
             raise ValueError("Holdout SHA-256 does not match the preregistered digest.")
+        if _deferred_partition is not None:
+            _validate_deferred_external(raw_development, held, recipe)
         prepared = _preflight_holdout(held, recipe, development, policy)
         result, rows = _score_holdout(recipe, development, policy, report, decision, source, model_bytes,
                                       held, ticket.seal, _forward_evidence, prepared)
