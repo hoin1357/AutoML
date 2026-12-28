@@ -18,7 +18,7 @@ from starlette.responses import JSONResponse
 from harness import _llm_json
 from harness.broker.bundle_fixture_planning_transport import BundleFixturePlanningError
 from harness.model_lab.declarative_bundle_custody import prepare_bundle_custody
-from harness.model_lab.declarative_dev import pre_design_capabilities
+from harness.model_lab.declarative_dev import pre_design_capabilities, training_objectives
 from harness.model_lab.design_package import (build_design_package, build_execution_contract,
                                              execution_contract_to_referee_recipe)
 from harness.service_ontology.catalog import ServiceOntology
@@ -87,13 +87,15 @@ def _measurement(summary):
     if status != 'fixture_search_measured':
         raise ValueError('bundle_fixture_no_measurement')
     rows, folds, score = summary['search_rows'], summary['fold_count'], summary['mean_score']
-    metric = summary['metric_id']
+    metric, loss, eid = (summary[k] for k in ('metric_id','training_objective','estimator_id'))
     allowed = pre_design_capabilities()['supported_metrics_by_task']
-    if (type(metric) is not str or not any(metric in names for names in allowed.values()) or type(rows) is not int or rows < 1
+    if (not all(type(v) is str for v in (metric,loss,eid))
+            or not any(metric in names and loss in training_objectives(task,eid) for task,names in allowed.items())
+            or type(rows) is not int or rows < 1
             or type(folds) is not int or folds < 1 or type(score) not in (float,int) or not isfinite(score)):
         raise ValueError('bundle_fixture_invalid_measurement')
     return {'status':'search_measured', 'stage':'search', 'search_rows':rows, 'fold_count':folds,
-            'metric_id':metric, 'mean_score':score}
+            'metric_id':metric, 'training_objective':loss, 'mean_score':score}
 
 
 def create_synthetic_bundle_fixture_app(*, planning_session, pins, expected_pins_sha256,

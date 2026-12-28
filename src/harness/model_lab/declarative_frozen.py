@@ -24,7 +24,7 @@ from .components.estimators import make_standard_estimator
 from ._referee_metrics import objective_for
 from .declarative_dev import (
     MAX_ACTION_BYTES, MAX_CLASSES, MAX_FOLDS,
-    _SUPPORTED_METRICS, _numeric, _raw_feature_rows, _spec, parameter_limits,
+    _SUPPORTED_METRICS, _numeric, _raw_feature_rows, _spec, parameter_limits, training_objectives,
 )
 from .declarative_limits import MAX_DATA_BYTES, MAX_FEATURES, MAX_ROWS, validate_csv_bounds
 
@@ -189,11 +189,11 @@ def _validate_payload(payload, binding):
     if (type(experiment) is not dict or canonical_sha256(experiment) != binding.experiment_sha256
             or payload["estimator_id"] != experiment.get("estimator_id")
             or payload["objective"] != experiment.get("objective")
-            or payload["objective"] != ("mse" if task == "regression" else "logloss")
+            or payload["objective"] not in training_objectives(task, payload["estimator_id"])
             or payload["feature_cols"] != experiment.get("feature_cols")):
         raise ValueError("Frozen numeric model differs from the exact chosen experiment.")
     params = experiment.get("params", {})
-    limits = parameter_limits(task, payload["estimator_id"])
+    limits = parameter_limits(task, payload["estimator_id"], payload["objective"])
     experiment_fields = {"estimator_id", "objective", "feature_cols", "task", "target_col", "params"}
     width = len(payload["feature_cols"])
     if transformed:

@@ -89,10 +89,25 @@ def _bounded(value, limits):
     return value
 
 
-def parameter_limits(task, estimator_id):
-    """The same admissible parameter vocabulary used by the evaluator and the role context."""
+def training_objectives(task, estimator_id):
+    """Unranked, explicit choices for the static estimator; never infer from the scoring metric."""
+    if estimator_id not in ("linear_regularized", "hist_gbdt"):
+        return ()
+    if task == "regression":
+        return ("mse", "mae")
+    return ("logloss",) if task in ("binary", "multiclass") else ()
+
+
+def parameter_limits(task, estimator_id, objective=None):
+    """Return exact estimator/loss bounds. Two-argument callers use the legacy bounds."""
     number, integer = (int, float), (int,)
+    if objective is not None and objective not in training_objectives(task, estimator_id):
+        raise ValueError("Unsupported training objective for this DEV estimator.")
     if estimator_id == "linear_regularized" and task in _SUPPORTED_METRICS:
+        if objective == "mae":
+            # Median quantile regression uses the trusted factory's fixed solver.
+            # Ridge's max_iter/tol are not QuantileRegressor constructor parameters.
+            return {"alpha": (number, 0, 10_000)}
         return ({"alpha": (number, 0, 10_000), "tol": (number, 1e-8, .1),
                  "max_iter": (integer, 1, 1000)} if task == "regression"
                 else {"C": (number, 1e-4, 10_000), "tol": (number, 1e-8, .1),
@@ -108,14 +123,14 @@ def _spec(action_json, recipe, *, feature_transform_version=None):
     if type(action_json) is not bytes or not 0 < len(action_json) <= MAX_ACTION_BYTES:
         raise ValueError("Provide a bounded JSON DesignAction.")
     allowed_fields = {"estimator_id", "objective", "feature_cols", "task", "target_col", "params"}
-    if feature_transform_version is None:
-        action = DesignAction.model_validate_json(action_json)
-    else:
+    if feature_transform_version is not None:
         from .declarative_feature_transform import TRANSFORM_VERSION
         if feature_transform_version != TRANSFORM_VERSION:
             raise ValueError("Unknown static feature execution profile.")
         allowed_fields.add("preprocessing")
-        action = DesignAction.model_validate(_llm_json.loads(action_json))
+    # Reject ambiguous duplicate keys for either profile, including conflicting
+    # objective values, before Pydantic can normalize the selected experiment.
+    action = DesignAction.model_validate(_llm_json.loads(action_json))
     # Deliberately accept the existing single-experiment syntax, NOT its other
     # code-bearing submission branches or automatic fallback.
     experiment = action.experiment
@@ -136,9 +151,9 @@ def _spec(action_json, recipe, *, feature_transform_version=None):
             or any(c in spec.feature_cols for c in (recipe.row_id_col, recipe.group_col, recipe.duplicate_unit_col,
                                                     *recipe.auxiliary_target_cols))):
         raise ValueError("Specify approved numeric features, not labels or identity columns.")
-    if spec.objective != ("mse" if task == "regression" else "logloss"):
+    if spec.objective not in training_objectives(task, spec.estimator_id):
         raise ValueError("Choose the supported training objective explicitly.")
-    limits = parameter_limits(task, spec.estimator_id)
+    limits = parameter_limits(task, spec.estimator_id, spec.objective)
     if set(spec.params) - limits.keys():
         raise ValueError("Unsupported estimator parameter; no arbitrary parameter maps accepted.")
     params = {k: _bounded(v, limits[k]) for k, v in spec.params.items()}

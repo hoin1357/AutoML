@@ -73,6 +73,26 @@ def measured_dev_rows(state: dict, *, include_transform_spec=False) -> list[dict
                 continue
             descriptor = {"measurement_kind": "model", "estimator_id": value["estimator_id"],
                           "feature_count": len(experiment["feature_cols"]), "parameters": experiment["params"]}
+            # Both the same estimator and the same parameter map can represent
+            # two different fits. Only show the actual requested, measured
+            # loss; never reconstruct it from the evaluation metric. Preserve
+            # old objective-less display rows without offering them to freeze.
+            if value["metric_id"] in ("mae", "rmse"):
+                if include_transform_spec or "objective" in experiment or "training_objective" in value:
+                    from .declarative_dev import training_objectives
+                    loss = experiment.get("objective")
+                    if (loss not in training_objectives("regression", value["estimator_id"])
+                            or value.get("training_objective") != loss):
+                        continue
+                    descriptor["training_objective"] = loss
+            elif (experiment.get("objective") in ("mse", "mae")
+                  or value.get("training_objective") in ("mse", "mae")):
+                continue
+            elif (not include_transform_spec and experiment.get("objective") == "logloss"
+                  and value.get("training_objective") == "logloss"):
+                # The singleton classification loss remains unambiguous in
+                # freeze choices; expose its verified identity in DEV views.
+                descriptor["training_objective"] = "logloss"
             if version is not None:
                 from .orchestration.schema import decode_declarative_assessment_search_turn
                 try:

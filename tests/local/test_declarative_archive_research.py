@@ -167,3 +167,27 @@ def test_scope_defer_never_starts_search(tmp_path):
     result,reqs,*_=_run_fixture(tmp_path/'defer',[_choice(),_choice('defer')])
     assert result.status=='ontology_deferred' and len(reqs)==2
     assert result.measurements==() and result.selected_model is None and result.freeze_choice is None
+
+
+def test_archive_search_packet_advertises_and_validates_loss_specific_params():
+    from harness.model_lab.declarative_archive_research import build_archive_search_packet,decode_archive_search_turn
+    plan,desc,release=_release()
+    packet=build_archive_search_packet(plan=plan,descriptor=desc,accepted_goal=_GOAL,method=plan.method,
+        measurements=(),remaining_turns=8,expected_receipt_sha256=release.dev_receipt.receipt_sha256,
+        expected_research_authority_sha256=_AUTH)
+    payload=json.loads(packet.role_context.messages[1][1])
+    tools={s["estimator_id"]:s for s in payload["tool_capabilities"]["estimators"]}
+    assert set(tools)=={"linear_regularized","hist_gbdt"}
+    for tool in tools.values():
+        assert set(tool["objectives"])=={"mse","mae"}==set(tool["parameters_by_objective"])
+    assert set(tools["linear_regularized"]["parameters_by_objective"]["mae"])=={"alpha"}
+    assert "max_iter" in tools["linear_regularized"]["parameters_by_objective"]["mse"]
+    assert "max_iter" in tools["hist_gbdt"]["parameters_by_objective"]["mae"]
+    assert payload["registered_method"]==plan.method.model_dump(mode="json")
+    assert "distinct from" in packet.role_context.messages[0][1]
+    exp=dict(_model(0),objective="mae")
+    parse=lambda e:decode_archive_search_turn(packet,json.dumps(_turn("submit_candidate",e)),plan=plan,method=plan.method)
+    assert parse(exp)[1]==exp
+    for bad in (dict(exp,objective="rmse"),dict(exp,params={"max_iter":10}),dict(exp,params={"quantile":0.5}),
+                dict(exp,metric_id="mae"),{k:v for k,v in exp.items() if k!="objective"}):
+        with pytest.raises(ArchiveResearchRejected,match="archive_invalid_search_turn"):parse(bad)

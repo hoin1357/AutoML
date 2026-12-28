@@ -278,7 +278,7 @@ class EquivalenceFixtureLifecycleController:
         turn = self._turns[phase]
         choice, policy = _llm_json.loads(self._choice), _llm_json.loads(self._policy)
         names = dict(estimator_id=choice["experiment"]["estimator_id"], rule_id=choice["rule_id"],
-                     metric_id=choice["metric_id"])
+                     metric_id=choice["metric_id"], training_objective=choice["experiment"]["objective"])
         if phase == "freeze":
             scores = _llm_json.loads(self._scores)
         else:
@@ -373,7 +373,7 @@ class EquivalenceFixtureLifecycleController:
         # Opaque, fresh identifier; the private measurement binds BOTH this name
         # and the whole actual experiment/paired score. It is not an authority.
         self._candidate_id = uuid4().hex
-        names = dict(estimator_id=spec.estimator_id, rule_id=rule, metric_id=objective.metric_id)
+        names = dict(estimator_id=spec.estimator_id, rule_id=rule, metric_id=objective.metric_id, training_objective=spec.objective)
         self._evidence["measurement"] = self._measurement_id()
         self._emit("freeze")
         raw = self._exchange("freeze", _decision_packet("freeze", planner.scope, self._candidate_id, names, measured, policy))

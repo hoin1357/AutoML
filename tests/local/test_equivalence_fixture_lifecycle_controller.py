@@ -96,13 +96,13 @@ def test_actual_controller_never_grants_final_without_both_decision_and_eligible
             ans = _classification_design(p)
         else:
             ctx=req["context"]
-            assert ctx["confirmation_policy"] == p
+            assert ctx["confirmation_policy"] == p and ctx["training_objective"] == "logloss"
             if name == "EquivalenceFixtureFreezeTurn":
-                assert set(ctx)=={"candidate_id","metric_id","estimator_id","rule_id","search","confirmation_policy"}
+                assert set(ctx)=={"candidate_id","metric_id","estimator_id","training_objective","rule_id","search","confirmation_policy"}
                 ans={"action":"freeze","candidate_id":ctx["candidate_id"]}
             else:
                 assert name == "EquivalenceFixturePrefinalTurn"
-                assert set(ctx)=={"candidate_id","metric_id","estimator_id","rule_id","confirmation","confirmation_policy"}
+                assert set(ctx)=={"candidate_id","metric_id","estimator_id","training_objective","rule_id","confirmation","confirmation_policy"}
                 assert set(ctx["confirmation"])=={"row_count","candidate_score","baseline_score"}
                 ans=({"action":"hold","candidate_id":None} if mode=="held"
                      else {"action":"evaluate_final","candidate_id":ctx["candidate_id"]})
@@ -134,17 +134,18 @@ def test_actual_controller_never_grants_final_without_both_decision_and_eligible
         flow.run()
 
 
-@pytest.mark.parametrize("alter", ["score", "criterion", "estimator", "role"])
+@pytest.mark.parametrize("alter", ["score", "criterion", "estimator", "loss", "role"])
 def test_self_consistent_role_reply_cannot_replace_actual_measurement_or_criterion(alter):
     """A packet may have a matching echo while still not being the one the app authored."""
     from types import SimpleNamespace
     scope = SimpleNamespace(model="fixture", effort="high")
-    p, names = policy(), {"metric_id":"mae","rule_id":"constant_mean","estimator_id":"linear_regularized"}
+    p, names = policy(), {"metric_id":"mae","rule_id":"constant_mean","estimator_id":"linear_regularized","training_objective":"mse"}
     score = {"fold_count":2,"search_rows":50,"candidate_mean_score":1.25,"baseline_mean_score":2.75}
     packet = controller._decision_packet("freeze",scope,"opaque",names,score.copy(),p.copy())
     packet.pop("request_sha256")
     if alter=="score": packet["context"]["search"]["candidate_mean_score"]=0.0
     elif alter=="criterion": packet["context"]["confirmation_policy"]["direction"]="maximize"
+    elif alter=="loss": packet["context"]["training_objective"]="mae"
     elif alter=="estimator": packet["context"]["estimator_id"]="hist_gbdt"
     else: packet["role"]="substitute"
     packet = controller._packet(packet)

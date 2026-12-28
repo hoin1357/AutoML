@@ -97,6 +97,7 @@ class FixtureAssessmentEvidence:
     experiment_sha256: str
     model_sha256: str
     estimator_id: str
+    training_objective: str
     metric_id: str
     lower_is_better: bool
     baseline_id: str | None
@@ -283,7 +284,8 @@ def _verified(inputs):
         confirmation_receipt_sha256=conf_sha, final_receipt_sha256=result_sha,
         candidate_id=binding.candidate_id if binding is not None else None,
         experiment_sha256=manifest.binding.experiment_sha256, model_sha256=manifest.model_sha256,
-        estimator_id=info["estimator_id"], metric_id=objective.metric_id, lower_is_better=minimize,
+        estimator_id=info["estimator_id"], training_objective=info["objective"],
+        metric_id=objective.metric_id, lower_is_better=minimize,
         baseline_id=binding.baseline_id if binding is not None else None,
         baseline_rule_id=manifest.baseline_rule_id, baseline_sha256=manifest.baseline_sha256,
         registered_gate=tuple(sorted(recipe.gate.items())), confirmation=confirmed, final=measured,
@@ -383,7 +385,7 @@ def _verified_app(inputs):
         manifest_sha256=manifest.digest(), sealed_binding_sha256=binding.digest(),
         confirmation_receipt_sha256=conf_sha, final_receipt_sha256=final_sha,
         candidate_id=manifest.candidate_id, experiment_sha256=manifest.binding.experiment_sha256,
-        model_sha256=manifest.model_sha256, estimator_id=info["estimator_id"],
+        model_sha256=manifest.model_sha256, estimator_id=info["estimator_id"], training_objective=info["objective"],
         metric_id=objective.metric_id, lower_is_better=minimize, baseline_id=manifest.baseline_id,
         baseline_rule_id=manifest.baseline_rule_id, baseline_sha256=manifest.baseline_sha256,
         registered_gate=tuple(sorted(recipe.gate.items())), confirmation=confirmed, final=measured,
@@ -414,6 +416,7 @@ def build_app_customer_report(inputs: AppAssessmentReportInputs) -> CustomerFeed
 def _customer_report(facts, *, raw_input_kinds=None):
     metric, _ = humanize_metric(facts.metric_id)
     model = {"linear_regularized": "정규화 선형 모델", "hist_gbdt": "히스토그램 그라디언트 부스팅"}[facts.estimator_id]
+    loss = {"mse": "제곱오차", "mae": "절대오차", "logloss": "로그 손실"}[facts.training_objective]
     baseline = {"constant_mean": "평균값", "constant_median": "중앙값", "majority_class": "최빈 클래스",
                 "class_prior": "클래스 사전확률"}.get(facts.baseline_rule_id, "등록하지 않음")
 
@@ -430,6 +433,8 @@ def _customer_report(facts, *, raw_input_kinds=None):
         "결과 범위": ("인위적으로 만든 합성 자료만 평가했습니다. 공식 평가, 실데이터 성능 보증, 배포 승인에 해당하지 않습니다."
                     if facts.fixture_only else "앱이 소유한 평가 프로세스에서 한 번 측정한 최종 결과입니다. 외부 독립 기관 평가나 배포 승인에 해당하지 않습니다."),
         "고정 후보": model + (f" ({facts.candidate_id})" if facts.candidate_id else ""),
+        "학습 손실": f"{loss} ({facts.training_objective})",
+        "평가 지표": f"{metric} ({facts.metric_id})",
         "합의한 비교 규칙": comparison,
         "등록 기준": criteria + ("; 최종 비교 개선량은 0보다 커야 함." if facts.baseline_rule_id else ""),
         f"독립 {scope} 확인": measurement(facts.confirmation),

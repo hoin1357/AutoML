@@ -211,10 +211,10 @@ def test_public_projection_includes_stock_multiclass_metrics_without_unreviewed_
     from harness.studio_bundle_fixture import _measurement
     summary = dict(status='fixture_search_measured',fixture_only=True,official_evaluation=False,
                    provider_verified=False,usage_accounting='unknown',saved_model=False,search_rows=72,
-                   fold_count=3,mean_score=.4,metric_id=metric,unreviewed='not public')
+                   fold_count=3,mean_score=.4,metric_id=metric,training_objective='logloss',estimator_id='hist_gbdt',unreviewed='not public')
     assert _measurement(summary)==dict(status='search_measured',stage='search',search_rows=72,
-                                      fold_count=3,mean_score=.4,metric_id=metric)
-    for override in [dict(metric_id=_PRIVATE),dict(metric_id=['macro_f1']),dict(official_evaluation=True),
+                                      fold_count=3,mean_score=.4,metric_id=metric,training_objective='logloss')
+    for override in [dict(training_objective='mae'),dict(metric_id=_PRIVATE),dict(metric_id=['macro_f1']),dict(official_evaluation=True),
                      dict(mean_score=float('nan'))]:
         with pytest.raises(ValueError):
             _measurement(summary | override)

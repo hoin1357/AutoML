@@ -255,7 +255,7 @@ def fit_fixture_frozen(*, search_view, expected_projection_sha256, planning_bind
 def read_fixture_frozen_manifest(artifact: bytes, expected_sha256: str) -> dict:
     """Private metadata, not a public/role projection. Never return learned state or Search rows."""
     p = _load(artifact, expected_sha256)
-    return {key: p[key] for key in _COMMON}
+    return {key: p[key] for key in _COMMON} | {"training_objective": p["measure_choice"]["experiment"]["objective"]}
 
 
 def _candidate_prediction(p, rows):

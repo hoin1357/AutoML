@@ -42,7 +42,7 @@ def _read(raw):
     return list(csv.DictReader(io.StringIO(raw.decode(),newline="")))
 
 
-def _case(*,metric="mae",comparator="constant_median",calendar_predictor=False,clock_format="iso-day"):
+def _case(*,metric="mae",comparator="constant_median",calendar_predictor=False,clock_format="iso-day",outliers=False):
     timestamp=clock_format=="local-timestamp-calendar-day"
     grain=["observation_day"] if timestamp else ["observation_day","slot"]
     method=TemporalResearchMethod.model_validate({"schema_version":"temporal-research-method.v1",
@@ -75,7 +75,7 @@ def _case(*,metric="mae",comparator="constant_median",calendar_predictor=False,c
     for day in reversed(range(80)):
         for slot in (1,0):
             x=day*2+slot
-            label=2*x+1 if day<30 or 34<=day<40 else "UNAVAILABLE_TO_SEARCH"
+            label=2*x+1+(80 if outliers and x%5==1 else 0) if day<30 or 34<=day<40 else "UNAVAILABLE_TO_SEARCH"
             observed=_day(day)
             if clock_format=="dmy-slash-day":
                 observed=date.fromisoformat(observed).strftime("%d/%m/%Y")
@@ -157,7 +157,8 @@ def test_actual_archive_hist_gbdt_loss_rmse_and_inert_replay(objective):
     assert read_archive_frozen_manifest(artifact,sha256(artifact).hexdigest(),b)["feature_cols"]==["z","x"]
 
 
-def test_only_exact_search_fold_fits_and_validation_inputs(monkeypatch):
+@pytest.mark.parametrize("objective",["mse","mae"])
+def test_only_exact_search_fold_fits_and_validation_inputs(monkeypatch,objective):
     release,plan,method,pins,_=_case()
     calls=[];original=numeric.make_standard_estimator
     class Spy:
@@ -165,7 +166,7 @@ def test_only_exact_search_fold_fits_and_validation_inputs(monkeypatch):
         def fit(self,X,y):calls.append(("fit",X[:,0].tolist(),y.tolist()));self.m.fit(X,y)
         def predict(self,X):calls.append(("predict",X[:,0].tolist()));return self.m.predict(X)
     monkeypatch.setattr(numeric,"make_standard_estimator",lambda *a,**k:Spy(original(*a,**k)))
-    measure_archive_search(_action(),release,plan,method,**pins)
+    measure_archive_search(_action(objective=objective),release,plan,method,**pins)
     expected=[]
     for fold in release.folds:
         train=_read(fold.training_csv);val=_read(fold.validation_csv)
@@ -193,8 +194,14 @@ def test_bad_receipts_and_semantic_changes_reject_before_estimator(monkeypatch):
     with pytest.raises(ValueError):measure_temporal_search(_action(),release,plan,method,**pins)
     for col in ("outcome","observation_day","slot","unknown"):
         with pytest.raises(ValueError):measure_archive_search(_action(feature_cols=[col]),release,plan,method,**pins)
-    for objective in ("rmse","mae"):
+    for objective in ("rmse","huber","quantile","absolute_error",None):
         with pytest.raises(ValueError):measure_archive_search(_action(objective=objective),release,plan,method,**pins)
+    for params in ({"quantile":0.5},{"max_iter":10},{"tol":0.01},{"solver":"highs"},{"alpha":True},{"alpha":-1}):
+        with pytest.raises(ValueError):measure_archive_search(_action(objective="mae",params=params),release,plan,method,**pins)
+    # Other modes do not gain a new estimator/parameter contract implicitly.
+    from harness.model_lab.declarative_temporal_numeric import validate_temporal_model_experiment
+    with pytest.raises(ValueError):
+        validate_temporal_model_experiment(json.loads(_action(objective="mae"))["experiment"],plan.feature_cols,plan.target_col)
     with pytest.raises(ValueError):measure_archive_baseline(_baseline("constant_mean"),release,plan,method,**pins)
 
 
@@ -306,3 +313,39 @@ def test_hash_consistent_release_with_wrong_observation_grammar_cannot_fit(monke
     forged=replace(release,dev_receipt=receipt,folds=tuple(folds),frozen_search_csv=frozen)
     with pytest.raises(ValueError,match="Archive Search projection could not be verified"):
         measure_archive_search(_action(),forged,plan,method,**(pins|{"expected_dev_receipt_sha256":receipt.receipt_sha256}))
+
+
+def test_linear_median_training_not_scoring_metric_and_exact_stock_export():
+    from sklearn.linear_model import QuantileRegressor
+    release,plan,method,pins,_=_case(metric="rmse",comparator=None,outliers=True)
+    median=measure_archive_search(_action(objective="mae"),release,plan,method,**pins)
+    ridge=measure_archive_search(_action(objective="mse"),release,plan,method,**pins)
+    assert median.training_membership_sha256==ridge.training_membership_sha256
+    assert median.dev_receipt_sha256==ridge.dev_receipt_sha256
+    assert median.selection_id!=ridge.selection_id and median.mean_score!=ridge.mean_score
+    # Check native median training and the independent RMSE calculation fold by fold.
+    def xy(raw):
+        rows=_read(raw)
+        return np.array([[float(r["x"])] for r in rows]),np.array([float(r["outcome"]) for r in rows])
+    def median_reference(raw):
+        X,y=xy(raw)
+        return QuantileRegressor(quantile=0.5,alpha=0,solver="highs",
+                                 solver_options={"threads":1}).fit(X,y)
+    for score,fold in zip(median.fold_scores,release.folds,strict=True):
+        Xv,yv=xy(fold.validation_csv)
+        preds=median_reference(fold.training_csv).predict(Xv)
+        assert score.score==pytest.approx(np.sqrt(np.mean((preds-yv)**2)))
+        assert score.score!=pytest.approx(np.mean(np.abs(preds-yv)))
+    binding=_binding(median,median.selection_id,None)
+    artifact=fit_archive_frozen(release,plan,method,median,binding)
+    digest=sha256(artifact).hexdigest()
+    manifest=read_archive_frozen_manifest(artifact,digest,binding)
+    assert (manifest["estimator_id"],manifest["objective"],manifest["metric_id"])==("linear_regularized","mae","rmse")
+    reference=median_reference(release.frozen_search_csv)
+    raw=json.loads(artifact)["model"]
+    np.testing.assert_array_equal(raw["coef"],[reference.coef_])
+    np.testing.assert_array_equal(raw["intercept"],[reference.intercept_])
+    replay=predict_archive_frozen(artifact,digest,binding,b"x\n-4\n0\n12.25\n104\n")
+    np.testing.assert_array_equal(replay,reference.predict(np.array([[-4.],[0],[12.25],[104]])))
+    # A different fit cannot inherit the measured median selection or artifact.
+    with pytest.raises(ValueError):fit_archive_frozen(release,plan,method,ridge,binding)

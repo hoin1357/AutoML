@@ -441,6 +441,7 @@ class DeclarativeDevMeasurement(Contract):
     parameters: dict[str, float] = Field(default_factory=dict)
     measurement_kind: Literal["model", "baseline"] = "model"
     estimator_id: Literal["linear_regularized", "hist_gbdt"] | None = None
+    training_objective: Literal["mse", "mae", "logloss"] | None = Field(default=None, exclude_if=lambda value: value is None)
     rule_id: Literal["majority_class", "class_prior", "constant_mean", "constant_median"] | None = None
     metric_id: Text
     minimize: bool
@@ -2236,6 +2237,10 @@ def _brief(report: CustomerFeedbackReport) -> _Brief:
         family += " (AI의 개발 단계 추천)" if item.experiment_id == report.declarative_dev_recommended else ""
         params = ", ".join(f"{key}={value:.6g}" for key, value in sorted(item.parameters.items()))
         settings = (f"입력 {item.feature_count}개 · " if item.feature_count else "") + (f"{params} · " if params else "")
+        if item.measurement_kind == "model":
+            loss = {"mse": "제곱오차 (mse)", "mae": "절대오차 (mae)", "logloss": "로그 손실 (logloss)"}.get(
+                item.training_objective, "미기록")
+            settings = f"학습 손실 {loss} · " + settings
         facts.append((f"개발 실험 {index} · {family}",
                       f"{settings}{item.search_rows:,}행, {item.fold_count}개 검증 묶음 · {label} 평균 {item.mean_score:.6g}, "
                       f"최저 성능 묶음 {item.worst_score:.6g}. 공식 평가·배포 승인 아님."))

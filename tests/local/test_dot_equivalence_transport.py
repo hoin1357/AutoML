@@ -167,14 +167,14 @@ def test_cancel_after_publish_consumes_one_reservation_and_no_late_response(tmp_
 
 
 @pytest.mark.parametrize("last",["evaluate_final","hold","report"])
-def test_exact_seven_phases_and_explicit_stop(tmp_path,last):
+@pytest.mark.parametrize("objective",["mse","mae"])
+def test_exact_seven_phases_and_explicit_stop(tmp_path,last,objective):
     from harness import equivalence_actual_controller as c
     f=tmp_path/"mail"
     relay,args,a,b=arrange(f)
     cid="0"*32
     policy=dict(direction="minimize",pass_rule="gain_at_least",minimum_gain=.125)
-    names=dict(estimator_id="linear_regularized",rule_id="constant_mean",metric_id="mae")
-    model=dict(estimator_id=names["estimator_id"],objective="mse",feature_cols=["sensor"],params={},
+    model=dict(estimator_id="linear_regularized",objective=objective,feature_cols=["sensor"],params={},
                preprocessing={"version":c.numeric.TRANSFORM_VERSION,"features":{
                    "sensor":dict(kind="numeric",missing_tokens=[],impute="reject",constant=None)}})
     probe=MailboxProbe(f,a,b)
@@ -194,11 +194,27 @@ def test_exact_seven_phases_and_explicit_stop(tmp_path,last):
         with pytest.raises(eq.EquivalenceRelayError):
             relay.research_turn("search",payload=search,schema={"type":"object"})
         assert relay.calls_consumed==4
-        assert relay.research_turn("search",payload=search,schema=schema).answer==probe.plans["search"]
+        measured_choice=relay.research_turn("search",payload=search,schema=schema).answer
+        assert measured_choice==probe.plans["search"]
+        names=dict(estimator_id=measured_choice["experiment"]["estimator_id"],
+                   rule_id=measured_choice["rule_id"],metric_id=measured_choice["metric_id"],
+                   training_objective=measured_choice["experiment"]["objective"])
         for stage,scores in (("freeze",dict(baseline_mean_score=2.,candidate_mean_score=1.,search_rows=48,fold_count=3)),
                              ("prefinal",dict(baseline_score=2.,candidate_score=1.,row_count=10))):
-            turn=relay.research_turn(stage,payload=c._decision_payload(stage,cid,names,scores,policy),
-                                     schema=c._decision_schema(stage,cid))
+            payload=c._decision_payload(stage,cid,names,scores,policy)
+            decision_schema=c._decision_schema(stage,cid)
+            before=relay.calls_consumed
+            # The relay validates the closed wire: a role cannot omit the loss
+            # or change it to one unsupported by the registered task.
+            missing={k:v for k,v in payload.items() if k!="training_objective"}
+            for malformed in (missing,payload|{"training_objective":"logloss"},
+                              payload|{"training_objective":None}):
+                with pytest.raises(eq.EquivalenceRelayError):
+                    relay.research_turn(stage,payload=malformed,schema=decision_schema)
+                assert relay.calls_consumed==before==len(probe.requests)
+            # Exact identity with the measured choice is additionally checked
+            # by the native controller and its committed-publication audit.
+            turn=relay.research_turn(stage,payload=payload,schema=decision_schema)
             assert relay.turn_evidence(turn,stage) is turn and turn.answer==probe.plans[stage]
         assert [x["native_phase"] for x in probe.requests]==list(eq._ROLES)
         assert relay.calls_consumed==7 and relay.remaining_calls==0

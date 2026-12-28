@@ -198,7 +198,8 @@ def fit_actual_frozen(*, search_view, pins, profile, header, measure_choice, pol
 
 def read_actual_frozen_manifest(artifact, expected_sha256):
     p = _load(artifact,expected_sha256)
-    return {k:p[k] for k in _FIELDS | {"schema_version","candidate_sha256","baseline_sha256"}}
+    return {k:p[k] for k in _FIELDS | {"schema_version","candidate_sha256","baseline_sha256"}} | {
+        "training_objective": p["measure_choice"]["experiment"]["objective"]}
 
 
 def _pred(p, rows):

@@ -18,11 +18,11 @@ import numpy as np
 from harness import _llm_json
 from harness.contracts.common import canonical_json, canonical_sha256
 from .components.estimators import make_standard_estimator
-from .declarative_dev import MAX_ACTION_BYTES
+from .declarative_dev import MAX_ACTION_BYTES, training_objectives
 from .declarative_limits import MAX_ROWS
 from .declarative_temporal_method import TemporalResearchMethod
 from .declarative_temporal_numeric import (
-    METRICS, TemporalFoldScore, _action, _check_population, _pin, _sha,
+    METRICS, TemporalFoldScore, _action, _check_population, _pin, _sha, _validate_model_experiment,
     read_temporal_xy, score_temporal_metric, temporal_baseline_value,
     temporal_engine_digest,
 )
@@ -33,6 +33,17 @@ from .declarative_archive_receipt import ArchivePartitionReceipt, ArchiveFoldMat
 
 
 _MEASUREMENT_SCHEMA = "archive-search-measurement.v4"
+# The same catalog is used by the role packet, Search and frozen artifact checker.
+# Explicitly opt in only to objectives supported by the stock inert exporter.
+ARCHIVE_MODEL_OBJECTIVES = {
+    estimator: tuple(o for o in ("mse", "mae") if o in training_objectives("regression", estimator))
+    for estimator in ("linear_regularized", "hist_gbdt")
+}
+
+
+def validate_archive_model_experiment(experiment,allowed_features,target_col):
+    return _validate_model_experiment(experiment,allowed_features,target_col,ARCHIVE_MODEL_OBJECTIVES)
+
 
 
 @dataclass(frozen=True, repr=False)
@@ -244,7 +255,7 @@ def validate_archive_search_release(release,plan,method,*,expected_dev_receipt_s
 
 def _measure(kind,action_json,release,plan,method,**pins):
     plan,method=validate_archive_search_release(release,plan,method,**pins)
-    action,experiment,spec=_action(action_json,kind,plan,method)
+    action,experiment,spec=_action(action_json,kind,plan,method,model_validator=validate_archive_model_experiment)
     receipt=release.dev_receipt;engine=temporal_engine_digest();scores=[]
     for fold,commit in zip(release.folds,receipt.folds,strict=True):
         features=spec.features if kind=="model" else ()

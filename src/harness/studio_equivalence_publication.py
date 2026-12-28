@@ -107,7 +107,7 @@ class EquivalencePublication:
                 assessment_source_kind=KIND,claim_scope=SCOPE,report=True,fixture_prediction_available=fixture,
                 assessment_prediction_available=True,can_predict=not fixture,report_formats=['report','markdown','template'],
                 predictions=self._history(pid,v),evaluation_attempt=None if fixture else 'score_recorded',
-                assessment_result=dict(metric_id=f.metric,rows=f.rows,score=f.model_score,baseline_rule_id=m['rule_id'],
+                assessment_result=dict(metric_id=f.metric,training_objective=m['training_objective'],rows=f.rows,score=f.model_score,baseline_rule_id=m['rule_id'],
                                        baseline_score=f.baseline_score,passed=None),
                 provider_verified=False,counts_toward_100=False,
                 count_status='synthetic_excluded' if fixture else 'requires_separate_end_to_end_verification')
@@ -126,7 +126,8 @@ class EquivalencePublication:
         rows=[('구분','합성자료 연결 시험 · 공식 집계 제외' if f.transport_kind=='invented_test_transport' else '실자료 · 앱의 일회 최종 평가'),
               ('분할 범위',SCOPE),('예측 대상',m['target_col']),('입력 열',', '.join(m['feature_cols'])),
               ('Search 학습 행',m['training_rows']),('Search 폴드 수',v['search']['fold_count']),
-              ('Search 폴드 평균 모델 점수',v['search']['candidate_mean_score']),('Search 폴드 평균 기준선',v['search']['baseline_mean_score']),('동결 모델',m['estimator_id']),('등록 지표',f.metric),
+              ('Search 폴드 평균 모델 점수',v['search']['candidate_mean_score']),('Search 폴드 평균 기준선',v['search']['baseline_mean_score']),('동결 모델',m['estimator_id']),
+              ('학습 손실',m['training_objective']),('등록 지표',f.metric),
               ('비교 규칙',m['rule_id']),('고정 기준선 예측값',str(constant)),('클래스 순서',str(m['classes'])),
               ('Confirmation 평가 행',c.rows),('Confirmation 모델 점수',c.model_score),('Confirmation 기준선',c.baseline_score),
               ('최종 평가 행',f.rows),('최종 모델 점수',f.model_score),('최종 기준선',f.baseline_score),

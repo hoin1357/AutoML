@@ -18,7 +18,7 @@ from harness.broker.equivalence_fixture_planning_transport import EquivalenceFix
 from harness.equivalence_fixture_authority import EquivalenceFixtureHostSession
 from harness.equivalence_fixture_worker import run_equivalence_fixture_search
 from harness.model_lab.app_equivalence_fixture_process import SyntheticEquivalenceFixtureSession
-from harness.model_lab.declarative_dev import pre_design_capabilities
+from harness.model_lab.declarative_dev import pre_design_capabilities, training_objectives
 
 
 PATH = "/fixture-api/synthetic-equivalence/search"
@@ -39,11 +39,11 @@ def _measurement(summary):
         return {"status": "deferred", "stage": "search"}
     if summary.get("status") != "fixture_search_measured":
         raise ValueError("equivalence_fixture_no_measurement")
-    metric, estimator, rule = (summary[k] for k in ("metric_id", "estimator_id", "rule_id"))
+    metric, estimator, rule, loss = (summary[k] for k in ("metric_id", "estimator_id", "rule_id", "training_objective"))
     caps = pre_design_capabilities()
-    if (not all(type(x) is str for x in (metric, estimator, rule))
+    if (not all(type(x) is str for x in (metric, estimator, rule, loss))
             or estimator not in ("hist_gbdt", "linear_regularized")
-            or not any(metric in metrics and rule in caps["baseline_rule_ids_by_task"][task]
+            or not any(metric in metrics and loss in training_objectives(task,estimator) and rule in caps["baseline_rule_ids_by_task"][task]
                        for task, metrics in caps["supported_metrics_by_task"].items())):
         raise ValueError("equivalence_fixture_measurement_names")
     folds, rows = summary["fold_count"], summary["search_rows"]
@@ -53,7 +53,7 @@ def _measurement(summary):
             or not all(type(x) in (int, float) and isfinite(x) for x in (candidate, baseline))):
         raise ValueError("equivalence_fixture_measurement_values")
     return {"status": "search_measured", "stage": "search", "metric_id": metric, "rule_id": rule,
-            "estimator_id": estimator, "fold_count": folds, "search_rows": rows,
+            "estimator_id": estimator, "training_objective": loss, "fold_count": folds, "search_rows": rows,
             "candidate_mean_score": candidate, "baseline_mean_score": baseline}
 
 

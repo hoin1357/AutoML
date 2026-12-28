@@ -161,7 +161,8 @@ def _rows(state, max_calls):
         _require(all(math.isfinite(row[k]) for k in ("mean_score", "worst_score")))
         rows.append({k: row[k] for k in ("experiment_id", "measurement_kind", "metric_id", "minimize",
                                           "fold_count", "search_rows", "mean_score", "worst_score")} |
-                    {"tool_id": row.get("estimator_id") or row["rule_id"]})
+                    {"tool_id": row.get("estimator_id") or row["rule_id"]} |
+                    ({"training_objective": row["training_objective"]} if "training_objective" in row else {}))
     return rows
 
 
@@ -446,9 +447,12 @@ def _render(rec, *, markdown):
     scope = ("등록된 개발 데이터의 교차검증 결과입니다. 이 결정은 모델 동결을 요청하지 않았습니다. "
              "Confirmation 및 독립 최종평가 점수, 배포 적합성, 새 입력 예측을 입증하지 않습니다.")
     usage = "앱의 연구 역할 응답을 확인했습니다. 실제 제공 모델, 토큰 사용량과 비용은 확인되지 않았습니다."
-    headers = ("실험 ID", "종류", "도구", "지표", "유리한 방향", "폴드 수", "탐색 행", "평균 점수", "최악 폴드 점수")
+    headers = ("실험 ID", "종류", "도구", "학습 손실", "평가 지표", "유리한 방향", "폴드 수", "탐색 행", "평균 점수", "최악 폴드 점수")
+    losses = {"mse": "제곱오차 (mse)", "mae": "절대오차 (mae)", "logloss": "로그 손실 (logloss)"}
     rows = [(r["experiment_id"], "기준선" if r["measurement_kind"] == "baseline" else "모델",
-             r["tool_id"], r["metric_id"], "낮을수록" if r["minimize"] else "높을수록",
+             r["tool_id"], ("해당 없음" if r["measurement_kind"] == "baseline" else
+                            losses.get(r.get("training_objective"), "미기록")),
+             r["metric_id"], "낮을수록" if r["minimize"] else "높을수록",
              r["fold_count"], r["search_rows"], str(r["mean_score"]), str(r["worst_score"])) for r in rec["measured"]]
     empty = "확인된 탐색 측정값이 없습니다."
     if markdown:

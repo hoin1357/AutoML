@@ -28,7 +28,7 @@ from test_studio_combined_fixture_e2e import ORIGIN,ROOT,_rows
 pytestmark=pytest.mark.local_contract
 
 
-def _host(tmp_path):
+def _host(tmp_path, objective="mse"):
     private=tmp_path/'host'; private.mkdir(mode=0o700)
     arena=private/'eq';arena.mkdir(mode=0o700)
     intake=SourceIntakeLedger.initialize(private/'intake.sqlite')
@@ -39,7 +39,7 @@ def _host(tmp_path):
     norm=NormalizationPlan('csv_header',tuple(HEADER),160)
     source=replace(source,normalization_sha256=norm.digest)
     desc=desc.model_copy(update={'source_binding_sha256':source.binding_sha256})
-    raw,oracle=_invented(source.binding_sha256,0)
+    raw,oracle=_invented(source.binding_sha256,0,objective=objective)
     plan=EquivalencePlanningScope(source.binding_sha256,desc.descriptor_sha256,canonical_sha256(GOAL),
         studio.assessment_scope_sha256(GOAL,'team'),'gpt-6.2-astra','ultra',12,130,16384)
     card=EquivalenceApprovedSource('Invented tuple comparison',source,norm,pub,desc,plan,plan.planning_sha256,
@@ -51,7 +51,7 @@ def _host(tmp_path):
     return app,runtime,registry,card,oracle
 
 
-def _answer(request,card):
+def _answer(request,card,objective="mse"):
     phase=request['native_phase']
     ctx=json.loads(request['messages'][1][1])
     if phase=='outer':
@@ -64,7 +64,10 @@ def _answer(request,card):
     elif phase in ('consultation','ontology'):
         return dict(action='confirm',scope=ctx['locked_scope'],reason='Confirm this invented documentary scope.')
     elif phase=='search':
-        return {**_design(),'confirmation_policy':dict(direction='minimize',pass_rule='gain_at_least',minimum_gain=0)}
+        choice=_design()
+        if objective=='mae':
+            choice['experiment'].update(objective='mae',params={'alpha':0})
+        return {**choice,'confirmation_policy':dict(direction='minimize',pass_rule='gain_at_least',minimum_gain=0)}
     else:
         assert phase in ('freeze','prefinal')
         return dict(action='freeze' if phase=='freeze' else 'evaluate_final',candidate_id=ctx['candidate_id'])
@@ -87,8 +90,9 @@ def _start(c,card):
     return res.json()['id'],route,body
 
 
-def test_native_http_invented_transport_score_report_same_model_prediction_restart(tmp_path):
-    app,rt,reg,card,oracle=_host(tmp_path)
+@pytest.mark.parametrize("objective", ["mse", "mae"])
+def test_native_http_invented_transport_score_report_same_model_prediction_restart(tmp_path,objective):
+    app,rt,reg,card,oracle=_host(tmp_path,objective)
     with TestClient(app(rt),base_url=ORIGIN,headers={'X-Studio':'1'}) as c:
         ident,route,body=_start(c,card)
         ap='/api/equivalence-admissions/'+ident;p='/api/projects/'+ident
@@ -98,7 +102,7 @@ def test_native_http_invented_transport_score_report_same_model_prediction_resta
         while time.monotonic()<deadline:
             for f in sorted(mailbox.glob('*/request.json')):
                 if f in seen: continue
-                req=json.loads(f.read_bytes());answer=_answer(req,card)
+                req=json.loads(f.read_bytes());answer=_answer(req,card,objective)
                 raw=json.dumps(answer)
                 seen.add(f);phases.append(req['native_phase'])
                 write_atomic_bytes(f.parent/'response.json',json_bytes(dict(request_id=req['request_id'],
@@ -115,8 +119,10 @@ def test_native_http_invented_transport_score_report_same_model_prediction_resta
         assert view['assessment_result']['score']==pytest.approx(oracle['final']['candidate_score'])
         assert view['assessment_result']['baseline_score']==pytest.approx(oracle['final']['baseline_score'])
         assert view['assessment_result']['rows']==oracle['final']['row_count']
+        assert view['assessment_result']['training_objective']==objective
         report=c.get(p+'/files/report').content
         assert '통계적 독립'.encode() in report and '합성자료'.encode() in report
+        assert ('<th>학습 손실</th><td>'+objective+'</td>').encode() in report
         template=c.get(p+'/files/template')
         assert template.text.strip()==','.join(HEADER[:2])
         input_csv=template.content+b'81,4\n82,5\n'

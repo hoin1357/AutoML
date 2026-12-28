@@ -26,10 +26,10 @@ from .declarative_archive_contracts import ArchiveFrozenTrainingBinding, verify_
 from .declarative_temporal_method import TemporalResearchMethod
 from .declarative_temporal_numeric import (
     BASELINES, read_temporal_xy, temporal_baseline_value, temporal_engine_digest,
-    validate_temporal_model_experiment,
 )
 from .declarative_archive_numeric import (
     ARCHIVE_CLAIM_SCOPE, ArchiveMeasurementReceipt, ArchiveSearchRelease, validate_archive_search_release,
+    validate_archive_model_experiment,
 )
 from .declarative_temporal_partition import parse_temporal_numeric
 from .declarative_archive_plan import ArchiveChronologyPlan
@@ -120,7 +120,7 @@ def _validate_model_payload(payload,binding):
             or type(payload["parity_max_error"]) is not float or not math.isfinite(payload["parity_max_error"])
             or not 0<=payload["parity_max_error"]<=_PARITY_TOLERANCE):
         raise ValueError("Invalid exact archive model spec or replay parity evidence.")
-    spec=validate_temporal_model_experiment(payload["experiment"],payload["feature_cols"],payload["target_col"])
+    spec=validate_archive_model_experiment(payload["experiment"],payload["feature_cols"],payload["target_col"])
     if (payload["feature_cols"]!=list(spec.features) or payload["estimator_id"]!=spec.estimator_id
             or payload["objective"]!=spec.objective):
         raise ValueError("Archive model manifest differs from measured model specification.")
@@ -143,7 +143,7 @@ def fit_archive_frozen(release:ArchiveSearchRelease,plan:ArchiveChronologyPlan,m
                         measurement:ArchiveMeasurementReceipt,binding:ArchiveFrozenTrainingBinding) -> bytes:
     """Freeze exactly the selected measured numeric candidate on Search union."""
     plan,method,experiment=_fit_admission(release,plan,method,measurement,binding,"model")
-    spec=validate_temporal_model_experiment(experiment,plan.feature_cols,plan.target_col)
+    spec=validate_archive_model_experiment(experiment,plan.feature_cols,plan.target_col)
     X,y=read_temporal_xy(release.frozen_search_csv,spec.features,plan.target_col,binding.training_rows)
     try:
         estimator=make_standard_estimator(spec.estimator_id,task="regression",objective=spec.objective,

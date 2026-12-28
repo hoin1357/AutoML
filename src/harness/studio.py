@@ -624,7 +624,8 @@ def _experiments(run, snapshot):
                  "score": row["mean_score"], "qualified": False, "selected": False,
                  "development_measured": True, "fold_count": row["fold_count"],
                  "search_rows": row["search_rows"], "worst_score": row["worst_score"],
-                 "feature_count": row["feature_count"], "parameters": row["parameters"]}
+                 "feature_count": row["feature_count"], "parameters": row["parameters"],
+                 **({"training_objective": row["training_objective"]} if "training_objective" in row else {})}
                 for index, row in enumerate(measured_dev_rows(state), 1)]
     trials = []
     for index, row in enumerate(state.get("candidates", []), 1):

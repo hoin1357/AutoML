@@ -19,16 +19,16 @@ from test_app_evaluator_process import provision
 from test_equivalence_fixture_worker import fixture, choice
 
 
-def experiment(target="sensor", *, threshold=0):
+def experiment(target="sensor", *, threshold=0, objective="mse"):
     return dict(action="measure", seed=1807, metric_id="mae", rule_id="constant_median",
-                experiment=dict(estimator_id="linear_regularized",objective="mse",params={},feature_cols=[target],
+                experiment=dict(estimator_id="linear_regularized",objective=objective,params={},feature_cols=[target],
                     preprocessing=dict(version=TRANSFORM_VERSION,features={target:dict(
                         kind="numeric",impute="reject",constant=None,missing_tokens=[])})),
                 confirmation_policy=dict(direction="minimize",pass_rule="gain_at_least",minimum_gain=threshold))
 
 
 @contextmanager
-def responder(mail, *, freeze, prefinal, threshold):
+def responder(mail, *, freeze, prefinal, threshold, objective="mse"):
     stages=[]
     seen=set(mail.glob("*/request.json"))
     stop=Event()
@@ -46,8 +46,9 @@ def responder(mail, *, freeze, prefinal, threshold):
                     if stage in ("consultation","ontology"):
                         ans=dict(action="confirm",scope=payload["locked_scope"],reason="Use the locked task.")
                     elif stage=="search":
-                        ans=experiment(threshold=threshold)
+                        ans=experiment(threshold=threshold, objective=objective)
                     else:
+                        assert payload["training_objective"] == objective
                         act=freeze if stage=="freeze" else prefinal
                         ans=dict(action=act,candidate_id=payload["candidate_id"] if act in ("freeze","evaluate_final") else None)
                     write_atomic_bytes(path.parent/"response.json",json_bytes(dict(request_id=req["request_id"],
@@ -64,12 +65,13 @@ def responder(mail, *, freeze, prefinal, threshold):
         assert not errors
 
 
-@pytest.mark.parametrize("freeze,prefinal,threshold,expected,c_count,f_count",[
-    ("report","evaluate_final",0,"reported",0,0),
-    ("freeze","hold",0,"deferred",1,0),
-    ("freeze","evaluate_final",1e6,"deferred",1,0),
-    ("freeze","evaluate_final",0,"completed",1,1)])
-def test_native_study_original_folds_roles_and_one_shot_scores(tmp_path,freeze,prefinal,threshold,expected,c_count,f_count):
+@pytest.mark.parametrize("freeze,prefinal,threshold,expected,c_count,f_count,objective",[
+    ("report","evaluate_final",0,"reported",0,0,"mse"),
+    ("freeze","hold",0,"deferred",1,0,"mse"),
+    ("freeze","evaluate_final",1e6,"deferred",1,0,"mse"),
+    ("freeze","evaluate_final",0,"completed",1,1,"mse"),
+    ("freeze","evaluate_final",0,"completed",1,1,"mae")])
+def test_native_study_original_folds_roles_and_one_shot_scores(tmp_path,freeze,prefinal,threshold,expected,c_count,f_count,objective):
     norm,src,relay,b,raw=study(tmp_path)
     root,reg,lo,cl,fl=provision(tmp_path)
     evaluator=e.ActualEquivalenceEvaluator(registry=reg,state_dir=root/"native",authority=relay,
@@ -86,7 +88,7 @@ def test_native_study_original_folds_roles_and_one_shot_scores(tmp_path,freeze,p
         for phase in ("confirmation","final"):
             with pytest.raises(ValueError,match="unarmed"):
                 ctrl.verify_live(phase,evaluator_session=evaluator,release=rel)
-        with responder(tmp_path/"mail",freeze=freeze,prefinal=prefinal,threshold=threshold) as phases:
+        with responder(tmp_path/"mail",freeze=freeze,prefinal=prefinal,threshold=threshold,objective=objective) as phases:
             out=ctrl.run()
             assert out.public_summary()["status"]==expected
         assert phases==["consultation","ontology","search","freeze"]+(["prefinal"] if c_count else [])
@@ -98,6 +100,7 @@ def test_native_study_original_folds_roles_and_one_shot_scores(tmp_path,freeze,p
         else:
             saved=e.load_committed_equivalence_evaluation(root/"native",reg,project_id=ids["project_id"])
             m=saved["manifest"]
+            assert m["training_objective"] == objective == out.public_summary()["training_objective"]
             assert saved["model_bytes"]==out.artifact
             assert m["source_receipt_sha256"]==rel.source_receipt.receipt_sha256 and m["search_sha256"]==rel.search_view.search_sha256
             assert m["tuple_cols"]==list(b.outer_plan.tuple_cols) and m["feature_cols"]==["sensor"]

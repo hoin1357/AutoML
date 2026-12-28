@@ -17,6 +17,7 @@ from . import _llm_json
 from ._artifact_io import json_bytes, sha256
 from .contracts.common import canonical_sha256
 from .model_lab import declarative_dev as dev
+from .model_lab.declarative_experiment_space import ESTIMATORS, experiment_schema, loss_parameter_limits
 from .model_lab._referee_data import parse_recipe
 from .model_lab.declarative_bundle_bridge import validate_bundle_inner_recipe
 from .model_lab.declarative_bundle_plan import validate_bundle_feature_selection
@@ -76,14 +77,18 @@ def _request(binding, contract, recipe):
     names = tuple(contract.feature_cols)
     types = {c.name:c.data_type for c in binding.derived_descriptor.columns}
     _need(all(types.get(c) == recipe.column_types.get(c) for c in names), 'bundle_search_column_type')
-    estimators = ('linear_regularized','hist_gbdt')
-    limits = {eid:{key:{'kind':('integer' if kinds==(int,) else 'number'),'min':lo,'max':hi}
-        for key,(kinds,lo,hi) in dev.parameter_limits(recipe.task,eid).items()} for eid in estimators}
+    # The legacy bundle protocol encodes experiment as JSON inside a string.
+    # Describe the same closed inner schema, then enforce its constraints with
+    # the decoder and task-specific _spec before sending any bytes to a fit.
+    inner = experiment_schema(recipe.task)
+    for variant in inner['oneOf']:
+        variant['properties'].update(task={'const':recipe.task}, target_col={'const':recipe.target_col})
+    schema['properties']['experiment'].update(contentMediaType='application/json', contentSchema=inner)
     context = {'task':recipe.task, 'target_col':recipe.target_col,
         'feature_columns':[{'name':name,'data_type':types[name]} for name in names],
         'metric_id':dev._dev_objective(recipe).metric_id, 'split_mode':recipe.split_mode, 'n_splits':recipe.n_splits,
-        'feature_transform_version':TRANSFORM_VERSION, 'supported_estimators':list(estimators),
-        'training_objective':'mse' if recipe.task=='regression' else 'logloss', 'parameter_limits':limits,
+        'feature_transform_version':TRANSFORM_VERSION, 'supported_estimators':list(ESTIMATORS),
+        'parameter_limits_by_estimator_and_objective':loss_parameter_limits(recipe.task),
         'preprocessing_policies':{'numeric':{'missing_tokens':'explicit list', 'impute':['reject','median','constant'],
             'constant':'finite number for constant; null otherwise'}, 'one_hot':{'missing_tokens':'explicit list',
             'missing':['reject','bucket'], 'unknown':['reject','all_zero']}}}
@@ -244,7 +249,7 @@ def run_bundle_fixture_search(*, host_session, planning_session, evaluator_sessi
               and math.isfinite(rec['mean_score']) and type(rec.get('search_rows')) is int and rec['search_rows']>0
               and type(rec.get('fold_count')) is int and rec['fold_count']==recipe.n_splits, 'bundle_search_measurement_failed')
         summary.update(status='fixture_search_measured', **{key:rec[key] for key in
-                       ('estimator_id','metric_id','fold_count','search_rows','mean_score')})
+                       ('estimator_id','training_objective','metric_id','fold_count','search_rows','mean_score')})
         evidence.update(action=sha256(chosen), measurement=canonical_sha256(rec))
     host_session.verify(authority, evaluator_session=evaluator_session, release=release)
     return BundleFixtureSearchResult(summary['status'], canonical_sha256(evidence), json_bytes(summary))

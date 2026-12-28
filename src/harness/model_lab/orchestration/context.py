@@ -795,20 +795,26 @@ def _declarative_tool(recipe, *, feature_transform_version=None):
         restrictions.append("registered_class_order_required")
     if objective.metric_id not in tool._SUPPORTED_METRICS.get(recipe.task, ()) or objective.params:
         restrictions.append("registered_metric_unsupported")
-    supported = recipe.task in tool._SUPPORTED_METRICS
+    def bounds(estimator, loss):
+        return {name: {"type": "integer" if kind == (int,) else "number", "min": low, "max": high}
+                for name, (kind, low, high) in tool.parameter_limits(recipe.task, estimator, loss).items()}
+
+    estimators = []
+    losses = {}
+    for estimator in _DECLARATIVE_ESTIMATORS:
+        choices = tool.training_objectives(recipe.task, estimator)
+        if choices:
+            losses.update(dict.fromkeys(choices))
+            params = ({"parameters_by_objective": {loss: bounds(estimator, loss) for loss in choices}}
+                      if len(choices) > 1 else {"parameters": bounds(estimator, choices[0])})
+            estimators.append({"estimator_id": estimator, **params})
     capability = {
         "execution_kind": "trusted_declarative_dev", "available_for_contract": not restrictions,
         "unsupported_conditions": restrictions,
         "supported_evaluation_metrics": sorted(tool._SUPPORTED_METRICS.get(recipe.task, ())),
-        "training_objectives": ["mse" if recipe.task == "regression" else "logloss"] if supported else [],
+        "training_objectives": list(losses),
         "comparison_rule_ids": list(tool.baseline_rule_ids(recipe.task)),
-        "estimators": [
-            {"estimator_id": estimator, "parameters": {
-                name: {"type": "integer" if kind == (int,) else "number", "min": low, "max": high}
-                for name, (kind, low, high) in tool.parameter_limits(recipe.task, estimator).items()
-            }}
-            for estimator in _DECLARATIVE_ESTIMATORS if supported
-        ],
+        "estimators": estimators,
         "limits": {"max_rows": tool.MAX_ROWS, "max_columns": tool.MAX_COLUMNS,
                    "max_features": tool.MAX_FEATURES, "max_classes": tool.MAX_CLASSES,
                    "max_folds": tool.MAX_FOLDS, "max_data_bytes": tool.MAX_DATA_BYTES,
@@ -819,6 +825,12 @@ def _declarative_tool(recipe, *, feature_transform_version=None):
         "measurement_scope": "registered Search folds only",
         "official_evaluation": False,
     }
+    if recipe.task == "regression":
+        capability["training_objective_policy"] = (
+            "Explicitly choose the training loss (mse: squared error; mae: absolute error) for each experiment, "
+            "or decline the experiment. Use that estimator's parameters_by_objective[objective]. "
+            "The registered metric scores every experiment and does not choose or change its loss. "
+            "Objectives and estimators are unranked; the app selects no winner.")
     if feature_transform_version is not None:
         from .schema import assessment_search_schema_name
         assessment_search_schema_name(feature_transform_version)
@@ -890,19 +902,19 @@ def _declarative_measurement_context(entry, recipe, *, feature_transform_version
                 and experiment.get("rule_id") in baseline_rule_ids(recipe.task)):
             result["experiment"] = {"rule_id": experiment["rule_id"]}
     elif isinstance(experiment, dict) and experiment.get("estimator_id") in _DECLARATIVE_ESTIMATORS:
-        from ..declarative_dev import _SUPPORTED_METRICS, parameter_limits
+        from ..declarative_dev import parameter_limits, training_objectives
 
         # A rejected request may contain unsafe names or unsupported values;
         # the outcome is still shown, but only admitted vocabulary is projected.
         spec = {"estimator_id": experiment["estimator_id"]}
-        if experiment.get("objective") in ("mse", "logloss"):
+        if experiment.get("objective") in training_objectives(recipe.task, spec["estimator_id"]):
             spec["objective"] = experiment["objective"]
         selected = experiment.get("feature_cols")
         if isinstance(selected, list) and all(type(x) is str and x in (recipe.feature_cols or ()) for x in selected):
             spec["feature_cols"] = selected
         params = experiment.get("params")
-        if isinstance(params, dict) and recipe.task in _SUPPORTED_METRICS:
-            limits = parameter_limits(recipe.task, spec["estimator_id"])
+        if isinstance(params, dict) and "objective" in spec:
+            limits = parameter_limits(recipe.task, spec["estimator_id"], spec["objective"])
             spec["params"] = {key: value for key, value in params.items() if key in limits
                               and type(value) in limits[key][0] and limits[key][1] <= value <= limits[key][2]}
         if feature_transform_version is not None and "feature_cols" in spec:
@@ -928,7 +940,7 @@ def _declarative_measurement_context(entry, recipe, *, feature_transform_version
                 or measurement.get("minimize") is not referee.lower_is_better(objective)
                 or (baseline and (measurement.get("measurement_kind") != "baseline"
                                   or not spec.get("rule_id") or measurement.get("rule_id") != spec["rule_id"]))
-                or (not baseline and (measurement.get("measurement_kind") == "baseline"
+                or (not baseline and ("objective" not in spec or measurement.get("measurement_kind") == "baseline"
                                       or measurement.get("estimator_id") != spec.get("estimator_id")
                                       or measurement.get("training_objective") != spec.get("objective")))):
             raise ValueError("Invalid declarative measurement receipt.")

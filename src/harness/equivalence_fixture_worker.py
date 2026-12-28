@@ -22,6 +22,7 @@ from threadpoolctl import threadpool_limits
 from . import _llm_json
 from ._artifact_io import json_bytes, sha256
 from .model_lab import declarative_dev as dev
+from .model_lab.declarative_experiment_space import ESTIMATORS, experiment_schema, loss_parameter_limits
 from .model_lab._referee_data import Fold
 from .model_lab._referee_metrics import score_objective, validate_objective
 from .model_lab.declarative_equivalence_nested import validate_equivalence_search_view
@@ -41,7 +42,7 @@ def _need(ok, code):
 
 _INVALID = 'equivalence_search_invalid_choice'
 _FAILED = 'equivalence_search_measurement_failed'
-_IDS = ('linear_regularized', 'hist_gbdt')
+_IDS = ESTIMATORS
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -68,26 +69,11 @@ class _FitScope:
     time_columns = frozenset()
 
 
-def _schema(task):
+def _schema(task, *, numeric_only=False):
     def obj(properties):
         return dict(type='object', properties=properties, required=list(properties), additionalProperties=False)
 
-    missing = {'type': 'array', 'items': {'type': 'string'}, 'uniqueItems': True, 'maxItems': 16}
-    num = obj(dict(kind={'const': 'numeric'}, missing_tokens=missing, impute={'enum':['reject','median','constant']},
-                   constant={'type':['number','null']}))
-    cat = obj(dict(kind={'const':'one_hot'}, missing_tokens=missing, missing={'enum':['reject','bucket']},
-                   unknown={'enum':['reject','all_zero']}))
-    transforms = obj(dict(version={'const': TRANSFORM_VERSION},
-                          features={'type':'object', 'additionalProperties':{'oneOf':[num,cat]}}))
-    options = []
-    for eid in _IDS:
-        params = {k:{'type':'integer' if kinds==(int,) else 'number', 'minimum':lo, 'maximum':hi}
-                  for k,(kinds,lo,hi) in dev.parameter_limits(task,eid).items()}
-        options.append(obj(dict(estimator_id={'const':eid}, objective={'const':'mse' if task=='regression' else 'logloss'},
-            feature_cols={'type':'array', 'minItems':1,'maxItems':dev.MAX_FEATURES,'uniqueItems':True,
-                          'items':{'type':'string'}},
-            params={'type':'object','properties':params,'additionalProperties':False}, preprocessing=transforms)))
-    exp = {'oneOf':options}
+    exp = experiment_schema(task, numeric_only=numeric_only)
     measures = dict(action={'const':'measure'}, metric_id={'enum':sorted(dev._SUPPORTED_METRICS[task])},
                     rule_id={'enum':list(dev.baseline_rule_ids(task))},
                     seed={'type':'integer','minimum':0,'maximum':2**32-1}, experiment=exp)
@@ -105,8 +91,7 @@ def _request(profile, n_folds, scope):
         'target_policy':('Regression: bounded finite decimals. Classification: exact nonblank CSV strings; '
                          '2 binary or 3 to 16 multiclass labels, each present in every training fold. '
                          'Probability order is lexical. No inference from Confirmation or Final.'),
-        'parameters':{eid:{k:{'kind':'integer' if kinds==(int,) else 'number','min':lo,'max':hi}
-                           for k,(kinds,lo,hi) in dev.parameter_limits(task,eid).items()} for eid in _IDS},
+        'parameter_limits_by_estimator_and_objective':loss_parameter_limits(task),
         'params_policy':'An explicit empty params object requests factory constants.',
         'max_candidate_action_bytes': dev.MAX_ACTION_BYTES,
         'fixture_only': True, 'retention':False, 'official_evaluation':False,
@@ -287,7 +272,7 @@ def run_equivalence_fixture_search(*, host_session, planning_session, evaluator_
         describe_equivalence_feature_scope(binding.outer_plan, spec.features, expected_plan_sha256=view.outer_plan_sha256)
         measured = _measure(planning_session, view, authority.search_projection_sha256, scope, spec, objective, rule)
         _need(measured['fold_count']==len(view.folds) and measured['search_rows']==profile['row_count'], _FAILED)
-        summary.update(status='fixture_search_measured', estimator_id=spec.estimator_id,
+        summary.update(status='fixture_search_measured', estimator_id=spec.estimator_id, training_objective=spec.objective,
                        rule_id=rule, metric_id=objective.metric_id, **measured)
     host_session.verify(authority, **verify)
     digest = sha256(json_bytes({'schema_version':'equivalence-fixture-search-evidence.v1','authority':authority.authority_sha256,

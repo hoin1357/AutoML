@@ -12,8 +12,9 @@ from harness._artifact_io import json_bytes, write_atomic_bytes
 from test_studio_combined_fixture_e2e import ORIGIN, ROOT, _host, _prebody, _rows, _start, _worker_script
 
 
-@pytest.mark.parametrize("direct", [False, True], ids=["repaired-freeze-stop", "search-role-report"])
-def test_http_research_stop_publishes_only_development_report(tmp_path, monkeypatch, direct):
+@pytest.mark.parametrize("direct,mixed_losses", [(False, False), (True, False), (True, True)],
+                         ids=["repaired-freeze-stop", "search-role-report", "search-role-loss-comparison"])
+def test_http_research_stop_publishes_only_development_report(tmp_path, monkeypatch, direct, mixed_losses):
     if direct:
         # A skewed invented target with no useful input: the median beats all
         # fitted squared-loss candidates on Search. The app must not choose
@@ -45,8 +46,8 @@ def test_http_research_stop_publishes_only_development_report(tmp_path, monkeypa
                     turn = history.count(name)
                     assert turn <= 6
                     experiment = ({"rule_id":"constant_median"} if turn == 0 else
-                                  {"estimator_id":"linear_regularized","objective":"mse",
-                                   "feature_cols":["x"],"params":{"alpha":float(turn)}})
+                                  {"estimator_id":"linear_regularized","objective":"mae" if mixed_losses and turn == 2 else "mse",
+                                   "feature_cols":["x"],"params":{"alpha":1.0 if mixed_losses and turn == 2 else float(turn)}})
                     reply = {"action":"measure_baseline" if turn == 0 else
                              "submit_candidate" if turn < 6 else "report_dev_results",
                              "experiment":json.dumps(experiment) if turn < 6 else None,
@@ -105,8 +106,18 @@ def test_http_research_stop_publishes_only_development_report(tmp_path, monkeypa
             assert receipt["recommended_experiment_id"] is None
             rows = receipt["measured"]
             assert len(rows) == 6 and rows[0]["tool_id"] == "constant_median"
+            assert "training_objective" not in rows[0]
+            expected_losses = ["mse", "mae" if mixed_losses else "mse", "mse", "mse", "mse"]
+            assert [model["training_objective"] for model in rows[1:]] == expected_losses
             for model in rows[1:]:
-                assert model["measurement_kind"] == "model" and model["mean_score"] > rows[0]["mean_score"]
+                assert model["measurement_kind"] == "model" and model["metric_id"] == "mae"
+                if model["training_objective"] == "mse":
+                    assert model["mean_score"] > rows[0]["mean_score"]
+            assert "학습 손실" in html.text + md.text and "제곱오차 (mse)" in html.text and "제곱오차 (mse)" in md.text
+            if mixed_losses:
+                for rendered in (html.text, md.text):
+                    assert "절대오차 (mae)" in rendered and "평가 지표" in rendered
+                assert rows[1]["experiment_id"] != rows[2]["experiment_id"]
             # Preserve the measured order, not a selected model/ranking.
             for r in rows:
                 assert r["experiment_id"] in html.text and str(r["mean_score"]) in html.text and str(r["mean_score"]) in md.text

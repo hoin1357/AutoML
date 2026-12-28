@@ -291,11 +291,17 @@ class TemporalModelSpec:
 
 
 def validate_temporal_model_experiment(experiment,allowed_features,target_col):
+    return _validate_model_experiment(experiment,allowed_features,target_col,MODEL_OBJECTIVES)
+
+
+def _validate_model_experiment(experiment,allowed_features,target_col,allowed_objectives):
+    # Only trusted mode-specific code supplies this catalog. Never extend a mode
+    # or derive its training loss by looking at a role-supplied metric/parameter.
     if (type(experiment) is not dict or set(experiment)!={"estimator_id","objective","feature_cols","params"}
             or type(experiment.get("estimator_id")) is not str
-            or experiment["estimator_id"] not in MODEL_OBJECTIVES
+            or experiment["estimator_id"] not in allowed_objectives
             or type(experiment["objective"]) is not str
-            or experiment["objective"] not in MODEL_OBJECTIVES[experiment["estimator_id"]]
+            or experiment["objective"] not in allowed_objectives[experiment["estimator_id"]]
             or type(experiment["feature_cols"]) is not list
             or not 1<=len(experiment["feature_cols"])<=MAX_FEATURES
             or any(type(name) is not str or not name for name in experiment["feature_cols"])
@@ -303,7 +309,7 @@ def validate_temporal_model_experiment(experiment,allowed_features,target_col):
             or not set(experiment["feature_cols"])<=set(allowed_features) or target_col in experiment["feature_cols"]
             or type(experiment["params"]) is not dict):
         raise ValueError("Choose one supported temporal numeric estimator, loss and approved feature subset.")
-    limits=parameter_limits("regression",experiment["estimator_id"])
+    limits=parameter_limits("regression",experiment["estimator_id"],experiment["objective"])
     params=experiment["params"]
     if (set(params)-limits.keys() or any(type(value) not in limits[key][0]
             or not limits[key][1]<=value<=limits[key][2] or not math.isfinite(value)
@@ -312,7 +318,7 @@ def validate_temporal_model_experiment(experiment,allowed_features,target_col):
     return TemporalModelSpec(experiment["estimator_id"],experiment["objective"],tuple(experiment["feature_cols"]),dict(params))
 
 
-def _action(raw,kind,plan,method):
+def _action(raw,kind,plan,method,*,model_validator=validate_temporal_model_experiment):
     if type(raw) is not bytes or not 0<len(raw)<=MAX_ACTION_BYTES:
         raise ValueError("Provide a bounded explicit temporal Search action.")
     try:
@@ -325,7 +331,7 @@ def _action(raw,kind,plan,method):
     if kind=="model":
         if action["action"] not in {"screen_candidate","submit_candidate"}:
             raise ValueError("Select exactly one model experiment.")
-        spec=validate_temporal_model_experiment(experiment,plan.feature_cols,plan.target_col)
+        spec=model_validator(experiment,plan.feature_cols,plan.target_col)
     else:
         if (action["action"]!="measure_baseline" or type(experiment) is not dict or set(experiment)!={"rule_id"}
                 or type(experiment["rule_id"]) is not str or experiment["rule_id"] not in BASELINES

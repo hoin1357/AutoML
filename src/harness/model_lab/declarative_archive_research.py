@@ -25,6 +25,7 @@ from harness.broker.transport import wire_schema_json
 from harness.contracts.common import Contract, canonical_sha256
 
 from .declarative_dev import parameter_limits
+from .declarative_archive_numeric import ARCHIVE_MODEL_OBJECTIVES, validate_archive_model_experiment
 from .declarative_temporal_method import (
     TemporalResearchMethod, evaluate_temporal_criterion, validate_temporal_method,
 )
@@ -39,7 +40,6 @@ MAX_ARCHIVE_SEARCH_TURNS = 24
 MAX_ARCHIVE_ROLE_RESPONSE_BYTES = 64 * 1024
 _CANDIDATE_ID = re.compile(r"archive-candidate-[a-f0-9]{24}\Z")
 _BASELINE_ID = re.compile(r"archive-baseline-[a-f0-9]{24}\Z")
-_ESTIMATORS = {"linear_regularized": ("mse",), "hist_gbdt": ("mse", "mae")}
 _SEARCH_FAILURES = frozenset({"archive_invalid_search_turn", "archive_experiment_already_attempted",
     "archive_measurement_failed", "archive_finish_missing_evidence"})
 _URL = re.compile(r"(?i)\b(?:https?://|ftp://|file:|www\.)")
@@ -142,7 +142,7 @@ class ArchiveScopeChoice(Contract):
 _CONSULTATION_INSTRUCTION = """You are the app's consultation role. Review the accepted goal and complete immutable retrospective archive proposal. Confirm only if evaluating same-period measured predictors against the chosen target on later chronological observation periods answers the agreed question, with the chosen grain, ranges, metrics and criterion. This is not an as-of forecast, and it cannot establish when information became available. If the plan fails to match the goal or is unclear, defer with a concrete reason. Do not alter, broaden or substitute the plan or metric after source admission. No rows, scores, protected holdings or publication clocks are supplied. Return confirm or defer and a reason; no retrieval or evaluation authority is granted."""
 _ONTOLOGY_INSTRUCTION = """You are the app's ontology role after consultation accepted this immutable retrospective archive plan. Check that the documented row/grain, exact ISO-day observation date, target and selected numeric features describe the claimed same-period association, not a prospective decision. Same-date observations remain together. Check the supplied documented feature semantics, especially that predictors are not outcome-derived; do not infer unavailable meanings or timestamps. Confirm the exact plan and method only when the documentary evidence supports the interpretation; otherwise defer with the concrete reason. Do not alter the plan, feature subset, target, grain or metric. No source rows, scores or held observations are supplied. Return confirm or defer, not a new plan or access authority."""
 _SEARCH_INSTRUCTION = """You are the app's archive model research role within the fixed reviewed same-period retrospective plan and prior registered method. This is not an as-of forecast, and no publication or availability clocks are assumed.
-Choose the next exact numeric experiment, examine the app's measured Search aggregates, or stop. screen_candidate and submit_candidate both measure all registered Search folds, never independent evaluation. For one model experiment encode a JSON object with estimator_id, objective, feature_cols, params. Use an advertised estimator/objective and explicit nonempty approved feature subset, bounded parameters only. Empty params explicitly requests factory constants. No arbitrary code, transformations, inferred inputs, rolling histories, alternative splits, metric or seed changes.
+Choose the next exact numeric experiment, examine the app's measured Search aggregates, or stop. screen_candidate and submit_candidate both measure all registered Search folds, never independent evaluation. For one model experiment encode a JSON object with estimator_id, objective, feature_cols, params. Use an advertised estimator/objective and explicit nonempty approved feature subset, bounded parameters only. The objective is the training loss, distinct from the fixed method.metric_id used to score every trial. Neither loss nor candidate is inferred from the metric. For linear_regularized, mse is ridge; mae is median (0.5 quantile) linear regression, with only alpha configurable. For hist_gbdt, mae is absolute-error loss. Use only parameters_by_objective for your exact objective. Empty params explicitly requests factory constants. No arbitrary code, transformations, inferred inputs, rolling histories, alternative splits, metric or seed changes.
 If the method names a comparator, measure_baseline requests exactly that one rule with an experiment JSON object containing only rule_id. It uses each fold's training labels only. No other comparator, guess, automatic fallback or unmeasured comparison is offered.
 The app executes the exact requested trial and returns measured per-fold and aggregate evidence or a bounded failure reason. It does not select a replacement or a winner. Avoid repeating measured trials. finish_search_for_assessment ends Search only when the evidence supports a separate role freeze choice, and requires a measured model and any registered comparator. It selects no candidate, freezes nothing, and provides no evaluation authority. report_dev_results ends with Search-only facts instead; needs_enrichment states why the scope cannot proceed. Use null experiment for these three actions and give a reason. No Confirmation or final outcome is available."""
 
@@ -261,20 +261,7 @@ def _experiment(raw, action, plan, method):
             if method.comparison_rule_id is None or value != {"rule_id": method.comparison_rule_id}:
                 raise ValueError("Comparator differs from prior method.")
             return value
-        if set(value) != {"estimator_id", "objective", "feature_cols", "params"}:
-            raise ValueError("Unsupported experiment fields.")
-        estimator = value["estimator_id"]
-        if estimator not in _ESTIMATORS or value["objective"] not in _ESTIMATORS[estimator]:
-            raise ValueError("Unsupported estimator/objective.")
-        cols, params = value["feature_cols"], value["params"]
-        if (type(cols) is not list or not cols or any(type(col) is not str for col in cols)
-                or len(set(cols)) != len(cols) or not set(cols) <= set(plan.feature_cols)
-                or type(params) is not dict):
-            raise ValueError("Unapproved predictors or parameters.")
-        limits = parameter_limits("regression", estimator)
-        if set(params) - limits.keys() or any(type(number) not in limits[name][0]
-                or not limits[name][1] <= number <= limits[name][2] for name, number in params.items()):
-            raise ValueError("Unbounded estimator parameter.")
+        validate_archive_model_experiment(value,plan.feature_cols,plan.target_col)
         return value
     except (ValueError, TypeError, KeyError, UnicodeError):
         raise ArchiveResearchRejected("archive_invalid_search_turn") from None
@@ -342,9 +329,11 @@ def _measurement_facts(measurements, *, plan, method, receipt_sha256, authority_
 def _model_capabilities(method):
     return {
         "estimators": [{"estimator_id": estimator, "objectives": list(objectives),
-            "parameters": {name: {"type": "integer" if kind == (int,) else "number", "min": low, "max": high}
-                           for name, (kind, low, high) in parameter_limits("regression", estimator).items()}}
-                       for estimator, objectives in _ESTIMATORS.items()],
+            "parameters_by_objective": {objective: {
+                name: {"type": "integer" if kind == (int,) else "number", "min": low, "max": high}
+                for name, (kind, low, high) in parameter_limits("regression", estimator, objective).items()}
+                for objective in objectives}}
+                       for estimator, objectives in ARCHIVE_MODEL_OBJECTIVES.items()],
         "comparison_rule_ids": [method.comparison_rule_id] if method.comparison_rule_id else [],
         "measurement_scope": "registered Search folds only",
     }

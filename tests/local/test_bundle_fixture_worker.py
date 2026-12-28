@@ -80,9 +80,9 @@ def host_flow(root, *, member_bytes=None, shifted=None):
                 **compile_case(authority,release,binding,shifted=shifted))
 
 
-def turn(cols=('site_height','measured')):
-    return dict(action='submit_candidate',experiment=json.dumps(dict(estimator_id='linear_regularized',objective='mse',
-        params={'alpha':1.0},feature_cols=list(cols),preprocessing={'version':TRANSFORM_VERSION,
+def turn(cols=('site_height','measured'), *, objective='mse', estimator='linear_regularized'):
+    return dict(action='submit_candidate',experiment=json.dumps(dict(estimator_id=estimator,objective=objective,
+        params={'alpha':1.0} if estimator=='linear_regularized' else {'max_iter':5},feature_cols=list(cols),preprocessing={'version':TRANSFORM_VERSION,
         'features':{c:{'kind':'numeric','impute':'reject','missing_tokens':[],'constant':None} for c in cols}})),
         reason=None,missing_signals=None,recommended_bundle_id=None)
 
@@ -158,3 +158,21 @@ def test_recompiled_plan_with_changed_timing_never_reaches_role(tmp_path, field)
     with pytest.raises(BundleFixtureSearchError, match='^bundle_search_changed_observation_scope$'):
         run(flow,turn(),seen)
     assert seen==[] and flow['planning_session'].calls_consumed==2
+
+@pytest.mark.parametrize('estimator', ['linear_regularized', 'hist_gbdt'])
+def test_explicit_bundle_mae_role_and_objective_specific_limits(tmp_path, estimator):
+    from jsonschema import validate, ValidationError
+    flow = host_flow(tmp_path/'invented')
+    choice = turn(objective='mae', estimator=estimator)
+    seen = []
+    result = run(flow, choice, seen).public_summary()
+    req = json.loads(seen[0])
+    inner = req['schema']['properties']['experiment']['contentSchema']
+    exp = json.loads(choice['experiment'])
+    validate(exp, inner)
+    assert req['context']['parameter_limits_by_estimator_and_objective']['linear_regularized']['mae'].keys() == {'alpha'}
+    assert result['training_objective'] == 'mae' and result['metric_id'] == 'mae'
+    assert result['estimator_id'] == estimator and result['official_evaluation'] is False
+    if estimator == 'linear_regularized':
+        with pytest.raises(ValidationError):
+            validate(exp | {'params': {'tol': .001}}, inner)

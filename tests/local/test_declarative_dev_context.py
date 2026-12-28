@@ -64,7 +64,9 @@ def test_wire_mode_is_explicit_and_native_schema_unchanged():
     {**action(), "action": "measure_baseline", "experiment": '{"rule_id":"majority_class","params":{}}'},
     {**action(), "source_code": "untrusted"},
     {**action(), "experiment": None},
-    action("catboost"), action(objective=None), action(feature_cols=[]), action(params={"alpha": True}),
+    action("catboost"), action(objective=None), action(objective="mae", task="binary"),
+    action(objective="mae", task="multiclass"), action(objective="quantile"), action(objective="huber"),
+    action(feature_cols=[]), action(params={"alpha": True}),
     action(params={"alpha": "/private/secret"}), action(feature_transform="untrusted"),
     action(members=["candidate-unknown"]), action(param_grid=[{"alpha": 2}]),
     {**action(), "recommended_bundle_id": "decl-" + "a"*24},
@@ -83,28 +85,30 @@ def test_tool_vocabulary_and_bounds_match_actual_validation(task):
     ctx = build_declarative_dev_context(package, contract)
     capabilities = ctx["tool_capabilities"]
     assert capabilities["available_for_contract"] is True and capabilities["official_evaluation"] is False
-    train_objective, = capabilities["training_objectives"]
-    assert train_objective == ("mse" if task == "regression" else "logloss")
+    expected = ["mse", "mae"] if task == "regression" else ["logloss"]
+    assert capabilities["training_objectives"] == expected
+    assert ctx["registered_metric"]["metric_id"] == ("mae" if task == "regression" else "log_loss")
     for estimator in capabilities["estimators"]:
         identity = estimator["estimator_id"]
-        assert set(estimator["parameters"]) == set(declarative_dev.parameter_limits(task, identity))
-        for name, limits in estimator["parameters"].items():
-            value = limits["min"]
-            low = int(value) if limits["type"] == "integer" else float(value)
-            top = limits["max"]
-            high = int(top) if limits["type"] == "integer" else float(top)
-            for accepted in (low, high):
+        for train_objective in expected:
+            exposed = (estimator["parameters_by_objective"][train_objective] if task == "regression"
+                       else estimator["parameters"])
+            assert set(exposed) == set(declarative_dev.parameter_limits(task, identity, train_objective))
+            for name, limits in exposed.items():
+                converter = int if limits["type"] == "integer" else float
+                low, high = map(converter, (limits["min"], limits["max"]))
+                for accepted in (low, high):
+                    request = action(identity, objective=train_objective, feature_cols=list(recipe.feature_cols),
+                                     params={name: accepted})
+                    decoded = decode_declarative_dev_turn(request)
+                    raw = json.dumps({"action": decoded["action"], "experiment": decoded["experiment"]}).encode()
+                    assert declarative_dev._spec(raw, recipe).params == {name: accepted}
                 request = action(identity, objective=train_objective, feature_cols=list(recipe.feature_cols),
-                                 params={name: accepted})
+                                 params={name: high + 1})
                 decoded = decode_declarative_dev_turn(request)
-                raw = json.dumps({"action": decoded["action"], "experiment": decoded["experiment"]}).encode()
-                assert declarative_dev._spec(raw, recipe).params == {name: accepted}
-            request = action(identity, objective=train_objective, feature_cols=list(recipe.feature_cols),
-                             params={name: high + 1})
-            decoded = decode_declarative_dev_turn(request)
-            with pytest.raises(ValueError):
-                declarative_dev._spec(json.dumps({
-                    "action": decoded["action"], "experiment": decoded["experiment"]}).encode(), recipe)
+                with pytest.raises(ValueError):
+                    declarative_dev._spec(json.dumps({
+                        "action": decoded["action"], "experiment": decoded["experiment"]}).encode(), recipe)
 
 
 def test_context_projects_only_aggregate_dev_measurements_and_observed_limits(monkeypatch):

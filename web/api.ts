@@ -35,7 +35,7 @@ export type Project = Summary & {
   research_mode?:ResearchMode,
   public_research?:boolean, public_research_summary?:{status:string,papers:number,joined:number,blocked:number}|null,
   llm_in_flight?:boolean, usage_missing?:boolean,
-  cost?:number, experiments?:{number:number, family:string, metric:string, score:number,qualified:boolean,selected:boolean,incomplete_check?:boolean,development_measured?:boolean,measurement_kind?:'model'|'baseline',feature_count?:number,parameters?:Record<string,number>}[],
+  cost?:number, experiments?:{number:number, family:string, metric:string, score:number,qualified:boolean,selected:boolean,incomplete_check?:boolean,development_measured?:boolean,measurement_kind?:'model'|'baseline',training_objective?:'mse'|'mae'|'logloss',feature_count?:number,parameters?:Record<string,number>}[],
   profile:Profile, message:string, filename:string, model:string, provider:string, effort?:string, max_tokens:number|null, max_seconds:number|null,
   source_profile?:Profile, selected_indices?:number[], reviewing?:boolean,
   review?:{roles?:string[]}|null,

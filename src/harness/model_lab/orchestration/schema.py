@@ -205,8 +205,12 @@ def _decode_declarative_turn(raw, *, execution_contract_id, feature_transform_ve
                 or any(type(value) not in (int, float) for value in experiment["params"].values())):
             raise ValueError("Choose an explicit declarative experiment with numeric parameters.")
         spec = PipelineSpec.model_validate(experiment)
-        if (spec.estimator_id not in {"linear_regularized", "hist_gbdt"}
-                or spec.objective not in {"mse", "logloss"} or not spec.feature_cols
+        from ..declarative_dev import training_objectives
+        # The wire may omit task, but cannot omit the loss. The executor
+        # checks the actual registered task before any training.
+        tasks = (spec.task,) if spec.task is not None else ("regression", "binary", "multiclass")
+        if (not any(spec.objective in training_objectives(task, spec.estimator_id) for task in tasks)
+                or not spec.feature_cols
                 or any(not name.strip() for name in spec.feature_cols)):
             raise ValueError("Unsupported declarative DEV experiment.")
         if feature_transform_version is not None:

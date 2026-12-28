@@ -55,6 +55,7 @@ def test_sealed_receipt_report_and_prediction_reuse_without_source(tmp_path, mon
     assert evidence.candidate_id == inputs.sealed_binding.candidate_id
     assert evidence.baseline_id == inputs.sealed_binding.baseline_id
     assert evidence.baseline_rule_id == result["baseline_rule_id"]
+    assert evidence.training_objective == "mse" and evidence.metric_id == "mae"
     assert evidence.final_receipt_sha256 == sha256(inputs.final_receipt)
     customer = report.build_fixture_customer_report(inputs)
     assert customer.holdout_scored is False and customer.prediction_template is None
@@ -62,6 +63,8 @@ def test_sealed_receipt_report_and_prediction_reuse_without_source(tmp_path, mon
     assert customer.official_model_name.startswith("없음")
     assert customer.recommendation_code == "assessment_recorded"
     for rendition in (report.render_fixture_assessment_html(inputs), report.render_fixture_assessment_markdown(inputs)):
+        assert "학습 손실" in rendition and "제곱오차 (mse)" in rendition
+        assert "평가 지표" in rendition and "(mae)" in rendition
         assert "공식 평가" in rendition and "합성 최종 기준을 통과했습니다" in rendition
         assert "합성 최종 평가 기록" in rendition and "평가 기록 확인 방법" in rendition
         assert "자료 부족으로 예측 보류" not in rendition and "상담 결과" not in rendition
@@ -115,6 +118,7 @@ def test_multiclass_probabilities_keep_frozen_class_order(tmp_path, monkeypatch)
     evidence = report.read_fixture_assessment(inputs)
     predictions = report.predict_committed_fixture(inputs, b"x\n0\n1\n2\n")
     assert evidence.final.passed and result["metric_id"] == "accuracy"
+    assert evidence.training_objective == "logloss"
     assert predictions.class_order == [2, 0, 1]
     assert predictions.prediction_kind == "class_probabilities"
     assert np.allclose(np.sum(predictions.predictions, axis=1), 1)

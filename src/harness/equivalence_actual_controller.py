@@ -38,11 +38,8 @@ def _obj(props):
 
 
 def _search_schema(task):
-    schema = _llm_json.loads(json_bytes(numeric._schema(task)))
+    schema = numeric._schema(task, numeric_only=True)
     measure, stop = schema["oneOf"]
-    for experiment in measure["properties"]["experiment"]["oneOf"]:
-        transform = experiment["properties"]["preprocessing"]["properties"]["features"]
-        transform["additionalProperties"] = transform["additionalProperties"]["oneOf"][0]  # numeric; never infer
     measure["properties"]["confirmation_policy"] = _obj(dict(
         direction={"enum":["minimize","maximize"]},pass_rule={"const":"gain_at_least"},
         minimum_gain={"type":"number","minimum":0}))
@@ -107,9 +104,10 @@ def verify_equivalence_research_packet(stage,payload,schema,binding):
     else:
         _need(stage in ("freeze","prefinal"),"stage")
         key = "search" if stage=="freeze" else "confirmation"
-        _need(set(payload)=={"candidate_id","rule_id","metric_id","estimator_id","confirmation_policy",key}
+        _need(set(payload)=={"candidate_id","rule_id","metric_id","estimator_id","training_objective","confirmation_policy",key}
               and type(payload["candidate_id"]) is str and re.fullmatch("[0-9a-f]{32}",payload["candidate_id"])
               and payload["estimator_id"] in numeric._IDS and payload["rule_id"] in numeric.dev.baseline_rule_ids(task)
+              and payload["training_objective"] in numeric.dev.training_objectives(task,payload["estimator_id"])
               and payload["metric_id"] in numeric.dev._SUPPORTED_METRICS[task],"packet")
         frozen.check_policy(payload["confirmation_policy"],payload["metric_id"])
         scores = payload[key]
@@ -358,7 +356,7 @@ class ActualEquivalenceController:
         measured=numeric._measure(relay,view,self._commit.search_projection_sha256,scope,spec,obj,rule)
         _need(measured["fold_count"]==len(view.folds) and measured["search_rows"]==self._profile["row_count"],"measurement")
         self._scores,self._cid=json_bytes(measured),uuid4().hex
-        names=self._names=dict(metric_id=obj.metric_id,rule_id=rule,estimator_id=spec.estimator_id)
+        names=self._names=dict(metric_id=obj.metric_id,rule_id=rule,estimator_id=spec.estimator_id,training_objective=spec.objective)
         self._measurement_pin=self._measurement()
         facts=dict(**names,search=measured,confirmation_policy=policy)
         self._emit("freeze")

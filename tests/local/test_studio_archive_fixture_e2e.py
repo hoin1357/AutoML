@@ -294,6 +294,8 @@ def test_archive_fixture_http_actual_search_freeze_confirmation_final_and_keyles
         assert next(csv.reader(io.StringIO(template.content.decode('utf-8-sig'))))==['x']
         _assert_no_marker(report.content,forbidden);_assert_no_marker(template.content,forbidden)
         assert _SCOPE.encode() in report.content
+        assert "<th>모델 학습 손실</th><td>MSE</td>" in report.text
+        assert "<th>등록 지표</th><td>MAE</td>" in report.text
         prediction_response=c.post(path+'/predict',files={'file':('labels-absent.csv',b'x\n240\n241\n','text/csv')})
         assert prediction_response.status_code==200,prediction_response.text
         prediction=prediction_response.json();assert prediction['rows']==2

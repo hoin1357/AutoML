@@ -287,11 +287,11 @@ def test_poisoned_confirmation_and_final_do_not_change_search_facts_or_measureme
 
 def test_http_projection_rejects_arbitrary_metadata_and_nonfinite_measurements():
     good = dict(fixture_only=True, provider_verified=False, usage_accounting="unknown", official_evaluation=False,
-                saved_model=False, split_claim=SCOPE, status="fixture_search_measured", estimator_id="hist_gbdt",
+                saved_model=False, split_claim=SCOPE, status="fixture_search_measured", estimator_id="hist_gbdt", training_objective="logloss",
                 rule_id="majority_class", metric_id="macro_f1", fold_count=3, search_rows=90,
                 candidate_mean_score=.7, baseline_mean_score=.4)
     assert PRIVATE not in str(_measurement(good | {"internal":PRIVATE}))
-    for mutation in ({"estimator_id":PRIVATE}, {"split_claim":"unseen_people"}, {"metric_id":["mae"]},
+    for mutation in ({"estimator_id":PRIVATE}, {"training_objective":"mae"}, {"split_claim":"unseen_people"}, {"metric_id":["mae"]},
                      {"metric_id":"mae"}, {"baseline_mean_score":float("inf")}, {"fold_count":True},
                      {"search_rows":float("nan")}, {"official_evaluation":True}):
         with pytest.raises(ValueError):

@@ -126,7 +126,7 @@ class ArchivePublication:
         clock=receipt
         rows=[("구분","합성 fixture 회귀 검증 · 실제자료·공식 평가 아님" if f.fixture_only else "실자료 · 회고적 아카이브 독립 평가"),
               ("평가 범위","retrospective_same_period_archive"),("정책","하나의 원본을 문서의 관측 날짜 순서로 분리. 과거 자료에 대한 회고적 같은 기간 관계 추정이며 미래 예측이나 실시간 특성 사용 가능성을 증명하지 않음"),
-              ("동결 모델",info["estimator_id"]),("예측 대상",info["target_col"]),
+              ("동결 모델",info["estimator_id"]),("모델 학습 손실",info["objective"].upper()),("예측 대상",info["target_col"]),
               ("입력 열",", ".join(info["feature_cols"])),("모델 학습 Search 행",str(info["training_rows"])),
               ("전체 원본 행",str(receipt.full_source.rows)),("연구 구간 개발 행",str(receipt.full_development.rows)),
               ("간격 등 제외 행",str(receipt.excluded.rows)),

@@ -8,6 +8,8 @@
 
 ## 연구 방식과 후보 비교
 
+앱이 실행하는 정적 회귀 실험에서 MSE·MAE를 누가 고르고 기준선과 어떻게 비교하는지는 [학습 손실과 평가 지표](MODEL_TRAINING_LOSS.md)를 참고하세요.
+
 `run-pipeline`과 `model-lab design-run`은 `--research-mode`로 연구 방식을 고릅니다. 처음에는 온톨로지 AI가 가설을 세우고 Search에서 근거와 반례를 찾습니다.
 
 | 방식 | 모델 연구자에게 주는 관점 |

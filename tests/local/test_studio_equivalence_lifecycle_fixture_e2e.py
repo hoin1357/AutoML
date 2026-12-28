@@ -35,7 +35,7 @@ _SOURCE = ".equivalence-fixture-spent-v1"
 _C, _F = (".equivalence-lifecycle-"+p+"-spent-v1" for p in ("confirmation","final"))
 
 
-def _invented(binding, final_shift):
+def _invented(binding, final_shift, *, objective="mse"):
     # Test-generator oracle: partition invented tuples independently, never
     # calling the app partitioner, retained model predictor or held scorer.
     def rank(groups, seed, domain):
@@ -54,7 +54,7 @@ def _invented(binding, final_shift):
     tables = {}
     for group in groups:
         h,w = map(int,group)
-        tables[group] = [(h,w,3*h+2*w+1+i+(final_shift if group in final else 0)) for i in range(2)]
+        tables[group] = [(h,w,3*h+2*w+1+(i if objective=="mse" else 0)+(final_shift if group in final else 0)) for i in range(2)]
     def array(which):
         return np.array([row for g in which for row in tables[g]], dtype=float)
     def fit(which):
@@ -62,6 +62,12 @@ def _invented(binding, final_shift):
         # implementation's fitter, transform, evaluator or baseline calculator.
         a = array(which)
         x,y = a[:,:2],a[:,2]
+        if objective=="mae":
+            # This alternative generator uses an exact plane, role alpha=0.
+            # There is a unique loss-zero solution on each full-rank Search design.
+            assert np.linalg.matrix_rank(np.c_[x, np.ones(len(x))])==3
+            return np.array([3.,2.]), 1., y.mean()
+        assert objective=="mse"
         z,v = x-x.mean(axis=0), y-y.mean()
         coef = np.linalg.solve(z.T@z+0.1*np.eye(2), z.T@v)
         return coef, y.mean()-x.mean(axis=0)@coef, y.mean()
@@ -326,13 +332,13 @@ def test_http_no_rearm_on_deferral_hold_cancel_invalid_choice_or_commit_handoff_
 
 
 def test_public_projection_excludes_receipts_private_names_and_nonfinite_scores():
-    raw = dict(status="completed",stage="final",rule_id="constant_mean",metric_id="mae",estimator_id="linear_regularized",
+    raw = dict(status="completed",stage="final",training_objective="mae",rule_id="constant_mean",metric_id="mae",estimator_id="linear_regularized",
                confirmation_policy=dict(direction="minimize",pass_rule="role_review",minimum_gain=None),
                search=dict(search_rows=90,fold_count=3,candidate_mean_score=1,baseline_mean_score=3,
                            raw_example=PRIVATE),confirmation=dict(row_count=30,candidate_score=1.,baseline_score=2),
                final=dict(row_count=40,candidate_score=1.,baseline_score=2),run_pin=PRIVATE)
     assert PRIVATE not in str(_summary(raw))
-    for bad in (raw|{"final":raw["final"]|{"candidate_score":float("nan")}},raw|{"rule_id":PRIVATE},
+    for bad in (raw|{"final":raw["final"]|{"candidate_score":float("nan")}},raw|{"rule_id":PRIVATE},raw|{"training_objective":"logloss"},
                 raw|{"confirmation_policy":raw["confirmation_policy"]|{"pass_rule":PRIVATE}},
                 raw|{"confirmation":raw["confirmation"]|{"row_count":True}}):
         with pytest.raises(ValueError):

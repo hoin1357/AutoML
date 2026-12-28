@@ -221,7 +221,7 @@ function Experiments({job}:{job:Project}){
     <h1>모델별 개발 성능</h1>
     <p>모델을 선택하기 위해 개발 자료에서 측정한 점수예요. 실제 사용 여부는 독립 평가가 끝난 후 보고서에서 확인하세요.</p>
     <div className="trials">{trials.map(t=><div key={t.number}>
-      <div><strong>{t.number}. {t.family}</strong><small>{t.development_measured?(t.measurement_kind==='baseline'?'기준 규칙 개발 점수 · 공식 평가 미실시':'개발 점수 측정 · 공식 평가 미실시'):t.incomplete_check?'시간·자원 제한으로 검증 미완료':t.selected?'선정한 후보':t.qualified?'개발 기준 통과':'개발 기준 미충족'}</small>{t.development_measured&&t.measurement_kind!=='baseline'&&<small>입력 {t.feature_count}개 · {Object.entries(t.parameters||{}).map(([k,v])=>`${k}=${v}`).join(', ')||'기본 파라미터'}</small>}</div>
+      <div><strong>{t.number}. {t.family}</strong><small>{t.development_measured?(t.measurement_kind==='baseline'?'기준 규칙 개발 점수 · 공식 평가 미실시':'개발 점수 측정 · 공식 평가 미실시'):t.incomplete_check?'시간·자원 제한으로 검증 미완료':t.selected?'선정한 후보':t.qualified?'개발 기준 통과':'개발 기준 미충족'}</small>{t.development_measured&&t.measurement_kind!=='baseline'&&<small>학습 손실 {t.training_objective?({'mse':'제곱오차 (mse)','mae':'절대오차 (mae)','logloss':'로그 손실 (logloss)'}[t.training_objective]):'미기록'} · 입력 {t.feature_count}개 · {Object.entries(t.parameters||{}).map(([k,v])=>`${k}=${v}`).join(', ')||'기본 파라미터'}</small>}</div>
       <div><small>{metric(t.metric)}</small><strong>{nice(t.score)}</strong></div>
     </div>)}</div>
     <small>↓ 낮을수록 좋음 · ↑ 높을수록 좋음</small>

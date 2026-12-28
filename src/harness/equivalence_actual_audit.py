@@ -90,7 +90,7 @@ def verify_committed_equivalence_decisions(mailbox,saved,binding):
         policy=search.pop("confirmation_policy")
         measured=inputs["freeze"]["search"]
         cid=inputs["freeze"]["candidate_id"]
-        names=dict(metric_id=m["metric_id"],estimator_id=m["estimator_id"],rule_id=m["rule_id"])
+        names={k:m[k] for k in ("metric_id","estimator_id","rule_id","training_objective")}
         c=ctrl._held(confirm,"confirmation",m["metric_id"])
         ctrl._need(sha256(json_bytes(search))==m["choice_sha256"] and policy==m["confirmation_policy"]
                    and ctrl._eligible(policy,c)

@@ -28,7 +28,7 @@ from harness.model_lab.app_equivalence_lifecycle_process import SyntheticEquival
 from harness.model_lab.declarative_equivalence_fixture_frozen import (
     predict_fixture_frozen, read_fixture_frozen_manifest,
 )
-from harness.model_lab.declarative_dev import pre_design_capabilities
+from harness.model_lab.declarative_dev import pre_design_capabilities, training_objectives
 from harness.model_lab.declarative_frozen import MAX_ARTIFACT_BYTES
 from harness.model_lab.declarative_limits import MAX_ROWS, validate_csv_bounds
 
@@ -66,11 +66,12 @@ def _summary(raw):
         _check(raw.get("stage") in ("search", "freeze", "prefinal"))
         return {"status": "deferred", "stage": raw["stage"]}
     _check(raw.get("status") == "completed" and raw.get("stage") == "final")
-    ids = {k: raw[k] for k in ("metric_id", "rule_id", "estimator_id")}
+    ids = {k: raw[k] for k in ("metric_id", "rule_id", "estimator_id", "training_objective")}
     search = {k: raw["search"][k] for k in ("fold_count", "search_rows", "candidate_mean_score", "baseline_mean_score")}
     caps = pre_design_capabilities()
     _check(all(type(v) is str for v in ids.values()) and ids["estimator_id"] in ("hist_gbdt","linear_regularized")
-           and any(ids["metric_id"] in metrics and ids["rule_id"] in caps["baseline_rule_ids_by_task"][task]
+           and any(ids["metric_id"] in metrics and ids["training_objective"] in training_objectives(task,ids["estimator_id"])
+                   and ids["rule_id"] in caps["baseline_rule_ids_by_task"][task]
                    for task, metrics in caps["supported_metrics_by_task"].items()))
     fold_count, search_rows = search["fold_count"], search["search_rows"]
     bounds = caps["registered_search_folds"]
