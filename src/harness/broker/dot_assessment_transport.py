@@ -71,6 +71,7 @@ class DotAssessmentResearchTransport:
         self._max_calls, self._max_seconds, self._max_response_bytes = max_calls, max_seconds, max_response_bytes
         self._deadline = monotonic() + max_seconds
         self._calls, self._terminal = 0, False
+        self._split_plan_rejection = None
         self._lock, self._cancelled = Lock(), cancelled
 
     @property
@@ -110,21 +111,43 @@ class DotAssessmentResearchTransport:
             return False
         return size <= _MAX_REQUEST_BYTES
 
+    @property
+    def split_plan_rejection(self):
+        """Last settled split-plan validation rejection: request ID and category only.
+
+        A fresh send clears this marker. It is not an eligible response or a
+        way to reset a terminal mailbox. The worker must verify the exact files
+        bound to the dispatched context before issuing any recovery request.
+        """
+        return self._split_plan_rejection
+
     def send(self, context: RoleContext) -> TransportResult:
         with self._lock:
+            if (self._split_plan_rejection is not None and (
+                    not self.accepts(context) or (context.role, context.schema_name) != ("split_designer", "FinalSplitPlanProposal"))):
+                self._terminal = True
+                self._split_plan_rejection = None
+                return TransportResult("unsupported")
+            self._split_plan_rejection = None
             if not self.accepts(context) or not self.remaining_calls or (self._cancelled and self._cancelled()):
                 return TransportResult("unsupported")
             self._calls += 1  # reserve once before publishing the exact app messages
             # Share the existing private, digest-bound mailbox exchange. Keep
             # separate authority metadata outside the agent message and record
             # separate research eligibility, never DEV/provider/evaluator approval.
+            def reject_split_plan(request_id, reason):
+                self._split_plan_rejection = (request_id, reason)
             result = DotAgentMailboxTransport._exchange(self, context, timeout=self.remaining_seconds,
                 max_response_bytes=self._max_response_bytes, dev_action=True, cancelled=self._cancelled,
-                assessment_authority_sha256=self._authority)
+                assessment_authority_sha256=self._authority,
+                on_split_plan_schema_rejection=reject_split_plan)
             if result.status != "completed":
-                # Uncertain/invalid live outcome permanently stops this mailbox;
-                # no hidden retry, no reset or resume using a previous directory.
-                self._terminal = True
+                # Only exact, settled split-plan validation failure may be
+                # followed by another fresh role call. Uncertain/invalid
+                # transport outcomes and every other role remain terminal.
+                if result.status != "rejected" or self._split_plan_rejection is None:
+                    self._terminal = True
+                    self._split_plan_rejection = None
             return result
 
     def _record(self, folder, request_hash, relay_status, **observed):

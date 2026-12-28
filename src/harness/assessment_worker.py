@@ -9,7 +9,7 @@ identities use distinct capabilities; old DEV is never promoted.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import io
 import json
 from pathlib import Path
@@ -26,7 +26,8 @@ from .assessment_host import ClaimedAssessmentHost
 from .broker.context import RoleContext
 from .broker.codex_transport import _prompt_message
 from .broker.dot_assessment_transport import DotAssessmentResearchTransport, send_assessment_research_attempt
-from .broker.injection_guard import validate_output
+from .broker.dot_transport import _schema_status
+from .broker.injection_guard import InjectionBlocked, validate_output
 from .broker.release import canonical_json
 from .broker.transport import observe_attempts, wire_schema_json
 from .contracts.common import Contract, canonical_sha256
@@ -235,8 +236,16 @@ def _decode_worker_plan(raw, *, package, primary, grains, target, tasks, partiti
     return compilation, doc
 
 
-def _relay_evidence(transport, context, raw_output):
-    """Authenticate an exact recorded app request/answer, never provider identity."""
+def _relay_evidence(transport, context, raw_output, *, rejected=None):
+    """Authenticate exact app wire, not provider identity or validation authority.
+
+    The only rejected response recorded here is a settled split-plan schema
+    failure. It never becomes eligible research output or a compiled plan.
+    """
+    if rejected is not None and ((context.role, context.schema_name) != ("split_designer", "FinalSplitPlanProposal")
+            or raw_output is not None or rejected != transport.split_plan_rejection
+            or rejected[1] not in ("schema_invalid", "invalid_json")):
+        raise ValueError("Require a settled bound split-plan rejection.")
     spec = transport.run_spec()
     prompt = "\n\n".join(_prompt_message(role, text, context.schema_name) for role, text in context.messages)
     wire = wire_schema_json(context, prompt)
@@ -254,19 +263,27 @@ def _relay_evidence(transport, context, raw_output):
             continue
         body = {key: value for key, value in request.items() if key != "request_sha256"}
         request_hash = request.get("request_sha256")
-        if set(body) != {*expected, "request_id"} or request_hash != sha256(json_bytes(body)):
+        if (set(body) != {*expected, "request_id"} or request_hash != sha256(json_bytes(body))
+                or body["request_id"] != path.parent.name
+                or (rejected is not None and body["request_id"] != rejected[0])):
             raise ValueError("Assessment request receipt differs from exact app wire.")
         response = read_artifact_bytes(path.parent / "response.json", limit=6*spec["max_response_bytes"] + 4096)
         diagnostic = read_artifact_bytes(path.parent / "diagnostic.json", limit=16384)
         reply, observed = loads(response), loads(diagnostic)
-        if (reply != {"request_id":body["request_id"], "request_sha256":request_hash, "raw_response":raw_output}
+        if type(reply) is not dict or type(observed) is not dict:
+            raise ValueError("Invalid assessment relay record.")
+        answer = reply.get("raw_response") if rejected is not None else raw_output
+        expected_schema_status = rejected[1] if rejected is not None else "schema_valid"
+        if (type(answer) is not str or not answer.strip() or len(answer.encode()) > spec["max_response_bytes"]
+                or (rejected is not None and _schema_status(answer, wire) != expected_schema_status)
+                or reply != {"request_id":body["request_id"], "request_sha256":request_hash, "raw_response":answer}
                 or observed.get("request_sha256") != request_hash
-                or observed.get("response_sha256") != sha256(raw_output.encode())
+                or observed.get("response_sha256") != sha256(answer.encode())
                 or observed.get("assessment_authority_sha256") != spec["assessment_authority_sha256"]
                 or observed.get("relay_scope") != "assessment_research_only"
                 or observed.get("relay_status") != "raw_response_received"
-                or observed.get("schema_status") != "schema_valid"
-                or observed.get("research_response_eligible") is not True
+                or observed.get("schema_status") != expected_schema_status
+                or observed.get("research_response_eligible") is not (rejected is None)
                 or any(observed.get(k) is not False for k in ("provider_verified", "source_access_authorized",
                     "official_action_authorized", "provider_authenticated_authority", "research_action_authorized"))
                 or any(observed.get(k) is not None for k in ("input_tokens","output_tokens","actual_model","cost","provider_request_id"))):
@@ -275,6 +292,49 @@ def _relay_evidence(transport, context, raw_output):
     if len(matches) != 1:
         raise ValueError("Require one exact settled prospective role request.")
     return matches[0]
+
+
+_MAX_PLAN_ATTEMPTS = 3
+_POST_PLAN_CALL_RESERVE = 3  # at least one Search call, plus freeze and conditional final choice
+_PLAN_FAILURE_GUIDANCE = {
+    "invalid_plan_wire_schema": "Return exactly one JSON plan matching the advertised wire fields, types and enums.",
+    "invalid_or_unsupported_llm_plan": "Check the agreed task, metric, comparison and grain locks, and the fold identifiers against the chosen fold count.",
+    "unsupported_registered_plan": "The proposed plan cannot be executed by the current technical capabilities. Reconsider only choices delegated in the accepted agreement.",
+    "invalid_registered_search_layout": "The registered split could not construct a valid Search and Confirmation boundary for its proposed configuration. Select a permitted plan only if supported by the agreed scope.",
+}
+# Compiler-emitted app constants only, never exception text or user/model values.
+_PLAN_CAPABILITY_BLOCKERS = frozenset({
+    "named_baseline_gain_not_supported_by_current_judge", "agreed_comparison_not_supported_by_current_judge",
+    "final_fit_scope_not_supported_by_current_judge", "additional_gate_not_supported_by_current_judge",
+    "scope_requires_unsupported_static_evaluation", "aggregate_only_evaluation_required",
+})
+
+
+def _plan_attempt_context(base, ordinal, failure=None):
+    payload = loads(base.messages[1][1])
+    payload["plan_attempt_ordinal"] = ordinal
+    payload["max_plan_attempts"] = _MAX_PLAN_ATTEMPTS
+    if failure is not None:
+        # Feed back only bounded app-provided technical facts. Do not quote
+        # rejected responses, exception strings, row memberships or values.
+        payload["previous_validation_error"] = {
+            **failure, "guidance": _PLAN_FAILURE_GUIDANCE[failure["reason"]],
+            "approved_scope_unchanged": True,
+        }
+    instruction = base.messages[0][1]
+    validate_output(payload, instruction)
+    return replace(base, messages=(base.messages[0], ("user", canonical_json(payload))),
+                   is_recovery=ordinal > 1)
+
+
+def _record_plan_attempt(split_dir, ordinal, relay, *, failure=None):
+    request_raw, reply_raw, diagnostic_raw = relay
+    record = {"schema_version": "prospective-worker-plan-attempt.v1", "attempt_ordinal": ordinal,
+              "request_file_sha256": sha256(request_raw), "response_file_sha256": sha256(reply_raw),
+              "diagnostic_file_sha256": sha256(diagnostic_raw),
+              "status": "accepted" if failure is None else "rejected",
+              "failure": failure, "provider_verified": False, "official_access_authorized": False}
+    _write_once(split_dir / f"final_plan_attempt_{ordinal:02}.json", record)
 
 
 def _search_finish_evidence(transport, state):
@@ -325,14 +385,16 @@ def run_assessment_intake_and_search(project, claim, session, *, root=None):
     output.mkdir(mode=0o700, exist_ok=False)
     stages, attempts = {}, []
 
-    def progress(stage, status, **facts):
+    def progress(stage, status, *, reason=None, **facts):
         stages[stage] = {"status": status, **facts}
+        if reason is not None:
+            stages[stage]["reason"] = reason
         write_atomic_bytes(output / "assessment_progress.json", json_bytes({
             "fixture_only": fixture_only, "official_evaluation": False, "provider_verified": False,
             "status": status, "stage": stage, "stages": stages, "llm_calls": len(attempts),
             "known_provider_tokens": 0, "total_provider_tokens": None, "provider_cost": None,
             "usage_accounting":"unknown"}))
-        session.publish(assessment_status=status, assessment_stage=stage,
+        session.publish(assessment_status=status, assessment_stage=stage, assessment_reason=reason,
                         total_provider_tokens=None, provider_cost=None, usage_missing=True)
 
     def attempt(context, result, elapsed, sizes):
@@ -349,8 +411,8 @@ def run_assessment_intake_and_search(project, claim, session, *, root=None):
             session.publish(llm_calls=len(attempts), total_provider_tokens=None,
                             provider_cost=None, usage_missing=True, unknown_usage_calls=len(attempts))
 
-    def stopped(status, stage, limitations=(), **fields):
-        progress(stage, status)
+    def stopped(status, stage, limitations=(), *, reason=None, **fields):
+        progress(stage, status, reason=reason)
         return AssessmentSearchResult(status=status, limitations=tuple(limitations),
             assessment_host_authority_sha256=claim.authority_sha256, **fields)
 
@@ -409,51 +471,83 @@ def run_assessment_intake_and_search(project, claim, session, *, root=None):
         frame = pd.read_csv(io.BytesIO(raw))
         development_rows = len(frame)
         try:
-            context, grains, target, tasks = _worker_plan_context(package, primary, frame, authority, claim.authority_sha256)
+            base_context, grains, target, tasks = _worker_plan_context(package, primary, frame, authority, claim.authority_sha256)
             del frame
         except (ValueError, KeyError, TypeError):
             return stopped("evaluation_criteria_unresolved", "final_split_plan", ("unsupported_accepted_scope",),
-                           handoff=handoff, package=package)
-        if transport.remaining_calls <= 2 or transport.remaining_seconds <= 0:
-            return stopped("research_budget_exhausted", "final_split_plan", handoff=handoff, package=package)
-        response = send_assessment_research_attempt(transport, context, assessment_authority_sha256=claim.authority_sha256)
-        if response.status != "completed":
-            return stopped("transport_failed", "final_split_plan", (response.status,), handoff=handoff, package=package)
-        request_raw, reply_raw, diagnostic_raw = _relay_evidence(transport, context, response.output)
-        # Role output is recorded even when the current tool cannot compile it.
-        try:
-            compilation, exact_plan = _decode_worker_plan(response.output, package=package, primary=primary,
-                grains=grains, target=target, tasks=tasks, partition=part, authority=authority)
-            validate_output(exact_plan, context.messages[0][1])
-        except (ValueError, TypeError, KeyError):
-            return stopped("evaluation_criteria_unresolved", "final_split_plan", ("invalid_or_unsupported_llm_plan",),
-                           handoff=handoff, package=package)
+                           reason="unsupported_accepted_scope", handoff=handoff, package=package)
+        previous_failure = None
+        split_dir = output / "05_splits"
+        for ordinal in range(1, _MAX_PLAN_ATTEMPTS + 1):
+            session.check_cancel()
+            if transport.remaining_calls <= _POST_PLAN_CALL_RESERVE or transport.remaining_seconds <= 0:
+                return stopped("research_budget_exhausted", "final_split_plan",
+                    (previous_failure["reason"],) if previous_failure else (),
+                    reason="research_budget_exhausted", handoff=handoff, package=package)
+            context = _plan_attempt_context(base_context, ordinal, previous_failure)
+            response = send_assessment_research_attempt(transport, context, assessment_authority_sha256=claim.authority_sha256)
+            session.check_cancel()
+            if response.status != "completed":
+                rejected = transport.split_plan_rejection
+                if response.status != "rejected" or rejected is None:
+                    return stopped("transport_failed", "final_split_plan", (response.status,),
+                        reason="transport_failed", handoff=handoff, package=package)
+                # A schema-invalid exact envelope can be corrected by a fresh
+                # role call. A corrupted or unverifiable receipt cannot.
+                relay = _relay_evidence(transport, context, None, rejected=rejected)
+                previous_failure = {"reason": "invalid_plan_wire_schema", "wire_status": rejected[1]}
+            else:
+                relay = _relay_evidence(transport, context, response.output)
+                # Check the boundary before compiling, then catch only
+                # technical contract errors. Injection is never retried.
+                try:
+                    validate_output(loads(response.output), context.messages[0][1])
+                    compilation, exact_plan = _decode_worker_plan(response.output, package=package, primary=primary,
+                        grains=grains, target=target, tasks=tasks, partition=part, authority=authority)
+                except InjectionBlocked:
+                    _record_plan_attempt(split_dir, ordinal, relay, failure={"reason":"plan_injection_blocked"})
+                    return stopped("evaluation_criteria_unresolved", "final_split_plan", ("plan_injection_blocked",),
+                        reason="plan_injection_blocked", handoff=handoff, package=package)
+                except (ValueError, TypeError, KeyError):
+                    previous_failure = {"reason": "invalid_or_unsupported_llm_plan"}
+                else:
+                    if not compilation.prototype_compatible:
+                        previous_failure = {"reason":"unsupported_registered_plan", "capability_blockers":[
+                            reason for reason in compilation.blocking_reasons if reason in _PLAN_CAPABILITY_BLOCKERS]}
+                    else:
+                        # Validate the exact role-selected layout before making
+                        # a durable plan commitment. No alternate split or task
+                        # is picked and no external Holdout source is opened.
+                        try:
+                            recipe = referee.parse_recipe(compilation.recipe)
+                            _, search, _, folds, _ = _search_layout(raw, recipe)
+                            if development_rows - len(search) < 5 or any(len(f.train)<20 or len(f.evaluation)<5 for f in folds):
+                                raise ValueError("Insufficient registered fold population.")
+                        except ValueError:
+                            previous_failure = {"reason":"invalid_registered_search_layout"}
+                        else:
+                            previous_failure = None
+            _record_plan_attempt(split_dir, ordinal, relay, failure=previous_failure)
+            if previous_failure is None:
+                break
+        else:
+            return stopped("evaluation_criteria_unresolved", "final_split_plan", (previous_failure["reason"],),
+                reason="plan_recovery_exhausted", handoff=handoff, package=package)
+        session.check_cancel()
+        request_raw, reply_raw, diagnostic_raw = relay
         receipt = {"schema_version":"prospective-worker-final-plan-receipt.v1",
             "host_authority_sha256":claim.authority_sha256, "agreement_sha256":package.agreement_sha256,
             "research_delegation_sha256":canonical_sha256(delegation),
             "request_file_sha256":sha256(request_raw), "response_file_sha256":sha256(reply_raw),
             "diagnostic_file_sha256":sha256(diagnostic_raw), "exact_worker_plan_sha256":canonical_sha256(exact_plan),
             "compiled_plan_sha256":compilation.plan_sha256, "plan_authority_sha256":compilation.authority_sha256,
-            "recipe_sha256":canonical_sha256(compilation.recipe) if compilation.recipe is not None else None,
+            "recipe_sha256":canonical_sha256(compilation.recipe),
             "provider_verified":False, "official_access_authorized":False}
         receipt_sha = canonical_sha256(receipt)
-        _write_once(output/"05_splits"/"worker_plan.json", exact_plan)
-        _write_once(output/"05_splits"/"final_plan_receipt.json", receipt)
-        if not compilation.prototype_compatible:
-            return stopped("evaluation_criteria_unresolved", "final_split_plan", compilation.blocking_reasons,
-                handoff=handoff, package=package, compilation=compilation, plan_receipt_sha256=receipt_sha)
-        # Validate actual Search layout using the same trusted tool that later
-        # measures every model/rule. No alternate split or task is selected.
-        recipe = referee.parse_recipe(compilation.recipe)
-        try:
-            _, search, _, folds, _ = _search_layout(raw, recipe)
-            if development_rows - len(search) < 5 or any(len(f.train)<20 or len(f.evaluation)<5 for f in folds):
-                raise ValueError("Insufficient registered fold population.")
-        except ValueError:
-            return stopped("evaluation_criteria_unresolved", "final_split_plan", ("invalid_registered_search_layout",),
-                handoff=handoff, package=package, compilation=compilation, plan_receipt_sha256=receipt_sha)
-        _write_once(output/"05_splits"/"execution_contract.json", compilation.contract.model_dump(mode="json"))
-        _write_once(output/"05_splits"/"recipe.json", compilation.recipe)
+        _write_once(split_dir/"worker_plan.json", exact_plan)
+        _write_once(split_dir/"final_plan_receipt.json", receipt)
+        _write_once(split_dir/"execution_contract.json", compilation.contract.model_dump(mode="json"))
+        _write_once(split_dir/"recipe.json", compilation.recipe)
         progress("final_split_plan", "completed")
 
         session.check_cancel()

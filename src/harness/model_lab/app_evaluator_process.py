@@ -35,7 +35,10 @@ from harness.source_intake_reservation import ApprovedSource, SourceIntakeLedger
 from . import declarative_judge as judge, declarative_sealed_receiver as receiver
 from .declarative_frozen import FrozenTrainingBinding
 from .declarative_partition import materialize_static_dev_partitions
-from .declarative_source_intake import NormalizationPlan, acquire_approved_source, acquire_synthetic_source_fixture
+from .declarative_source_intake import (
+    NormalizationPlan, acquire_approved_source, acquire_synthetic_source_fixture,
+    validate_development_csv_against_source_plan,
+)
 from .declarative_dev import MAX_DATA_BYTES, MAX_ROWS
 from .declarative_frozen import MAX_RECIPE_BYTES
 from ._referee_data import parse_recipe
@@ -177,6 +180,7 @@ def _child(pipe, config, state_dir, fixture_only):
         os.environ["HARNESS_ISOLATED_EVALUATOR_STORE_ID"] = final_ledger.store_id
         key = secrets.token_bytes(32)  # created ONLY inside hardened process
         receipt = None
+        source_plan = None
         confirmed = None
         _send(pipe, {"status": "ready", "non_dumpable": True, "core_dumps_disabled": True,
                      "fixture_only": fixture_only, "custody_mode": "app_owned_process"})
@@ -195,7 +199,8 @@ def _child(pipe, config, state_dir, fixture_only):
                 if (fixture_only and not all(synthetic)) or (not fixture_only and any(synthetic)):
                     raise ValueError("Fixture and actual source identities cannot be mixed.")
                 plan = dict(command["normalization"]); plan["columns"] = tuple(plan["columns"])
-                kwargs = dict(source=source, normalization=NormalizationPlan(**plan), intake_ledger=intake,
+                source_plan = NormalizationPlan(**plan)
+                kwargs = dict(source=source, normalization=source_plan, intake_ledger=intake,
                     pinned_source_binding_sha256=command["source_binding_sha256"], pinned_store_id=intake.store_id,
                     approved_publisher_host=command["approved_publisher_host"], evaluator_key=key,
                     sealed_destination=root / "source.sealed")
@@ -215,6 +220,10 @@ def _child(pipe, config, state_dir, fixture_only):
                 if authority.receipt != receipt or not authority.final_capable:
                     raise ValueError("App claim does not bind this evaluator source.")
                 development = _decode(command["development"], MAX_DATA_BYTES)
+                # For an explicitly registered numeric padding convention,
+                # fail closed on differently formatted DEV instead of missing
+                # a lexical duplicate at Final. Never rewrite admitted bytes.
+                validate_development_csv_against_source_plan(development, source_plan)
                 recipe = _decode(command["recipe"], MAX_RECIPE_BYTES)
                 model = _decode(command["model"], _MAX_MODEL)
                 baseline = None if command["baseline"] is None else _decode(command["baseline"], _MAX_BASELINE)

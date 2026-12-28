@@ -143,3 +143,59 @@ def test_reject_nontext_and_oversize_request_before_debit(tmp_path):
                 replace(context(), schema_json="")):
         assert transport.send(bad).status == "unsupported"
     assert transport.remaining_calls == 3 and not list((tmp_path/"mailbox").iterdir())
+
+
+@pytest.mark.parametrize("raw,reason", [('{"action":"wrong"}',"schema_invalid"),
+                                       ('{"action":"hold","action":"hold"}',"invalid_json")])
+def test_only_settled_split_wire_rejection_allows_fresh_plan(tmp_path, raw, reason):
+    from harness.assessment_worker import _relay_evidence
+
+    mailbox = tmp_path/"mailbox"; transport = provider(mailbox)
+    first_context = context("split_designer","FinalSplitPlanProposal")
+    path, req, result, diagnostic = _exchange(transport, mailbox, first_context, raw=raw)
+    assert result == TransportResult("rejected")
+    assert not diagnostic["research_response_eligible"]
+    assert transport.split_plan_rejection == (req["request_id"], reason)
+    assert transport.remaining_calls == 2
+    evidence = _relay_evidence(transport,first_context,None,rejected=transport.split_plan_rejection)
+    assert evidence == tuple((path.parent/name).read_bytes() for name in ("request.json","response.json","diagnostic.json"))
+    # Tampering is never equivalent to a verified validation rejection.
+    with pytest.raises(ValueError):
+        _relay_evidence(transport,first_context,"{}",rejected=transport.split_plan_rejection)
+    diagnostic_path = path.parent/"diagnostic.json"
+    write_atomic_bytes(diagnostic_path, json_bytes({**diagnostic, "response_sha256":"e"*64}))
+    with pytest.raises(ValueError):
+        _relay_evidence(transport,first_context,None,rejected=transport.split_plan_rejection)
+    write_atomic_bytes(diagnostic_path, evidence[2])
+    retry_context = replace(first_context, messages=(first_context.messages[0],("user","second invented request")))
+    renewed, _, completed, diag2 = _exchange(transport, mailbox, retry_context, seen=[path.parent.name])
+    assert completed == TransportResult("completed",'{"action":"hold"}')
+    assert renewed != path and transport.remaining_calls == 1
+    assert transport.split_plan_rejection is None and diag2["research_response_eligible"]
+    assert _relay_evidence(transport,retry_context,completed.output)
+
+
+def test_rejected_plan_cannot_unlock_another_role_or_accept_invalid_envelope(tmp_path):
+    mailbox = tmp_path/"mailbox"
+    transport = provider(mailbox)
+    plan = context("split_designer","FinalSplitPlanProposal")
+    _,_,result,_ = _exchange(transport,mailbox,plan,raw='{"action":"wrong"}')
+    assert result == TransportResult("rejected") and transport.remaining_calls==2
+    assert transport.send(context()).status=="unsupported" and transport.remaining_calls==0
+    assert len(list(mailbox.glob("*/request.json")))==1
+    mailbox2=tmp_path/"unbound";transport2=provider(mailbox2)
+    _,_,unbound,diag = _exchange(transport2,mailbox2,plan,mutate=lambda r:r.update(request_sha256="b"*64))
+    assert unbound == TransportResult("rejected")
+    assert diag["relay_status"]=="invalid_envelope"
+    assert transport2.split_plan_rejection is None and transport2.remaining_calls==0
+
+
+def test_split_wire_validation_unavailable_is_transport_failure(tmp_path, monkeypatch):
+    from harness.broker import dot_transport
+
+    monkeypatch.setattr(dot_transport, "_schema_status", lambda *args: "schema_validation_unavailable")
+    mailbox=tmp_path/"mailbox";transport=provider(mailbox)
+    _,_,result,diag=_exchange(transport,mailbox,context("split_designer","FinalSplitPlanProposal"))
+    assert result == TransportResult("rejected")
+    assert diag["schema_status"] == "schema_validation_unavailable"
+    assert transport.split_plan_rejection is None and transport.remaining_calls == 0

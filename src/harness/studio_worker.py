@@ -38,7 +38,8 @@ class _Stopped(RuntimeError):
 class _BudgetExhausted(_Stopped):
     def __init__(self, budget_status):
         self.budget_status = budget_status
-        resource = "작업 시간" if budget_status == "runtime_exhausted" else "토큰"
+        resource = {"runtime_exhausted": "작업 시간",
+                    "research_budget_exhausted": "연구 호출 수"}.get(budget_status, "토큰")
         super().__init__(f"남은 {resource} 한도로 다음 연구 단계를 진행하기 어려워 추가 AI 호출을 중단했어요.")
 
 
@@ -466,7 +467,7 @@ class _AssessmentSession(_Session):
         # rendered messages pass through the concrete transport.
         seconds, _ = self.remaining()
         if not self.transport.remaining_calls:
-            raise _Stopped("평가 연구 호출 수 한도에 도달했습니다.")
+            raise _BudgetExhausted("research_budget_exhausted")
         if context.is_recovery:
             self.publish(recoveries=self.state.get("recoveries", 0) + 1)
         request = replace(context, brief=False, timeout_seconds=min(seconds, context.timeout_seconds or seconds))
@@ -479,6 +480,7 @@ class _AssessmentSession(_Session):
                         llm_receipt={**self.state["llm_receipt"], "transport_status": result.status})
         self.check_cancel()
         if result.status != "completed":
+            self.publish(assessment_status="transport_failed", assessment_reason="transport_failed")
             error = _Stopped("평가 연구 응답을 확인하지 못해 추가 호출을 중단했습니다.")
             error.settled_result = result
             raise error
@@ -529,6 +531,87 @@ _ASSESSMENT_FAILURE_STAGES = frozenset({
     "consultation", "ontology", "design_package", "final_split_plan", "search", "freeze",
     "confirmation", "prefinal", "holdout", "publication", "unknown",
 })
+
+_ASSESSMENT_STAGE_LABELS = {
+    "bootstrap": "실행 준비", "intake_preflight": "입력 검증", "reserve_development": "개발 자료 등록",
+    "consultation_ontology": "상담·온톨로지", "consultation": "상담", "ontology": "온톨로지",
+    "design_package": "설계 자료 구성", "final_split_plan": "평가 계획 설계", "search": "모델 탐색",
+    "freeze": "모델 동결 선택", "confirmation": "Confirmation 평가", "prefinal": "최종 평가 결정",
+    "holdout": "최종 평가", "publication": "결과 발행",
+}
+
+# A stopped research decision and an unexpected technical exception are
+# distinct. Only static app-owned labels may be projected. They are NOT
+# evidence of scoring or permission to restart a consumed run.
+_RESEARCH_STAGES = frozenset({"consultation_ontology", "consultation", "ontology", "design_package",
+                             "final_split_plan", "search", "freeze", "prefinal"})
+_ASSESSMENT_STOP_STAGES = {
+    "evaluation_criteria_unresolved": frozenset({"final_split_plan"}),
+    "research_budget_exhausted": _RESEARCH_STAGES,
+    "runtime_exhausted": _RESEARCH_STAGES,
+    "transport_failed": _RESEARCH_STAGES,
+    "blocked_needs_data": frozenset({"consultation_ontology"}),
+    "declined": frozenset({"consultation_ontology"}),
+    "rule_first": frozenset({"consultation_ontology"}),
+    "search_only": frozenset({"search"}),
+    "needs_enrichment": frozenset({"search"}),
+    "hold": frozenset({"freeze", "prefinal"}),
+    "report": frozenset({"freeze", "prefinal"}),
+    "separate_study": frozenset({"freeze", "prefinal"}),
+}
+_ASSESSMENT_STOP_REASONS = {
+    "evaluation_criteria_unresolved": frozenset({
+        "unsupported_accepted_scope", "invalid_or_unsupported_llm_plan",
+        "invalid_registered_search_layout", "unsupported_registered_plan",
+        "plan_recovery_exhausted", "invalid_plan_wire_schema", "plan_injection_blocked",
+    }),
+}
+_ASSESSMENT_STOP_MESSAGES = {
+    "evaluation_criteria_unresolved": "실행 가능한 최종 평가 기준을 확정하지 못했어요.",
+    "unsupported_accepted_scope": "합의된 분석 범위를 현재 평가 도구가 지원하지 않아요.",
+    "invalid_or_unsupported_llm_plan": "연구 역할이 제출한 평가 계획을 실행 도구에서 검증하지 못했어요.",
+    "invalid_registered_search_layout": "등록된 분할 조건에서 유효한 개발 검증 구성을 만들 수 없었어요.",
+    "unsupported_registered_plan": "등록된 평가 계획의 조건을 현재 평가 도구가 지원하지 않아요.",
+    "plan_recovery_exhausted": "허용된 계획 재작성 횟수 내에 실행 가능한 평가 계획을 확정하지 못했어요.",
+    "invalid_plan_wire_schema": "연구 응답이 평가 계획의 입력 형식과 일치하지 않았어요.",
+    "plan_injection_blocked": "연구 응답이 계획 입력의 안전 검사를 통과하지 못했어요.",
+    "research_budget_exhausted": "허용된 연구 호출 수 한도로 다음 연구 단계를 진행할 수 없어요.",
+    "runtime_exhausted": "허용된 연구 시간 한도에 도달했어요.",
+    "transport_failed": "연구 응답을 확인하지 못해 작업을 중단했어요.",
+    "blocked_needs_data": "합의된 연구에 필요한 자료 조건을 충족하지 못했어요.",
+    "declined": "상담에서 분석 범위를 확정하지 않아 작업을 중단했어요.",
+    "rule_first": "상담에서 모델보다 규칙 기반 접근을 먼저 검토하기로 했어요.",
+    "search_only": "연구 역할이 탐색 결과만 보고하기로 했어요.",
+    "needs_enrichment": "연구 역할이 추가 자료나 연구가 필요하다고 판단했어요.",
+    "hold": "연구 역할이 다음 평가 단계로 진행하지 않기로 했어요.",
+    "report": "연구 역할이 현재 연구 결과만 보고하기로 했어요.",
+    "separate_study": "연구 역할이 별도 연구가 필요하다고 판단했어요.",
+}
+
+
+def public_assessment_stage(stage):
+    return stage if type(stage) is str and stage in _ASSESSMENT_FAILURE_STAGES else None
+
+
+def public_assessment_stage_label(stage):
+    return _ASSESSMENT_STAGE_LABELS.get(public_assessment_stage(stage))
+
+
+def public_assessment_stop(state):
+    """Bounded diagnostic-only projection, independent of evaluator authority."""
+    if type(state) is not dict:
+        return None
+    stage = public_assessment_stage(state.get("assessment_stage"))
+    status = state.get("assessment_status")
+    if type(status) is not str or stage not in _ASSESSMENT_STOP_STAGES.get(status, ()):
+        return None
+    reason = state.get("assessment_reason")
+    if type(reason) is not str or reason not in _ASSESSMENT_STOP_REASONS.get(status, ()):
+        reason = status
+    return {"stage": stage, "status": status, "reason": reason,
+            "message": (f"{_ASSESSMENT_STAGE_LABELS[stage]} 단계: {_ASSESSMENT_STOP_MESSAGES[reason]} "
+                        "이미 사용한 실행 권한은 다시 쓰지 않아요.")}
+
 # Class labels are fixed technical names. Unknown/custom exception names can
 # themselves contain data, so they do not become free-text diagnostics.
 _ASSESSMENT_FAILURE_KINDS = frozenset({
@@ -546,7 +629,7 @@ _ASSESSMENT_FAILURE_KINDS = frozenset({
 _ASSESSMENT_STAGE_STATES = frozenset({
     "running", "completed", "search_completed_for_assessment", "confirmation_committed",
     "assessment_completed", "failed", "unknown",
-})
+}) | frozenset(_ASSESSMENT_STOP_STAGES)
 
 
 def public_assessment_failure(diagnostic):
@@ -687,6 +770,12 @@ def run_assessment_studio_worker(project, claim, generation, *, run_assessment):
         # locals, source snippets or external/absolute paths. A technical
         # receipt is diagnostic only: it grants no retry or evaluation right.
         terminal = "cancelled" if (project / "cancel").exists() else "failed"
+        if (terminal == "failed" and type(error) is _BudgetExhausted
+                and error.budget_status in {"research_budget_exhausted", "runtime_exhausted"}):
+            # Intake/session exhaustion can raise before a normal stage result
+            # exists. Keep the actual bounded resource stop visible, without
+            # preserving exception text or consulting an evaluator.
+            state.update(assessment_status=error.budget_status, assessment_reason=error.budget_status)
         receipt = _assessment_failure_receipt(error, generation=generation,
             stage=state.get("assessment_stage"), stage_state=state.get("assessment_status"), terminal=terminal)
         recorded = False

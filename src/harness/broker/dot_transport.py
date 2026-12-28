@@ -101,7 +101,8 @@ class DotAgentMailboxTransport:
         return self._exchange(context, timeout=self._timeout, max_response_bytes=_MAX_RESPONSE_BYTES)
 
     def _exchange(self, context: RoleContext, *, timeout: float, max_response_bytes: int,
-                  dev_action: bool = False, cancelled=None, assessment_authority_sha256: str | None = None) -> TransportResult:
+                  dev_action: bool = False, cancelled=None, assessment_authority_sha256: str | None = None,
+                  on_split_plan_schema_rejection=None) -> TransportResult:
         try:
             self._mailbox.mkdir(mode=0o700, parents=True, exist_ok=True)
             parent = require_plain(self._mailbox)
@@ -158,6 +159,15 @@ class DotAgentMailboxTransport:
                 status = _schema_status(raw, schema)
                 self._record(folder, request_hash, "raw_response_received", response_sha256=sha256(raw.encode("utf-8")),
                              schema_status=status, **{response_eligibility_key: dev_action and status == "schema_valid"})
+                # A narrowly scoped assessment split-plan caller may record
+                # recoverable *validation* failure only after a bound envelope
+                # and its diagnostic have been written. Return rejected with
+                # no output exactly as before; never publish invalid role text.
+                if (assessment_authority_sha256 is not None and dev_action
+                        and (context.role, context.schema_name) == ("split_designer", "FinalSplitPlanProposal")
+                        and on_split_plan_schema_rejection is not None
+                        and status in ("schema_invalid", "invalid_json")):
+                    on_split_plan_schema_rejection(request_id, status)
                 # No provider token counts or attestations are available. The
                 # raw response remains in the dedicated DEV mailbox for audit;
                 # it cannot be used as an accepted research/design response.

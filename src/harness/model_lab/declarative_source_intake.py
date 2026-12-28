@@ -10,6 +10,7 @@ from dataclasses import asdict, dataclass
 import csv
 import hashlib
 import io
+import math
 import os
 from pathlib import Path
 import re
@@ -21,16 +22,21 @@ from urllib.request import Request, HTTPRedirectHandler, build_opener
 from harness.contracts.common import canonical_sha256
 from harness.source_intake_reservation import ApprovedSource, SourceIntakeLedger
 from harness._artifact_io import require_plain
-from .declarative_limits import MAX_COLS, MAX_DATA_BYTES, MAX_ROWS, validate_shape_bounds
+from .declarative_limits import MAX_COLS, MAX_DATA_BYTES, MAX_ROWS, validate_csv_bounds, validate_shape_bounds
 from .declarative_source_vault import seal_source, verify_vault_available
 
 # Nonempty str.splitlines() records, without allocating a list of every line.
 _WHITESPACE_LINES = re.compile(r"[^\r\n\v\f\x1c-\x1e\x85\u2028\u2029]+")
+# Explicit publisher-format option: every field is a decimal numeric literal,
+# possibly padded with ASCII spaces or horizontal tabs. Do not infer the
+# schema from values or convert them through floating point for serialization.
+_NUMERIC_TRIM_FORMAT = "csv_headerless_numeric_trim_ascii"
+_NUMERIC_LITERAL = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 
 
 @dataclass(frozen=True)
 class NormalizationPlan:
-    format: str                 # "csv_header", "csv_headerless", "whitespace_headerless", "csv_preamble_header"
+    format: str                 # approved CSV/whitespace source format, including explicit numeric trimming
     columns: tuple[str, ...]   # mechanically documented publisher column names
     expected_rows: int | None = None
     expected_raw_sha256: str | None = None  # publisher-published checksum, never guessed
@@ -43,7 +49,8 @@ class NormalizationPlan:
 
     def __post_init__(self):
         if (type(self.format) is not str
-                or self.format not in {"csv_header", "csv_headerless", "whitespace_headerless", "csv_preamble_header"}
+                or self.format not in {"csv_header", "csv_headerless", "whitespace_headerless", "csv_preamble_header",
+                                       _NUMERIC_TRIM_FORMAT}
                 or type(self.columns) is not tuple or not 0 < len(self.columns) <= MAX_COLS
                 or any(type(c) is not str or not c.strip() or len(c) > 1024 for c in self.columns)
                 or len(set(self.columns)) != len(self.columns)
@@ -79,6 +86,19 @@ class NormalizationPlan:
             for key in ("preamble_comment_prefix", "preamble_max_lines", "header_missing_leading"):
                 metadata.pop(key)
         return canonical_sha256({"schema_version": "publisher-normalization.v1", **metadata})
+
+
+def _trim_numeric_fields(row):
+    # Restrict normalization to this exact publicly documented padding
+    # convention. Other whitespace (including Unicode), missing values,
+    # arbitrary text, and embedded spaces/tabs are not numeric literals.
+    result = []
+    for cell in row:
+        value = cell.strip(" \t")
+        if not _NUMERIC_LITERAL.fullmatch(value) or not math.isfinite(float(value)):
+            raise ValueError("Numeric source requires nonempty finite ASCII decimal literals.")
+        result.append(value)
+    return result
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -180,14 +200,52 @@ def _normalize(raw, plan):
     emit(plan.columns, 0)
     count = 0
     for row in _source_records(raw, plan):
-        if not row: continue
+        if not row and plan.format != _NUMERIC_TRIM_FORMAT:
+            continue
         count += 1
         if len(row) != len(plan.columns) or any(len(x) > 1024 for x in row):
             raise ValueError("Source rows do not match the approved bounded schema.")
+        if plan.format == _NUMERIC_TRIM_FORMAT:
+            row = _trim_numeric_fields(row)
         emit(row, count)
     if not count or (plan.expected_rows is not None and count != plan.expected_rows):
         raise ValueError("Source row count differs from registered publisher metadata.")
     return target.getvalue()
+
+
+def normalize_development_csv(raw: bytes, plan: NormalizationPlan) -> bytes:
+    """Host-only normalization of already admitted development source bytes.
+
+    Choose the same documented format and columns for the separate evaluator
+    source plan (each may specify its own known row count/checksum). This
+    helper never acquires, opens, or releases held source data; that data uses
+    the identical normalizer only inside the authorized source-intake path.
+    """
+    if type(plan) is not NormalizationPlan:
+        raise ValueError("Explicit approved development normalization required.")
+    return _normalize(raw, plan)
+
+
+def validate_development_csv_against_source_plan(raw: bytes, source_plan: NormalizationPlan) -> None:
+    """Fail closed if admitted DEV did not follow the opt-in numeric convention.
+
+    Already admitted DEV must remain byte-identical for its registered
+    digests. Check decoded field values, not line-ending style (Studio
+    reserializes CSVs). This check has no held-source input or access. The
+    source plan's own row count/checksum apply only to its own body.
+    """
+    if type(source_plan) is not NormalizationPlan:
+        raise ValueError("Require the committed source normalization plan.")
+    if source_plan.format != _NUMERIC_TRIM_FORMAT:
+        return  # no change to earlier registered normalization contracts
+    validate_csv_bounds(raw)
+    with io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8-sig", newline="") as stream:
+        reader = csv.reader(stream, strict=True)
+        if next(reader, []) != list(source_plan.columns):
+            raise ValueError("Development header differs from the registered numeric source schema.")
+        for row in reader:
+            if _trim_numeric_fields(row) != row:
+                raise ValueError("Development values lack the registered numeric padding normalization.")
 
 
 def _store_sealed(path, artifact):

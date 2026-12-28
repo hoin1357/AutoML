@@ -41,6 +41,17 @@ _BASELINE_FIXTURE_CAPABILITY = "synthetic_named_baseline_v1"
 _BASELINE_APP_CAPABILITY = "app_owned_named_baseline_v1"
 
 
+def _registered_fold_ids(n_splits):
+    return [f"fold-{i}" for i in range(1, n_splits + 1)]
+
+
+_SCREEN_FOLD_ID_GUIDANCE = (
+    f"screen_fold_ids must be a nonempty list of distinct exact Search fold IDs "
+    f"from fold-1 through fold-{MAX_FOLDS}, using a hyphen (not an underscore). "
+    "With n_splits=N, only fold-1 through fold-N are valid; no aliases or normalization."
+)
+
+
 class AssessmentCriterion(Contract):
     mode: Literal["absolute", "named_baseline_gain"]
     metric_id: _Metric
@@ -116,7 +127,10 @@ class FinalSplitPlanProposal(Contract):
     split_mode: _StaticSplit
     n_splits: int = Field(ge=2, le=MAX_FOLDS)
     confirmation_fraction: float = Field(ge=.1, le=.4)
-    screen_fold_ids: list[str] = Field(min_length=1, max_length=MAX_FOLDS)
+    screen_fold_ids: list[str] = Field(
+        min_length=1, max_length=MAX_FOLDS, description=_SCREEN_FOLD_ID_GUIDANCE,
+        json_schema_extra={"items": {"type": "string", "enum": _registered_fold_ids(MAX_FOLDS)}},
+    )
     final_fit_scope: _StaticFit
     assessment_criterion: AssessmentCriterion
     rationale: str = Field(min_length=1, max_length=1500)
@@ -132,9 +146,11 @@ class FinalSplitPlanProposal(Contract):
 
     @model_validator(mode="after")
     def valid_fold_ids(self):
-        if (not self.rationale.strip() or len(set(self.screen_fold_ids)) != len(self.screen_fold_ids)
-                or not set(self.screen_fold_ids) <= {f"fold-{i}" for i in range(1, self.n_splits + 1)}):
-            raise ValueError("Select distinct registered Search fold IDs and explain the plan.")
+        if not self.rationale.strip():
+            raise ValueError("Explain the plan.")
+        if (len(set(self.screen_fold_ids)) != len(self.screen_fold_ids)
+                or not set(self.screen_fold_ids) <= set(_registered_fold_ids(self.n_splits))):
+            raise ValueError(_SCREEN_FOLD_ID_GUIDANCE)
         return self
 
 
@@ -345,6 +361,7 @@ def compile_final_split_plan(plan, package, base_config, authority):
 
 _FINAL_INSTRUCTION = """You are the app's independent split planning role for a future static final evaluation.
 Choose explicit registered static splits, final training scope and pre-search assessment criterion within the accepted scope. Do not invent customer consent, overwrite agreed metrics, thresholds, comparison IDs, excluded predictors or validation boundaries. Where explicitly delegated, choose a reasoned research criterion and describe its limit; it does not become a customer business requirement. The app never chooses a criterion for you.
+""" + _SCREEN_FOLD_ID_GUIDANCE + """
 For this request, capabilities.current_judge_criterion_modes lists the explicitly configured planning capabilities. An absolute primary score criterion uses at_most for errors and at_least for higher-is-better metrics. Named baseline gain means a directed improvement strictly greater than zero and at least the explicit margin over the exact selected rule; no strongest-rule selection. It is available only with an explicitly configured named-baseline evaluator capability. Fixture and actual app-owned modes are distinct. development_excluding_confirmation is the only supported final training scope; search_only is a typed future choice. Preserve unsupported requirements if agreed, never substitute a different choice to force a pass. No scoring, data retrieval, production or execution authority follows from this proposal.
 Use aggregate structural metadata only. No row values, assessment labels, paths, code or model artifacts. Never choose thresholds from Confirmation or Holdout outcomes. Return one closed JSON proposal."""
 

@@ -139,3 +139,57 @@ def test_unrecognised_evaluator_codes_are_not_projected():
     assert error.error_code=="evaluator_protocol_failed" and error.ledger_status=="unknown"
     assert _PRIVATE not in str(error) and _PRIVATE not in json.dumps(error.envelope())
     assert EvaluatorProcessFailure.from_envelope({**error.envelope(),"raw":_PRIVATE},"final").error_code=="evaluator_protocol_failed"
+
+
+def _fixture_plan_stop(*, project, claim, session):
+    # The app returned a known unsupported-plan outcome, not an exception
+    # containing a copied role response or private source detail.
+    session.publish(assessment_stage="final_split_plan", assessment_status="evaluation_criteria_unresolved",
+                    assessment_reason="unsupported_registered_plan", limitations=[_PRIVATE])
+    return 1
+
+
+def _fixture_budget_stop(*, project, claim, session):
+    from harness.studio_worker import _BudgetExhausted
+    session.publish(assessment_stage="consultation_ontology", assessment_status="running")
+    raise _BudgetExhausted("research_budget_exhausted")
+
+
+@pytest.mark.parametrize("entrypoint,stage,status,reason,text", [
+    (_fixture_plan_stop, "final_split_plan", "evaluation_criteria_unresolved",
+        "unsupported_registered_plan", "지원하지"),
+    (_fixture_budget_stop, "consultation_ontology", "research_budget_exhausted",
+        "research_budget_exhausted", "연구 호출 수"),
+])
+def test_actual_studio_child_stop_has_safe_stage_and_resource_or_plan_reason(
+        tmp_path, monkeypatch, entrypoint, stage, status, reason, text):
+    registry, receipt, custody = _stores(tmp_path)
+    with _start_client(tmp_path, monkeypatch, registry=registry,
+                       launcher=assessment_launcher(entrypoint)) as client:
+        ident, _, staged = _draft(client, tmp_path)
+        handle = _register(registry, receipt, custody, ident, staged)
+        assert client.post("/api/projects", json=_body(ident, handle)).status_code == 200
+        folder = tmp_path / "projects" / ident
+        end = time.monotonic() + 15
+        while time.monotonic() < end:
+            state = json.loads((folder / "state.json").read_text())
+            if state.get("status") == "failed" and state.get("ended"):
+                break
+            time.sleep(.05)
+        else:
+            pytest.fail("Synthetic worker did not persist its terminal research stop.")
+        path = "/api/projects/" + ident
+        response = client.get(path)
+        view = response.json()
+        assert view["assessment_stage"] == state["assessment_stage"] == stage
+        assert view["assessment_status"] == state["assessment_status"] == status
+        assert view["assessment_reason"] == state["assessment_reason"] == reason
+        assert view["status"] == "failed" and text in view["error"]
+        assert view["evaluation_attempt"] is None and not view["report"] and not view["can_resume"]
+        assert not view["official_evaluation"] and not view["official_evaluation_authorized"] and not view["can_predict"]
+        events = client.get(path + "/events").text
+        assert reason in events and _PRIVATE not in response.text and _PRIVATE not in events
+        assert receipt.source.locator not in response.text and receipt.source.locator not in events
+        assert registry.public_status(handle)["status"] == "claimed"
+        assert client.post(path+"/retry").status_code == 409 and client.post(path+"/resume").status_code == 409
+        assert client.post("/api/projects", json=_body(ident, handle)).status_code in (404,409)

@@ -654,9 +654,25 @@ def _assessment_details(meta, state, *, folder=None, verified_publication=None):
     profile = meta.get("profile", {})
     public["profile"] = {name: profile[name] for name in ("id", "filename", "columns", "rows", "warnings", "dates", "ids")
                          if name in profile}
-    from .studio_worker import public_assessment_failure
+    from .studio_worker import (public_assessment_failure, public_assessment_stage,
+                               public_assessment_stage_label, public_assessment_stop)
     failure = (public_assessment_failure(state.get("diagnostic"))
                if worker_status in ("failed", "cancelled") else None)
+    stage = public_assessment_stage(state.get("assessment_stage"))
+    if failure is not None:
+        stage = failure["stage"]
+    stop = public_assessment_stop(state) if worker_status == "failed" else None
+    if (stop is not None and failure is not None
+            and (failure["stage"] != stop["stage"] or failure["kind"] not in ("_Stopped", "_BudgetExhausted"))):
+        # Do not disguise a technical exception as a prior research decision.
+        stop = None
+    error = ("실행은 끝났지만 검증된 평가 결과는 아직 없습니다." if worker_status == "completed" else
+             "평가 작업을 시작하거나 확인하지 못했습니다. 이미 사용한 실행 권한은 다시 쓰지 않아요." if status == "failed" else "")
+    if stop is not None:
+        assessment_status, error = stop["status"], stop["message"]
+    elif worker_status == "failed" and public_assessment_stage_label(stage) is not None:
+        error = (f"{public_assessment_stage_label(stage)} 단계에서 작업이 중단됐어요. "
+                 "이미 사용한 실행 권한은 다시 쓰지 않아요.")
     # The only model-authored browser message is the exact displayed question
     # reconstructed from the current verified consultation receipt. Never merge
     # arbitrary worker state or expose a private claim or source locator.
@@ -674,14 +690,14 @@ def _assessment_details(meta, state, *, folder=None, verified_publication=None):
             status, assessment_status = "running", "consultation_card_unverified"
     view = {**public, "provider": "dot-assessment-research-mailbox", "execution_kind": "trusted_declarative_assessment",
             "assessment_mode": True, "assessment_status": assessment_status, "worker_status": worker_status,
+            "assessment_stage": stage, "assessment_reason": stop["reason"] if stop is not None else None,
             "assessment_verified": False, "official_evaluation_authorized": False,
             "provider_verified": False, "usage_available": False, "usage_missing": True,
             "usage_accounting": "unknown", "tokens": 0, "total_tokens": None, "known_provider_tokens": 0,
             "provider_cost": None, "cost": None, "max_tokens": None, "input_price": None, "output_price": None,
             "status": status, "messages": messages, "assessment_card": card, "assessment_failure": failure,
             "turn": card["turn"] if card else 0, "offer": bool(card and card["kind"] == "scope_offer"),
-            "error": ("실행은 끝났지만 검증된 평가 결과는 아직 없습니다." if worker_status == "completed" else
-                      "평가 작업을 시작하거나 확인하지 못했습니다. 이미 사용한 실행 권한은 다시 쓰지 않아요." if status == "failed" else ""),
+            "error": error,
             "progress": {"status": status, "stages": {}}, "report": False, "can_predict": False,
             "evaluation_attempt": None, "can_review_prediction": False, "prediction_guidance": None,
             "reference_only": False, "can_forecast": False, "public_research_summary": None, "can_resume": False,
@@ -734,6 +750,8 @@ def _assessment_details(meta, state, *, folder=None, verified_publication=None):
                 "report", "assessment_prediction_available", "fixture_prediction_available", "report_formats",
                 "predictions", "assessment_result"):
         view[key] = publication[key]
+    # A verified committed publication supersedes any unverified stop reason.
+    view.update(assessment_stage="publication", assessment_reason=None)
     if native:
         view["evaluation_attempt"] = "score_recorded"
     if worker_status in ("completed", "failed", "cancelled"):
