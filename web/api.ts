@@ -26,7 +26,7 @@ type Result = {status?:string, primary_metric?:string, score?:number, baseline_s
 type Stage = {status:string, evaluation_status?:string, turns?:number, screen_attempts?:number, candidate_attempts?:number}
 export type AssessmentCard = {generation:string,turn:number,card_sha256:string,kind:'scope_offer'|'question',text:string}
 export type Project = Summary & {
-  assessment_source_kind?:'combined-source-derived'|'separate-publisher-holdout', assessment_source_rows?:{full:number,development:number,outer_holdout:number},
+  assessment_source_kind?:'combined-source-derived'|'separate-publisher-holdout'|'temporal-publisher-separated'|'retrospective-archive-derived', claim_scope?:'retrospective_same_period_archive', assessment_source_rows?:{full:number,development:number,outer_holdout:number},
   assessment_mode?:boolean, assessment_card?:AssessmentCard|null, assessment_verified?:boolean, fixture_only?:boolean, synthetic?:boolean, official_evaluation?:boolean, fixture_prediction_available?:boolean, assessment_prediction_available?:boolean, assessment_result?:{metric_id:string,rows:number,score:number,baseline_score?:number|null,passed:boolean}, report_formats?:string[],
   // Only projects created by the previous local XGBoost workflow use these fields.
   large?:boolean, stage_message?:string, advice?:string,
@@ -89,7 +89,7 @@ export const isAssistedProject=(job:Pick<Project,'provider'>)=>job.provider==='a
 export function providerLabel(provider:string){
   if(provider==='openai')return 'OpenAI API'
   if(provider==='codex-cli')return 'Codex CLI'
-  if(provider==='dot-assessment-research-mailbox')return 'Dot 연구 중계 · 제공자 및 사용량 미확인'
+  if(provider==='dot-assessment-research-mailbox'||provider==='dot-archive-research-mailbox'||provider==='dot-temporal-research-mailbox')return 'Dot 연구 중계 · 제공자 및 사용량 미확인'
   if(provider==='dot-dev-mailbox')return 'Dot DEV 중계 · 제공자 및 사용량 미확인'
   if(provider==='agent-assisted-replay')return '보조 검증 · 실제 제공자 호출 없음'
   return '연결 방식 미확인'

@@ -287,6 +287,19 @@ def _known_source_keys(authority):
     # Source lineage and actual body identities only. Planning, recipe,
     # descriptor, envelope, model and other metadata hashes are not data
     # identities and must never cause a cross-project collision.
+    if type(authority) not in (AssessmentHostAuthority,CombinedAssessmentHostAuthority):
+        # Later source kinds share only the collision index, never the
+        # static claim/model/receipt dispatch. Read their exact typed lineage
+        # without assigning a new family or treating a proof as a ticket.
+        from .model_lab.declarative_temporal_contracts import TemporalHostAuthority
+        from .model_lab.declarative_temporal_receipt import temporal_known_source_keys
+        from .model_lab.declarative_archive_contracts import ArchiveHostAuthority
+        from .model_lab.declarative_archive_receipt import archive_known_source_keys
+        if type(authority) is TemporalHostAuthority:
+            return temporal_known_source_keys(authority.final_binding,dev_receipt=authority.dev_receipt)
+        if type(authority) is ArchiveHostAuthority:
+            return archive_known_source_keys(authority.receipt)
+        raise ValueError("Unsupported stored source authority version.")
     receipt = authority.receipt
     held = authority.holdout_sha256 if type(authority) is CombinedAssessmentHostAuthority else receipt.normalized_sha256
     keys = receipt.source._keys()
@@ -307,6 +320,12 @@ def _read_stored_authority(row):
             raise ValueError
         if doc.get("schema_version") == _AUTHORITY_SCHEMA:
             stored = combined_authority_from_json(encoded)
+        elif doc.get("schema_version") == "prospective-temporal-assessment-host.v3":
+            from .model_lab.declarative_temporal_contracts import _stored_temporal
+            return _stored_temporal(row)[0]
+        elif doc.get("schema_version") == "prospective-archive-assessment-host.v4":
+            from .model_lab.declarative_archive_contracts import _stored_archive
+            return _stored_archive(row)[0]
         elif "schema_version" not in doc:
             # The existing separated v1 canonical format has no explicit
             # schema field in its stored JSON. Do not modify its parser.

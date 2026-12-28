@@ -118,6 +118,12 @@ def _is_temporal_assessment(meta):
             and meta.get("provider") == "dot-temporal-research-mailbox")
 
 
+def _is_archive_assessment(meta):
+    return (meta.get("archive_assessment") is True and meta.get("assessment_mode") is True
+            and meta.get("execution_kind") == "trusted_archive_assessment"
+            and meta.get("provider") == "dot-archive-research-mailbox")
+
+
 def _dot_dev_settings(body: Start, profile: dict):
     """Validate the app's explicit DEV-only launch before claiming the draft."""
     if body.dot_dev is None:
@@ -734,6 +740,9 @@ def _assessment_details(meta, state, *, folder=None, verified_publication=None):
     if _is_temporal_assessment(meta):
         view.update(provider="dot-temporal-research-mailbox",execution_kind="trusted_temporal_fixture_assessment",
                     fixture_only=True,synthetic=True)
+    if _is_archive_assessment(meta):
+        view.update(provider="dot-archive-research-mailbox",execution_kind="trusted_archive_assessment",
+                    study_mode="retrospective_same_period_archive",can_forecast=False)
     # Explicit host verifier only; never infer a measurement or authorization
     # from worker state or files. Keep native and synthetic receipts distinct.
     publication = verified_publication
@@ -790,6 +799,10 @@ def _assessment_details(meta, state, *, folder=None, verified_publication=None):
         view["assessment_source_kind"] = source_kind
     elif source_kind == "temporal-publisher-separated" and source_rows is None and _is_temporal_assessment(meta) and fixture:
         view["assessment_source_kind"] = source_kind
+    elif (source_kind == "retrospective-archive-derived" and source_rows is None and _is_archive_assessment(meta)
+            and publication.get("claim_scope")=="retrospective_same_period_archive"):
+        view.update(assessment_source_kind=source_kind,study_mode="retrospective_same_period_archive",
+                    claim_scope="retrospective_same_period_archive")
     elif source_kind is not None or source_rows is not None:
         return view
     for key in ("assessment_verified", "assessment_status", "fixture_only", "synthetic", "official_evaluation",
@@ -809,12 +822,18 @@ def _assessment_details(meta, state, *, folder=None, verified_publication=None):
     return view
 
 
-def _details(folder, assessment_publication=None, temporal_publication=None):
+def _details(folder, assessment_publication=None, temporal_publication=None, archive_publication=None):
     meta, state = _status(folder)
     if _is_assessment(meta):
         from .studio_assessment_publication import AssessmentPublication
         publication = None
-        if _is_temporal_assessment(meta):
+        if _is_archive_assessment(meta):
+            if archive_publication is not None:
+                from .studio_archive_publication import ArchivePublication
+                if type(archive_publication) is ArchivePublication:
+                    with suppress(OSError,ArtifactIntegrityError,ValueError,KeyError,TypeError):
+                        publication=archive_publication.details(folder.name)
+        elif _is_temporal_assessment(meta):
             if temporal_publication is not None:
                 from .studio_temporal_publication import TemporalFixturePublication
                 if type(temporal_publication) is TemporalFixturePublication:
@@ -937,11 +956,12 @@ def _finish_interrupted_report(folder):
 class RunSupervisor:
     """Keep one watcher per live generation, including workers surviving an app restart."""
 
-    def __init__(self, lock, in_use, settings, projects, assessment_publication=None, temporal_publication=None):
+    def __init__(self, lock, in_use, settings, projects, assessment_publication=None, temporal_publication=None, archive_publication=None):
         self.lock, self.in_use = lock, in_use
         self.settings, self.projects = settings, projects
         self.assessment_publication = assessment_publication
         self.temporal_publication = temporal_publication
+        self.archive_publication = archive_publication
         self.watching = {}
 
     def watch(self, folder, process):
@@ -1029,14 +1049,14 @@ class RunSupervisor:
         return data
 
     def details(self, folder):
-        if self.assessment_publication is None and self.temporal_publication is None:
+        if self.assessment_publication is None and self.temporal_publication is None and self.archive_publication is None:
             return self.visible(folder, _details)
-        return self.visible(folder, lambda project: _details(project, self.assessment_publication, self.temporal_publication))
+        return self.visible(folder, lambda project: _details(project, self.assessment_publication, self.temporal_publication, self.archive_publication))
 
 
 def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
                assessment_registry=None, assessment_launcher=None, assessment_publication=None, combined_admission=None,
-               temporal_admission=None, temporal_publication=None):
+               temporal_admission=None, temporal_publication=None, archive_admission=None, archive_publication=None):
     # No default host or evaluator: CLI, native and ordinary DEV launch have
     # no assessment authority. Only a trusted host explicitly injecting both
     # dependencies can claim a handle. The callback owns registration of the
@@ -1063,6 +1083,18 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
         if (type(temporal_publication) is not TemporalFixturePublication
                 or (temporal_admission is not None and temporal_publication.registry is not temporal_admission.registry)):
             raise ValueError("Require fixture-only temporal publication bound to its registry.")
+    if archive_admission is not None:
+        from .archive_admission_runtime import ArchiveAdmissionRuntime
+        if (type(archive_admission) is not ArchiveAdmissionRuntime
+                or archive_admission.private_root.resolve().is_relative_to(storage.resolve())
+                or storage.resolve().is_relative_to(archive_admission.private_root.resolve())
+                or (assessment_registry is not None and archive_admission.registry is not assessment_registry)):
+            raise ValueError("Require private, explicitly approved archive admission outside Studio storage.")
+    if archive_publication is not None:
+        from .studio_archive_publication import ArchivePublication
+        if (type(archive_publication) is not ArchivePublication
+                or (archive_admission is not None and archive_publication.registry is not archive_admission.registry)):
+            raise ValueError("Require archive publication bound to its approved registry.")
     session = secrets.token_urlsafe(32)
     drafts = storage / ".drafts"
     drafts.mkdir(exist_ok=True)
@@ -1116,7 +1148,8 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
                 return JSONResponse({"detail": "시작 창의 주소로 다시 열어 주세요."}, 401)
             if (request.method == "POST" and (path.startswith("/api/combined-sources/") or
                     path.startswith("/api/combined-admissions/") or path.startswith("/api/temporal-sources/") or
-                    path.startswith("/api/temporal-admissions/")) and int(length) > 32_768):
+                    path.startswith("/api/temporal-admissions/") or path.startswith("/api/archive-sources/") or
+                    path.startswith("/api/archive-admissions/")) and int(length) > 32_768):
                 return JSONResponse({"detail":"자료 설명과 명시적 동의만 전송할 수 있어요."}, 400)
             if request.method == "POST" and int(length) > 71_000_000:
                 if not re.fullmatch(r"/api/projects/[a-f0-9]{32}/predict", path):
@@ -1276,7 +1309,7 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
                               "status": public_status})
         return sorted(items, key=lambda r: r["created"], reverse=True)
 
-    supervisor = RunSupervisor(lock, in_use, conn.settings, projects, assessment_publication, temporal_publication)
+    supervisor = RunSupervisor(lock, in_use, conn.settings, projects, assessment_publication, temporal_publication, archive_publication)
     supervisor.reattach(storage)
 
     def start_assessment(body: Start, draft, profile, *, combined_launcher=None):
@@ -1392,7 +1425,8 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
         try:
             with lock:
                 if (any(p["status"] in ("running","recovering") for p in projects())
-                        or (temporal_admission is not None and temporal_admission.active())):
+                        or (temporal_admission is not None and temporal_admission.active())
+                        or (archive_admission is not None and archive_admission.active())):
                     raise ValueError("Another project is processing.")
                 return combined_admission.begin(handle, name=body.name, message=body.message,
                     research_mode=body.research_mode, consent=body.consent, stage_and_start=_stage_start_combined)
@@ -1436,7 +1470,8 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
         try:
             with lock:
                 if (any(p["status"] in ("running","recovering") for p in projects())
-                        or (combined_admission is not None and combined_admission.active())):
+                        or (combined_admission is not None and combined_admission.active())
+                        or (archive_admission is not None and archive_admission.active())):
                     raise ValueError("Another project is processing.")
                 return temporal_admission.begin(handle,name=body.name,message=body.message,
                     research_mode=body.research_mode,consent=body.consent,stage_and_start=_stage_start_temporal)
@@ -1455,6 +1490,45 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
         try:return temporal_admission.cancel(ident)
         except Exception:raise HTTPException(409,"시계열 합성 접수 상태를 확인하세요.") from None
 
+    def _stage_start_archive(prepared):
+        with lock:
+            # Private evaluator Search-only delivery; no normal upload/draft.
+            archive_admission.stage_and_launch(storage,prepared,supervisor)
+
+    @app.get("/api/archive-sources")
+    def archive_sources():
+        if archive_admission is None:
+            return {"enabled":False,"sources":[]}
+        try:return {"enabled":True,"sources":archive_admission.cards()}
+        except Exception:return {"enabled":False,"sources":[]}
+
+    @app.post("/api/archive-sources/{handle}/start")
+    def archive_source_start(handle:str,body:CombinedStart):
+        if archive_admission is None:
+            raise HTTPException(409,"승인된 회고적 시계열 연결이 준비되지 않았습니다.")
+        try:
+            with lock:
+                if (any(p["status"] in ("running","recovering") for p in projects())
+                        or (combined_admission is not None and combined_admission.active())
+                        or (temporal_admission is not None and temporal_admission.active())):
+                    raise ValueError("Another project is processing.")
+                return archive_admission.begin(handle,name=body.name,message=body.message,
+                    research_mode=body.research_mode,consent=body.consent,stage_and_start=_stage_start_archive)
+        except Exception:
+            raise HTTPException(409,"승인된 회고적 시계열 자료와 연구 범위를 확인하세요. 이미 사용한 접수는 재시작하지 않아요.") from None
+
+    @app.get("/api/archive-admissions/{ident}")
+    def archive_admission_status(ident:str):
+        if archive_admission is None:raise HTTPException(404,"회고적 시계열 접수를 찾지 못했습니다.")
+        try:return archive_admission.status(ident)
+        except Exception:raise HTTPException(404,"회고적 시계열 접수를 찾지 못했습니다.") from None
+
+    @app.post("/api/archive-admissions/{ident}/cancel")
+    def archive_admission_cancel(ident:str):
+        if archive_admission is None:raise HTTPException(404,"회고적 시계열 접수를 찾지 못했습니다.")
+        try:return archive_admission.cancel(ident)
+        except Exception:raise HTTPException(409,"회고적 시계열 접수 상태를 확인하세요.") from None
+
     @app.post("/api/projects")
     def start(body: Start):
         if not body.consent or not body.message.strip() or not body.name.strip():
@@ -1464,6 +1538,8 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
                 raise HTTPException(409, "승인된 단일 원본 접수를 처리 중이에요.")
             if temporal_admission is not None and temporal_admission.active():
                 raise HTTPException(409,"승인된 시계열 합성 접수를 처리 중이에요.")
+            if archive_admission is not None and archive_admission.active():
+                raise HTTPException(409,"승인된 회고적 시계열 접수를 처리 중이에요.")
             if body.assessment_handle is not None and (assessment_registry is None or assessment_launcher is None):
                 raise HTTPException(409, "별도로 승인된 평가 연결이 아직 준비되지 않았습니다.")
             draft = _checked(drafts, body.draft)
@@ -1693,7 +1769,8 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
             from urllib.parse import quote
             from fastapi.responses import Response
 
-            publication_service=temporal_publication if _is_temporal_assessment(meta) else assessment_publication
+            publication_service=(archive_publication if _is_archive_assessment(meta) else
+                temporal_publication if _is_temporal_assessment(meta) else assessment_publication)
             if publication_service is None:
                 raise HTTPException(404, "검증된 평가 결과가 아직 없습니다.")
             with use_project(ident):
@@ -1767,7 +1844,8 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
     def run_prediction(folder, *, file=None, selection=None):
         meta=read_json(folder/"meta.json")
         if _is_assessment(meta):
-            publication_service=temporal_publication if _is_temporal_assessment(meta) else assessment_publication
+            publication_service=(archive_publication if _is_archive_assessment(meta) else
+                temporal_publication if _is_temporal_assessment(meta) else assessment_publication)
             if selection is not None or file is None:
                 raise HTTPException(409, "검증된 평가의 입력 양식에 맞는 CSV 파일을 첨부하세요.")
             if publication_service is None:

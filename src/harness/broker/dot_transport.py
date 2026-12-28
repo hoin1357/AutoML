@@ -30,6 +30,7 @@ _MAX_RESPONSE_BYTES = 2_000_000
 # Only app roles used before private candidate confirmation. The report role
 # can describe DEV evidence, but cannot authorize deployment or prediction.
 _TEMPORAL_RESEARCH_SCHEMAS = frozenset({"TemporalResearchMethodProposal","TemporalSearchTurn","TemporalFreezeChoice","TemporalFinalChoice"})
+_ARCHIVE_RESEARCH_SCHEMAS = frozenset({"ArchiveConsultationChoice","ArchiveOntologyChoice","ArchiveSearchTurn","ArchiveFreezeChoice","ArchiveFinalChoice"})
 _DEV_ACTION_ROLES = frozenset({"consultation", "ontology_preview", "ontology", "ontology_search_eda",
                                "split_designer", "model_design", "customer_report"})
 
@@ -98,7 +99,8 @@ class DotAgentMailboxTransport:
     def send(self, context: RoleContext) -> TransportResult:
         if (self._used or context.role not in _DEV_ROLES
                 or context.schema_name in {"CombinedSourceAdmissionProposal", "TemporalFinalPlanProposal"}
-                or context.schema_name in _TEMPORAL_RESEARCH_SCHEMAS):
+                or context.schema_name in _TEMPORAL_RESEARCH_SCHEMAS
+                or context.schema_name == "ArchiveAdmissionProposal" or context.schema_name in _ARCHIVE_RESEARCH_SCHEMAS):
             return TransportResult("unsupported")
         self._used = True
         return self._exchange(context, timeout=self._timeout, max_response_bytes=_MAX_RESPONSE_BYTES)
@@ -109,13 +111,19 @@ class DotAgentMailboxTransport:
                   on_combined_plan_settlement=None, temporal_planning_authority_sha256: str | None = None,
                   on_temporal_plan_settlement=None, temporal_planning_deadline_monotonic: float | None = None,
                   temporal_research_authority_sha256: str | None = None, on_temporal_research_settlement=None,
-                  temporal_research_deadline_monotonic: float | None = None) -> TransportResult:
+                  temporal_research_deadline_monotonic: float | None = None,
+                  archive_planning_authority_sha256: str | None = None, on_archive_plan_settlement=None,
+                  archive_planning_deadline_monotonic: float | None = None,
+                  archive_research_authority_sha256: str | None = None, on_archive_research_settlement=None,
+                  archive_research_deadline_monotonic: float | None = None) -> TransportResult:
         try:
             # This new schema is never part of the ordinary DEV/assessment
             # protocol, even when a generic role name happens to be allowed.
             if ((context.schema_name == "CombinedSourceAdmissionProposal" and combined_planning_authority_sha256 is None)
                     or (context.schema_name == "TemporalFinalPlanProposal" and temporal_planning_authority_sha256 is None)
-                    or (context.schema_name in _TEMPORAL_RESEARCH_SCHEMAS and temporal_research_authority_sha256 is None)):
+                    or (context.schema_name in _TEMPORAL_RESEARCH_SCHEMAS and temporal_research_authority_sha256 is None)
+                    or (context.schema_name=="ArchiveAdmissionProposal" and archive_planning_authority_sha256 is None)
+                    or (context.schema_name in _ARCHIVE_RESEARCH_SCHEMAS and archive_research_authority_sha256 is None)):
                 return TransportResult("unsupported")
             # A separate opt-in wire binding only for the metadata-only
             # combined planning relay. It is never an assessment claim.
@@ -162,6 +170,41 @@ class DotAgentMailboxTransport:
                     return TransportResult("rejected")
                 if temporal_research_deadline_monotonic<=monotonic():
                     return TransportResult("timeout")
+            if archive_planning_authority_sha256 is not None:
+                # Only the new inactive metadata-only archive relay can
+                # publish this distinct wire; no change to prior protocols.
+                from .dot_archive_planning_transport import DotArchivePlanningTransport
+
+                if (type(self) is not DotArchivePlanningTransport
+                        or not self._is_app_dispatch(context, archive_planning_authority_sha256)
+                        or assessment_authority_sha256 is not None or combined_planning_authority_sha256 is not None
+                        or temporal_planning_authority_sha256 is not None or temporal_research_authority_sha256 is not None
+                        or archive_research_authority_sha256 is not None
+                        or not dev_action or (context.role, context.schema_name) != ("split_designer","ArchiveAdmissionProposal")
+                        or type(archive_planning_authority_sha256) is not str
+                        or not re.fullmatch(r"[a-f0-9]{64}", archive_planning_authority_sha256)
+                        or not callable(on_archive_plan_settlement)
+                        or type(archive_planning_deadline_monotonic) not in (int,float)
+                        or not math.isfinite(archive_planning_deadline_monotonic)):
+                    return TransportResult("rejected")
+                if archive_planning_deadline_monotonic <= monotonic():
+                    return TransportResult("timeout")
+            if archive_research_authority_sha256 is not None:
+                from .dot_archive_research_transport import DotArchiveResearchTransport, ARCHIVE_RESEARCH_ROLES
+                if (type(self) is not DotArchiveResearchTransport
+                        or not self._is_app_dispatch(context, archive_research_authority_sha256)
+                        or assessment_authority_sha256 is not None or combined_planning_authority_sha256 is not None
+                        or temporal_planning_authority_sha256 is not None or temporal_research_authority_sha256 is not None
+                        or archive_planning_authority_sha256 is not None or not dev_action
+                        or (context.role,context.schema_name) not in ARCHIVE_RESEARCH_ROLES
+                        or type(archive_research_authority_sha256) is not str
+                        or not re.fullmatch(r"[a-f0-9]{64}",archive_research_authority_sha256)
+                        or not callable(on_archive_research_settlement)
+                        or type(archive_research_deadline_monotonic) not in (int,float)
+                        or not math.isfinite(archive_research_deadline_monotonic)):
+                    return TransportResult("rejected")
+                if archive_research_deadline_monotonic<=monotonic():
+                    return TransportResult("timeout")
             self._mailbox.mkdir(mode=0o700, parents=True, exist_ok=True)
             parent = require_plain(self._mailbox)
             # No silent use of a shared/group/world-accessible POSIX mailbox.
@@ -197,14 +240,27 @@ class DotAgentMailboxTransport:
                 body.update(relay_scope="temporal_research_only",
                             temporal_research_authority_sha256=temporal_research_authority_sha256)
                 response_eligibility_key = "research_response_eligible"
+            if archive_planning_authority_sha256 is not None:
+                body.update(relay_scope="archive_planning_only",
+                            archive_planning_authority_sha256=archive_planning_authority_sha256)
+                response_eligibility_key = "research_response_eligible"
+            if archive_research_authority_sha256 is not None:
+                body.update(relay_scope="archive_research_only",
+                            archive_research_authority_sha256=archive_research_authority_sha256)
+                response_eligibility_key = "research_response_eligible"
             request_hash = sha256(json_bytes(body))
             request_bytes = json_bytes({**body, "request_sha256": request_hash})
             if ((combined_planning_authority_sha256 is not None or temporal_planning_authority_sha256 is not None
-                    or temporal_research_authority_sha256 is not None) and len(request_bytes) > 2_000_000):
+                    or temporal_research_authority_sha256 is not None or archive_planning_authority_sha256 is not None
+                    or archive_research_authority_sha256 is not None) and len(request_bytes) > 2_000_000):
                 return TransportResult("rejected")
             if temporal_planning_authority_sha256 is not None and temporal_planning_deadline_monotonic <= monotonic():
                 return TransportResult("timeout")
             if temporal_research_authority_sha256 is not None and temporal_research_deadline_monotonic<=monotonic():
+                return TransportResult("timeout")
+            if archive_planning_authority_sha256 is not None and archive_planning_deadline_monotonic <= monotonic():
+                return TransportResult("timeout")
+            if archive_research_authority_sha256 is not None and archive_research_deadline_monotonic<=monotonic():
                 return TransportResult("timeout")
             write_atomic_bytes(folder / "request.json", request_bytes)
             timeout = min(timeout, context.timeout_seconds or timeout)
@@ -213,6 +269,10 @@ class DotAgentMailboxTransport:
                 deadline = min(deadline, temporal_planning_deadline_monotonic)
             if temporal_research_authority_sha256 is not None:
                 deadline = min(deadline, temporal_research_deadline_monotonic)
+            if archive_planning_authority_sha256 is not None:
+                deadline = min(deadline, archive_planning_deadline_monotonic)
+            if archive_research_authority_sha256 is not None:
+                deadline = min(deadline, archive_research_deadline_monotonic)
             response_path = folder / "response.json"
             while monotonic() < deadline:
                 if cancelled is not None and cancelled():
@@ -262,6 +322,10 @@ class DotAgentMailboxTransport:
                     on_temporal_plan_settlement(request_id,status,sha256(request_bytes),sha256(encoded),diagnostic_file_sha256)
                 if temporal_research_authority_sha256 is not None:
                     on_temporal_research_settlement(request_id,status,sha256(request_bytes),sha256(encoded),diagnostic_file_sha256)
+                if archive_planning_authority_sha256 is not None:
+                    on_archive_plan_settlement(request_id,status,sha256(request_bytes),sha256(encoded),diagnostic_file_sha256)
+                if archive_research_authority_sha256 is not None:
+                    on_archive_research_settlement(request_id,status,sha256(request_bytes),sha256(encoded),diagnostic_file_sha256)
                 # No provider token counts or attestations are available. The
                 # raw response remains in the dedicated DEV mailbox for audit;
                 # it cannot be used as an accepted research/design response.
@@ -338,6 +402,7 @@ class DotDevMailboxTransport(DotAgentMailboxTransport):
         with self._lock:
             if (context.role not in _DEV_ACTION_ROLES or context.schema_name in {"CombinedSourceAdmissionProposal","TemporalFinalPlanProposal"}
                     or context.schema_name in _TEMPORAL_RESEARCH_SCHEMAS
+                    or context.schema_name=="ArchiveAdmissionProposal" or context.schema_name in _ARCHIVE_RESEARCH_SCHEMAS
                     or not self.remaining_calls or (self._cancelled and self._cancelled())):
                 return TransportResult("unsupported")
             self._calls += 1  # debit before any request becomes visible

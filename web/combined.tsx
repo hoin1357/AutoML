@@ -12,7 +12,8 @@ type AdmissionStatus={
   id:string,status:'planning'|'acquiring'|'staging'|'started'|'deferred'|'failed'|'cancelled',
   reason:string|null,calls_consumed:number,cancel_requested:boolean,project_id:string|null
 }
-const storageKey='studio-combined-admission'
+type SourceKind='combined'|'archive'
+const archiveScope='기록된 같은 기간의 수치 관계를 회고적으로 검증합니다. 미래 예측이나 실시간 특성 이용 가능성을 확인하지 않습니다.'
 const liveAdmission=(value?:AdmissionStatus)=>!!value&&['planning','acquiring','staging'].includes(value.status)
 const statusText:Record<AdmissionStatus['status'],string>={
   planning:'공개 자료의 설명만으로 분할 계획을 검토하고 있어요.',
@@ -27,10 +28,10 @@ export function combinedStartBody(source:CombinedSourceCard){
   // No caller-selected split, locator, model or evaluator authority.
   return {name:source.name,message:source.message,research_mode:source.research_mode,consent:true}
 }
-export function CombinedCardList({cards,disabled,select}:{cards:CombinedSourceCard[],disabled:boolean,select:(c:CombinedSourceCard)=>void}){
+export function CombinedCardList({cards,disabled,select,kind='combined'}:{cards:CombinedSourceCard[],disabled:boolean,select:(c:CombinedSourceCard)=>void,kind?:SourceKind}){
   return <div className="combined-entry">
-    <h3><Table2 aria-hidden/>승인된 공개 원본에서 시작</h3>
-    <p>전체 원본은 평가자만 취득해 개발 자료와 독립평가 자료로 분리합니다.</p>
+    <h3><Table2 aria-hidden/>{kind==='archive'?'승인된 회고적 시계열 원본':'승인된 공개 원본에서 시작'}</h3>
+    <p>{kind==='archive'?archiveScope:'전체 원본은 평가자만 취득해 개발 자료와 독립평가 자료로 분리합니다.'}</p>
     {cards.map(card=><div className="combined-card" key={card.handle}>
       <div><strong>{card.name}</strong><small>{card.fixture_only?'합성 검증용 · 실제 데이터 아님':'승인된 원본'}</small></div>
       <button type="button" className="soft" disabled={disabled||!card.available} onClick={()=>select(card)}>
@@ -40,7 +41,9 @@ export function CombinedCardList({cards,disabled,select}:{cards:CombinedSourceCa
   </div>
 }
 
-export function CombinedEntry({disabled,onProject}:{disabled:boolean,onProject:(id:string)=>void}){
+export function CombinedEntry({disabled,onProject,kind='combined'}:{disabled:boolean,onProject:(id:string)=>void,kind?:SourceKind}){
+  const storageKey='studio-'+kind+'-admission'
+  const sourceRoute=kind+'-sources',admissionRoute=kind+'-admissions/'
   const [cards,setCards]=useState<CombinedSourceCard[]>([])
   const [enabled,setEnabled]=useState(false)
   const [selected,setSelected]=useState<CombinedSourceCard>()
@@ -53,7 +56,7 @@ export function CombinedEntry({disabled,onProject}:{disabled:boolean,onProject:(
   onProjectRef.current=onProject
   async function refresh(){
     try{
-      const value=await api<{enabled:boolean,sources:CombinedSourceCard[]}>('combined-sources')
+      const value=await api<{enabled:boolean,sources:CombinedSourceCard[]}>(sourceRoute)
       setEnabled(value.enabled===true)
       setCards(value.enabled&&Array.isArray(value.sources)?value.sources:[])
     }catch{setEnabled(false);setCards([])}
@@ -68,7 +71,7 @@ export function CombinedEntry({disabled,onProject}:{disabled:boolean,onProject:(
     let stopped=false,timer:ReturnType<typeof setTimeout>,failures=0
     async function poll(){
       try{
-        const value=await api<AdmissionStatus>('combined-admissions/'+admissionId)
+        const value=await api<AdmissionStatus>(admissionRoute+admissionId)
         if(stopped)return
         failures=0;setFailure('');setAdmission(value)
         if(value.status==='started'&&value.project_id&&/^[a-f0-9]{32}$/.test(value.project_id)){
@@ -91,7 +94,7 @@ export function CombinedEntry({disabled,onProject}:{disabled:boolean,onProject:(
     if(!selected||!selected.available||!consent||busy||admissionId)return
     setBusy(true);setFailure('')
     try{
-      const value=await api<AdmissionStatus>('combined-sources/'+selected.handle+'/start',combinedStartBody(selected))
+      const value=await api<AdmissionStatus>(sourceRoute+'/'+selected.handle+'/start',combinedStartBody(selected))
       if(!/^[a-f0-9]{32}$/.test(value.id))throw Error('접수 상태를 확인할 수 없어요.')
       sessionStorage.setItem(storageKey,value.id)
       setAdmission(value);setAdmissionId(value.id);setSelected(undefined);setConsent(false)
@@ -106,7 +109,7 @@ export function CombinedEntry({disabled,onProject}:{disabled:boolean,onProject:(
     if(!admissionId||busy)return
     setBusy(true)
     try{
-      const value=await api<AdmissionStatus>('combined-admissions/'+admissionId+'/cancel',{})
+      const value=await api<AdmissionStatus>(admissionRoute+admissionId+'/cancel',{})
       setAdmission(value)
     }catch(e){setFailure(e instanceof Error?e.message:'접수 상태를 확인할 수 없어요.')}
     finally{setBusy(false)}
@@ -114,7 +117,7 @@ export function CombinedEntry({disabled,onProject}:{disabled:boolean,onProject:(
   if(!enabled&&!admissionId&&!admission)return null
   if(!cards.length&&!admissionId&&!admission)return null
   return <>
-    {!!cards.length&&<CombinedCardList cards={cards} disabled={disabled||busy||!!admissionId}
+    {!!cards.length&&<CombinedCardList kind={kind} cards={cards} disabled={disabled||busy||!!admissionId}
       select={card=>{setSelected(card);setConsent(false);setFailure('')}}/>}
     {(admission||admissionId)&&<section className="well combined-progress" aria-live="polite">
       <strong>{admission&&statusText[admission.status]||'승인된 접수 상태를 확인하고 있어요.'}</strong>
@@ -130,6 +133,7 @@ export function CombinedEntry({disabled,onProject}:{disabled:boolean,onProject:(
         <small>{selected.model} · {effortName(selected.effort)} · 최대 {selected.max_calls}회 / {Math.floor(selected.max_seconds/60)}분</small>
         {selected.fixture_only&&<p>이 카드는 합성 검증용입니다. 실제 데이터 평가로 집계되지 않아요.</p>}
       </div>
+      {kind==='archive'&&<p className="well">{archiveScope}</p>}
       <p>앱은 자료 설명으로 먼저 계획을 확정합니다. 전체 원본은 평가자만 취득하며 독립평가용 자료는 모델 설계 역할에 보내지 않아요.</p>
       <label className="row"><input type="checkbox" checked={consent} disabled={busy} onChange={e=>setConsent(e.target.checked)}/>
         표시된 연구 범위로 접수하는 데 동의합니다.</label>

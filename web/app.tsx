@@ -164,6 +164,8 @@ function Results({job,reload,desktop,recovery}:{job:Project,reload:()=>void,desk
     {score?.score!=null&&<div className="scores"><div>{fixture?'합성 평가':'최종 독립 평가'} · {metric(score.primary_metric)}<b>{nice(score.score)}</b></div>
       {score.baseline_score!=null&&<div>같은 조건의 비교 규칙<b>{nice(score.baseline_score)}</b></div>}
       {reduction!=null&&Math.abs(reduction)>=0.05&&<div>규칙 대비 {reduction>0?'감소':'증가'}<b className={reduction>0?'gain':''}>{Math.abs(reduction).toFixed(1)}%</b></div>}</div>}
+    {job.assessment_source_kind==='retrospective-archive-derived'&&
+      <p className="well">회고적 같은 기간의 자료 관계 검증입니다. 미래 예측 또는 실시간 특성 이용 가능성을 증명하지 않아요.</p>}
     {job.assessment_verified&&job.assessment_source_kind==='combined-source-derived'&&job.assessment_source_rows&&
       <p className="well">단일 원본 분할 · 전체 {nice(job.assessment_source_rows.full)}행 · 개발 {nice(job.assessment_source_rows.development)}행 · 독립평가 {nice(job.assessment_source_rows.outer_holdout)}행</p>}
     <div className="row wrap">
@@ -530,7 +532,8 @@ function App(){
             <div className="hints"><span>{device?'CSV, XLSX, TSV, Parquet, JSON, JSONL, CSV.GZ, ZIP · 끌어놓기 지원':'CSV, XLSX · 합계 70MB까지'}</span>
               <button disabled={busy||picker.busy} onClick={()=>choose()}><Table2/>예시 자료로 시작<ChevronRight/></button></div>
           </ProjectEntry>
-          {!!conn&&<CombinedEntry disabled={busy||picker.busy||!!profile} onProject={load}/>}
+          {!!conn&&<><CombinedEntry disabled={busy||picker.busy||!!profile} onProject={load}/>
+            <CombinedEntry kind="archive" disabled={busy||picker.busy||!!profile} onProject={load}/></>}
           {(drag||picker.drag)&&<div className="drop">파일이나 폴더를 여기에 놓으세요</div>}
         </div>
         {!inspectionOnly&&<div className="hintbottom">이 PC에 프로젝트가 저장되고, 상담과 연구에 연결한 AI 계정이 사용돼요.</div>}

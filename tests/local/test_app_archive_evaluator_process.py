@@ -1,0 +1,351 @@
+"""Invented archive source-only custody and independent chronological boundaries.
+
+No publisher GET, real artifacts, credentials, or existing durable stores are
+used. Actual-mode fetch ordering is checked with a bounded local fake fetch
+inside the private evaluator intake function.
+"""
+from dataclasses import replace, asdict
+from datetime import date,timedelta
+import csv
+import io
+import json
+from threading import Thread
+from time import monotonic,sleep
+
+import pytest
+
+from harness._artifact_io import sha256,json_bytes,write_atomic_bytes
+from harness.contracts.common import canonical_sha256
+from harness.evaluator_failure import EvaluatorProcessFailure
+from harness.model_lab import app_archive_evaluator_process as process
+from harness.model_lab.declarative_archive_plan import ArchiveChronologyPlan,ArchivePublisherDescriptor
+from harness.model_lab.declarative_archive_contracts import ArchivePlanningAuthority
+from harness.model_lab.declarative_archive_source import materialize_archive_partitions,validate_archive_judge_population
+from harness.model_lab.declarative_source_intake import NormalizationPlan,normalize_development_csv
+from harness.source_intake_reservation import ApprovedSource
+from test_app_evaluator_process import provision
+
+GOAL="Retrospective regression of an archived same-period measured outcome, not a future forecast."
+MODEL="gpt-6.2-astra"
+EFFORT="ultra"
+
+def day(i):
+    return (date(2031,1,1)+timedelta(days=i)).isoformat()
+
+def descriptor_plan():
+    cols=[("period","date","clock"),("hour","integer","key"),("a","number","input"),
+          ("b","number","input"),("observed","number","outcome")]
+    descriptor=ArchivePublisherDescriptor.model_validate({
+        "schema_version":"archive-publisher-descriptor.v1","table_id":"input",
+        "columns":[dict(name=n,data_type=t,role=r,unit=None) for n,t,r in cols],
+        "clock_format":"iso-day","observation_coverage":{"start":day(0),"end":day(60)},
+        "documented_observation_dates":[{"observation_date_col":"period","description":"Invented day of archived measurement."}],
+        "documented_grain_keys":[["period","hour"]],
+        "observation_description":"Invented twice-daily observations.",
+        "documented_row_grain":{"kind":"separate_observation_rows_documented","description":"Invented distinct observations within each day."},
+        "documented_feature_semantics":[{"feature_col":name,"relationship":"same_period_measured",
+            "description":"Invented same period independent measurement."} for name in ("a","b")]})
+    plan=ArchiveChronologyPlan.model_validate({
+        "schema_version":"archive-chronology-plan.v1","task":"regression","target_col":"observed",
+        "feature_cols":["a","b"],"grain_columns":["period","hour"],"row_grain_table":None,
+        "observation_date_col":"period","clock_format":"iso-day",
+        "search_windows":[dict(fold_id="fold-1",train_cutoff=day(15),validation_start=day(17),validation_end=day(21)),
+            dict(fold_id="fold-2",train_cutoff=day(25),validation_start=day(27),validation_end=day(31))],
+        "freeze_cutoff":day(35),"confirmation_start":day(38),"confirmation_end":day(44),
+        "final_start":day(50),"final_end":day(60),"claim_scope":"retrospective_same_period_archive",
+        "method":{"schema_version":"temporal-research-method.v1","metric_id":"mae","comparison_rule_id":None,
+                  "criterion_mode":"absolute","max_score":100.0,"min_gain":None,"seed":42},
+        "rationale":"Use expanding earlier observation dates and later disjoint retrospective assessment."})
+    return descriptor,plan
+
+
+def fixture(*,change=None,actual=False):
+    descriptor,plan=descriptor_plan()
+    rows=[]
+    for i in reversed(range(60)): # deliberately not date-sorted
+        for h in (0,12):
+            row=[day(i),str(h),str(i),str(h),str(2*i+h)]
+            if change:
+                row=change(i,h,row)
+            rows.append(row)
+    stream=io.StringIO(newline="")
+    writer=csv.writer(stream,lineterminator="\n")
+    cols=tuple(c.name for c in descriptor.columns)
+    writer.writerow(cols);writer.writerows(rows)
+    raw=stream.getvalue().encode()
+    # Publisher metadata with no precise count still permits mechanically
+    # bounded complete body; actual count is committed, not guessed.
+    normalization=NormalizationPlan("csv_header",cols,expected_rows=None)
+    prefix="" if actual else "synthetic:"
+    source=ApprovedSource(prefix+"invented-archive",prefix+"edition",(prefix+"alias",),
+        "https://example.invalid/one-invented-archive.csv",descriptor.descriptor_sha256,normalization.digest)
+    return source,normalization,descriptor,plan,raw
+
+
+def population_dates(raw):
+    return {r["period"] for r in csv.DictReader(io.StringIO(raw.decode()))}
+
+
+def parts_for(change=None):
+    _,norm,descriptor,plan,raw=fixture(change=change)
+    normalized=normalize_development_csv(raw,norm)
+    return descriptor,plan,materialize_archive_partitions(normalized,plan,descriptor,
+        expected_source_sha256=sha256(normalized),expected_plan_sha256=plan.plan_sha256,
+        descriptor_sha256=descriptor.descriptor_sha256,role_evidence_sha256=sha256(b"invented-role"))
+
+
+def test_archive_partition_tied_dates_unsorted_global_ordinals_exact_union():
+    descriptor,plan,p=parts_for()
+    expected_search={day(i) for i in (*range(25),*range(27,31))}
+    assert population_dates(p.frozen_search_csv)==expected_search
+    assert all(sum(1 for r in csv.DictReader(io.StringIO(p.frozen_search_csv.decode())) if r["period"]==d)==2
+               for d in expected_search)
+    assert population_dates(p.confirmation_csv)=={day(i) for i in range(38,44)}
+    assert population_dates(p.holdout_csv)=={day(i) for i in range(50,60)}
+    assert p.receipt.full_source.rows==120 and p.receipt.full_development.rows==100
+    assert p.receipt.frozen_search.rows==58 and p.receipt.confirmation.rows==12 and p.receipt.excluded.rows==30
+    assert p.receipt.final.rows==20
+    assert p.frozen_search_indices[0]>=58 # original full source ordinals, not local, not date sorting
+    assert p.derivation.full_normalized_sha256==p.receipt.full_source.csv_sha256
+    validate_archive_judge_population(p.holdout_csv,plan,descriptor,p.receipt.final,phase="final")
+    validate_archive_judge_population(p.confirmation_csv,plan,descriptor,p.receipt.confirmation,phase="confirmation")
+
+
+@pytest.mark.parametrize("change",[
+    lambda i,h,row: [row[0],"00",*row[2:]] if i==58 and h==12 else row,
+    lambda i,h,row: ["2031-1-2",*row[1:]] if i==58 else row,
+    lambda i,h,row: [day(60),*row[1:]] if i==58 else row,
+    lambda i,h,row: [*row[:2],"nan",*row[3:]] if i==12 else row,
+])
+def test_archive_invalid_date_duplicate_semantic_numeric_grain_or_search_value(change):
+    with pytest.raises(ValueError):
+        parts_for(change)
+
+
+def test_archive_excluded_numeric_uninspected_and_late_held_numeric_only_judge():
+    descriptor,plan,p=parts_for(lambda i,h,row: [*row[:-1],"unavailable"] if i in (35,55) else row)
+    assert b"unavailable" not in p.frozen_search_csv
+    assert b"unavailable" in p.holdout_csv
+    with pytest.raises(ValueError):
+        validate_archive_judge_population(p.holdout_csv,plan,descriptor,p.receipt.final,phase="final")
+
+
+def _case(tmp_path,*,actual=False,change=None,named_baseline=False,max_calls=12):
+    from harness.broker.dot_archive_planning_transport import DotArchivePlanningTransport
+    source,normalization,descriptor,plan,raw=fixture(actual=actual,change=change)
+    if named_baseline:
+        method={**plan.method.model_dump(mode="json"),"comparison_rule_id":"constant_mean"}
+        plan=ArchiveChronologyPlan.model_validate({**plan.model_dump(mode="json"),"method":method})
+    planning=ArchivePlanningAuthority(source.binding_sha256,descriptor.descriptor_sha256,
+        canonical_sha256(GOAL),sha256(b"invented approved archive scope"),MODEL,EFFORT,max_calls,120,32768,not actual)
+    mailbox=tmp_path/"planning"
+    relay=DotArchivePlanningTransport(mailbox,descriptor=descriptor,accepted_goal=GOAL,
+        archive_planning_authority_sha256=planning.planning_authority_sha256,model=MODEL,reasoning_effort=EFFORT,
+        max_calls=planning.max_calls,max_seconds=planning.max_seconds,max_response_bytes=planning.max_response_bytes,
+        reserve_calls=6)
+    results,errors,seen=[],[],[]
+    def run():
+        try:results.append(relay.run())
+        except BaseException as error:errors.append(error)
+    thread=Thread(target=run,daemon=True);thread.start()
+    deadline=monotonic()+12
+    while thread.is_alive() and monotonic()<deadline:
+        for path in mailbox.glob("*/request.json"):
+            if path in seen:continue
+            request=json.loads(path.read_bytes())
+            assert request["schema_name"]=="ArchiveAdmissionProposal"
+            assert "example.invalid" not in request["agent_message"]
+            answer={"action":"propose","plan":plan.model_dump(mode="json"),"reason":"Invented documentary retrospective plan."}
+            write_atomic_bytes(path.parent/"response.json",json_bytes({"request_id":request["request_id"],
+                "request_sha256":request["request_sha256"],"raw_response":json.dumps(answer)}))
+            seen.append(path)
+        sleep(.01)
+    thread.join(2)
+    assert not thread.is_alive()
+    if errors:raise errors[0]
+    result=results[0]
+    assert result.ready_for_admission_review and len(seen)==1
+    deadline=relay.deadline_monotonic
+    path=seen[0].parent
+    return dict(source=source,normalization=normalization,descriptor=descriptor,planning=planning,
+        expected_planning_authority_sha256=planning.planning_authority_sha256,expected_plan_sha256=plan.plan_sha256,
+        expected_role_evidence_sha256=result.evidence.role_evidence_sha256,accepted_goal=GOAL,previous_validation_error=None,
+        request_json=(path/"request.json").read_bytes(),response_json=(path/"response.json").read_bytes(),
+        diagnostic_json=(path/"diagnostic.json").read_bytes(),observed_admission_calls=result.calls_consumed,
+        observed_admission_elapsed_seconds=planning.max_seconds-(deadline-monotonic()),
+        planning_deadline_monotonic=deadline,approved_publisher_host="example.invalid"),plan,raw
+
+
+def pins(case):
+    return {"plan_sha256":case["expected_plan_sha256"],"role_evidence_sha256":case["expected_role_evidence_sha256"]}
+
+
+def test_archive_child_fixture_reserve_before_body_search_only_and_no_retry(tmp_path,monkeypatch):
+    pytest.importorskip("cryptography")
+    root,registry,intake,_,_=provision(tmp_path)
+    case,plan,raw=_case(tmp_path)
+    original=process._send
+    observed=[]
+    def guarded(pipe,message):
+        if message.get("kind")=="archive_fixture":
+            assert intake.state_combined(case["source"],**pins(case)).status=="reserved"
+            observed.append(message["kind"])
+        return original(pipe,message)
+    monkeypatch.setattr(process,"_send",guarded)
+    with process.ArchiveAppEvaluatorProcess(root/"fixture",registry) as child:
+        result=child.acquire_fixture(fixture_bytes=raw,**case)
+        assert observed==["archive_fixture"]
+        assert result.source_receipt.intake_receipt==intake.state_combined(case["source"],**pins(case)).receipt
+        assert result.source_receipt.raw_sha256==sha256(raw)
+        assert result.dev_receipt.full_source.rows==120
+        assert set(vars(result))=={"metadata","source_receipt","folds","frozen_search_indices","frozen_search_csv"}
+        assert not any(d>=day(38) for d in population_dates(result.frozen_search_csv))
+        assert result.search_release.dev_receipt==result.dev_receipt
+        assert not hasattr(process.ArchiveEvaluatorWorkerClient,"acquire")
+        assert not (root/"fixture"/"confirmation.csv").exists()
+        assert not (root/"fixture"/"final.json").exists()
+        with pytest.raises(ValueError):
+            child.acquire_fixture(fixture_bytes=raw,**case)
+    with process.ArchiveAppEvaluatorProcess(root/"replacement",registry) as child:
+        with pytest.raises(EvaluatorProcessFailure):
+            child.acquire_fixture(fixture_bytes=raw,**case)
+    assert observed==["archive_fixture"]
+
+
+def test_archive_prebody_invalid_wire_and_mode_never_consume(tmp_path,monkeypatch):
+    pytest.importorskip("cryptography")
+    root,registry,intake,_,_=provision(tmp_path)
+    case,plan,raw=_case(tmp_path)
+    doc=json.loads(case["diagnostic_json"]);doc["provider_verified"]=True
+    case["diagnostic_json"]=json_bytes(doc)
+    original=process._send
+    def guarded(pipe,message):
+        assert message.get("kind")!="archive_fixture"
+        return original(pipe,message)
+    monkeypatch.setattr(process,"_send",guarded)
+    with process.ArchiveAppEvaluatorProcess(root/"fixture",registry) as child:
+        with pytest.raises(ValueError):child.acquire(**case)
+        with pytest.raises(EvaluatorProcessFailure):child.acquire_fixture(fixture_bytes=raw,**case)
+    with process.ArchiveAppEvaluatorProcess(root/"actual",registry,fixture_only=False) as child:
+        with pytest.raises(ValueError):child.acquire_fixture(fixture_bytes=raw,**case)
+        with pytest.raises(ValueError):child.acquire(**case) # synthetic identity in actual mode
+    assert intake.state_combined(case["source"],**pins(case)).status=="unattempted"
+
+
+def test_archive_actual_reserved_fetch_order_invented_fake_no_network(tmp_path,monkeypatch):
+    pytest.importorskip("cryptography")
+    root,registry,intake,_,_=provision(tmp_path)
+    case,plan,raw=_case(tmp_path,actual=True)
+    destination=root/"actual-fake";destination.mkdir(mode=0o700)
+    command={**case,"source":asdict(case["source"]),"normalization":asdict(case["normalization"]),
+        "descriptor":case["descriptor"].model_dump(mode="json"),"planning":asdict(case["planning"]),
+        **{name:process._encode(case[name]) for name in ("request_json","response_json","diagnostic_json")}}
+    command=json.loads(json_bytes(command)) # same canonical RPC JSON shape
+    # Call the real acquire function with invented fake publisher transport.
+    # No actual GET, source access, or live executor activation.
+    observed=[]
+    def fake(locator,*,deadline_monotonic):
+        assert locator==case["source"].locator
+        assert intake.state_combined(case["source"],**pins(case)).status=="reserved"
+        observed.append(locator)
+        return raw,locator
+    monkeypatch.setattr(process,"_fetch_exact",fake)
+    def send(pipe,value):
+        assert value.get("status")=="ok"
+        assert intake.state_combined(case["source"],**pins(case)).status=="committed"
+    monkeypatch.setattr(process,"_send",send)
+    result=process._acquire_in_child(None,destination,intake,b"x"*32,command,False)
+    assert len(observed)==1 and result[5].receipt_sha256
+    with pytest.raises(ValueError):
+        process._acquire_in_child(None,destination,intake,b"x"*32,command,False)
+    assert len(observed)==1
+
+
+def test_archive_bad_body_after_reserve_spent_no_search_release(tmp_path,monkeypatch):
+    pytest.importorskip("cryptography")
+    root,registry,intake,_,_=provision(tmp_path)
+    case,_,raw=_case(tmp_path,change=lambda i,h,row:[row[0],"0.0",*row[2:]] if i==58 and h==12 else row)
+    with process.ArchiveAppEvaluatorProcess(root/"duplicate",registry) as child:
+        with pytest.raises(EvaluatorProcessFailure):
+            child.acquire_fixture(fixture_bytes=raw,**case)
+    assert intake.state_combined(case["source"],**pins(case)).status=="closed_without_receipt"
+    assert not (root/"duplicate"/"source_receipt.json").exists()
+    assert not (root/"duplicate"/"source.sealed").exists()
+    original=process._send
+    def guarded(pipe,value):
+        assert value.get("kind")!="archive_fixture"
+        return original(pipe,value)
+    monkeypatch.setattr(process,"_send",guarded)
+    with process.ArchiveAppEvaluatorProcess(root/"duplicate-replay",registry) as child:
+        with pytest.raises(EvaluatorProcessFailure):
+            child.acquire_fixture(fixture_bytes=raw,**case)
+    assert intake.state_combined(case["source"],**pins(case)).status=="closed_without_receipt"
+
+
+def test_archive_frozen_binding_uses_whole_normalized_source_not_early_slice():
+    from types import SimpleNamespace
+    from harness.model_lab.declarative_archive_contracts import ArchiveFrozenTrainingBinding, verify_archive_training_binding
+    _,plan,p=parts_for()
+    r=p.receipt
+    authority=SimpleNamespace(dev_receipt=r,authority_sha256=sha256(b"invented authority"))
+    experiment=sha256(b"invented exact experiment")
+    candidate="archive-candidate-"+canonical_sha256({
+        "measurement_kind":"model","plan_sha256":plan.plan_sha256,"method_sha256":plan.method.method_sha256,
+        "dev_receipt_sha256":r.receipt_sha256,"experiment_sha256":experiment})[:24]
+    binding=ArchiveFrozenTrainingBinding(source_sha256=r.full_source.csv_sha256,
+        training_sha256=r.frozen_search.csv_sha256,training_membership_sha256=r.frozen_search.membership_sha256,
+        training_rows=r.frozen_search.rows,plan_sha256=r.plan_sha256,descriptor_sha256=r.descriptor_sha256,
+        role_evidence_sha256=r.role_evidence_sha256,dev_receipt_sha256=r.receipt_sha256,
+        authority_sha256=authority.authority_sha256,method_sha256=plan.method.method_sha256,
+        search_evidence_sha256=sha256(b"search"),engine_sha256=sha256(b"engine"),experiment_sha256=experiment,
+        measurement_sha256=sha256(b"measurement"),freeze_choice_sha256=sha256(b"choice"),candidate_id=candidate,
+        baseline_id=None,artifact_kind="candidate")
+    kwargs=dict(dev_receipt=r,plan=plan,expected_authority_sha256=authority.authority_sha256,
+        expected_method_sha256=plan.method.method_sha256,expected_search_evidence_sha256=binding.search_evidence_sha256,
+        expected_experiment_sha256=experiment,expected_measurement_sha256=binding.measurement_sha256,
+        expected_freeze_choice_sha256=binding.freeze_choice_sha256,expected_engine_sha256=binding.engine_sha256,
+        candidate_id=candidate,baseline_id=None,artifact_kind="candidate")
+    assert verify_archive_training_binding(binding,**kwargs)==binding.binding_sha256
+    process._validate_training_binding(binding,authority,plan.method,kind="candidate")
+    wrong=replace(binding,source_sha256=r.development_sha256)
+    with pytest.raises(ValueError):
+        verify_archive_training_binding(wrong,**kwargs)
+    with pytest.raises(ValueError):
+        process._validate_training_binding(wrong,authority,plan.method,kind="candidate")
+
+
+@pytest.mark.parametrize("named_baseline,max_calls,reserved",[(False,7,True),(True,7,False),(True,8,True)])
+def test_archive_prebody_call_budget_matches_explicit_comparator(tmp_path,monkeypatch,named_baseline,max_calls,reserved):
+    pytest.importorskip("cryptography")
+    root,registry,intake,_,_=provision(tmp_path)
+    case,_,raw=_case(tmp_path,named_baseline=named_baseline,max_calls=max_calls)
+    original=process._send
+    sent=[]
+    def guarded(pipe,value):
+        if value.get("kind")=="archive_fixture":
+            assert reserved and intake.state_combined(case["source"],**pins(case)).status=="reserved"
+            sent.append(True)
+        return original(pipe,value)
+    monkeypatch.setattr(process,"_send",guarded)
+    with process.ArchiveAppEvaluatorProcess(root/"budget",registry) as child:
+        if reserved:
+            assert child.acquire_fixture(fixture_bytes=raw,**case).dev_receipt
+        else:
+            with pytest.raises(EvaluatorProcessFailure):
+                child.acquire_fixture(fixture_bytes=raw,**case)
+    assert bool(sent) is reserved
+    assert intake.state_combined(case["source"],**pins(case)).status==("committed" if reserved else "unattempted")
+
+
+def test_archive_scope_evidence_commitment_binds_exact_phase_receipts():
+    from types import SimpleNamespace
+    consultation=SimpleNamespace(role_evidence_sha256=sha256(b"invented consultation receipt"))
+    ontology=SimpleNamespace(role_evidence_sha256=sha256(b"invented ontology receipt"))
+    evidence={"consultation":consultation,"ontology":ontology}
+    expected=canonical_sha256({"schema_version":"archive-scope-evidence.v1",
+        "consultation_evidence_sha256":consultation.role_evidence_sha256,
+        "ontology_evidence_sha256":ontology.role_evidence_sha256})
+    assert process._scope_evidence_sha256(evidence)==expected
+    assert process._scope_evidence_sha256({"consultation":ontology,"ontology":consultation})!=expected
+    assert process._scope_evidence_sha256({**evidence,"ontology":SimpleNamespace(
+        role_evidence_sha256=sha256(b"different ontology receipt"))})!=expected

@@ -35,3 +35,12 @@ test('spent approval and active work disable the source card',()=>{
   }
   assert.equal(renderToStaticMarkup(createElement(CombinedEntry,{disabled:false,onProject:noop})),'')
 })
+
+test('archive card explicitly limits claims to retrospective same-period relationships',()=>{
+  const markup=renderToStaticMarkup(createElement(CombinedCardList,{cards:[sample],disabled:false,select:noop,kind:'archive'}))
+  assert.match(markup,/승인된 회고적 시계열 원본/)
+  assert.match(markup,/기록된 같은 기간의 수치 관계를 회고적으로 검증/)
+  assert.match(markup,/미래 예측이나 실시간 특성 이용 가능성을 확인하지 않습니다/)
+  assert.match(markup,/합성 검증용/)
+  assert.equal(renderToStaticMarkup(createElement(CombinedEntry,{disabled:false,onProject:noop,kind:'archive'})),'')
+})
