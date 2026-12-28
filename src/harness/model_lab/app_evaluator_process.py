@@ -32,7 +32,7 @@ from harness.assessment_host import AssessmentHostRegistry, ClaimedAssessmentHos
 from harness.combined_assessment_authority import CombinedAssessmentHostAuthority, CombinedPlanningAuthority, CombinedScopeLock
 from harness.contracts.common import canonical_sha256
 from harness.evaluator_reservation import CustodyContext, CustodyLedger, LedgerState
-from harness.evaluator_failure import EvaluatorProcessFailure, FinalEvaluationFailure, EVALUATOR_STAGES
+from harness.evaluator_failure import COMBINED_ACQUIRE_ERROR_CODES, EvaluatorProcessFailure, FinalEvaluationFailure, EVALUATOR_STAGES
 from harness.source_intake_reservation import (
     ApprovedSource, CombinedDerivation, CombinedSourceIntakeReceipt, SourceIntakeLedger, SourceIntakeReceipt,
 )
@@ -43,7 +43,7 @@ from .declarative_combined_plan import (
 from .declarative_frozen import FrozenTrainingBinding
 from .declarative_partition import materialize_static_dev_partitions
 from .declarative_source_intake import (
-    CombinedFixtureIntake, CombinedSourceIntake, NormalizationPlan, acquire_approved_combined_source,
+    CombinedAcquisitionRejected, CombinedDeadlineRejected, CombinedFixtureIntake, CombinedSourceIntake, NormalizationPlan, acquire_approved_combined_source,
     acquire_approved_source, acquire_combined_fixture, acquire_combined_verified_fixture, acquire_synthetic_source_fixture,
     validate_development_csv_against_source_plan, normalization_plan_document, normalization_plan_from_document,
 )
@@ -270,6 +270,7 @@ def _exchange(pipe, command, timeout):
 
 def _child(pipe, config, state_dir, fixture_only):
     phase = "startup"
+    combined_failure_code = None
     try:
         root = Path(state_dir)
         _private_dir(root)
@@ -285,6 +286,7 @@ def _child(pipe, config, state_dir, fixture_only):
         _send(pipe, {"status": "ready", "non_dumpable": True, "core_dumps_disabled": True,
                      "fixture_only": fixture_only, "custody_mode": "app_owned_process"})
         while True:
+            combined_failure_code = None
             command = _receive(pipe)
             phase = command["command"]
             if phase == "close":
@@ -341,6 +343,7 @@ def _child(pipe, config, state_dir, fixture_only):
                 # No raw/held plaintext or derived snapshots persist here.
                 del admitted, command
             elif phase in _COMBINED_ACQUIRE_COMMANDS:
+                combined_failure_code = "combined_acquire_metadata_rejected"
                 verified_fixture = phase == "acquire_combined_verified_fixture"
                 phase = "acquire"
                 if fixture_only != verified_fixture or receipt is not None:
@@ -372,6 +375,7 @@ def _child(pipe, config, state_dir, fixture_only):
                 else:
                     admitted, evidence = acquire_approved_combined_source(**kwargs)
                 receipt = admitted.receipt
+                combined_failure_code = "combined_acquire_storage_failed"
                 # Durable exact metadata, only after source custody commit.
                 # No raw or held plaintext is persisted or returned.
                 _write_once(root/"source_receipt.json", json_bytes(asdict(receipt)))
@@ -379,7 +383,7 @@ def _child(pipe, config, state_dir, fixture_only):
                     _write_once(root/("combined_"+name), raw)
                 elapsed = planning.max_seconds - (command["planning_deadline_monotonic"] - monotonic())
                 if not 0 <= elapsed <= planning.max_seconds - 60.:
-                    raise ValueError("Combined planning deadline lacks remaining research time.")
+                    raise CombinedDeadlineRejected("Combined planning deadline lacks remaining research time.")
                 combined_context = {"schema_version":"combined-child-admission.v1","planning":asdict(planning),
                     "descriptor":descriptor.model_dump(mode="json"), "accepted_goal":command["accepted_goal"],
                     "previous_validation_error":command["previous_validation_error"],
@@ -389,7 +393,8 @@ def _child(pipe, config, state_dir, fixture_only):
                     "plan_sha256":evidence.proposal.plan.plan_sha256,"role_evidence_sha256":evidence.role_evidence_sha256}
                 _write_once(root/"combined_admission.json", json_bytes(combined_context))
                 if command["planning_deadline_monotonic"] - monotonic() < 60:
-                    raise ValueError("Combined planning deadline lacks remaining research time.")
+                    raise CombinedDeadlineRejected("Combined planning deadline lacks remaining research time.")
+                combined_failure_code = "combined_acquire_release_failed"
                 _send(pipe, {"status":"ok","receipt":asdict(receipt),"development":_encode(admitted.development_csv)})
                 del admitted, command
             elif phase == "confirm":
@@ -495,7 +500,13 @@ def _child(pipe, config, state_dir, fixture_only):
         # No raw error text, payload, paths, keys or protected rows. A typed
         # post-reservation failure has its own one-shot diagnostic; otherwise
         # do not guess the ledger state or the original cause.
-        if type(error) is FinalEvaluationFailure and phase == "final":
+        if combined_failure_code is not None and phase == "acquire":
+            if type(error) is CombinedAcquisitionRejected:
+                combined_failure_code = error.error_code
+            elif type(error) is CombinedDeadlineRejected:
+                combined_failure_code = "combined_acquire_deadline_exhausted"
+            failure = EvaluatorProcessFailure("acquire", combined_failure_code)
+        elif type(error) is FinalEvaluationFailure and phase == "final":
             failure = EvaluatorProcessFailure("final", error.error_code, error.ledger_status,
                                               error.failure_receipt_recorded)
         else:
@@ -657,6 +668,28 @@ class AppEvaluatorProcess:
             self._stop_child()
             raise ValueError("Combined fixture reply failed validation; no retry.") from None
 
+    def _combined_acquisition_failure(self, source, plan, evidence, code):
+        # Post-attempt exact metadata only, including loss of IPC after a
+        # commit. Never infer "unattempted" from an error or reopen a source.
+        status = "unknown"
+        try:
+            self._registry._verify_store_identities()
+            status = self._registry._ledgers()[0].state_combined(
+                source, plan_sha256=plan, role_evidence_sha256=evidence).status
+        except Exception:
+            pass
+        failure = EvaluatorProcessFailure("acquire", code, status)
+        recorded = False
+        try:
+            _write_once(self.state_dir / "combined_acquisition.failure.json", json_bytes({
+                "schema_version": "combined-source-acquisition-failure.v1", "phase": "acquire",
+                "error_code": failure.error_code, "ledger_status": failure.ledger_status,
+                "fixture_only": self.fixture_only, "retry_permitted": False}))
+            recorded = True
+        except Exception:
+            pass  # No overwrite, no alternate write/retrieval on a lost result.
+        return EvaluatorProcessFailure("acquire", failure.error_code, failure.ledger_status, recorded)
+
     def _acquire_combined_verified_rpc(self, source, normalization, descriptor, planning, *,
             fixture_only, fixture_bytes, expected_planning_authority_sha256, expected_plan_sha256,
             expected_role_evidence_sha256, accepted_goal, previous_validation_error,
@@ -684,7 +717,14 @@ class AppEvaluatorProcess:
             "approved_publisher_host":approved_publisher_host}
         if fixture_only:
             command["fixture"] = _encode(fixture_bytes)
-        result = self._call(command)
+        try:
+            result = self._call(command)
+        except EvaluatorProcessFailure as error:
+            code = (error.error_code if error.stage == "acquire" and error.error_code in COMBINED_ACQUIRE_ERROR_CODES
+                    else "combined_acquire_ipc_failed")
+            raise self._combined_acquisition_failure(
+                source, expected_plan_sha256, expected_role_evidence_sha256, code) from None
+        code = "combined_acquire_release_failed"
         try:
             if set(result) != {"status","receipt","development"}:
                 raise ValueError
@@ -694,12 +734,14 @@ class AppEvaluatorProcess:
                     or self._registry._ledgers()[0].verify_combined_receipt(receipt) != receipt.receipt_sha256):
                 raise ValueError
             if planning_deadline_monotonic - monotonic() < 60:
+                code = "combined_acquire_deadline_exhausted"
                 raise ValueError
             result_type = CombinedFixtureIntake if fixture_only else CombinedSourceIntake
             return result_type(receipt, _decode(result["development"], MAX_DATA_BYTES))
         except Exception:
             self._stop_child()
-            raise ValueError("Verified combined acquisition reply failed validation; no retry.") from None
+            raise self._combined_acquisition_failure(
+                source, expected_plan_sha256, expected_role_evidence_sha256, code) from None
 
     def acquire_combined(self, source, normalization, descriptor, planning, **kwargs):
         """Actual combined publisher intake on the trusted evaluator only."""

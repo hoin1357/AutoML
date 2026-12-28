@@ -559,6 +559,7 @@ _ASSESSMENT_STOP_STAGES = {
     "needs_enrichment": frozenset({"search"}),
     "hold": frozenset({"freeze", "prefinal"}),
     "report": frozenset({"freeze", "prefinal"}),
+    "invalid_freeze_choice": frozenset({"freeze"}),
     "separate_study": frozenset({"freeze", "prefinal"}),
 }
 _ASSESSMENT_STOP_REASONS = {
@@ -587,6 +588,7 @@ _ASSESSMENT_STOP_MESSAGES = {
     "needs_enrichment": "연구 역할이 추가 자료나 연구가 필요하다고 판단했어요.",
     "hold": "연구 역할이 다음 평가 단계로 진행하지 않기로 했어요.",
     "report": "연구 역할이 현재 연구 결과만 보고하기로 했어요.",
+    "invalid_freeze_choice": "연구 역할이 지정한 후보와 비교 기준이 검증 조건에 맞지 않아 모델을 동결하지 않았어요.",
     "separate_study": "연구 역할이 별도 연구가 필요하다고 판단했어요.",
 }
 
@@ -727,6 +729,7 @@ def run_assessment_studio_worker(project, claim, generation, *, run_assessment, 
     """
     from . import studio_lifecycle as lifecycle, studio
     from .assessment_host import ClaimedAssessmentHost
+    from .assessment_runtime import DEVELOPMENT_REPORT_WRITTEN
     from .combined_assessment_authority import CombinedAssessmentHostAuthority
     from ._artifact_io import read_artifact_bytes, sha256, require_plain
     from .broker.dot_assessment_transport import DotAssessmentResearchTransport
@@ -772,13 +775,13 @@ def run_assessment_studio_worker(project, claim, generation, *, run_assessment, 
         session.check_cancel()
         session.publish(assessment_stage="intake_preflight", assessment_status="running")
         exitcode = run_assessment(project=project, claim=claim, session=session)
-        if type(exitcode) is not int or exitcode != 0:
+        if type(exitcode) is not int or exitcode not in (0, DEVELOPMENT_REPORT_WRITTEN):
             raise _Stopped("앱 평가 단계가 완료되지 않았습니다.")
         session.check_cancel()
         session.sync_usage()
         # This terminal worker fact alone is not verified scoring authority;
         # _assessment_details and the publication verifier distinguish it.
-        state["status"] = "completed"
+        state["status"] = "development_report_completed" if exitcode == DEVELOPMENT_REPORT_WRITTEN else "completed"
     except Exception as error:
         # Retain actionable code coordinates, never raw exception strings,
         # locals, source snippets or external/absolute paths. A technical
@@ -806,7 +809,7 @@ def run_assessment_studio_worker(project, claim, generation, *, run_assessment, 
         session.sync_usage()
     state.update(ended=time(), offer=False, assessment_card_sha256=None)
     atomic_json(project / "state.json", state)
-    return 0 if state["status"] == "completed" else 1
+    return 0 if state["status"] in ("completed", "development_report_completed") else 1
 
 
 def _assessment_child(project, claim, generation, run_assessment, released, deadline_monotonic=None):

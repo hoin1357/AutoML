@@ -5,7 +5,7 @@ binding *before* Search, record the actual LLM answer and verify independent
 Confirmation custody before using these packets. An ordinary DEV-only run
 cannot use them; this module opens no files and performs no fit or score.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 import re
 
@@ -109,6 +109,43 @@ def build_final_choice(*, authority_sha256: str, frozen_manifest_sha256: str,
         [baseline_id] if baseline_id else [], actions, baseline_id is not None)
 
 
+# Only these two inconsistencies can come from a schema-valid freeze reply
+# and receive one bounded new role decision. Never retry injection, unbound
+# IDs, malformed responses, transport failures or any prefinal answer.
+_FREEZE_ERRORS = {
+    "freeze_missing_measurement": "Freezing requires a named measured candidate and any required measured comparison.",
+    "stop_named_candidate": "A stop cannot select a candidate. The comparison may be cited as evidence or left null.",
+}
+
+
+class FreezeSelectionMismatch(ValueError):
+    """App-owned semantic rejection, never an admitted research decision."""
+
+    def __init__(self, code):
+        self.code = code
+        super().__init__(_FREEZE_ERRORS[code])
+
+
+def build_freeze_recovery(packet, *, rejection_sha256, code):
+    """New request bound to exactly one verified rejection; no new authority."""
+    if (type(packet) is not AssessmentChoicePacket or packet.phase != "freeze"
+            or packet.role_context.is_recovery or code not in _FREEZE_ERRORS):
+        raise ValueError("Recovery requires a first freeze request and an admitted semantic rejection.")
+    binding = canonical_sha256({"first_packet_sha256": packet.digest(),
+                                "rejection_sha256": _digest(rejection_sha256), "reason": code})
+    actions = packet.available_actions
+    if code == "stop_named_candidate":
+        # Do not promote a prior explicit stop into a possible freeze.
+        actions = tuple(a for a in actions if a != "freeze_for_confirmation")
+    payload = _llm_json.loads(packet.role_context.messages[1][1])
+    payload.update(choices=actions, previous_validation_error={
+        "reason": code, "guidance": _FREEZE_ERRORS[code], "attempt_ordinal": 2,
+        "last_attempt": True, "evidence_binding_sha256": binding})
+    result = _new_packet("freeze", payload, packet.authority_sha256, binding,
+        packet.candidate_ids, packet.baseline_ids, actions, packet.comparison_required)
+    return replace(result, role_context=replace(result.role_context, is_recovery=True))
+
+
 def decode_assessment_choice(packet: AssessmentChoicePacket, raw_response: str) -> dict:
     """Validate exact app-role response; return evidence, never a permission to read data."""
     if type(packet) is not AssessmentChoicePacket or type(raw_response) is not str or not 0 < len(raw_response.encode()) <= 4096:
@@ -122,17 +159,21 @@ def decode_assessment_choice(packet: AssessmentChoicePacket, raw_response: str) 
             or (baseline is not None and baseline not in packet.baseline_ids)):
         raise ValueError("Choice differs from the admitted measured evidence.")
     if packet.phase == "freeze":
+        # Check all fields before allowing any recovery for a mismatched pair.
+        validate_output(decoded, packet.role_context.messages[0][1])
         if action == "freeze_for_confirmation":
             if candidate not in packet.candidate_ids or (packet.comparison_required and baseline not in packet.baseline_ids):
-                raise ValueError("Freeze needs the exact measured model and agreed comparison.")
-        elif candidate is not None or baseline is not None:
-            raise ValueError("Non-freeze research decision cannot select a model or baseline.")
+                raise FreezeSelectionMismatch("freeze_missing_measurement")
+        elif candidate is not None:
+            raise FreezeSelectionMismatch("stop_named_candidate")
+        # For a stop, an exact measured comparator is evidence ONLY. Do not
+        # clear its ID or fill in a missing one: preserve the actual LLM wire.
     elif packet.phase == "final":
         if candidate != packet.candidate_ids[0] or baseline != (packet.baseline_ids[0] if packet.baseline_ids else None):
             raise ValueError("Final decision must preserve the frozen candidate and comparison.")
+        validate_output(decoded, packet.role_context.messages[0][1])
     else:
         raise ValueError("Invalid assessment phase.")
-    validate_output(decoded, packet.role_context.messages[0][1])
     return {"schema_version": "declarative-assessment-choice.v1", "phase": packet.phase,
             "authority_sha256": packet.authority_sha256, "choice_binding_sha256": packet.choice_binding_sha256,
             "request_sha256": packet.digest(), "raw_response_sha256": sha256(raw_response.encode()).hexdigest(),

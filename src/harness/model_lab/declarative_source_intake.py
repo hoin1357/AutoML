@@ -17,15 +17,17 @@ import re
 import stat
 from tempfile import NamedTemporaryFile
 from time import monotonic
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, HTTPRedirectHandler, build_opener
 
 from harness.contracts.common import canonical_sha256
+from harness.evaluator_failure import COMBINED_ACQUIRE_ERROR_CODES
 from harness.source_intake_reservation import ApprovedSource, CombinedSourceIntakeReceipt, SourceIntakeLedger
 from harness._artifact_io import require_plain
 from .declarative_limits import MAX_COLS, MAX_DATA_BYTES, MAX_ROWS, validate_csv_bounds, validate_shape_bounds
 from .declarative_source_vault import seal_combined_source, seal_source, verify_vault_available
-from .declarative_combined_partition import derive_combined_static_partitions
+from .declarative_combined_partition import CombinedPartitionRejected, derive_combined_static_partitions
 from .declarative_combined_plan import (
     CombinedAdmissionEvidence, CombinedPublisherDescriptor, CombinedSourceAdmissionProposal,
     MAX_COMBINED_PLAN_ATTEMPTS, decode_combined_source_admission_proposal, verify_combined_admission_evidence,
@@ -472,12 +474,46 @@ class CombinedSourceIntake:
             raise ValueError("Actual combined DEV differs from its committed source derivation.")
 
 
+class CombinedDeadlineRejected(ValueError):
+    """The original, non-renewable acquisition clock is invalid or exhausted."""
+
+
+class CombinedAcquisitionRejected(ValueError):
+    """Finite technical cause only, no source values or private error text."""
+    def __init__(self, stage, error):
+        suffix = stage
+        if isinstance(error, CombinedDeadlineRejected):
+            suffix = "deadline_exhausted"
+        elif stage == "fetch_failed":
+            if isinstance(error, HTTPError):
+                suffix = "fetch_http"
+            elif isinstance(error, TimeoutError) or isinstance(error, URLError) and isinstance(error.reason, TimeoutError):
+                suffix = "fetch_timeout"
+            elif isinstance(error, (URLError, OSError)):
+                suffix = "fetch_transport"
+            elif isinstance(error, ValueError):
+                suffix = "fetch_contract"
+        elif stage == "normalization_failed":
+            if type(error) is SourceNormalizationRejected and error.error_code in SourceNormalizationRejected._CODES:
+                suffix = "normalization_" + error.error_code
+            elif isinstance(error, UnicodeError):
+                suffix = "normalization_encoding"
+            elif isinstance(error, csv.Error):
+                suffix = "normalization_format"
+        elif stage == "partition_failed" and type(error) is CombinedPartitionRejected:
+            if error.category in ("identity", "overlap", "shape", "schema"):
+                suffix = "partition_" + error.category
+        code = "combined_acquire_" + suffix
+        self.error_code = code if code in COMBINED_ACQUIRE_ERROR_CODES else "combined_acquire_ipc_failed"
+        super().__init__("Combined source intake failed; no further body retrieval is permitted.")
+
+
 def _remaining(deadline_monotonic, minimum=0.):
     if type(deadline_monotonic) not in (int, float) or not math.isfinite(deadline_monotonic):
-        raise ValueError("Require the original live combined admission deadline.")
+        raise CombinedDeadlineRejected("Require the original live combined admission deadline.")
     remaining = deadline_monotonic - monotonic()
     if remaining <= 0 or remaining < minimum:
-        raise ValueError("Combined admission research deadline has insufficient remaining time.")
+        raise CombinedDeadlineRejected("Combined admission research deadline has insufficient remaining time.")
     return remaining
 
 
@@ -584,34 +620,41 @@ def acquire_combined_fixture(*, fixture_bytes: bytes, source: ApprovedSource,
 
 
 def _acquire_combined_reserved(*, source, normalization, plan, plan_sha256, role_evidence_sha256,
-        intake_ledger, evaluator_key, sealed_destination, fetch, delivery_type, deadline_monotonic=None):
+        intake_ledger, evaluator_key, sealed_destination, fetch, delivery_type, deadline_monotonic=None, verified_diagnostics=False):
     """Single evaluator-owned body consumption, after verified metadata and preflight."""
-    path = Path(sealed_destination).absolute()
-    parent = require_plain(path.parent)
-    if not stat.S_ISDIR(parent.st_mode) or parent.st_mode & 0o077:
-        raise ValueError("Require an existing evaluator-private destination.")
-    try:
-        path.lstat()
-    except FileNotFoundError:
-        pass
-    else:
-        raise ValueError("Sealed combined destination already exists.")
-    verify_vault_available(evaluator_key)
-    _preflight_destination(path.parent)
-    if deadline_monotonic is not None:
-        _remaining(deadline_monotonic, 60.)
     pins = {"plan_sha256": plan_sha256, "role_evidence_sha256": role_evidence_sha256}
-    attempt = intake_ledger.reserve_combined(source, **pins)
+    attempt = None
+    stage = "preflight_failed"
     try:
+        path = Path(sealed_destination).absolute()
+        parent = require_plain(path.parent)
+        if not stat.S_ISDIR(parent.st_mode) or parent.st_mode & 0o077:
+            raise ValueError("Require an existing evaluator-private destination.")
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            raise ValueError("Sealed combined destination already exists.")
+        verify_vault_available(evaluator_key)
+        _preflight_destination(path.parent)
         if deadline_monotonic is not None:
             _remaining(deadline_monotonic, 60.)
+        stage = "reservation_failed"
+        attempt = intake_ledger.reserve_combined(source, **pins)
+        if deadline_monotonic is not None:
+            _remaining(deadline_monotonic, 60.)
+        stage = "fetch_failed"
         raw, actual_locator = fetch(source.locator)
+        stage = "fetch_contract"
         if actual_locator != source.locator:
             raise ValueError("Unapproved combined publisher redirect.")
         if deadline_monotonic is not None:
             _remaining(deadline_monotonic, 60.)
+        stage = "normalization_failed"
         normalized = _normalize(raw, normalization)
         full_digest = hashlib.sha256(normalized).hexdigest()
+        stage = "partition_failed"
         partitions = derive_combined_static_partitions(normalized, plan,
             expected_source_sha256=full_digest, expected_plan_sha256=plan_sha256,
             source_binding_sha256=source.binding_sha256, role_evidence_sha256=role_evidence_sha256)
@@ -624,10 +667,13 @@ def _acquire_combined_reserved(*, source, normalization, plan, plan_sha256, role
             raise ValueError("Derived combined partitions differ from their exact bound identities.")
         if deadline_monotonic is not None:
             _remaining(deadline_monotonic, 60.)
+        stage = "seal_failed"
         sealed = seal_combined_source(raw_bytes=raw, holdout_bytes=partitions.holdout_csv,
             derivation=derivation, key=evaluator_key, source_binding_sha256=source.binding_sha256,
             intake_attempt_id=attempt)
+        stage = "storage_failed"
         _store_sealed(path, sealed.artifact)
+        stage = "commit_unconfirmed"
         receipt = intake_ledger.commit_combined(source, attempt, retrieved_locator=actual_locator,
             raw_sha256=sealed.raw_sha256, normalized_sha256=sealed.normalized_sha256,
             custody_artifact_sha256=sealed.custody_artifact_sha256, derivation=derivation)
@@ -637,15 +683,20 @@ def _acquire_combined_reserved(*, source, normalization, plan, plan_sha256, role
             raise ValueError("Combined source receipt readback differs.")
         if deadline_monotonic is not None:
             _remaining(deadline_monotonic, 60.)
+        stage = "release_failed"
         return delivery_type(receipt, partitions.development_csv)
-    except Exception:
+    except Exception as error:
         # If storage/commit succeeded but a response was lost, only metadata
         # remains recoverable. Never authorize another retrieval or DEV release.
         try:
-            if intake_ledger.state_combined(source, **pins).status == "reserved":
+            if attempt is not None and intake_ledger.state_combined(source, **pins).status == "reserved":
                 intake_ledger.close_combined_without_receipt(source, attempt, **pins)
         except Exception:
             pass  # uncertain remains spent; do not expose store error detail
+        if verified_diagnostics:
+            raise CombinedAcquisitionRejected(stage, error) from None
+        if attempt is None:
+            raise  # preserve the legacy unverified fixture preflight contract
         raise ValueError("Combined source intake failed; no further body retrieval is permitted.") from None
 
 
@@ -682,7 +733,7 @@ def _acquire_verified_combined(*, fixture_bytes, fixture_only, source, normaliza
         source=source, normalization=normalization, plan=evidence.proposal.plan,
         plan_sha256=expected_plan_sha256, role_evidence_sha256=expected_role_evidence_sha256,
         intake_ledger=intake_ledger, evaluator_key=evaluator_key, sealed_destination=sealed_destination,
-        fetch=fetch, delivery_type=delivery_type, deadline_monotonic=planning_deadline_monotonic)
+        fetch=fetch, delivery_type=delivery_type, deadline_monotonic=planning_deadline_monotonic, verified_diagnostics=True)
     return delivery, evidence
 
 

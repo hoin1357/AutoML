@@ -7,6 +7,10 @@ harness, not this launcher. No provider fallback, fixture promotion, or replay.
 from pathlib import Path
 
 
+# A private return value, not the subprocess exit code or publication proof.
+DEVELOPMENT_REPORT_WRITTEN = 2
+
+
 def run_assessment(*, project, claim, session, evaluator, root=None):
     from .assessment_worker import run_assessment_intake_and_search
     from .model_lab.declarative_app_assessment import run_app_owned_assessment
@@ -16,6 +20,12 @@ def run_assessment(*, project, claim, session, evaluator, root=None):
         return 1
     final = run_app_owned_assessment(search, claim, session, evaluator,
                                      output_dir=Path(project) / "run" / "08_assessment")
-    # Only the verified evaluator publication establishes a committed result.
-    # A held/declined/unavailable assessment doesn't get a completion label.
+    # Only a successfully committed, independently checked DEVELOPMENT receipt
+    # can produce this distinct terminal. A legacy stop (including after
+    # Confirmation), a status word, or an empty report is not sufficient.
+    if (final.get("development_report_verified") is True
+            and final.get("status") in ("report", "hold", "separate_study")
+            and final.get("official_evaluation") is False and "confirmation" not in final):
+        return DEVELOPMENT_REPORT_WRITTEN
+    # Only the verified evaluator publication establishes a scored result.
     return 0 if final.get("status") == "assessment_completed" else 1

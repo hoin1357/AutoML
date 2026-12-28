@@ -2,7 +2,7 @@ import {useState,useEffect,useRef,type ReactNode} from 'react'
 import {createRoot} from 'react-dom/client'
 import {Activity,ArrowDownToLine,ArrowUpRight,Check,ChevronRight,CircleHelp,FileCheck2,FileDown,
   Table2,KeyRound,LoaderCircle,MessageSquare,PanelLeft,Plus,Settings2,Square,Trash2,TriangleAlert,X,ChartNoAxesCombined,FolderOpen,Paperclip} from 'lucide-react'
-import {api,consultationReply,effortName,live,watchProject,usageNote,modelName,isAssistedProject,providerLabel,evaluationGateNote,modes,nice,outcomes,researchModes,sample,stageNames,upload,type Connection,type Profile,type Project,type ResearchMode,type Summary,type Desktop} from './api'
+import {api,consultationReply,effortName,live,watchProject,usageNote,modelName,isAssistedProject,providerLabel,evaluationGateNote,developmentDecision,modes,nice,outcomes,researchModes,sample,stageNames,upload,type Connection,type Profile,type Project,type ResearchMode,type Summary,type Desktop} from './api'
 import {Budget,Composer,FileInfo,FilePicker,Help,Intake,Modal,ProjectEntry,Settings} from './controls'
 import {dropped,FolderPicker,importProfile,picked,tables,UploadProgress,useNativePicker,type TableFile,type NativeSelection} from './folder'
 import {Elapsed,Hardware,LegacyProgress} from './large'
@@ -100,6 +100,11 @@ function Results({job,reload,desktop,recovery}:{job:Project,reload:()=>void,desk
     :job.can_predict
   const nativePrediction=desktop&&!job.assessment_mode
   const formats=job.assessment_mode?job.report_formats??[]:null
+  const devReport=job.status==='development_report_completed'&&job.development_report_verified===true
+    &&job.assessment_verified===false&&job.official_evaluation===false
+    &&!!job.development_action&&formats?.includes('development_report')&&formats.includes('development_markdown')
+  const htmlReport=devReport?'development_report':'report'
+  const markdownReport=devReport?'development_markdown':'markdown'
   const actualAssessment=job.assessment_mode&&job.assessment_verified&&job.assessment_result&&(fixture||job.official_evaluation===true)?job.assessment_result:undefined
   const score=actualAssessment?{score:actualAssessment.score,primary_metric:actualAssessment.metric_id,baseline_score:actualAssessment.baseline_score??undefined}:result?{...result,primary_metric:result.metric}:
     job.progress.holdout?.status==='OFFICIAL_HOLDOUT_SCORED'?job.progress.holdout:undefined
@@ -148,7 +153,9 @@ function Results({job,reload,desktop,recovery}:{job:Project,reload:()=>void,desk
   }
   return <div className="results">
     <small className="eyebrow"><FileCheck2/>{result?'학습 결과':'연구 결과'}</small>
-    {fixture?<h1>합성 자료 평가 · 연결 검증</h1>:actualAssessment?<h1>앱 독립 평가 결과</h1>:result?<><h1>{result.target} 예측 결과</h1>
+    {devReport?<><h1>개발 자료 비교 보고서</h1>
+      <p>{developmentDecision[job.development_action!]} 최종 독립 평가와 새 데이터 예측은 하지 않았어요.</p>
+    </>:fixture?<h1>합성 자료 평가 · 연결 검증</h1>:actualAssessment?<h1>앱 독립 평가 결과</h1>:result?<><h1>{result.target} 예측 결과</h1>
       <p>{result.model} · {result.device==='cuda'?'GPU (CUDA)':result.device.toUpperCase()} · 학습 {nice(result.train_rows)}행 · 평가 {nice(result.holdout_rows)}행 · <Elapsed job={job}/></p>
       {!job.can_predict&&<p className="well">비교 기준을 넘지 못해 새 데이터 예측은 보류했어요.</p>}
       {job.advice&&<details className="terms"><summary>AI 조언 보기</summary><p className="prose">{job.advice}</p></details>}
@@ -171,9 +178,9 @@ function Results({job,reload,desktop,recovery}:{job:Project,reload:()=>void,desk
     <div className="row wrap">
       {(!formats||formats.includes('pdf'))&&<button className="primary" onClick={downloadPdf} disabled={printing}>
         {printing?<><LoaderCircle className="spin"/>PDF 준비 중</>:<><ArrowDownToLine/>PDF 보고서 받기</>}</button>}
-      <a className="soft" href={url+'report'}><ArrowDownToLine/>HTML 받기</a>
-      <a className="soft" href={url+'report?inline=true'} target="_blank" rel="noreferrer">새 창에서 보기<ArrowUpRight/></a>
-      {!result&&(!formats||formats.includes('markdown'))&&<a className="plain" href={url+'markdown'}>텍스트 파일</a>}</div>
+      <a className="soft" href={url+htmlReport}><ArrowDownToLine/>HTML 받기</a>
+      <a className="soft" href={url+htmlReport+'?inline=true'} target="_blank" rel="noreferrer">새 창에서 보기<ArrowUpRight/></a>
+      {!result&&(!formats||formats.includes(markdownReport))&&<a className="plain" href={url+markdownReport}>텍스트 파일</a>}</div>
     {pdfError&&<p role="alert">{pdfError}</p>}
     {!job.assessment_mode&&job.can_review_prediction&&<section className="predict">
       <h3>현재 자료로 예측할 수 있는지 확인해 보세요</h3>
@@ -198,7 +205,7 @@ function Results({job,reload,desktop,recovery}:{job:Project,reload:()=>void,desk
       {notice&&<p role="status">{notice}</p>}{error&&<p role="alert">{error}</p>}
       {job.predictions.map(p=><a className="history" href={url+p.id} key={p.id}><FileDown/>{job.reference_only?'참고용 ':''}예측 결과 CSV<span>{new Date(p.created*1000).toLocaleString('ko-KR')}</span></a>)}
     </section>}
-    <iframe key={job.prediction_guidance} title="분석 보고서" sandbox="allow-downloads" src={url+'report?inline=true'}/>
+    <iframe key={job.prediction_guidance} title={devReport?'개발 자료 비교 보고서':'분석 보고서'} sandbox="allow-downloads" src={url+htmlReport+'?inline=true'}/>
   </div>
 }
 

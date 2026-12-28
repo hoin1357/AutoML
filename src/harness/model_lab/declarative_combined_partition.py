@@ -28,6 +28,13 @@ MIN_HOLDOUT_ROWS = 5
 _SCHEMA = "combined-outer-unit-rank.v1"
 
 
+class CombinedPartitionRejected(ValueError):
+    """Mechanical rejection at its originating check; never report values."""
+    def __init__(self, category, message):
+        self.category = category
+        super().__init__(message)
+
+
 @dataclass(frozen=True, repr=False)
 class CombinedStaticPartitions:
     """Private evaluator handoff. Both snapshots contain labels."""
@@ -51,14 +58,14 @@ def _sha(data):
 
 def _columns(header, names):
     if not set(names) <= set(header):
-        raise ValueError("Registered combined partition columns are absent from the normalized source.")
+        raise CombinedPartitionRejected("schema", "Registered combined partition columns are absent from the normalized source.")
     return tuple(header.index(name) for name in names)
 
 
 def _key(row, positions):
     values = [row[i] for i in positions]
     if any(not value.strip() for value in values):
-        raise ValueError("Registered combined partition keys must be complete and nonblank.")
+        raise CombinedPartitionRejected("identity", "Registered combined partition keys must be complete and nonblank.")
     # No case folding, type inference, padding removal, or concatenation
     # ambiguity: the approved physical fields retain exact lexical identity.
     return canonical_json(values)
@@ -79,14 +86,14 @@ def _holdout_membership(units, count, *, numerator, denominator, prefix):
         sha256(prefix + (canonical_json(unit) if type(unit) is int else unit)).digest(), unit))
     held_count = len(unique) * numerator // denominator
     if not 0 < held_count < len(unique):
-        raise ValueError("The exact combined partition fraction leaves an empty unit set.")
+        raise CombinedPartitionRejected("shape", "The exact combined partition fraction leaves an empty unit set.")
     held = set(unique[:held_count])
     held_indices = tuple(index for index, unit in enumerate(units) if unit in held)
     development_indices = tuple(index for index, unit in enumerate(units) if unit not in held)
     if len(development_indices) + len(held_indices) != count:
         raise ValueError("Combined partition membership is not exhaustive.")
     if len(development_indices) < MIN_DEVELOPMENT_ROWS or len(held_indices) < MIN_HOLDOUT_ROWS:
-        raise ValueError("The exact combined partition does not meet technical row minima.")
+        raise CombinedPartitionRejected("shape", "The exact combined partition does not meet technical row minima.")
     return development_indices, held_indices, len(unique), held_count
 
 
@@ -150,7 +157,7 @@ def derive_combined_static_partitions(normalized_csv: bytes, plan: CombinedOuter
     # Match Studio's exact header restrictions; never trim or rename a column.
     count = validate_csv_bounds(normalized_csv, max_header_chars=256)
     if count < MIN_DEVELOPMENT_ROWS + MIN_HOLDOUT_ROWS:
-        raise ValueError("Combined source does not meet technical row minima.")
+        raise CombinedPartitionRejected("shape", "Combined source does not meet technical row minima.")
 
     try:
         units = []
@@ -161,17 +168,17 @@ def derive_combined_static_partitions(normalized_csv: bytes, plan: CombinedOuter
             reader = csv.reader(stream, strict=True)
             header = next(reader)
             if any(name != name.strip() or any(c in name for c in "\x00\r\n") for name in header):
-                raise ValueError("Combined source header would change in Studio; normalize before admission.")
+                raise CombinedPartitionRejected("schema", "Combined source header would change in Studio; normalize before admission.")
             _columns(header, (plan.target_col,))
             grain_positions = _columns(header, plan.grain_columns)
             group_positions = _columns(header, plan.group_cols)
             for ordinal, row in enumerate(reader):
                 if not any(value.strip() for value in row) or any("\x00" in value for value in row):
-                    raise ValueError("Combined source includes a row that Studio cannot preserve.")
+                    raise CombinedPartitionRejected("schema", "Combined source includes a row that Studio cannot preserve.")
                 if grain_positions:
                     grain_digest = sha256(_key(row, grain_positions)).digest()
                     if grain_digest in grain_keys:
-                        raise ValueError("Registered observation-grain key is not unique.")
+                        raise CombinedPartitionRejected("identity", "Registered observation-grain key is not unique.")
                     grain_keys.add(grain_digest)
                 if plan.strategy == "group_hash":
                     group = _key(row, group_positions)
@@ -183,7 +190,7 @@ def derive_combined_static_partitions(normalized_csv: bytes, plan: CombinedOuter
                     raise ValueError("Unsupported combined partition strategy.")
                 fingerprints.append(sha256(canonical_json(row)).digest())
         if len(units) != count:
-            raise ValueError("Combined source record count differs from its validated shape.")
+            raise CombinedPartitionRejected("shape", "Combined source record count differs from its validated shape.")
         dev_ids, hold_ids, full_units, hold_units = _holdout_membership(
             units, count, numerator=plan.fraction_numerator, denominator=plan.fraction_denominator,
             prefix=_rank_prefix(plan, binding))
@@ -191,13 +198,13 @@ def derive_combined_static_partitions(normalized_csv: bytes, plan: CombinedOuter
         # a fail-closed equality check using cryptographic full-row digests;
         # never find a new assignment in which this check would pass.
         if {fingerprints[i] for i in dev_ids} & {fingerprints[i] for i in hold_ids}:
-            raise ValueError("Exact source records cross the proposed combined partition.")
+            raise CombinedPartitionRejected("overlap", "Exact source records cross the proposed combined partition.")
         development, holdout = _materialize(normalized_csv, hold_ids)
         # CRLF output can be slightly larger than normalized LF source bytes.
         # Enforce the shared technical limits independently on both artifacts.
         if (validate_csv_bounds(development, max_header_chars=256) != len(dev_ids)
                 or validate_csv_bounds(holdout, max_header_chars=256) != len(hold_ids)):
-            raise ValueError("Combined partition serialization changed the registered record population.")
+            raise CombinedPartitionRejected("shape", "Combined partition serialization changed the registered record population.")
         derivation = CombinedDerivation(
             full_normalized_sha256=expected_source,
             development_sha256=_sha(development), holdout_sha256=_sha(holdout),
@@ -209,4 +216,4 @@ def derive_combined_static_partitions(normalized_csv: bytes, plan: CombinedOuter
                                         full_units - hold_units, hold_units)
     except (csv.Error, UnicodeError):
         # Do not disclose raw parser text, record examples or group values.
-        raise ValueError("Combined partition CSV validation failed.") from None
+        raise CombinedPartitionRejected("schema", "Combined partition CSV validation failed.") from None

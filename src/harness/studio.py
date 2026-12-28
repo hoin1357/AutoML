@@ -655,7 +655,11 @@ def _column_coverage(path, modified_ns):
     return {"rows": rows, "columns": len(columns), "missing": missing}
 
 
-def _assessment_details(meta, state, *, folder=None, verified_publication=None):
+_DEV_TERMINAL = "development_report_completed"
+_DEV_FORMATS = ("development_report", "development_markdown")
+
+
+def _assessment_details(meta, state, *, folder=None, verified_publication=None, verified_development=None):
     """Public assessment dialogue and independently verified publication.
 
     A worker assertion or filename is never an evaluator result. Only the
@@ -663,12 +667,13 @@ def _assessment_details(meta, state, *, folder=None, verified_publication=None):
     aggregate evidence, with synthetic results explicitly distinct.
     """
     worker_status = state.get("status", "failed")
-    if type(worker_status) is not str or worker_status not in {"running", "waiting", "completed", "failed", "cancelled"}:
+    if type(worker_status) is not str or worker_status not in {"running", "waiting", "completed", "failed", "cancelled", _DEV_TERMINAL}:
         worker_status = "failed"
     # The legacy UI's completed status means the study is complete. Keep an
     # unverified terminal worker separate; its own completed flag is not proof.
-    status = "failed" if worker_status == "completed" else worker_status
+    status = "failed" if worker_status in ("completed", _DEV_TERMINAL) else worker_status
     assessment_status = {"completed": "worker_ended_unverified", "failed": "launch_or_worker_failed",
+                         _DEV_TERMINAL: "development_report_unverified",
                          "cancelled": "cancelled_unverified"}.get(worker_status, "admitted_pending_verification")
     public = {name: meta[name] for name in ("id", "name", "filename", "message", "created", "research_mode", "model",
         "effort", "max_calls", "max_seconds", "max_response_bytes", "final_capable") if name in meta}
@@ -701,7 +706,8 @@ def _assessment_details(meta, state, *, folder=None, verified_publication=None):
             and (failure["stage"] != stop["stage"] or failure["kind"] not in ("_Stopped", "_BudgetExhausted"))):
         # Do not disguise a technical exception as a prior research decision.
         stop = None
-    error = ("실행은 끝났지만 검증된 평가 결과는 아직 없습니다." if worker_status == "completed" else
+    error = ("개발 보고서 기록을 검증하지 못해 표시하지 않습니다." if worker_status == _DEV_TERMINAL else
+             "실행은 끝났지만 검증된 평가 결과는 아직 없습니다." if worker_status == "completed" else
              "평가 작업을 시작하거나 확인하지 못했습니다. 이미 사용한 실행 권한은 다시 쓰지 않아요." if status == "failed" else "")
     if stop is not None:
         assessment_status, error = stop["status"], stop["message"]
@@ -749,6 +755,25 @@ def _assessment_details(meta, state, *, folder=None, verified_publication=None):
     # Explicit host verifier only; never infer a measurement or authorization
     # from worker state or files. Keep native and synthetic receipts distinct.
     publication = verified_publication
+    if publication is None and type(verified_development) is dict:
+        dev = verified_development
+        # Different service, schema, links, and completion label. Nothing
+        # here is evidence for Confirmation, Final, or a deployable model.
+        # Restore after a child exit from the private receipt, never state.
+        if (worker_status in ("completed", "failed", "cancelled", _DEV_TERMINAL)
+                and dev.get("development_report_verified") is True
+                and dev.get("development_action") in ("report", "hold", "separate_study")
+                and dev.get("official_evaluation") is False and dev.get("provider_verified") is False
+                and type(dev.get("fixture_only")) is bool
+                and dev.get("development_report_formats") == list(_DEV_FORMATS)
+                and not _is_temporal_assessment(meta) and not _is_archive_assessment(meta)):
+            view.update(status=_DEV_TERMINAL, assessment_status=_DEV_TERMINAL,
+                        progress={"status": _DEV_TERMINAL, "stages": {}}, assessment_stage="freeze",
+                        assessment_reason=dev["development_action"], development_action=dev["development_action"],
+                        development_report_verified=True, report=True, report_formats=list(_DEV_FORMATS),
+                        fixture_only=dev["fixture_only"], synthetic=dev["fixture_only"],
+                        error="", assessment_failure=None, offer=False)
+        return view
     if type(publication) is not dict:
         return view
     fixture = (publication.get("assessment_status") == "fixture_final_committed"
@@ -818,7 +843,7 @@ def _assessment_details(meta, state, *, folder=None, verified_publication=None):
     view.update(assessment_stage="publication", assessment_reason=None)
     if native:
         view["evaluation_attempt"] = "score_recorded"
-    if worker_status in ("completed", "failed", "cancelled"):
+    if worker_status in ("completed", "failed", "cancelled", _DEV_TERMINAL):
         # Recovery publishes the committed aggregate, never reruns. Assessment
         # prediction is always routed to the verified frozen assessment model;
         # only a native passing receipt may expose generic can_predict.
@@ -827,7 +852,7 @@ def _assessment_details(meta, state, *, folder=None, verified_publication=None):
     return view
 
 
-def _details(folder, assessment_publication=None, temporal_publication=None, archive_publication=None):
+def _details(folder, assessment_publication=None, temporal_publication=None, archive_publication=None, development_publication=None):
     meta, state = _status(folder)
     if _is_assessment(meta):
         from .studio_assessment_publication import AssessmentPublication
@@ -847,7 +872,17 @@ def _details(folder, assessment_publication=None, temporal_publication=None, arc
         elif type(assessment_publication) is AssessmentPublication:
             with suppress(OSError, ArtifactIntegrityError, ValueError, KeyError, TypeError):
                 publication = assessment_publication.details(folder.name)
-        return _assessment_details(meta, state, folder=folder, verified_publication=publication)
+        dev = None
+        if (development_publication is not None and publication is None
+                and state.get("status") not in ("running", "waiting")
+                and meta.get("provider") == "dot-assessment-research-mailbox"
+                and meta.get("execution_kind") == "trusted_declarative_assessment"
+                and meta.get("assessment_mode") is True and meta.get("id") == folder.name):
+            from .studio_development_publication import DevelopmentPublication
+            if type(development_publication) is DevelopmentPublication:
+                with suppress(OSError, ArtifactIntegrityError, ValueError, KeyError, TypeError):
+                    dev = development_publication.details(folder.name)
+        return _assessment_details(meta, state, folder=folder, verified_publication=publication, verified_development=dev)
     run = folder / "run"
     summary = _get(run / "pipeline_summary.json", None)
     interrupted = state["status"] == "failed" and (summary or {}).get("status") == "running"
@@ -961,12 +996,13 @@ def _finish_interrupted_report(folder):
 class RunSupervisor:
     """Keep one watcher per live generation, including workers surviving an app restart."""
 
-    def __init__(self, lock, in_use, settings, projects, assessment_publication=None, temporal_publication=None, archive_publication=None):
+    def __init__(self, lock, in_use, settings, projects, assessment_publication=None, temporal_publication=None, archive_publication=None, development_publication=None):
         self.lock, self.in_use = lock, in_use
         self.settings, self.projects = settings, projects
         self.assessment_publication = assessment_publication
         self.temporal_publication = temporal_publication
         self.archive_publication = archive_publication
+        self.development_publication = development_publication
         self.watching = {}
 
     def watch(self, folder, process):
@@ -1054,9 +1090,10 @@ class RunSupervisor:
         return data
 
     def details(self, folder):
-        if self.assessment_publication is None and self.temporal_publication is None and self.archive_publication is None:
+        if (self.assessment_publication is None and self.temporal_publication is None
+                and self.archive_publication is None and self.development_publication is None):
             return self.visible(folder, _details)
-        return self.visible(folder, lambda project: _details(project, self.assessment_publication, self.temporal_publication, self.archive_publication))
+        return self.visible(folder, lambda project: _details(project, self.assessment_publication, self.temporal_publication, self.archive_publication, self.development_publication))
 
 
 def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
@@ -1314,7 +1351,13 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
                               "status": public_status})
         return sorted(items, key=lambda r: r["created"], reverse=True)
 
-    supervisor = RunSupervisor(lock, in_use, conn.settings, projects, assessment_publication, temporal_publication, archive_publication)
+    development_publication = None
+    if assessment_registry is not None:
+        from .assessment_host import AssessmentHostRegistry
+        if type(assessment_registry) is AssessmentHostRegistry:
+            from .studio_development_publication import DevelopmentPublication
+            development_publication = DevelopmentPublication(assessment_registry, storage)
+    supervisor = RunSupervisor(lock, in_use, conn.settings, projects, assessment_publication, temporal_publication, archive_publication, development_publication)
     supervisor.reattach(storage)
 
     def start_assessment(body: Start, draft, profile, *, combined_launcher=None):
@@ -1677,7 +1720,7 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
                 meta, state = _status(folder)
                 if meta.get("id") != ident:
                     raise HTTPException(404, "프로젝트를 찾지 못했습니다.")
-                if state["status"] not in {"completed", "failed", "cancelled"}:
+                if state["status"] not in {"completed", "failed", "cancelled", _DEV_TERMINAL}:
                     raise HTTPException(409, "상담이나 연구를 마치거나 중단한 뒤 삭제하세요.")
                 if ident in in_use or _process(folder) or ident in supervisor.watching:
                     raise HTTPException(409, "작업을 정리하고 있어요. 잠시 뒤 다시 삭제하세요.")
@@ -1776,14 +1819,20 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
 
             publication_service=(archive_publication if _is_archive_assessment(meta) else
                 temporal_publication if _is_temporal_assessment(meta) else assessment_publication)
-            if publication_service is None:
-                raise HTTPException(404, "검증된 평가 결과가 아직 없습니다.")
-            with use_project(ident):
+            with use_project(ident) as folder:
+                if kind in _DEV_FORMATS:
+                    # An independent Final, if present, takes precedence on
+                    # every surface; never reinterpret its normal report URL.
+                    if development_publication is None or not supervisor.details(folder).get("development_report_verified"):
+                        raise HTTPException(404, "검증된 개발 보고서가 없습니다.")
+                    publication_service = development_publication
+                if publication_service is None:
+                    raise HTTPException(404, "검증된 평가 결과가 아직 없습니다.")
                 try:
                     content, media, name = publication_service.report(ident, kind)
                 except (OSError, ValueError, ArtifactIntegrityError):
                     raise HTTPException(404, "검증된 평가 파일이 아직 없습니다.") from None
-                headers = {} if inline and kind == "report" else {
+                headers = {} if inline and kind in ("report", "development_report") else {
                     "Content-Disposition": "attachment; filename*=UTF-8''" + quote(name)}
                 return Response(content, media_type=media, headers=headers)
         folder, detail, directory = report_files(ident)

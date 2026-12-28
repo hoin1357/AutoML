@@ -161,6 +161,7 @@ def _archive_body(mode,raw):
     if mode=='encoding':return b'\xff\xfe'+_BODY_MARKER.encode()+b'\xff'
     if mode=='shape':return b'\n'.join(raw.splitlines()[:-1])+b'\n'
     if mode=='date':return _csv(_records('invalid-date'))
+    if mode=='coverage':return _csv(_records('outside-coverage'))
     if mode=='identity':return _csv(_records('duplicate-grain'))
     rows=_records()
     if mode=='partition-shape':
@@ -199,7 +200,8 @@ def _archive_host(tmp_path,mode,*,alias=None):
     ('header','archive_acquire_normalization_header','closed_without_receipt'),
     ('encoding','archive_acquire_normalization_encoding','closed_without_receipt'),
     ('shape','archive_acquire_normalization_shape','closed_without_receipt'),
-    ('date','archive_acquire_date_invalid','closed_without_receipt'),
+    ('date','archive_acquire_date_format_invalid','closed_without_receipt'),
+    ('coverage','archive_acquire_date_coverage_invalid','closed_without_receipt'),
     ('identity','archive_acquire_identity_invalid','closed_without_receipt'),
     ('partition-shape','archive_acquire_partition_shape','closed_without_receipt'),
     ('partition-capacity','archive_acquire_partition_invalid','closed_without_receipt'),

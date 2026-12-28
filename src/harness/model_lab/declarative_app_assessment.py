@@ -23,13 +23,49 @@ from .app_evaluator_process import AppEvaluatorProcess, AppEvaluatorWorkerClient
 from .declarative_assessment import _selected_entry, _verified_compilation, _verified_search, _verified_finish, _write_once
 from .declarative_baseline import freeze_target_baseline
 from .declarative_combined_scope import validate_combined_inner_recipe
-from .declarative_final_choice import build_freeze_choice, decode_assessment_choice
+from .declarative_final_choice import (
+    FreezeSelectionMismatch, build_freeze_choice, build_freeze_recovery, decode_assessment_choice,
+)
 from .declarative_frozen import FrozenTrainingBinding, fit_frozen
 from .declarative_partition import materialize_static_dev_partitions
 from .declarative_sealed_receiver import (
     AppOwnedFinalBinding, AppOwnedJudgeManifest, CombinedAppOwnedFinalBinding, CombinedAppOwnedJudgeManifest,
     PrefinalRelayEvidence, build_sealed_fixture_final_packet,
 )
+
+
+def _settle_choice(packet, name, *, output, request, can_retry):
+    """Accept one exact research choice. Only a bound freeze semantic rejection can be reconsidered."""
+    for ordinal in (1, 2):
+        attempt_name = name if ordinal == 1 else "freeze_retry"
+        raw, relay, blocked = request(packet, attempt_name)
+        if blocked:
+            return None, None, packet, blocked
+        try:
+            choice = decode_assessment_choice(packet, raw)
+        except FreezeSelectionMismatch as exc:
+            if name != "freeze" or packet.phase != "freeze":
+                raise
+            # 'request' returns only completed, exact settled relay evidence.
+            # Persist pins, not rejected prose. The original wire is retained
+            # in the private research journal. No model/criterion is changed.
+            rejected = {"phase": "freeze", "attempt_ordinal": ordinal, "reason": exc.code,
+                "packet_sha256": packet.digest(), "relay_sha256": relay.digest(),
+                "official_access_authorized": False}
+            _write_once(output/f"freeze_rejection_{ordinal:02}.json", json_bytes(rejected))
+            if ordinal == 2:
+                return None, None, packet, "invalid_freeze_choice"
+            # A previously explicit stop may only become another stop, so it
+            # needs no prefinal reserve. A possibly advancing reply still does.
+            if not can_retry(reserve_prefinal=(exc.code == "freeze_missing_measurement")):
+                return None, None, packet, "research_budget_exhausted"
+            packet = build_freeze_recovery(packet, rejection_sha256=canonical_sha256(rejected), code=exc.code)
+            continue
+        for field in ("request_json", "response_json", "diagnostic_json"):
+            _write_once(output/(name+"_"+field), getattr(relay, field))
+        _write_once(output/(name+"_choice.json"), json_bytes(choice))
+        return choice, relay, packet, None
+    raise AssertionError("Unreachable choice state.")
 
 
 def run_app_owned_assessment(search, claim, session, evaluator, *, output_dir):
@@ -105,12 +141,12 @@ def run_app_owned_assessment(search, claim, session, evaluator, *, output_dir):
         session.publish(assessment_stage=stage, assessment_status=status, total_provider_tokens=None,
                         provider_cost=None, usage_missing=True)
 
-    def role(packet, name):
+    def request(packet, name):
         nonlocal attempt_count
         session.check_cancel()
         if transport.remaining_calls <= 0 or transport.remaining_seconds <= 0:
             return None, None, "research_budget_exhausted"
-        publish(name,"running")
+        publish("freeze" if name == "freeze_retry" else name,"running")
         attempt_count += 1
         result = send_assessment_research_attempt(transport, packet.role_context,
             assessment_authority_sha256=claim.authority_sha256)
@@ -121,27 +157,35 @@ def run_app_owned_assessment(search, claim, session, evaluator, *, output_dir):
         if result.status != "completed":
             return None, None, "transport_failed"
         relay = PrefinalRelayEvidence(*_relay_evidence(transport,packet.role_context,result.output))
-        choice = decode_assessment_choice(packet,result.output)
-        for field in ("request_json","response_json","diagnostic_json"):
-            _write_once(output/(name+"_"+field),getattr(relay,field))
-        _write_once(output/(name+"_choice.json"),json_bytes(choice))
-        return choice, relay, None
+        return result.output, relay, None
 
-    def stop(status,stage,**facts):
+    def role(packet, name):
+        # Keep one original call available for prefinal if a corrected freeze
+        # advances. The same transport retains its deadline and total budget.
+        return _settle_choice(packet, name, output=output, request=request,
+            can_retry=lambda *, reserve_prefinal: (transport.remaining_calls >= 1 + int(reserve_prefinal)
+                                                  and transport.remaining_seconds > 0))
+
+    def stop(status,stage,*,development_choice=None,**facts):
         result = {"status":status,"fixture_only":fixture,"official_evaluation":False,
             "provider_verified":False,"usage_accounting":"unknown","followup_role_calls":attempt_count,**facts}
         _write_once(output/"outcome.json",json_bytes(result))
+        if development_choice is not None:
+            from harness.studio_development_publication import write_development_receipt
+            write_development_receipt(output, claim, search, *development_choice)
+            result = {**result, "development_report_verified": True}
         publish(stage,status)
         return result
 
     packet = build_freeze_choice(state,authority_sha256=compilation.authority_sha256,
         recipe_sha256=canonical_sha256(recipe_doc),comparison_rule_id=baseline_plan["rule_id"] if baseline_plan else None)
-    choice, relay, blocked = role(packet,"freeze")
+    choice, relay, packet, blocked = role(packet,"freeze")
     if blocked:
         return stop(blocked,"freeze")
     selected = choice["decision"]
     if selected["action"] != "freeze_for_confirmation":
-        return stop(selected["action"],"freeze",research_decision=selected)
+        return stop(selected["action"],"freeze",research_decision=selected,
+                    development_choice=(choice, relay, packet))
 
     candidate_id, baseline_id = selected["candidate_id"],selected["baseline_id"]
     model_entry = _selected_entry(state,candidate_id,is_baseline=False)
@@ -210,7 +254,7 @@ def run_app_owned_assessment(search, claim, session, evaluator, *, output_dir):
 
     final_packet = build_sealed_fixture_final_packet(manifest=manifest,confirmation=confirmation,
         confirmation_receipt_sha256=proof,authority_sha256=claim.authority_sha256,candidate_id=candidate_id,baseline_id=baseline_id)
-    final_choice, final_relay, blocked = role(final_packet,"prefinal")
+    final_choice, final_relay, final_packet, blocked = role(final_packet,"prefinal")
     if blocked:
         return stop(blocked,"prefinal",confirmation=confirmation)
     if final_choice["decision"]["action"] != "evaluate_frozen":

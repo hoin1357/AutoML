@@ -23,7 +23,7 @@ from time import monotonic, time
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from .admission_progress import public_admission_reason
+from .admission_progress import combined_acquisition_journal_reason, public_admission_reason
 from ._artifact_io import json_bytes, read_artifact_bytes, require_plain, sha256, write_atomic_bytes
 from .assessment_host import AssessmentHostRegistry
 from .model_lab.static_feature_profile import feature_kwargs
@@ -452,14 +452,16 @@ class CombinedAdmissionRuntime:
             stage_and_start(prepared)
             started = True
             self._transition(ident, "started", calls=calls)
-        except Exception:
-            # Error messages may contain private paths, keys or data; expose
-            # only the app's technical stage, no retries and no fallback.
+        except Exception as error:
+            # Only app-originated bounded acquisition errors can cross to
+            # Studio; all other errors keep the legacy stage-only fallback.
+            reason = combined_acquisition_journal_reason(error) if phase == "acquiring" else phase + "_failed"
             if relay is not None:
                 calls = relay.run_spec()["max_calls"] - relay.remaining_calls
             with suppress(Exception):
-                self._transition(ident, "cancelled" if cancelled() else "failed",
-                                 reason="cancelled" if cancelled() else phase+"_failed", calls=calls)
+                was_cancelled = cancelled()
+                self._transition(ident, "cancelled" if was_cancelled else "failed",
+                                 reason="cancelled" if was_cancelled else reason, calls=calls)
         finally:
             if evaluator is not None and not started:
                 with suppress(Exception):

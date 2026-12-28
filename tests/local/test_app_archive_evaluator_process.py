@@ -20,7 +20,7 @@ from harness.evaluator_failure import EvaluatorProcessFailure
 from harness.model_lab import app_archive_evaluator_process as process
 from harness.model_lab.declarative_archive_plan import ArchiveChronologyPlan,ArchivePublisherDescriptor
 from harness.model_lab.declarative_archive_contracts import ArchivePlanningAuthority
-from harness.model_lab.declarative_archive_source import materialize_archive_partitions,validate_archive_judge_population
+from harness.model_lab.declarative_archive_source import ArchivePartitionRejected,materialize_archive_partitions,validate_archive_judge_population
 from harness.model_lab.declarative_source_intake import NormalizationPlan,normalize_development_csv
 from harness.source_intake_reservation import ApprovedSource
 from test_app_evaluator_process import provision
@@ -106,6 +106,23 @@ def parts_for(change=None,**fixture_options):
     return descriptor,plan,materialize_archive_partitions(normalized,plan,descriptor,
         expected_source_sha256=sha256(normalized),expected_plan_sha256=plan.plan_sha256,
         descriptor_sha256=descriptor.descriptor_sha256,role_evidence_sha256=sha256(b"invented-role"))
+
+
+@pytest.mark.parametrize("fmt",["iso-day","dmy-slash-day","local-timestamp-calendar-day"])
+@pytest.mark.parametrize("fault,expected",[
+    ("wrong_grammar","date_format_invalid"),("before_start","date_coverage_invalid"),
+    ("exclusive_end","date_coverage_invalid")])
+def test_invented_archive_date_failure_distinguishes_grammar_from_coverage(fmt,fault,expected):
+    # Another supported grammar is not permission to reinterpret the row.
+    # Coverage means publisher-declared coverage, not a gap between folds.
+    physical=(_printed(55,12,"iso-day" if fmt!="iso-day" else "dmy-slash-day")
+              if fault=="wrong_grammar" else _printed(-1 if fault=="before_start" else 60,12,fmt))
+    def change(i,h,row):
+        if i==55 and h==12:row[0]=physical
+        return row
+    with pytest.raises(ArchivePartitionRejected) as caught:
+        parts_for(change,clock_format=fmt)
+    assert caught.value.category==expected and physical not in str(caught.value)
 
 
 def test_archive_partition_tied_dates_unsorted_global_ordinals_exact_union():
@@ -523,6 +540,18 @@ def _assert_acquisition_failure(error,destination,code,status,*,fixture_only,can
     return record
 
 
+def test_legacy_ambiguous_date_failure_stays_ambiguous_without_reacquisition(tmp_path):
+    # Simulate an old, already-spent failure receipt. No source, plan, or
+    # original row is available or necessary for read-only recovery.
+    legacy={"schema_version":"archive-source-acquisition-failure.v1","phase":"acquire",
+        "error_code":"archive_acquire_date_invalid","ledger_status":"closed_without_receipt",
+        "fixture_only":True,"reserve_call_invoked":True,"retry_permitted":False}
+    path=tmp_path/"acquisition.failure.json"
+    process._write_once(path,json_bytes(legacy))
+    assert process._read_acquisition_failure(tmp_path,True)==legacy
+    assert path.read_bytes()==json_bytes(legacy)
+
+
 @pytest.mark.parametrize("kind,code",[
     ("http","archive_acquire_fetch_http"),("timeout","archive_acquire_fetch_timeout"),
     ("transport","archive_acquire_fetch_transport"),("contract","archive_acquire_fetch_contract"),
@@ -560,7 +589,8 @@ def test_archive_fake_fetch_typed_failure_consumes_one_attempt(tmp_path,monkeypa
     ("encoding","archive_acquire_normalization_encoding"),
     ("shape","archive_acquire_normalization_shape"),
     ("format","archive_acquire_normalization_format"),
-    ("date","archive_acquire_date_invalid"),
+    ("date","archive_acquire_date_format_invalid"),
+    ("coverage","archive_acquire_date_coverage_invalid"),
     ("identity","archive_acquire_identity_invalid"),
     ("numeric","archive_acquire_search_numeric_invalid"),
     ("partition","archive_acquire_partition_invalid"),
@@ -580,6 +610,8 @@ def test_archive_fixture_bad_body_safe_specific_reason_spent(tmp_path,kind,code)
         raw=raw+b'"'+canary
     elif kind=="date":
         raw=raw.replace(day(58).encode(),canary,1)
+    elif kind=="coverage":
+        raw=raw.replace(day(58).encode(),day(60).encode(),1)
     elif kind=="identity":
         raw=raw.replace(day(58).encode()+b",12,",day(58).encode()+b",0.0,",1)
     elif kind=="numeric":
@@ -591,6 +623,8 @@ def test_archive_fixture_bad_body_safe_specific_reason_spent(tmp_path,kind,code)
         with pytest.raises(EvaluatorProcessFailure) as caught:
             child.acquire_fixture(fixture_bytes=raw,**case)
     record=_assert_acquisition_failure(caught.value,target,code,"closed_without_receipt",fixture_only=True)
+    if kind=="coverage":
+        assert day(60) not in (json.dumps(record)+str(caught.value)+json.dumps(caught.value.envelope()))
     assert record["reserve_call_invoked"] is True
     assert intake.state_combined(case["source"],**pins(case)).status=="closed_without_receipt"
     assert not (target/"source.sealed").exists()

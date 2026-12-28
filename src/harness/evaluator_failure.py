@@ -21,6 +21,9 @@ ARCHIVE_ACQUIRE_ERROR_CODES = frozenset({
     "archive_acquire_normalization_encoding", "archive_acquire_normalization_shape",
     "archive_acquire_normalization_checksum", "archive_acquire_normalization_format",
     "archive_acquire_normalization_failed", "archive_acquire_date_invalid",
+    # Older receipts do not distinguish the next two cases. Preserve their
+    # original ambiguous code; never reopen a source to refine a diagnostic.
+    "archive_acquire_date_format_invalid", "archive_acquire_date_coverage_invalid",
     "archive_acquire_identity_invalid", "archive_acquire_partition_shape",
     "archive_acquire_partition_invalid", "archive_acquire_search_numeric_invalid",
     "archive_acquire_partition_failed", "archive_acquire_seal_failed",
@@ -30,7 +33,18 @@ ARCHIVE_ACQUIRE_ERROR_CODES = frozenset({
 ARCHIVE_SOURCE_LEDGER_STATES = frozenset({
     "unattempted", "reserved", "closed_without_receipt", "committed", "unknown",
 })
-EVALUATOR_ERROR_CODES = FINAL_ERROR_CODES | ARCHIVE_ACQUIRE_ERROR_CODES | frozenset({
+# Static combined diagnostics use their own namespace; archive, separated
+# input, and judge failures cannot masquerade as a static acquisition result.
+COMBINED_ACQUIRE_ERROR_CODES = frozenset("combined_acquire_" + suffix for suffix in (
+    "metadata_rejected", "preflight_failed", "deadline_exhausted", "reservation_failed",
+    "fetch_http", "fetch_timeout", "fetch_transport", "fetch_contract", "fetch_failed",
+    "normalization_header", "normalization_encoding", "normalization_shape", "normalization_checksum",
+    "normalization_format", "normalization_failed", "partition_identity", "partition_overlap",
+    "partition_shape", "partition_schema", "partition_failed", "seal_failed", "storage_failed",
+    "commit_unconfirmed", "release_failed", "ipc_failed",
+))
+_SOURCE_ACQUIRE_ERROR_CODES = ARCHIVE_ACQUIRE_ERROR_CODES | COMBINED_ACQUIRE_ERROR_CODES
+EVALUATOR_ERROR_CODES = FINAL_ERROR_CODES | _SOURCE_ACQUIRE_ERROR_CODES | frozenset({
     "evaluator_startup_failed", "evaluator_acquire_failed", "evaluator_confirm_failed",
     "evaluator_final_pre_reservation_failed", "evaluator_protocol_failed",
     "evaluator_response_lost", "evaluator_response_timeout", "evaluator_unavailable",
@@ -79,10 +93,10 @@ class EvaluatorProcessFailure(RuntimeError):
         self.stage = _known(stage, EVALUATOR_STAGES, "unknown")
         self.error_code = _known(code, EVALUATOR_ERROR_CODES, "evaluator_protocol_failed")
         if ((self.error_code in FINAL_ERROR_CODES and self.stage != "final")
-                or (self.error_code in ARCHIVE_ACQUIRE_ERROR_CODES and self.stage != "acquire")):
+                or (self.error_code in _SOURCE_ACQUIRE_ERROR_CODES and self.stage != "acquire")):
             self.error_code = "evaluator_protocol_failed"
         states = ARCHIVE_SOURCE_LEDGER_STATES if (self.stage == "acquire"
-            and self.error_code in ARCHIVE_ACQUIRE_ERROR_CODES) else LEDGER_STATES
+            and self.error_code in _SOURCE_ACQUIRE_ERROR_CODES) else LEDGER_STATES
         self.ledger_status = _known(ledger_status, states, "unknown")
         self.failure_receipt_recorded = receipt_recorded is True
         super().__init__("App evaluator failed at " + self.stage + " (" + self.error_code + "); no automatic retry.")
@@ -98,10 +112,10 @@ class EvaluatorProcessFailure(RuntimeError):
         if (type(value) is not dict or set(value) != fields or value["status"] != "failed"
                 or value["stage"] != expected_stage or type(value["error_code"]) is not str
                 or value["error_code"] not in EVALUATOR_ERROR_CODES or type(value["ledger_status"]) is not str
-                or (value["error_code"] in ARCHIVE_ACQUIRE_ERROR_CODES and expected_stage != "acquire")
+                or (value["error_code"] in _SOURCE_ACQUIRE_ERROR_CODES and expected_stage != "acquire")
                 or value["ledger_status"] not in (
                     ARCHIVE_SOURCE_LEDGER_STATES if expected_stage == "acquire"
-                    and value["error_code"] in ARCHIVE_ACQUIRE_ERROR_CODES else LEDGER_STATES)
+                    and value["error_code"] in _SOURCE_ACQUIRE_ERROR_CODES else LEDGER_STATES)
                 or type(value["failure_receipt_recorded"]) is not bool
                 or value["retry_permitted"] is not False):
             return cls(expected_stage, "evaluator_protocol_failed")

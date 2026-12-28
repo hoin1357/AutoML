@@ -10,6 +10,7 @@ from ._artifact_io import json_bytes
 from ._llm_json import loads
 
 _ARCHIVE_FAILURE_VERSION = "archive-admission-acquisition-failure.v1"
+_COMBINED_FAILURE_VERSION = "combined-admission-acquisition-failure.v1"
 _GENERIC_ACQUIRE_CODES = frozenset({
     "evaluator_acquire_failed", "evaluator_protocol_failed", "evaluator_response_lost",
     "evaluator_response_timeout", "evaluator_unavailable",
@@ -32,6 +33,8 @@ _ACQUIRE_MESSAGES = {
     "archive_acquire_normalization_format": "원본 표기 형식을 등록한 입력 계약으로 해석하지 못했어요.",
     "archive_acquire_normalization_failed": "등록한 입력 계약으로 원본을 정규화하지 못했어요.",
     "archive_acquire_date_invalid": "기록된 관측 날짜가 등록한 날짜 형식 또는 시간순 연구 범위와 맞지 않았어요.",
+    "archive_acquire_date_format_invalid": "원본의 관측 날짜를 등록한 날짜 표기법으로 읽을 수 없었어요.",
+    "archive_acquire_date_coverage_invalid": "날짜 표기법은 맞지만 문서에 등록된 관측 기간 밖의 날짜가 있었어요.",
     "archive_acquire_identity_invalid": "등록한 관측 단위의 식별 조건을 검증하지 못했어요.",
     "archive_acquire_partition_shape": "등록한 기간으로 나눈 자료가 필요한 행 수 또는 구조 조건을 충족하지 않았어요.",
     "archive_acquire_partition_invalid": "등록한 탐색·확인·최종 자료의 분리 조건을 검증하지 못했어요.",
@@ -48,6 +51,24 @@ _ACQUIRE_MESSAGES = {
     "evaluator_response_timeout": "독립 평가자의 원본 취득 응답 시간이 지났어요.",
     "evaluator_unavailable": "독립 평가자의 원본 취득 연결을 확인하지 못했어요.",
 }
+# The shared mechanical messages have identical meaning on both paths.
+# Static split diagnostics are distinct from retrospective calendar windows.
+_COMBINED_MESSAGES = {
+    "combined_acquire_" + k: _ACQUIRE_MESSAGES["archive_acquire_" + k] for k in (
+        "metadata_rejected", "preflight_failed", "deadline_exhausted", "reservation_failed",
+        "fetch_http", "fetch_timeout", "fetch_transport", "fetch_contract", "fetch_failed",
+        "normalization_header", "normalization_encoding", "normalization_shape", "normalization_checksum",
+        "normalization_format", "normalization_failed", "seal_failed", "storage_failed",
+        "commit_unconfirmed", "ipc_failed")
+}
+_COMBINED_MESSAGES.update({
+    "combined_acquire_partition_identity": "등록한 관측 식별자 또는 그룹 키가 비어 있거나, 고유해야 할 관측 식별자가 중복됐어요.",
+    "combined_acquire_partition_overlap": "동일한 원본 행이 개발 자료와 평가 자료 양쪽에 포함되어 분할을 중단했어요.",
+    "combined_acquire_partition_shape": "지정한 분할로 필요한 최소 행 수 또는 자료 구조를 확보하지 못했어요.",
+    "combined_acquire_partition_schema": "원본 열이나 행을 등록한 분할 계약에 따라 읽거나 보존하지 못했어요.",
+    "combined_acquire_partition_failed": "계획에 지정한 개발 자료와 평가 자료의 분리를 완료하지 못했어요.",
+    "combined_acquire_release_failed": "평가자 응답에 포함된 개발 자료를 전달하거나 검증하지 못했어요.",
+})
 _LEDGER_MESSAGES = {
     "unattempted": "이 원본 취득 원장에는 취득 예약이 확인되지 않았어요.",
     "reserved": "원본 취득이 예약되었고 완료 여부는 확인되지 않았어요.",
@@ -95,16 +116,16 @@ _PLAN_MESSAGES = {
 _LEGACY_REASONS = frozenset(_PLAN_MESSAGES) | {"deferred", "cancelled"}
 
 
-def _validated_envelope(value):
+def _validated_envelope(value, *, archive):
     # Import lazily; the unchanged v1/v2 route has no dependency on an
     # archive evaluator process. These constants are the IPC contract, not
     # a vocabulary supplied by a model, client, or stored exception string.
-    from .evaluator_failure import (ARCHIVE_ACQUIRE_ERROR_CODES,
+    from .evaluator_failure import (ARCHIVE_ACQUIRE_ERROR_CODES, COMBINED_ACQUIRE_ERROR_CODES,
         ARCHIVE_SOURCE_LEDGER_STATES, EvaluatorProcessFailure)
     fields={"status","stage","error_code","ledger_status","failure_receipt_recorded","retry_permitted"}
     if (type(value) is not dict or set(value)!=fields or value["status"]!="failed" or value["stage"]!="acquire"
             or type(value["error_code"]) is not str
-            or value["error_code"] not in (ARCHIVE_ACQUIRE_ERROR_CODES|_GENERIC_ACQUIRE_CODES)
+            or value["error_code"] not in ((ARCHIVE_ACQUIRE_ERROR_CODES|_GENERIC_ACQUIRE_CODES) if archive else COMBINED_ACQUIRE_ERROR_CODES)
             or type(value["ledger_status"]) is not str or value["ledger_status"] not in ARCHIVE_SOURCE_LEDGER_STATES
             or type(value["failure_receipt_recorded"]) is not bool or value["retry_permitted"] is not False):
         return None
@@ -114,7 +135,7 @@ def _validated_envelope(value):
     return value
 
 
-def archive_acquisition_journal_reason(error):
+def _acquisition_journal_reason(error, *, archive):
     """Return the exact checked diagnostic envelope as a canonical reason.
 
     This persists only the app's finite IPC categories in the existing reason
@@ -124,25 +145,36 @@ def archive_acquisition_journal_reason(error):
     from .evaluator_failure import EvaluatorProcessFailure
     if type(error) is not EvaluatorProcessFailure or error.stage!="acquire":
         return "acquiring_failed"
-    envelope=_validated_envelope(error.envelope())
+    envelope=_validated_envelope(error.envelope(), archive=archive)
     if envelope is None:
         return "acquiring_failed"
-    return json_bytes({"schema_version":_ARCHIVE_FAILURE_VERSION,"failure":envelope}).decode("utf-8")
+    version = _ARCHIVE_FAILURE_VERSION if archive else _COMBINED_FAILURE_VERSION
+    return json_bytes({"schema_version":version,"failure":envelope}).decode("utf-8")
+
+
+def archive_acquisition_journal_reason(error):
+    return _acquisition_journal_reason(error, archive=True)
+
+
+def combined_acquisition_journal_reason(error):
+    return _acquisition_journal_reason(error, archive=False)
 
 
 def public_admission_reason(status, reason, *, archive=False):
     """Return only a safe reason and optional exact technical detail."""
-    if archive and status=="failed" and type(reason) is str and reason.startswith("{") and len(reason)<=1024:
+    version = _ARCHIVE_FAILURE_VERSION if archive else _COMBINED_FAILURE_VERSION
+    if status=="failed" and type(reason) is str and reason.startswith("{") and len(reason)<=1024:
         try:
             doc=loads(reason)
             if (type(doc) is dict and set(doc)=={"schema_version","failure"}
-                    and doc["schema_version"]==_ARCHIVE_FAILURE_VERSION
+                    and doc["schema_version"]==version
                     and json_bytes(doc).decode("utf-8")==reason):
-                value=_validated_envelope(doc["failure"])
+                value=_validated_envelope(doc["failure"],archive=archive)
                 if value is not None:
                     code=value["error_code"]
                     ledger=value["ledger_status"]
-                    message=(_ACQUIRE_MESSAGES.get(code,"독립 평가자가 원본 취득을 완료하지 못했어요.")
+                    messages = _ACQUIRE_MESSAGES if archive else _COMBINED_MESSAGES
+                    message=(messages.get(code,"독립 평가자가 원본 취득을 완료하지 못했어요.")
                              +" "+_LEDGER_MESSAGES[ledger])
                     return {"reason":code,"reason_message":message,
                             "acquisition_failure":{k:value[k] for k in (

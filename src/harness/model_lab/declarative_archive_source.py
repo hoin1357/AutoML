@@ -24,7 +24,7 @@ from .declarative_temporal_receipt import TemporalPopulation
 
 class ArchivePartitionRejected(ValueError):
     """Fixed private mechanical category; never includes physical row values."""
-    _CATEGORIES=frozenset({"date_invalid","identity_invalid","partition_shape",
+    _CATEGORIES=frozenset({"date_format_invalid","date_coverage_invalid","identity_invalid","partition_shape",
         "partition_invalid","search_numeric_invalid","partition_failed"})
 
     def __init__(self,category,message):
@@ -114,9 +114,9 @@ def _scan(raw, plan, descriptor):
             try:
                 date=_observation_day(row[date_pos],plan)
             except (ValueError,TypeError,OverflowError):
-                raise ArchivePartitionRejected("date_invalid","Invalid exact declared archive observation date.") from None
+                raise ArchivePartitionRejected("date_format_invalid","Invalid exact declared archive observation date.") from None
             if not low<=date<high:
-                raise ArchivePartitionRejected("date_invalid","Observation date outside approved archive coverage.")
+                raise ArchivePartitionRejected("date_coverage_invalid","Observation date outside approved archive coverage.")
             if unique_date and date in seen_dates:
                 raise ArchivePartitionRejected("identity_invalid","Archive observation-date grain overlaps.")
             if unique_date:
