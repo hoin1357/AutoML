@@ -95,15 +95,33 @@ class DotAgentMailboxTransport:
                 "timeout_seconds": self._timeout}
 
     def send(self, context: RoleContext) -> TransportResult:
-        if self._used or context.role not in _DEV_ROLES:
+        if self._used or context.role not in _DEV_ROLES or context.schema_name == "CombinedSourceAdmissionProposal":
             return TransportResult("unsupported")
         self._used = True
         return self._exchange(context, timeout=self._timeout, max_response_bytes=_MAX_RESPONSE_BYTES)
 
     def _exchange(self, context: RoleContext, *, timeout: float, max_response_bytes: int,
                   dev_action: bool = False, cancelled=None, assessment_authority_sha256: str | None = None,
-                  on_split_plan_schema_rejection=None) -> TransportResult:
+                  on_split_plan_schema_rejection=None, combined_planning_authority_sha256: str | None = None,
+                  on_combined_plan_settlement=None) -> TransportResult:
         try:
+            # This new schema is never part of the ordinary DEV/assessment
+            # protocol, even when a generic role name happens to be allowed.
+            if context.schema_name == "CombinedSourceAdmissionProposal" and combined_planning_authority_sha256 is None:
+                return TransportResult("unsupported")
+            # A separate opt-in wire binding only for the metadata-only
+            # combined planning relay. It is never an assessment claim.
+            if combined_planning_authority_sha256 is not None:
+                from .dot_combined_planning_transport import DotCombinedPlanningTransport
+
+                if (type(self) is not DotCombinedPlanningTransport
+                        or not self._is_app_dispatch(context, combined_planning_authority_sha256)
+                        or assessment_authority_sha256 is not None or not dev_action
+                        or (context.role, context.schema_name) != ("split_designer", "CombinedSourceAdmissionProposal")
+                        or type(combined_planning_authority_sha256) is not str
+                        or not re.fullmatch(r"[a-f0-9]{64}", combined_planning_authority_sha256)
+                        or not callable(on_combined_plan_settlement)):
+                    return TransportResult("rejected")
             self._mailbox.mkdir(mode=0o700, parents=True, exist_ok=True)
             parent = require_plain(self._mailbox)
             # No silent use of a shared/group/world-accessible POSIX mailbox.
@@ -127,8 +145,15 @@ class DotAgentMailboxTransport:
                     return TransportResult("rejected")
                 body.update(relay_scope="assessment_research_only", assessment_authority_sha256=assessment_authority_sha256)
                 response_eligibility_key = "research_response_eligible"
+            if combined_planning_authority_sha256 is not None:
+                body.update(relay_scope="combined_source_planning_only",
+                            combined_planning_authority_sha256=combined_planning_authority_sha256)
+                response_eligibility_key = "research_response_eligible"
             request_hash = sha256(json_bytes(body))
-            write_atomic_bytes(folder / "request.json", json_bytes({**body, "request_sha256": request_hash}))
+            request_bytes = json_bytes({**body, "request_sha256": request_hash})
+            if combined_planning_authority_sha256 is not None and len(request_bytes) > 2_000_000:
+                return TransportResult("rejected")
+            write_atomic_bytes(folder / "request.json", request_bytes)
             timeout = min(timeout, context.timeout_seconds or timeout)
             deadline = monotonic() + timeout
             response_path = folder / "response.json"
@@ -157,8 +182,9 @@ class DotAgentMailboxTransport:
                     return TransportResult("rejected")
                 raw = reply["raw_response"]
                 status = _schema_status(raw, schema)
-                self._record(folder, request_hash, "raw_response_received", response_sha256=sha256(raw.encode("utf-8")),
-                             schema_status=status, **{response_eligibility_key: dev_action and status == "schema_valid"})
+                diagnostic_file_sha256 = self._record(folder, request_hash, "raw_response_received",
+                             response_sha256=sha256(raw.encode("utf-8")), schema_status=status,
+                             **{response_eligibility_key: dev_action and status == "schema_valid"})
                 # A narrowly scoped assessment split-plan caller may record
                 # recoverable *validation* failure only after a bound envelope
                 # and its diagnostic have been written. Return rejected with
@@ -168,6 +194,13 @@ class DotAgentMailboxTransport:
                         and on_split_plan_schema_rejection is not None
                         and status in ("schema_invalid", "invalid_json")):
                     on_split_plan_schema_rejection(request_id, status)
+                if combined_planning_authority_sha256 is not None:
+                    # Only an exactly bound envelope that reached durable
+                    # diagnostic recording is a settled combined response.
+                    # The dedicated coordinator still re-verifies all files
+                    # and checks semantics; unbound/uncertain replies fail.
+                    on_combined_plan_settlement(request_id, status, sha256(request_bytes),
+                                                sha256(encoded), diagnostic_file_sha256)
                 # No provider token counts or attestations are available. The
                 # raw response remains in the dedicated DEV mailbox for audit;
                 # it cannot be used as an accepted research/design response.
@@ -242,7 +275,8 @@ class DotDevMailboxTransport(DotAgentMailboxTransport):
 
     def send(self, context: RoleContext) -> TransportResult:
         with self._lock:
-            if context.role not in _DEV_ACTION_ROLES or not self.remaining_calls or (self._cancelled and self._cancelled()):
+            if (context.role not in _DEV_ACTION_ROLES or context.schema_name == "CombinedSourceAdmissionProposal"
+                    or not self.remaining_calls or (self._cancelled and self._cancelled())):
                 return TransportResult("unsupported")
             self._calls += 1  # debit before any request becomes visible
             result = self._exchange(context, timeout=self.remaining_seconds,

@@ -15,7 +15,7 @@ from harness.model_lab.declarative_combined_plan import (
 
 def descriptor(**updates):
     return {
-        "schema_version": "combined-publisher-descriptor.v1", "table_id": "input",
+        "schema_version": "combined-publisher-descriptor.v2", "table_id": "input",
         "columns": [
             {"name": "record_code", "data_type": "text", "role": "key", "unit": None},
             {"name": "station", "data_type": "text", "role": "group", "unit": None},
@@ -26,6 +26,9 @@ def descriptor(**updates):
         ],
         "documented_grain_keys": [["record_code"]],
         "documented_group_keys": [["station", "run_code"]],
+        "observation_description": "One record is a separately sampled physical observation.",
+        "documented_independence_basis": {"kind": "separate_observations_documented",
+            "description": "Publisher documents separately sampled observations."},
         **updates,
     }
 
@@ -57,6 +60,7 @@ def test_app_role_request_contains_only_declared_metadata_and_neutral_choices():
     assert user["publisher_descriptor"] == descriptor()
     assert user["capabilities"]["temporal_validation_supported"] is False
     assert user["capabilities"]["static_same_observation_only"] is True
+    assert user["capabilities"]["position_independence_documented"] is True
     assert user["capabilities"]["source_access_authorized"] is False
     assert user["capabilities"]["official_evaluation_authorized"] is False
     assert "descriptor_sha256" not in user and "plan" not in user and "chosen_task" not in user
@@ -194,6 +198,61 @@ def test_descriptor_validates_outcome_cannot_be_documented_key_and_unique_names(
     data["columns"].append(data["columns"][0].copy())
     with pytest.raises(CombinedPlanRejected, match="invalid_combined_descriptor"):
         combined_source_admission_schema(data)
+
+
+@pytest.mark.parametrize("basis,description", [
+    ({"kind": "unknown", "description": None}, "One measurement per record; sampling relation unspecified."),
+    ({"kind": "group_dependence_documented", "description": "Multiple measurements share one station and run."},
+     "A record is one repeated measurement within a run."),
+    ({"kind": "separate_observations_documented", "description": "Publisher describes separate units."}, None),
+])
+def test_unknown_or_repeated_observations_never_silently_become_position_independent(basis, description):
+    data = descriptor(observation_description=description, documented_independence_basis=basis)
+    request = build_combined_admission_role_context(descriptor=data, accepted_goal="Compare recorded measurements.")
+    payload = json.loads(request.messages[1][1])
+    assert payload["publisher_descriptor"]["observation_description"] == description
+    assert payload["publisher_descriptor"]["documented_independence_basis"] == basis
+    assert payload["capabilities"]["position_independence_documented"] is False
+    assert "not evidence of a globally stable identity or statistical independence" in request.messages[0][1]
+    # Even a documented physical key or a row-grain choice isn't independence.
+    for choices in ({}, {"grain_columns": ["record_code"], "row_grain_table": None}):
+        with pytest.raises(CombinedPlanRejected, match="combined_position_independence_unverified"):
+            decode_combined_source_admission_proposal(propose(**choices), data)
+    # The role chooses an evidenced group explicitly or defers; the app never
+    # chooses which group, task, fraction, or replacement plan to use.
+    preference = propose(strategy="group_hash", group_cols=["station", "run_code"], task="binary")
+    assert decode_combined_source_admission_proposal(preference, data).model_dump(mode="json") == preference
+    defer = {"action": "defer", "plan": None, "reason": "Independence is not documented for this scope."}
+    assert decode_combined_source_admission_proposal(defer, data).model_dump(mode="json") == defer
+
+
+def test_missing_or_unsupported_basis_metadata_does_not_get_defaulted():
+    for field in ("observation_description", "documented_independence_basis"):
+        data = descriptor()
+        del data[field]
+        with pytest.raises(CombinedPlanRejected, match="invalid_combined_descriptor"):
+            combined_source_admission_schema(data)
+    for changes in (
+        {"schema_version": "combined-publisher-descriptor.v1"},
+        {"observation_description": "https://example.invalid/data"},
+        {"documented_independence_basis": {"kind": "guessed", "description": "Some guess."}},
+        {"documented_independence_basis": {"kind": "separate_observations_documented", "description": None}},
+        {"documented_independence_basis": {"kind": "group_dependence_documented", "description": " "}},
+        {"documented_independence_basis": {"kind": "unknown", "description": "/workspace/private/source"}},
+    ):
+        with pytest.raises(CombinedPlanRejected, match="invalid_combined_descriptor"):
+            combined_source_admission_schema(descriptor(**changes))
+
+
+def test_unknown_without_documented_group_can_defer_and_rejects_both_unfounded_splits():
+    data = descriptor(documented_group_keys=[], observation_description=None,
+        documented_independence_basis={"kind": "unknown", "description": None})
+    with pytest.raises(CombinedPlanRejected, match="combined_position_independence_unverified"):
+        decode_combined_source_admission_proposal(propose(), data)
+    with pytest.raises(CombinedPlanRejected, match="combined_undocumented_group"):
+        decode_combined_source_admission_proposal(propose(strategy="group_hash", group_cols=["station", "run_code"]), data)
+    defer = {"action": "defer", "plan": None, "reason": "A documented independent unit is missing."}
+    assert decode_combined_source_admission_proposal(defer, data).action == "defer"
 
 
 def test_unknown_target_and_boundary_detail_not_published_and_recovery_codes_bounded():

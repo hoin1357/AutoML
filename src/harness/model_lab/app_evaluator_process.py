@@ -31,12 +31,16 @@ from harness.assessment_host import AssessmentHostRegistry, ClaimedAssessmentHos
 from harness.contracts.common import canonical_sha256
 from harness.evaluator_reservation import CustodyContext, CustodyLedger, LedgerState
 from harness.evaluator_failure import EvaluatorProcessFailure, FinalEvaluationFailure, EVALUATOR_STAGES
-from harness.source_intake_reservation import ApprovedSource, SourceIntakeLedger, SourceIntakeReceipt
+from harness.source_intake_reservation import (
+    ApprovedSource, CombinedDerivation, CombinedSourceIntakeReceipt, SourceIntakeLedger, SourceIntakeReceipt,
+)
 from . import declarative_judge as judge, declarative_sealed_receiver as receiver
+from .declarative_combined_plan import CombinedPublisherDescriptor, CombinedSourceAdmissionProposal
 from .declarative_frozen import FrozenTrainingBinding
 from .declarative_partition import materialize_static_dev_partitions
 from .declarative_source_intake import (
-    NormalizationPlan, acquire_approved_source, acquire_synthetic_source_fixture,
+    CombinedFixtureIntake, NormalizationPlan, acquire_approved_source, acquire_combined_fixture,
+    acquire_synthetic_source_fixture,
     validate_development_csv_against_source_plan,
 )
 from .declarative_dev import MAX_DATA_BYTES, MAX_ROWS
@@ -70,6 +74,14 @@ def _receipt(doc):
     source = dict(value.pop("source"))
     source["aliases"] = tuple(source["aliases"])
     return SourceIntakeReceipt(ApprovedSource(**source), **value)
+
+
+def _combined_receipt(doc):
+    value = dict(doc)
+    source = dict(value.pop("source"))
+    source["aliases"] = tuple(source["aliases"])
+    value["derivation"] = CombinedDerivation(**value["derivation"])
+    return CombinedSourceIntakeReceipt(ApprovedSource(**source), **value)
 
 
 def _manifest(doc):
@@ -150,6 +162,8 @@ def _receive(pipe):
 
 def _exchange(pipe, command, timeout):
     phase = command.get("command", "unknown")
+    if phase == "acquire_combined_fixture":
+        phase = "acquire"  # same bounded failure vocabulary, no new score path
     try:
         _send(pipe, command)
         if not pipe.poll(timeout):
@@ -212,8 +226,38 @@ def _child(pipe, config, state_dir, fixture_only):
                     receipt = acquire_approved_source(**kwargs)
                 _write_once(root / "source_receipt.json", json_bytes(asdict(receipt)))
                 _send(pipe, {"status": "ok", "receipt": asdict(receipt)})
+            elif phase == "acquire_combined_fixture":
+                phase = "acquire"
+                if not fixture_only or receipt is not None:
+                    raise ValueError("Combined source intake is available to a fresh synthetic fixture only.")
+                if set(command) != {"command", "source", "source_binding_sha256", "normalization",
+                                    "descriptor", "proposal", "plan_sha256", "role_evidence_sha256",
+                                    "approved_publisher_host", "fixture"}:
+                    raise ValueError("Invalid combined fixture acquisition command.")
+                doc = dict(command["source"]); doc["aliases"] = tuple(doc["aliases"])
+                source = ApprovedSource(**doc)
+                if not all(value.startswith("synthetic:") for value in (source.family, source.edition, *source.aliases)):
+                    raise ValueError("Require synthetic combined fixture identities.")
+                normalization = dict(command["normalization"]); normalization["columns"] = tuple(normalization["columns"])
+                admitted = acquire_combined_fixture(source=source,
+                    normalization=NormalizationPlan(**normalization),
+                    descriptor=CombinedPublisherDescriptor.model_validate(command["descriptor"]),
+                    proposal=CombinedSourceAdmissionProposal.model_validate(command["proposal"]),
+                    pinned_plan_sha256=command["plan_sha256"], role_evidence_sha256=command["role_evidence_sha256"],
+                    pinned_source_binding_sha256=command["source_binding_sha256"],
+                    approved_publisher_host=command["approved_publisher_host"],
+                    fixture_bytes=_decode(command["fixture"], MAX_DATA_BYTES),
+                    intake_ledger=intake, pinned_store_id=intake.store_id, evaluator_key=key,
+                    sealed_destination=root / "source.sealed")
+                receipt = admitted.receipt
+                _write_once(root / "source_receipt.json", json_bytes(asdict(receipt)))
+                _send(pipe, {"status": "ok", "receipt": asdict(receipt),
+                             "development": _encode(admitted.development_csv)})
+                # This stage does not enable a combined Confirmation or Final.
+                # No raw/held plaintext or derived snapshots persist here.
+                del admitted, command
             elif phase == "confirm":
-                if receipt is None or confirmed is not None:
+                if type(receipt) is not SourceIntakeReceipt or confirmed is not None:
                     raise ValueError("A fresh admitted evaluator source is required.")
                 ref = command["claim"]
                 authority = registry.verify_claim(**ref)
@@ -373,6 +417,7 @@ class AppEvaluatorProcess:
         self._registry = registry
         self._lock = Lock()
         self._worker_bound = False
+        self._combined_fixture_admitted = False
         ctx = multiprocessing.get_context("spawn")
         self._pipe, child_pipe = ctx.Pipe(duplex=True)
         self._process = ctx.Process(target=_child, args=(child_pipe, config, str(root), fixture_only))
@@ -395,10 +440,17 @@ class AppEvaluatorProcess:
 
     def _call(self, command):
         with self._lock:
+            phase = command.get("command")
+            combined = phase == "acquire_combined_fixture"
+            if combined and self._worker_bound:
+                raise ValueError("Combined fixture acquisition is not a worker operation.")
             if not self._process.is_alive():
-                raise EvaluatorProcessFailure(command.get("command"), "evaluator_unavailable")
+                raise EvaluatorProcessFailure("acquire" if combined else phase, "evaluator_unavailable")
             try:
-                return _exchange(self._pipe, command, 180)
+                result = _exchange(self._pipe, command, 180)
+                if combined:
+                    self._combined_fixture_admitted = True
+                return result
             except BaseException:
                 # Stop ONLY the key-owning child here. The bridge must still
                 # have its open host→worker endpoint to deliver typed failure.
@@ -414,6 +466,36 @@ class AppEvaluatorProcess:
             "source_binding_sha256": pinned_source_binding_sha256, "approved_publisher_host": approved_publisher_host,
             "fixture": _encode(fixture_bytes) if fixture_bytes is not None else None})
         return _receipt(result["receipt"])
+
+    def acquire_combined_fixture(self, source, normalization, descriptor, proposal, *,
+                                 pinned_source_binding_sha256, pinned_plan_sha256, role_evidence_sha256,
+                                 approved_publisher_host, fixture_bytes):
+        """Synthetic-only custody foundation, never a real app acquisition route."""
+        if (not self.fixture_only or type(source) is not ApprovedSource
+                or not all(value.startswith("synthetic:") for value in (source.family, source.edition, *source.aliases))
+                or type(normalization) is not NormalizationPlan or type(descriptor) is not CombinedPublisherDescriptor
+                or type(proposal) is not CombinedSourceAdmissionProposal or type(fixture_bytes) is not bytes
+                or not 0 < len(fixture_bytes) <= MAX_DATA_BYTES):
+            raise ValueError("Require an explicitly synthetic combined fixture and exact planning metadata.")
+        result = self._call({"command": "acquire_combined_fixture", "source": asdict(source),
+            "source_binding_sha256": pinned_source_binding_sha256, "normalization": asdict(normalization),
+            "descriptor": descriptor.model_dump(mode="json"), "proposal": proposal.model_dump(mode="json"),
+            "plan_sha256": pinned_plan_sha256, "role_evidence_sha256": role_evidence_sha256,
+            "approved_publisher_host": approved_publisher_host, "fixture": _encode(fixture_bytes)})
+        if set(result) != {"status", "receipt", "development"}:
+            self._stop_child()
+            raise ValueError("Combined fixture reply differs from the allowed DEV-only envelope.")
+        try:
+            receipt = _combined_receipt(result["receipt"])
+            if (receipt.source != source or receipt.derivation.plan_sha256 != pinned_plan_sha256
+                    or receipt.derivation.role_evidence_sha256 != role_evidence_sha256):
+                raise ValueError("Combined fixture reply differs from the exact pinned request.")
+            if self._registry._ledgers()[0].verify_combined_receipt(receipt) != receipt.receipt_sha256:
+                raise ValueError("Combined fixture reply lacks an exact committed ledger receipt.")
+            return CombinedFixtureIntake(receipt, _decode(result["development"], MAX_DATA_BYTES))
+        except Exception:
+            self._stop_child()
+            raise ValueError("Combined fixture reply failed validation; no retry.") from None
 
     def confirm(self, claim, **kwargs):
         result = self._call(_confirm_command(claim, **kwargs))
@@ -433,6 +515,8 @@ class AppEvaluatorProcess:
         ref = _claim_ref(claim)
         self._registry.verify_claim(**ref)
         with self._lock:
+            if self._combined_fixture_admitted:
+                raise ValueError("Combined fixture scoring/worker binding is unavailable in this stage.")
             if self._worker_bound or not self._process.is_alive():
                 raise ValueError("Evaluator already bound or unavailable.")
             self._worker_bound = True

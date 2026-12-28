@@ -8,17 +8,22 @@ response, source identity and goal before any acquisition.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 import re
 from typing import Literal
 
 from pydantic import Field, field_validator, model_validator
 
 from harness import _llm_json
+from harness._artifact_io import json_bytes, sha256
 from harness.broker.capabilities import _column_name, reserved_identifier
 from harness.broker.column_eligibility import LABEL_COLUMN
 from harness.broker.context import RoleContext
+from harness.broker.codex_transport import CODEX_EFFORTS, _prompt_message
+from harness.broker.dot_transport import _schema_status
 from harness.broker.injection_guard import _CREDENTIAL, _LOCAL_PATH, validate_output
 from harness.broker.release import canonical_json
+from harness.broker.transport import wire_schema_json
 from harness.contracts.common import Contract, canonical_sha256
 
 from .declarative_limits import (
@@ -42,6 +47,10 @@ _FAILURES = {
     "combined_unknown_target": "Choose a target from the declared columns within the accepted goal, or defer.",
     "combined_undocumented_grain": "Use an exact documented observation key set or explicit single-table row grain, or defer.",
     "combined_undocumented_group": "Use an exact documented grouping key set with group_hash, or defer.",
+    "combined_position_independence_unverified": (
+        "Position hashing requires a documented observation description and evidence of independent observations "
+        "in this scope. Consider a documented group boundary only if supported, or defer."
+    ),
 }
 
 
@@ -86,17 +95,39 @@ class CombinedColumnDescriptor(Contract):
         return None if value is None else _metadata_text(value)
 
 
+class CombinedIndependenceBasis(Contract):
+    """Host-reviewed documentary fact, not inferred independence from rows."""
+
+    kind: Literal["unknown", "separate_observations_documented", "group_dependence_documented"]
+    description: str | None = Field(max_length=1000)
+
+    @model_validator(mode="after")
+    def valid_basis(self):
+        if self.kind != "unknown" and self.description is None:
+            raise ValueError("A documented independence basis requires its reviewed description.")
+        if self.description is not None:
+            _metadata_text(self.description, multiline=True)
+        return self
+
+
 class CombinedPublisherDescriptor(Contract):
     """Reviewed public data dictionary only. No source ID, body or statistics."""
 
-    schema_version: Literal["combined-publisher-descriptor.v1"]
+    # The earlier combined foundation was never an active acquisition route.
+    # Require the new documentary evidence explicitly; do not promote a v1
+    # descriptor or invent a basis while loading old metadata.
+    schema_version: Literal["combined-publisher-descriptor.v2"]
     table_id: Literal["input"]
     columns: list[CombinedColumnDescriptor] = Field(min_length=1, max_length=MAX_COLUMNS)
     documented_grain_keys: list[list[str]] = Field(max_length=MAX_COLUMNS)
     documented_group_keys: list[list[str]] = Field(max_length=MAX_COLUMNS)
+    observation_description: str | None = Field(max_length=1000)
+    documented_independence_basis: CombinedIndependenceBasis
 
     @model_validator(mode="after")
     def valid_documented_keys(self):
+        if self.observation_description is not None:
+            _metadata_text(self.observation_description, multiline=True)
         by_name = {column.name: column for column in self.columns}
         if len(by_name) != len(self.columns):
             raise ValueError("Duplicate descriptor columns.")
@@ -114,6 +145,11 @@ class CombinedPublisherDescriptor(Contract):
     @property
     def descriptor_sha256(self) -> str:
         return canonical_sha256(self.model_dump(mode="json"))
+
+    @property
+    def position_independence_documented(self) -> bool:
+        return (self.observation_description is not None
+                and self.documented_independence_basis.kind == "separate_observations_documented")
 
 
 class CombinedOuterSplitPlan(Contract):
@@ -170,11 +206,11 @@ class CombinedSourceAdmissionProposal(Contract):
 
 
 _COMBINED_INSTRUCTION = """You are the app's combined-source admission planning role before the source body is retrieved.
-Use only the accepted goal and reviewed publisher column dictionary. Unknown meanings, types, units or keys remain unknown. No row values, samples, outcomes, class counts or scores are available.
+Use only the accepted goal, reviewed publisher column dictionary, and reviewed descriptions of the observation and independence evidence. Unknown meanings, types, units, keys or independence remain unknown; do not infer them from field names or a unique row number. No row values, samples, outcomes, class counts or scores are available.
 Choose propose with one explicit plan, or defer with plan=null and a reason if the accepted goal or documented structure is insufficient. The app will not choose a default target, task, key, clock, split or fraction. Do not change the customer's goal to make the available tool work.
 Only static same-observation regression, binary classification or multiclass classification are supported after admission. Choose the task by the agreed meaning, not numerical storage type or a column name. The current model tool accepts finite numeric or boolean predictors, within its declared limits; it does not supply categorical encoding, imputation, joins or temporal validation. If the requested decision requires a temporal or unsupported evaluation, defer.
 Describe the decision_time and prediction_horizon of the same-observation scope. For grain_columns choose one documented observation key set and row_grain_table=null; for explicit row grain use grain_columns=[] and row_grain_table="input" only if each row legitimately represents an observation. A row counter is not a globally stable observation key. Do not invent keys.
-Choose position_hash only if independent observations can be separated without a documented group boundary, with group_cols=[]. If independent group separation is required, choose group_hash and an exact documented group key set. Neither key set may include the target. An explicitly chosen group key may differ from the observation key. The app validates the chosen boundaries before proceeding.
+Position hashing assigns records to partitions mechanically; it is not evidence of a globally stable identity or statistical independence. Choose position_hash with group_cols=[] only when a documented observation description and a separate-observations documentary basis support the accepted scope. Repeated observations of a shared unit cannot be treated as independent merely because each has a unique row number. For documented group dependence, or when row independence is unknown, choose group_hash only if the documented group boundary supports the accepted scope; otherwise defer. Name one exact documented group key set. Neither key set may include the target. An explicitly chosen group key may differ from the observation key. The app validates the chosen boundaries before proceeding.
 Choose an explicit integer fraction_numerator and fraction_denominator with 1/10 <= numerator/denominator <= 2/5, and an explicit unsigned 32-bit integer seed. These are outer partition choices, not the subsequent Search/Confirmation folds or a score. A proposal is a research intent only; the host checks it before any source acquisition. Return only the closed response."""
 
 
@@ -271,6 +307,8 @@ def decode_combined_source_admission_proposal(raw, descriptor) -> CombinedSource
     if plan.group_cols and frozenset(plan.group_cols) not in {
             frozenset(key) for key in descriptor.documented_group_keys}:
         raise CombinedPlanRejected("combined_undocumented_group")
+    if plan.strategy == "position_hash" and not descriptor.position_independence_documented:
+        raise CombinedPlanRejected("combined_position_independence_unverified")
     return result
 
 
@@ -285,12 +323,13 @@ def build_combined_admission_role_context(*, descriptor, accepted_goal, attempt_
                                         or previous_validation_error not in _FAILURES))):
         raise CombinedPlanRejected("invalid_combined_recovery")
     payload = {
-        "schema_version": "combined-source-admission-context.v1",
+        "schema_version": "combined-source-admission-context.v2",
         "accepted_goal": goal,
         "publisher_descriptor": descriptor.model_dump(mode="json"),
         "capabilities": {
             "tasks": ["regression", "binary", "multiclass"],
             "outer_strategies": ["position_hash", "group_hash"],
+            "position_independence_documented": descriptor.position_independence_documented,
             "outer_final_fraction": {"min_numerator": 1, "min_denominator": 10,
                                      "max_numerator": 2, "max_denominator": 5,
                                      "max_fraction_part": _MAX_FRACTION_PART},
@@ -318,3 +357,164 @@ def build_combined_admission_role_context(*, descriptor, accepted_goal, attempt_
         "split_designer", "CombinedSourceAdmissionProposal",
         canonical_json(combined_source_admission_schema(descriptor)), is_recovery=attempt_ordinal > 1,
     )
+
+
+@dataclass(frozen=True, repr=False)
+class CombinedAdmissionEvidence:
+    """Immutable, app-verified relay evidence, not provider/score authorization.
+
+    Accessors yield fresh decoded copies. The host must verify the actual
+    committed request/response/diagnostic against its private planning
+    authority; possession or construction of this type alone proves nothing.
+    """
+
+    _proposal_json: bytes
+    _receipt_json: bytes
+
+    @property
+    def proposal(self) -> CombinedSourceAdmissionProposal:
+        return CombinedSourceAdmissionProposal.model_validate(_llm_json.loads(self._proposal_json))
+
+    @property
+    def receipt(self) -> dict:
+        return _llm_json.loads(self._receipt_json)
+
+    @property
+    def role_evidence_sha256(self) -> str:
+        return sha256(self._receipt_json)
+
+
+def _checked_relay(*, descriptor, accepted_goal, attempt_ordinal, previous_validation_error,
+                   request_json, response_json, diagnostic_json, expected_planning_authority_sha256,
+                   expected_model, expected_effort, allow_schema_rejection):
+    """Reconstruct the exact app-authored role wire, never trust replayed prompts."""
+    descriptor = _checked_descriptor(descriptor)
+    goal = _checked_goal(accepted_goal)
+    context = build_combined_admission_role_context(descriptor=descriptor, accepted_goal=goal,
+        attempt_ordinal=attempt_ordinal, previous_validation_error=previous_validation_error)
+    try:
+        if (type(expected_planning_authority_sha256) is not str
+                or not re.fullmatch(r"[a-f0-9]{64}", expected_planning_authority_sha256)
+                or type(expected_model) is not str or expected_model.lower().startswith("sk-")
+                or expected_model == "codex-default"
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", expected_model)
+                or type(expected_effort) is not str or expected_effort not in CODEX_EFFORTS
+                or type(allow_schema_rejection) is not bool
+                or any(type(raw) is not bytes or not 0 < len(raw) <= limit for raw, limit in (
+                    (request_json, 2_000_000), (response_json, 6 * _MAX_RESPONSE_BYTES + 4096),
+                    (diagnostic_json, 16_384)))):
+            raise ValueError("Invalid relay bounds.")
+        request, response, diagnostic = map(_llm_json.loads, (request_json, response_json, diagnostic_json))
+        if any(type(doc) is not dict for doc in (request, response, diagnostic)):
+            raise ValueError("Malformed relay evidence.")
+        request_id = request.get("request_id")
+        if type(request_id) is not str or not re.fullmatch(r"[a-f0-9]{32}", request_id):
+            raise ValueError("Invalid exact request identity.")
+        prompt = "\n\n".join(_prompt_message(role, text, context.schema_name) for role, text in context.messages)
+        wire = wire_schema_json(context, prompt)
+        expected_body = {
+            "request_id": request_id, "role": context.role, "schema_name": context.schema_name,
+            "requested_model": expected_model, "requested_effort": expected_effort,
+            "messages": [list(message) for message in context.messages], "schema_json": wire,
+            "agent_message": prompt + "\n\n<output_schema>\n" + wire + "\n</output_schema>",
+            "relay_scope": "combined_source_planning_only",
+            "combined_planning_authority_sha256": expected_planning_authority_sha256,
+        }
+        request_hash = sha256(json_bytes(expected_body))
+        if (json_bytes(request) != json_bytes({**expected_body, "request_sha256": request_hash})
+                or set(response) != {"request_id", "request_sha256", "raw_response"}
+                or response["request_id"] != request_id or response["request_sha256"] != request_hash
+                or type(response["raw_response"]) is not str):
+            raise ValueError("Recorded request/response does not match the app-authored role.")
+        raw = response["raw_response"]
+        if not raw.strip() or len(raw.encode("utf-8")) > _MAX_RESPONSE_BYTES:
+            raise ValueError("Invalid response size.")
+        status = _schema_status(raw, wire)
+        if status not in {"schema_valid", "schema_invalid", "invalid_json"}:
+            raise ValueError("Could not verify the settled wire schema result.")
+        expected_diagnostic = {
+            "request_sha256": request_hash, "response_sha256": sha256(raw.encode("utf-8")),
+            "combined_planning_authority_sha256": expected_planning_authority_sha256,
+            "relay_status": "raw_response_received", "relay_scope": "combined_source_planning_only",
+            "schema_status": status, "research_response_eligible": status == "schema_valid",
+            "provider_verified": False, "provider_request_id": None, "actual_model": None,
+            "input_tokens": None, "output_tokens": None, "cost": None,
+            "official_action_authorized": False, "source_access_authorized": False,
+            "provider_authenticated_authority": False, "research_action_authorized": False,
+        }
+        # Canonical bytes (not Python's bool/int equality) check every diagnostic
+        # field. Unknown provider usage remains null and authority stays false.
+        if json_bytes(diagnostic) != json_bytes(expected_diagnostic):
+            raise ValueError("Recorded diagnostic does not match the exact settled response.")
+    except (ValueError, TypeError, KeyError, UnicodeError, RecursionError):
+        raise CombinedPlanRejected("combined_relay_evidence_invalid") from None
+
+    # A schema-invalid answer may be recoverable, but an instruction/locator
+    # violation may not. Never echo or expose the invalid text to a later role.
+    try:
+        try:
+            content = _llm_json.loads(raw)
+        except ValueError:
+            content = {"rejected_response": raw}
+        validate_output(content, _COMBINED_INSTRUCTION)
+        if _URL.search(canonical_json(content)):
+            raise ValueError("Unexpected network locator.")
+    except (ValueError, TypeError, RecursionError):
+        raise CombinedPlanRejected("combined_plan_boundary_violation") from None
+    if status != "schema_valid" and not allow_schema_rejection:
+        raise CombinedPlanRejected("invalid_combined_plan_schema")
+    return descriptor, goal, context, status, raw
+
+
+def verify_combined_admission_relay(*, descriptor, accepted_goal, attempt_ordinal,
+                                    previous_validation_error, request_json: bytes, response_json: bytes,
+                                    diagnostic_json: bytes, expected_planning_authority_sha256: str,
+                                    expected_model: str, expected_effort: str, allow_schema_rejection: bool = False) -> str:
+    """Verify settled relay files and return only a bounded schema status."""
+    _, _, _, status, _ = _checked_relay(
+        descriptor=descriptor, accepted_goal=accepted_goal, attempt_ordinal=attempt_ordinal,
+        previous_validation_error=previous_validation_error, request_json=request_json,
+        response_json=response_json, diagnostic_json=diagnostic_json,
+        expected_planning_authority_sha256=expected_planning_authority_sha256,
+        expected_model=expected_model, expected_effort=expected_effort,
+        allow_schema_rejection=allow_schema_rejection,
+    )
+    return status
+
+
+def verify_combined_admission_evidence(*, descriptor, accepted_goal, attempt_ordinal,
+                                       previous_validation_error, request_json: bytes, response_json: bytes,
+                                       diagnostic_json: bytes, expected_planning_authority_sha256: str,
+                                       expected_model: str, expected_effort: str) -> CombinedAdmissionEvidence:
+    """Bind a schema-valid role choice to exact context, attempt and relay bytes.
+
+    The caller authenticates the source, approval scope, private planning
+    authority and relay itself independently. This is a pure verification of
+    commitments, not evidence of provider identity or permission to retrieve.
+    """
+    descriptor, goal, context, _, raw = _checked_relay(
+        descriptor=descriptor, accepted_goal=accepted_goal, attempt_ordinal=attempt_ordinal,
+        previous_validation_error=previous_validation_error, request_json=request_json,
+        response_json=response_json, diagnostic_json=diagnostic_json,
+        expected_planning_authority_sha256=expected_planning_authority_sha256,
+        expected_model=expected_model, expected_effort=expected_effort,
+        allow_schema_rejection=False,
+    )
+    result = decode_combined_source_admission_proposal(raw, descriptor)
+    proposal = result.model_dump(mode="json")
+    receipt = {
+        "schema_version": "combined-admission-role-evidence.v1",
+        "planning_authority_sha256": expected_planning_authority_sha256,
+        "descriptor_sha256": descriptor.descriptor_sha256,
+        "accepted_goal_sha256": canonical_sha256(goal),
+        "plan_attempt_ordinal": attempt_ordinal, "previous_validation_error": previous_validation_error,
+        "request_context_sha256": canonical_sha256({"messages": context.messages, "schema": context.schema_json}),
+        "request_file_sha256": sha256(request_json), "response_file_sha256": sha256(response_json),
+        "diagnostic_file_sha256": sha256(diagnostic_json), "raw_response_sha256": sha256(raw.encode("utf-8")),
+        "proposal_sha256": canonical_sha256(proposal), "action": result.action,
+        "plan_sha256": result.plan.plan_sha256 if result.plan is not None else None,
+        "requested_model": expected_model, "requested_effort": expected_effort,
+        "provider_verified": False, "source_access_authorized": False, "official_access_authorized": False,
+        "input_tokens": None, "output_tokens": None, "cost": None, "actual_model": None, "provider_request_id": None,
+    }
+    return CombinedAdmissionEvidence(json_bytes(proposal), json_bytes(receipt))

@@ -20,10 +20,14 @@ from urllib.parse import urlsplit
 from urllib.request import Request, HTTPRedirectHandler, build_opener
 
 from harness.contracts.common import canonical_sha256
-from harness.source_intake_reservation import ApprovedSource, SourceIntakeLedger
+from harness.source_intake_reservation import ApprovedSource, CombinedSourceIntakeReceipt, SourceIntakeLedger
 from harness._artifact_io import require_plain
 from .declarative_limits import MAX_COLS, MAX_DATA_BYTES, MAX_ROWS, validate_csv_bounds, validate_shape_bounds
-from .declarative_source_vault import seal_source, verify_vault_available
+from .declarative_source_vault import seal_combined_source, seal_source, verify_vault_available
+from .declarative_combined_partition import derive_combined_static_partitions
+from .declarative_combined_plan import (
+    CombinedPublisherDescriptor, CombinedSourceAdmissionProposal, decode_combined_source_admission_proposal,
+)
 
 # Nonempty str.splitlines() records, without allocating a list of every line.
 _WHITESPACE_LINES = re.compile(r"[^\r\n\v\f\x1c-\x1e\x85\u2028\u2029]+")
@@ -341,3 +345,103 @@ def acquire_synthetic_source_fixture(*, fixture_bytes: bytes, source: ApprovedSo
         normalization=normalization, intake_ledger=intake_ledger, pinned_store_id=pinned_store_id,
         approved_publisher_host=approved_publisher_host, evaluator_key=evaluator_key,
         sealed_destination=sealed_destination, fetch=lambda locator: (fixture_bytes, locator))
+
+
+@dataclass(frozen=True, repr=False)
+class CombinedFixtureIntake:
+    """Private trusted host handoff: committed synthetic metadata and DEV only."""
+    receipt: CombinedSourceIntakeReceipt
+    development_csv: bytes
+
+    def __post_init__(self):
+        if (type(self.receipt) is not CombinedSourceIntakeReceipt
+                or not all(value.startswith("synthetic:") for value in (
+                    self.receipt.source.family, self.receipt.source.edition, *self.receipt.source.aliases))
+                or type(self.development_csv) is not bytes or not 0 < len(self.development_csv) <= MAX_DATA_BYTES
+                or hashlib.sha256(self.development_csv).hexdigest() != self.receipt.derivation.development_sha256):
+            raise ValueError("Combined fixture DEV differs from its committed derivation.")
+
+
+def acquire_combined_fixture(*, fixture_bytes: bytes, source: ApprovedSource,
+        pinned_source_binding_sha256: str, normalization: NormalizationPlan,
+        descriptor: CombinedPublisherDescriptor, proposal: CombinedSourceAdmissionProposal,
+        pinned_plan_sha256: str, role_evidence_sha256: str, intake_ledger: SourceIntakeLedger,
+        pinned_store_id: str, approved_publisher_host: str, evaluator_key: bytes, sealed_destination: Path):
+    """Synthetic-only private evaluator intake; never fetches a publisher.
+
+    This foundation accepts an exact synthetic planning evidence commitment;
+    it is not a real role-evidence authenticator or an actual-source authority.
+    Invented fixture bytes are supplied in memory, and no content is parsed
+    or derived until the one-use combined reservation has been verified.
+    """
+    if (type(source) is not ApprovedSource or source.binding_sha256 != pinned_source_binding_sha256
+            or not all(value.startswith("synthetic:") for value in (source.family, source.edition, *source.aliases))
+            or type(fixture_bytes) is not bytes or not 0 < len(fixture_bytes) <= MAX_DATA_BYTES
+            or type(normalization) is not NormalizationPlan or normalization.digest != source.normalization_sha256
+            or type(descriptor) is not CombinedPublisherDescriptor or type(proposal) is not CombinedSourceAdmissionProposal
+            or type(intake_ledger) is not SourceIntakeLedger or intake_ledger.store_id != pinned_store_id
+            or urlsplit(source.locator).hostname != approved_publisher_host
+            or type(evaluator_key) is not bytes or len(evaluator_key) != 32 or os.name != "posix"
+            or any(type(value) is not str or not re.fullmatch(r"[0-9a-f]{64}", value)
+                   for value in (pinned_plan_sha256, role_evidence_sha256))):
+        raise ValueError("Require exact approved synthetic combined fixture custody and planning metadata.")
+    # Revalidate the DTOs, including descriptor-authorized physical keys. No
+    # default split, target or rule selection, and no real role invocation.
+    descriptor = CombinedPublisherDescriptor.model_validate(descriptor.model_dump(mode="json"))
+    chosen = decode_combined_source_admission_proposal(proposal.model_dump(mode="json"), descriptor)
+    if (descriptor.descriptor_sha256 != source.descriptor_sha256 or chosen.action != "propose"
+            or chosen.plan is None or chosen.plan.plan_sha256 != pinned_plan_sha256
+            or normalization.columns != tuple(column.name for column in descriptor.columns)):
+        raise ValueError("Synthetic combined source differs from its exact approved descriptor, normalization or plan.")
+
+    path = Path(sealed_destination).absolute()
+    parent = require_plain(path.parent)
+    if not stat.S_ISDIR(parent.st_mode) or parent.st_mode & 0o077:
+        raise ValueError("Require an existing evaluator-private destination.")
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        raise ValueError("Sealed combined destination already exists.")
+    verify_vault_available(evaluator_key)
+    _preflight_destination(path.parent)
+    pins = {"plan_sha256": pinned_plan_sha256, "role_evidence_sha256": role_evidence_sha256}
+    attempt = intake_ledger.reserve_combined(source, **pins)
+    try:
+        # In fixture mode this is the only consumption of the invented full
+        # body. Never call the network fetcher or use the ordinary v1 path.
+        raw = fixture_bytes
+        normalized = _normalize(raw, normalization)
+        full_digest = hashlib.sha256(normalized).hexdigest()
+        partitions = derive_combined_static_partitions(normalized, chosen.plan,
+            expected_source_sha256=full_digest, expected_plan_sha256=pinned_plan_sha256,
+            source_binding_sha256=source.binding_sha256, role_evidence_sha256=role_evidence_sha256)
+        derivation = partitions.derivation
+        if (derivation.full_normalized_sha256 != full_digest
+                or hashlib.sha256(partitions.development_csv).hexdigest() != derivation.development_sha256
+                or hashlib.sha256(partitions.holdout_csv).hexdigest() != derivation.holdout_sha256
+                or (derivation.plan_sha256, derivation.role_evidence_sha256)
+                != (pinned_plan_sha256, role_evidence_sha256)):
+            raise ValueError("Derived combined partitions differ from their exact bound identities.")
+        sealed = seal_combined_source(raw_bytes=raw, holdout_bytes=partitions.holdout_csv,
+            derivation=derivation, key=evaluator_key, source_binding_sha256=source.binding_sha256,
+            intake_attempt_id=attempt)
+        _store_sealed(path, sealed.artifact)
+        receipt = intake_ledger.commit_combined(source, attempt, retrieved_locator=source.locator,
+            raw_sha256=sealed.raw_sha256, normalized_sha256=sealed.normalized_sha256,
+            custody_artifact_sha256=sealed.custody_artifact_sha256, derivation=derivation)
+        # No release on uncertain commit/readback. The receipt cannot be
+        # forged or replayed as a separated v1 holdout admission.
+        if intake_ledger.verify_combined_receipt(receipt) != receipt.receipt_sha256:
+            raise ValueError("Combined source receipt readback differs.")
+        return CombinedFixtureIntake(receipt, partitions.development_csv)
+    except Exception:
+        # If storage/commit succeeded but a response was lost, only metadata
+        # remains recoverable. Never authorize another retrieval or DEV release.
+        try:
+            if intake_ledger.state_combined(source, **pins).status == "reserved":
+                intake_ledger.close_combined_without_receipt(source, attempt, **pins)
+        except Exception:
+            pass  # uncertain remains spent; do not expose store error detail
+        raise ValueError("Synthetic combined source intake failed; no further body retrieval is permitted.") from None
