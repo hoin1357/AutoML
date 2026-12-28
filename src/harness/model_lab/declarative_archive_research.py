@@ -63,7 +63,7 @@ def _reason(text):
     return _metadata_text(text, multiline=True)
 
 
-def _decode(raw_response, instruction):
+def _decode(raw_response, instruction, *, assessment_choice=False):
     try:
         if type(raw_response) is not str or not 0 < len(raw_response.encode()) <= MAX_ARCHIVE_ROLE_RESPONSE_BYTES:
             raise ValueError("Invalid role response bounds.")
@@ -73,7 +73,7 @@ def _decode(raw_response, instruction):
     except (ValueError, TypeError, UnicodeError):
         raise ArchiveResearchRejected("archive_invalid_role_response") from None
     try:
-        validate_output(decoded, instruction)
+        validate_output(decoded, instruction, allow_assessment_capability_quote=assessment_choice)
         if _URL.search(canonical_json(decoded)):
             raise ValueError("Unexpected locator.")
     except (ValueError, TypeError, RecursionError):
@@ -460,11 +460,22 @@ def build_archive_prefinal_packet(*, plan, method, manifest, confirmation, expec
         candidates, baselines, actions, comparison_required=bool(baselines))
 
 
+def _is_assessment_choice(packet):
+    # The exception is a fixed public sentence in the app's own choice
+    # instruction, not a general relaxed model-design or response guard.
+    ctx = packet.role_context
+    return ((packet.phase == "freeze" and (ctx.role, ctx.schema_name) == ("model_design", "ArchiveFreezeChoice")
+             and ctx.messages[0] == ("system", _FREEZE_INSTRUCTION))
+            or (packet.phase == "prefinal" and (ctx.role, ctx.schema_name) == ("pre_holdout_decision", "ArchiveFinalChoice")
+                and ctx.messages[0] == ("system", _PREFINAL_INSTRUCTION)))
+
+
 def decode_archive_choice(packet, raw_response):
     if type(packet) is not ArchiveResearchPacket or packet.phase not in {"freeze", "prefinal"}:
         raise ValueError("Require exact archive assessment choice packet.")
     try:
-        choice = ArchiveAssessmentChoice.model_validate(_decode(raw_response, packet.role_context.messages[0][1]))
+        choice = ArchiveAssessmentChoice.model_validate(_decode(raw_response, packet.role_context.messages[0][1],
+            assessment_choice=_is_assessment_choice(packet)))
     except ArchiveResearchRejected:
         raise
     except (ValueError, TypeError):
@@ -606,7 +617,8 @@ def _verify_relay(packet, relay, *, expected_model, expected_effort, allow_scope
             content = _llm_json.loads(raw)
         except ValueError:
             content = {"rejected_response": raw}
-        validate_output(content, packet.role_context.messages[0][1])
+        validate_output(content, packet.role_context.messages[0][1],
+                        allow_assessment_capability_quote=_is_assessment_choice(packet))
         if _URL.search(canonical_json(content)):
             raise ValueError("A role cannot provide a source locator.")
     except (ValueError, TypeError, RecursionError):

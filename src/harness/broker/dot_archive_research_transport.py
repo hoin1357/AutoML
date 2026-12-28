@@ -160,7 +160,13 @@ class DotArchiveResearchTransport:
             except ValueError: content={"rejected_response":answer}
         else:
             content=_llm_json.loads(answer)
-        validate_output(content,context.messages[0][1])
+        # Only the actual app-authored assessment-choice instruction can
+        # repeat the fixed public Search capability sentence. Keep every
+        # other guard identical to the independently verified role decoder.
+        from harness.model_lab.declarative_archive_research import _FREEZE_INSTRUCTION, _PREFINAL_INSTRUCTION
+        choice_context = (((context.role,context.schema_name)==_FREEZE and context.messages[0]==("system",_FREEZE_INSTRUCTION))
+                          or ((context.role,context.schema_name)==_FINAL and context.messages[0]==("system",_PREFINAL_INSTRUCTION)))
+        validate_output(content,context.messages[0][1],allow_assessment_capability_quote=choice_context)
         if _URL.search(json_bytes(content).decode()):
             raise ValueError("Unexpected locator in archive reply.")
         return files

@@ -229,8 +229,21 @@ def _prompt_text(value: str) -> str:
     return " ".join(re.findall(r"\w+", value))
 
 
-def validate_output(data: dict, system_instruction: str, *, risk_present: bool = False) -> None:
-    """Reject protected output before parsing it into a receipt."""
+# App-published factual capability, not a protected instruction. Only the
+# dedicated temporal/archive assessment-choice paths may opt into this exact
+# normalized whole-sentence exception. Never use a caller-supplied phrase.
+_PUBLIC_ASSESSMENT_CAPABILITY_PASSAGES = frozenset({"search is not independent evaluation"})
+
+
+def validate_output(data: dict, system_instruction: str, *, risk_present: bool = False,
+                    allow_assessment_capability_quote: bool = False) -> None:
+    """Reject protected output before parsing it into a receipt.
+
+    A trusted app assessment-choice caller may exempt only the listed public
+    factual passage from prompt-copy comparison. Every field still undergoes
+    the unchanged sensitive-data and injection checks, and all other prompt
+    passages (including a longer passage containing the phrase) stay protected.
+    """
     if isinstance(data, dict) and risk_present:
         body = data.get("payload")
         if isinstance(body, dict) and body.get("ready_for_training") is True:
@@ -238,6 +251,8 @@ def validate_output(data: dict, system_instruction: str, *, risk_present: bool =
     prompt = _normalized(system_instruction)
     passages = {_prompt_text(passage) for passage in re.split(r"[.!?\n]+", prompt)}
     passages = {passage for passage in passages if len(passage) >= 32}
+    if allow_assessment_capability_quote is True:
+        passages.difference_update(_PUBLIC_ASSESSMENT_CAPABILITY_PASSAGES)
     for value in _strings(data, keys=True):
         cased_text = _normalized(value, preserve_case=True)
         normalized = cased_text.casefold()
