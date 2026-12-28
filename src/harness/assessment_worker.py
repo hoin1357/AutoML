@@ -10,6 +10,7 @@ identities use distinct capabilities; old DEV is never promoted.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import io
 import json
 from pathlib import Path
 from typing import Literal
@@ -20,7 +21,7 @@ from pydantic import Field
 from ._artifact_io import json_bytes, read_artifact_bytes, require_plain, sha256, write_atomic_bytes
 from ._llm_json import loads
 from ._pipeline_intake import IntakeConclusion, _blocking_conditions, attach_modeling_tables, run_intake
-from ._pipeline_partition import ReservedDataset, _parse_csv
+from ._pipeline_partition import ReservedDataset
 from .assessment_host import ClaimedAssessmentHost
 from .broker.context import RoleContext
 from .broker.codex_transport import _prompt_message
@@ -30,7 +31,8 @@ from .broker.release import canonical_json
 from .broker.transport import observe_attempts, wire_schema_json
 from .contracts.common import Contract, canonical_sha256
 from .model_lab import referee
-from .model_lab.declarative_dev import MAX_DATA_BYTES, _SUPPORTED_METRICS, _search_layout, pre_design_capabilities
+from .model_lab.declarative_dev import _SUPPORTED_METRICS, _search_layout, pre_design_capabilities
+from .model_lab.declarative_limits import MAX_DATA_BYTES, validate_csv_bounds
 from .model_lab.declarative_final_plan import (
     FinalPlanningAuthority, FinalPlanCompilation, FinalSplitPlanProposal, _FINAL_INSTRUCTION,
     compile_final_split_plan, decode_final_split_plan, final_split_plan_schema,
@@ -111,9 +113,9 @@ def _reserve_development_admission(raw, output, claim):
             or receipt_sha != receipt.receipt_sha256
             or digest in {receipt.raw_sha256, receipt.normalized_sha256, *a.holdout_alias_digests}):
         raise ValueError("Exact admitted development snapshot and separate registered source required.")
-    _, records = _parse_csv(raw)
-    if not records:
-        raise ValueError("Empty admitted development snapshot.")
+    # Count CSV records incrementally (quoted line breaks are not new rows).
+    # Do not allocate a matrix of Python strings just to count observations.
+    row_count = validate_csv_bounds(raw, skip_blank_rows=True)
     split_dir = output / "05_splits"
     split_dir.mkdir(mode=0o700, exist_ok=False)
     path = split_dir / "development.csv"
@@ -124,7 +126,7 @@ def _reserve_development_admission(raw, output, claim):
         "registered_development_folds":False, "supplied_holdout":True,
         "time_column":None,"target_on_column":None,"origin_column":None,
         "target_maturity_days":None,"group_column":None,"holdout_start":None,
-        "development_rows":len(records),"holdout_rows":None,"crossing_rows_excluded":0,
+        "development_rows":row_count,"holdout_rows":None,"crossing_rows_excluded":0,
         "development_sha256":digest,"holdout_sha256":receipt.normalized_sha256,
         "external_holdout_deferred":True,"external_holdout_descriptor_only":True,
         "source_intake_receipt_sha256":receipt_sha}
@@ -404,9 +406,11 @@ def run_assessment_intake_and_search(project, claim, session, *, root=None):
             "official_access_authorized":False}
         _write_once(output/"05_splits"/"research_delegation.json", delegation)
         # Reading the admitted development side for structural counts only.
-        frame = pd.read_csv(part.development_path)
+        frame = pd.read_csv(io.BytesIO(raw))
+        development_rows = len(frame)
         try:
             context, grains, target, tasks = _worker_plan_context(package, primary, frame, authority, claim.authority_sha256)
+            del frame
         except (ValueError, KeyError, TypeError):
             return stopped("evaluation_criteria_unresolved", "final_split_plan", ("unsupported_accepted_scope",),
                            handoff=handoff, package=package)
@@ -443,7 +447,7 @@ def run_assessment_intake_and_search(project, claim, session, *, root=None):
         recipe = referee.parse_recipe(compilation.recipe)
         try:
             _, search, _, folds, _ = _search_layout(raw, recipe)
-            if len(frame) - len(search) < 5 or any(len(f.train)<20 or len(f.evaluation)<5 for f in folds):
+            if development_rows - len(search) < 5 or any(len(f.train)<20 or len(f.evaluation)<5 for f in folds):
                 raise ValueError("Insufficient registered fold population.")
         except ValueError:
             return stopped("evaluation_criteria_unresolved", "final_split_plan", ("invalid_registered_search_layout",),

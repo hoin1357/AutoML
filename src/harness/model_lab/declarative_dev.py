@@ -9,7 +9,6 @@ than silently using this tool when the ordinary isolated worker fails.
 from dataclasses import dataclass
 import csv
 import hashlib
-import io
 import math
 
 import numpy as np
@@ -21,13 +20,13 @@ from ._referee_data import Recipe, make_folds, prepare_frame, resolve_classes
 from ._referee_metrics import fit_baselines, lower_is_better, objective_for, predict_baselines, score_objective
 from .candidates.contracts import DesignAction, PipelineSpec
 from .components.estimators import make_standard_estimator
+from .declarative_limits import (
+    LEGACY_MAX_DATA_BYTES, LEGACY_MAX_ROWS, MAX_COLUMNS, MAX_DATA_BYTES,
+    MAX_EXPANDED_CELLS, MAX_FEATURES, MAX_ROWS, validate_csv_bounds,
+)
 
-MAX_ROWS = 20_000
-MAX_COLUMNS = 256
-MAX_FEATURES = 64
 MAX_CLASSES = 16
 MAX_FOLDS = 5
-MAX_DATA_BYTES = 16 * 1024 * 1024
 MAX_ACTION_BYTES = 8192
 _SUPPORTED_METRICS = {
     "regression": {"mae", "rmse"},
@@ -63,7 +62,9 @@ def pre_design_capabilities():
         "baseline_rule_ids_by_task": {task: list(ids) for task, ids in _BASELINE_RULES.items()},
         "registered_search_folds": {"min": 2, "max": MAX_FOLDS},
         "data_limits": {"max_rows": MAX_ROWS, "max_columns": MAX_COLUMNS, "max_features": MAX_FEATURES,
-                        "max_classes": MAX_CLASSES},
+                        "max_classes": MAX_CLASSES, "max_data_bytes": MAX_DATA_BYTES,
+                        "legacy_max_rows": LEGACY_MAX_ROWS, "legacy_max_data_bytes": LEGACY_MAX_DATA_BYTES,
+                        "max_expanded_cells": MAX_EXPANDED_CELLS},
         "feature_input": "finite numeric or boolean columns; no automatic encoding or imputation",
         "unsupported": ["chronological", "history_policy", "feature_available_on", "slice_specs",
                         "custom_metric_parameters", "multiple_table_materialization"],
@@ -144,14 +145,7 @@ def _development_search(data, recipe):
         raise ValueError("Provide bounded CSV development bytes, not file locators or models.")
     if hashlib.sha256(data).hexdigest() in recipe.holdout_digests:
         raise ValueError("An identified Holdout cannot be a DEV experiment input.")
-    with io.TextIOWrapper(io.BytesIO(data), encoding="utf-8-sig", newline="") as stream:
-        rows = csv.reader(stream, strict=True)
-        header = next(rows, [])
-        if not 0 < len(header) <= MAX_COLUMNS:
-            raise ValueError("CSV width exceeds the DEV tool limit.")
-        for index, row in enumerate(rows, 1):
-            if index > MAX_ROWS or len(row) != len(header) or any(len(v) > 1024 for v in row):
-                raise ValueError("CSV dimensions/value width exceed the DEV tool limits.")
+    validate_csv_bounds(data)
     try:
         return prepare_frame(data, recipe, search_only=True, preserve_source_rows=True)
     except Exception:

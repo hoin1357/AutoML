@@ -25,6 +25,7 @@ from pydantic import Field, model_serializer
 from harness.contracts.common import Contract, Text, canonical_sha256
 from harness.contracts.modeling import ObjectiveSpec
 from harness.model_lab.components.objectives import METRIC_REGISTRY, PRIMARY_METRIC
+from harness.model_lab.declarative_limits import MAX_FEATURES, MAX_ROWS
 from ._narrative import ReportNarrative
 
 TEMPLATE_VERSION = "customer-feedback.v1"
@@ -436,7 +437,7 @@ class AlternativeComparison(Contract):
 
 class DeclarativeDevMeasurement(Contract):
     experiment_id: Text
-    feature_count: int = Field(default=0, ge=0, le=64)
+    feature_count: int = Field(default=0, ge=0, le=MAX_FEATURES)
     parameters: dict[str, float] = Field(default_factory=dict)
     measurement_kind: Literal["model", "baseline"] = "model"
     estimator_id: Literal["linear_regularized", "hist_gbdt"] | None = None
@@ -444,7 +445,7 @@ class DeclarativeDevMeasurement(Contract):
     metric_id: Text
     minimize: bool
     fold_count: int = Field(ge=2, le=5)
-    search_rows: int = Field(ge=1, le=20000)
+    search_rows: int = Field(ge=1, le=MAX_ROWS)
     mean_score: float
     worst_score: float
 

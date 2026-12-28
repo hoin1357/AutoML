@@ -15,6 +15,18 @@ EVALUATOR_ERROR_CODES = FINAL_ERROR_CODES | frozenset({
     "evaluator_final_pre_reservation_failed", "evaluator_protocol_failed",
     "evaluator_response_lost", "evaluator_response_timeout", "evaluator_unavailable",
 })
+# A bounded *private* post-attempt detail for the existing generic overlap
+# failure. This never enters a research packet or changes the IPC vocabulary.
+OVERLAP_KINDS = frozenset({
+    "identical_content", "registered_row_ids", "identical_rows",
+    "registered_groups", "time_boundary",
+})
+
+
+def safe_overlap_kind(value):
+    return value if type(value) is str and value in OVERLAP_KINDS else None
+
+
 EVALUATOR_STAGES = frozenset({"startup", "acquire", "confirm", "final", "unknown"})
 LEDGER_STATES = frozenset({"unattempted", "reserved", "closed_without_result", "committed", "unknown"})
 
@@ -25,8 +37,10 @@ def _known(value, choices, fallback):
 
 class FinalStageFailure(ValueError):
     """Internal stage marker; replaces the original exception without its data."""
-    def __init__(self, code):
+    def __init__(self, code, *, overlap_kind=None):
         self.error_code = _known(code, FINAL_ERROR_CODES, "final_scoring_failed")
+        self.overlap_kind = (safe_overlap_kind(overlap_kind)
+                             if self.error_code == "final_source_overlap" else None)
         super().__init__(self.error_code)
 
 

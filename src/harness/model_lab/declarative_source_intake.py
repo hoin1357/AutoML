@@ -12,6 +12,7 @@ import hashlib
 import io
 import os
 from pathlib import Path
+import re
 import stat
 from tempfile import NamedTemporaryFile
 from urllib.parse import urlsplit
@@ -20,11 +21,11 @@ from urllib.request import Request, HTTPRedirectHandler, build_opener
 from harness.contracts.common import canonical_sha256
 from harness.source_intake_reservation import ApprovedSource, SourceIntakeLedger
 from harness._artifact_io import require_plain
+from .declarative_limits import MAX_COLS, MAX_DATA_BYTES, MAX_ROWS, validate_shape_bounds
 from .declarative_source_vault import seal_source, verify_vault_available
 
-_MAX_BYTES = 16 * 1024 * 1024
-_MAX_ROWS = 20_000
-_MAX_COLS = 256
+# Nonempty str.splitlines() records, without allocating a list of every line.
+_WHITESPACE_LINES = re.compile(r"[^\r\n\v\f\x1c-\x1e\x85\u2028\u2029]+")
 
 
 @dataclass(frozen=True)
@@ -43,11 +44,15 @@ class NormalizationPlan:
     def __post_init__(self):
         if (type(self.format) is not str
                 or self.format not in {"csv_header", "csv_headerless", "whitespace_headerless", "csv_preamble_header"}
-                or type(self.columns) is not tuple or not 0 < len(self.columns) <= _MAX_COLS
+                or type(self.columns) is not tuple or not 0 < len(self.columns) <= MAX_COLS
                 or any(type(c) is not str or not c.strip() or len(c) > 1024 for c in self.columns)
                 or len(set(self.columns)) != len(self.columns)
-                or (self.expected_rows is not None and (type(self.expected_rows) is not int or not 1 <= self.expected_rows <= _MAX_ROWS))):
+                or (self.expected_rows is not None and (type(self.expected_rows) is not int or not 1 <= self.expected_rows <= MAX_ROWS))):
             raise ValueError("Invalid approved source normalization.")
+        if self.expected_rows is not None:
+            # Reject an impossible declared shape before consuming any one-use
+            # source reservation. Actual byte sizes are checked as we normalize.
+            validate_shape_bounds(self.expected_rows, len(self.columns), 1)
         preamble = (self.preamble_comment_prefix, self.preamble_max_lines, self.header_missing_leading)
         if self.format == "csv_preamble_header":
             prefix = self.preamble_comment_prefix
@@ -62,7 +67,6 @@ class NormalizationPlan:
         elif any(value is not None for value in preamble):
             raise ValueError("Preamble options require the explicit CSV preamble header format.")
         if self.expected_raw_sha256 is not None:
-            import re
             if type(self.expected_raw_sha256) is not str or not re.fullmatch(r"[0-9a-f]{64}", self.expected_raw_sha256):
                 raise ValueError("Expected an actual publisher SHA-256 digest.")
 
@@ -91,17 +95,27 @@ def _fetch_exact(locator):
             raise ValueError("Publisher response does not match its exact approved locator.")
         encoding = response.headers.get("Content-Encoding", "identity").lower()
         length = response.headers.get("Content-Length")
-        if encoding != "identity" or (length is not None and (not length.isdigit() or not 0 < int(length) <= _MAX_BYTES)):
+        if encoding != "identity" or (length is not None and (not length.isdigit() or not 0 < int(length) <= MAX_DATA_BYTES)):
             raise ValueError("Unexpected publisher response encoding or size.")
-        raw = response.read(_MAX_BYTES + 1)
-        if not 0 < len(raw) <= _MAX_BYTES or (length is not None and int(length) != len(raw)):
+        expected = None if length is None else int(length)
+        # Short reads on one HTTP response are not a reason to re-request it.
+        # Bound memory and consume at most one byte beyond the declared cap.
+        limit = MAX_DATA_BYTES if expected is None else expected
+        body = io.BytesIO()
+        while True:
+            chunk = response.read(min(64 * 1024, limit - body.tell() + 1))
+            if not chunk:
+                break
+            if body.tell() + len(chunk) > limit:
+                raise ValueError("Unexpected publisher body size.")
+            body.write(chunk)
+        if not body.tell() or (expected is not None and body.tell() != expected):
             raise ValueError("Unexpected publisher body size.")
-        return raw, response.geturl()
+        return body.getvalue(), response.geturl()
 
 
-def _preamble_records(text, plan):
+def _preamble_records(stream, plan):
     """Mechanical bounded preamble: only explicitly approved initial lines."""
-    stream = io.StringIO(text, newline="")
     skipped = 0
     while True:
         line = stream.readline()
@@ -125,39 +139,55 @@ def _preamble_records(text, plan):
         yield row
 
 
+def _source_records(raw, plan):
+    if plan.format == "whitespace_headerless":
+        for match in _WHITESPACE_LINES.finditer(raw.decode("utf-8-sig")):
+            yield match.group().split(None, len(plan.columns))
+        return
+    with io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8-sig", newline="") as stream:
+        if plan.format == "csv_preamble_header":
+            yield from _preamble_records(stream, plan)
+            return
+        reader = csv.reader(stream, strict=True)
+        if plan.format == "csv_header" and next(reader, []) != list(plan.columns):
+            raise ValueError("Source header differs from the approved schema.")
+        yield from reader
+
+
 def _normalize(raw, plan):
-    if type(raw) is not bytes or not 0 < len(raw) <= _MAX_BYTES:
+    if type(raw) is not bytes or not 0 < len(raw) <= MAX_DATA_BYTES:
         raise ValueError("Invalid immutable source bytes.")
     if plan.expected_raw_sha256 and hashlib.sha256(raw).hexdigest() != plan.expected_raw_sha256:
         raise ValueError("Publisher checksum differs from its registered identity.")
-    text = raw.decode("utf-8-sig")
-    if plan.format == "csv_header":
-        reader = csv.reader(io.StringIO(text, newline=""), strict=True)
-        if next(reader, []) != list(plan.columns):
-            raise ValueError("Source header differs from the approved schema.")
-        rows = reader
-    elif plan.format == "csv_headerless":
-        rows = csv.reader(io.StringIO(text, newline=""), strict=True)
-    elif plan.format == "csv_preamble_header":
-        rows = _preamble_records(text, plan)
-    else:
-        rows = (line.split() for line in text.splitlines())
-    target = io.StringIO(newline="")
-    writer = csv.writer(target, lineterminator="\n")
-    writer.writerow(plan.columns)
+    # Use the same csv.writer dialect/UTF-8 as before. Buffer one rendered row
+    # so quoting, multi-byte values and added headers count before appending.
+    target = io.BytesIO()
+    record = io.StringIO(newline="")
+    writer = csv.writer(record, lineterminator="\n")
+
+    def emit(row, row_count):
+        record.seek(0)
+        record.truncate()
+        writer.writerow(row)
+        encoded = record.getvalue().encode("utf-8")
+        next_size = target.tell() + len(encoded)
+        if next_size > MAX_DATA_BYTES:
+            raise ValueError("Normalized source exceeds its limit.")
+        if row_count:
+            validate_shape_bounds(row_count, len(plan.columns), max(len(raw), next_size))
+        target.write(encoded)
+
+    emit(plan.columns, 0)
     count = 0
-    for row in rows:
+    for row in _source_records(raw, plan):
         if not row: continue
         count += 1
-        if count > _MAX_ROWS or len(row) != len(plan.columns) or any(len(x) > 1024 for x in row):
+        if len(row) != len(plan.columns) or any(len(x) > 1024 for x in row):
             raise ValueError("Source rows do not match the approved bounded schema.")
-        writer.writerow(row)
+        emit(row, count)
     if not count or (plan.expected_rows is not None and count != plan.expected_rows):
         raise ValueError("Source row count differs from registered publisher metadata.")
-    result = target.getvalue().encode()
-    if not 0 < len(result) <= _MAX_BYTES:
-        raise ValueError("Normalized source exceeds its limit.")
-    return result
+    return target.getvalue()
 
 
 def _store_sealed(path, artifact):
@@ -247,7 +277,7 @@ def acquire_synthetic_source_fixture(*, fixture_bytes: bytes, source: ApprovedSo
     """Invented fixture exercises the exact custody path without network."""
     if (type(source) is not ApprovedSource or type(fixture_bytes) is not bytes
             or not all(value.startswith("synthetic:") for value in (source.family, source.edition, *source.aliases))
-            or not 0 < len(fixture_bytes) <= _MAX_BYTES):
+            or not 0 < len(fixture_bytes) <= MAX_DATA_BYTES):
         raise ValueError("Explicit synthetic fixture source and invented bounded bytes required.")
     return _acquire(source=source, pinned_source_binding_sha256=pinned_source_binding_sha256,
         normalization=normalization, intake_ledger=intake_ledger, pinned_store_id=pinned_store_id,

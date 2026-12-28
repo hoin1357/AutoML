@@ -30,7 +30,7 @@ from harness.contracts.common import canonical_sha256
 from harness.evaluator_reservation import CustodyContext, FrozenEvaluation, LedgerState
 from harness.source_intake_reservation import SourceIntakeLedger, SourceIntakeReceipt
 from harness._pipeline_partition import PartitionOverlapError, _validate_deferred_external
-from harness.evaluator_failure import FinalStageFailure, FinalEvaluationFailure
+from harness.evaluator_failure import FinalStageFailure, FinalEvaluationFailure, safe_overlap_kind
 from . import declarative_judge as judge, declarative_source_vault as vault
 from .declarative_dev import MAX_DATA_BYTES, _numeric
 from .declarative_final_choice import build_final_choice, decode_assessment_choice
@@ -321,11 +321,12 @@ def _score(raw, *, development_csv, recipe, info, objective, model_bytes, manife
         raise FinalStageFailure("final_source_binding_mismatch")
     _, records = _stage("final_source_schema_invalid", _read_csv, raw)
     # Compare ALL admitted TRAIN rows (including Confirmation). Preserve the
-    # exact stock gates; only the exception class identifies overlap.
+    # exact stock gates; the optional allowlisted kind identifies only the
+    # first failed existing check, for the private post-reservation diagnostic.
     try:
         _validate_deferred_external(development_csv, raw, recipe)
-    except PartitionOverlapError:
-        raise FinalStageFailure("final_source_overlap") from None
+    except PartitionOverlapError as error:
+        raise FinalStageFailure("final_source_overlap", overlap_kind=getattr(error, "overlap_kind", None)) from None
     except Exception:
         raise FinalStageFailure("final_source_schema_invalid") from None
     frame = _stage("final_source_schema_invalid", prepare_frame, raw, recipe, holdout=True)
@@ -350,8 +351,12 @@ def _score(raw, *, development_csv, recipe, info, objective, model_bytes, manife
 
 
 def _record_final_failure(code, *, result_path, binding, manifest, custody, frozen, attempt,
-                          close_without_result):
-    """One private readback/fsync diagnostic, never a score or retry ticket."""
+                          close_without_result, overlap_kind=None):
+    """One private readback/fsync diagnostic, never a score or retry ticket.
+
+    Old v1 receipts without the optional overlap_kind remain valid. The
+    bounded category is deliberately not propagated through evaluator IPC.
+    """
     if close_without_result:
         try:
             custody.ledger.finish(frozen, attempt)
@@ -368,6 +373,9 @@ def _record_final_failure(code, *, result_path, binding, manifest, custody, froz
         "fixture_only": manifest.fixture_only if type(manifest) is AppOwnedJudgeManifest else True,
         "score_committed": status == "committed" if status != "unknown" else None,
         "final_binding_sha256": binding.digest(), "custody_binding_sha256": custody.binding_sha256(frozen)}
+    kind = safe_overlap_kind(overlap_kind)
+    if code == "final_source_overlap" and close_without_result and kind is not None:
+        result["overlap_kind"] = kind
     recorded = False
     try:
         # Do not overwrite a prior diagnostic or a possible successful score.
@@ -514,7 +522,8 @@ def _evaluate_sealed_final(*, manifest, binding, approved_final_binding_sha256,
     except Exception as error:
         code = error.error_code if type(error) is FinalStageFailure else "final_scoring_failed"
         _record_final_failure(code, result_path=result_path, binding=binding, manifest=manifest,
-            custody=custody, frozen=frozen, attempt=attempt, close_without_result=True)
+            custody=custody, frozen=frozen, attempt=attempt, close_without_result=True,
+            overlap_kind=error.overlap_kind if type(error) is FinalStageFailure else None)
 
     try:
         result = _assemble_final_result(native=native, manifest=manifest, binding=binding, custody=custody,

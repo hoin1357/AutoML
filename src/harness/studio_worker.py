@@ -16,6 +16,7 @@ from .broker.transport import (
     DotDevRuntimeSession, OpenAIResponsesTransport, TransportFailure, TransportResult, normalize_transport_result, note_studio_codex,
     observe_attempts,
 )
+from .model_lab.declarative_limits import MAX_DATA_BYTES
 from .model_lab.kitchen import worker_deadline
 from .model_lab.orchestration import DesignBudget
 from .model_lab.orchestration.journal import atomic_json
@@ -659,7 +660,7 @@ def run_assessment_studio_worker(project, claim, generation, *, run_assessment):
                 or claim.authority.project_id != project.name or claim.authority.draft_id != project.name
                 or meta.get("assessment_mode") is not True or meta.get("provider") != "dot-assessment-research-mailbox"
                 or studio.assessment_scope_sha256(meta["message"], meta["research_mode"]) != claim.authority.approved_scope_sha256
-                or sha256(read_artifact_bytes(project / "input.csv", limit=16 * 1024 * 1024)) != claim.authority.development_sha256
+                or sha256(read_artifact_bytes(project / "input.csv", limit=MAX_DATA_BYTES)) != claim.authority.development_sha256
                 or claim.authority.upload_sha256 != claim.authority.development_sha256
                 or any(meta.get(field) != getattr(claim.authority, field)
                        for field in ("model", "effort", "max_calls", "max_seconds", "max_response_bytes", "final_capable"))):

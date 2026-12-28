@@ -18,7 +18,8 @@ import numpy as np
 from harness import _llm_json
 from harness.contracts.common import canonical_sha256
 from ._referee_data import parse_recipe, prepare_frame, resolve_classes
-from .declarative_dev import MAX_DATA_BYTES, MAX_ROWS, MAX_COLUMNS, _SUPPORTED_METRICS
+from .declarative_dev import _SUPPORTED_METRICS
+from .declarative_limits import MAX_DATA_BYTES, validate_csv_bounds
 
 
 def _sha(data):
@@ -54,36 +55,31 @@ def materialize_static_dev_partitions(development_csv: bytes, recipe_json: bytes
             or recipe.history_policy is not None or recipe.feature_available_on or recipe.slice_specs):
         raise ValueError("A registered static Search/Confirmation split is required for this tool.")
     try:
-        with io.TextIOWrapper(io.BytesIO(development_csv), encoding="utf-8-sig", newline="") as stream:
-            reader = csv.reader(stream, strict=True)
-            header = next(reader, [])
-            if not 0 < len(header) <= MAX_COLUMNS or len(header) != len(set(header)) or any(not x.strip() for x in header):
-                raise ValueError("Invalid CSV header.")
-            rows = []
-            for row in reader:
-                if not row:
-                    continue  # Stock CSV reader uses logical nonempty records.
-                if len(rows) >= MAX_ROWS or len(row) != len(header) or any(len(x) > 1024 for x in row):
-                    raise ValueError("DEV partition input exceeds limits.")
-                rows.append(row)
+        row_count = validate_csv_bounds(development_csv, skip_blank_rows=True)
         search = prepare_frame(development_csv, recipe, search_only=True, preserve_source_rows=True)
         # Stock parser preserves source logical-row identifiers before type
         # inference. Never recompute split on a normalized full dataframe.
         ids = list(map(int, search.index))
         if (not ids or any(type(x) not in (int, np.int64, np.int32) for x in search.index)
-                or ids != sorted(set(ids)) or ids[0] < 0 or ids[-1] >= len(rows) or len(ids) >= len(rows)):
+                or ids != sorted(set(ids)) or ids[0] < 0 or ids[-1] >= row_count or len(ids) >= row_count):
             raise ValueError("Search membership is invalid or Confirmation is empty.")
         selected = set(ids)
-        confirmation_ids = [i for i in range(len(rows)) if i not in selected]
+        confirmation_ids = [i for i in range(row_count) if i not in selected]
 
-        def encode(indices):
-            stream = io.StringIO(newline="")
-            writer = csv.writer(stream, lineterminator="\n")
-            writer.writerow(header)
-            writer.writerows(rows[index] for index in indices)
-            return stream.getvalue().encode("utf-8")
-
-        training, confirmation = encode(ids), encode(confirmation_ids)
+        # Materialize the exact already-validated logical records without
+        # retaining a Python list of every decoded cell of the source.
+        with (io.TextIOWrapper(io.BytesIO(development_csv), encoding="utf-8-sig", newline="") as source,
+              io.StringIO(newline="") as training_stream,
+              io.StringIO(newline="") as confirmation_stream):
+            reader = csv.reader(source, strict=True)
+            writers = [csv.writer(stream, lineterminator="\n") for stream in (training_stream, confirmation_stream)]
+            header = next(reader)
+            for writer in writers:
+                writer.writerow(header)
+            for index, row in enumerate(row for row in reader if row):
+                writers[0 if index in selected else 1].writerow(row)
+            training = training_stream.getvalue().encode("utf-8")
+            confirmation = confirmation_stream.getvalue().encode("utf-8")
         if not search.reset_index(drop=True).equals(prepare_frame(training, recipe).reset_index(drop=True)):
             raise ValueError("Materialized Search bytes differ from registered Search population.")
         resolved = resolve_classes(recipe, search)

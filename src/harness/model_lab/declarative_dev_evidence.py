@@ -8,6 +8,7 @@ import re
 
 from harness.contracts.common import canonical_sha256
 from .components.objectives import METRIC_REGISTRY
+from .declarative_limits import MAX_FEATURES, MAX_ROWS
 
 
 def measured_dev_rows(state: dict) -> list[dict]:
@@ -33,7 +34,7 @@ def measured_dev_rows(state: dict) -> list[dict]:
                 or not isinstance(value.get("metric_id"), str) or value["metric_id"] not in METRIC_REGISTRY
                 or type(value.get("minimize")) is not bool
                 or type(value.get("fold_count")) is not int or not 2 <= value["fold_count"] <= 5
-                or type(value.get("search_rows")) is not int or not 1 <= value["search_rows"] <= 20000):
+                or type(value.get("search_rows")) is not int or not 1 <= value["search_rows"] <= MAX_ROWS):
             continue
         scores = value.get("fold_scores")
         if (not isinstance(scores, list) or len(scores) != value["fold_count"]
@@ -57,7 +58,7 @@ def measured_dev_rows(state: dict) -> list[dict]:
         elif kind == "model":
             if (value.get("estimator_id") not in ("linear_regularized", "hist_gbdt")
                     or experiment.get("estimator_id") != value["estimator_id"]
-                    or not isinstance(experiment.get("feature_cols"), list) or not 1 <= len(experiment["feature_cols"]) <= 64
+                    or not isinstance(experiment.get("feature_cols"), list) or not 1 <= len(experiment["feature_cols"]) <= MAX_FEATURES
                     or not isinstance(experiment.get("params"), dict)
                     or any(not isinstance(k, str) or type(v) not in (int, float) or not isfinite(v)
                            for k, v in experiment["params"].items())):

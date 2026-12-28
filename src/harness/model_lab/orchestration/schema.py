@@ -99,6 +99,16 @@ _DEV_ACTIONS = ("screen_candidate", "submit_candidate", "measure_baseline", "rep
 _DEV_EXPERIMENT_KEYS = frozenset({"estimator_id", "objective", "feature_cols", "params", "task", "target_col"})
 _DEV_EXPERIMENT_REQUIRED = _DEV_EXPERIMENT_KEYS - {"task", "target_col"}
 _DEV_ID = re.compile(r"decl-[0-9a-f]{24}\Z")
+ASSESSMENT_SEARCH_FINISH_ACTION = "finish_search_for_assessment"
+ASSESSMENT_SEARCH_FINISH_GUIDANCE = (
+    "finish_search_for_assessment ends Search when you determine the measured evidence is sufficient. "
+    "The app checks for a measured model and the exact registered comparison, if required. "
+    "It selects no candidate or baseline, freezes nothing and authorizes no evaluation. "
+    "If requested by a separate model-design role choice specifying an already measured candidate "
+    "(and the agreed comparator, if required), the app may freeze it and run Confirmation. "
+    "Any later independent final evaluation requires a separate explicit post-Confirmation role choice "
+    "and the app's gates. report_dev_results ends with a development-only report instead."
+)
 
 
 def declarative_dev_schema() -> dict:
@@ -127,8 +137,11 @@ def declarative_dev_schema() -> dict:
 def declarative_assessment_search_schema() -> dict:
     """Prospective-only Search action; the normal DEV wire is unchanged."""
     schema = declarative_dev_schema()
-    schema["properties"]["action"]["enum"].append("finish_search_for_assessment")
-    schema["properties"]["action"]["description"] += " In a prospective fixture only, finish Search for a separate freeze choice."
+    schema["properties"]["action"]["enum"].append(ASSESSMENT_SEARCH_FINISH_ACTION)
+    schema["properties"]["action"]["description"] += (
+        " For either a prospective fixture or a prospective app-owned assessment, "
+        + ASSESSMENT_SEARCH_FINISH_GUIDANCE
+    )
     schema["properties"]["reason"]["description"] += " Required for finish_search_for_assessment."
     return schema
 

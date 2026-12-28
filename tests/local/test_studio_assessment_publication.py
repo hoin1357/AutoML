@@ -305,3 +305,13 @@ def test_http_native_child_fixture_publication_keyless_after_restart(tmp_path, m
         assert second.get(scoped+"/files/template").content == b"x\n"
         assert second.get(scoped+"/files/markdown").status_code == 200
         assert second.post(scoped+"/retry").status_code == 409
+        # Publication still serves a bounded, expanded label-free prediction
+        # from the same committed aggregate/model after the evaluator exits.
+        larger = second.post(scoped+"/predict",
+            files={"file": ("features.csv", b"x\n" + b"555\n" * 50_000, "text/csv")})
+        assert larger.status_code == 200 and larger.json()["rows"] == 50_000
+        exported = second.get(scoped+"/files/"+larger.json()["id"])
+        assert exported.status_code == 200 and len(exported.content.splitlines()) == 50_001
+        excessive = second.post(scoped+"/predict",
+            files={"file": ("features.csv", b"x\n" + b"555\n" * 50_001, "text/csv")})
+        assert excessive.status_code == 409

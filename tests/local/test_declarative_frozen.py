@@ -120,6 +120,71 @@ def test_frozen_digest_strict_feature_only_and_input_limits():
         frozen.predict_frozen(artifact, "b"*64, binding, probe.to_csv(index=False).encode())
 
 
+def _repeated_csv(rows, columns, cell=b"1"):
+    header = b",".join(f"c{i}".encode() for i in range(columns)) + b"\n"
+    return header + (b",".join([cell] * columns) + b"\n") * rows
+
+
+def test_expanded_label_free_batch_predicts_without_refitting(monkeypatch):
+    action, admitted, document, binding, *_ = _case("regression", "linear_regularized")
+    artifact = frozen.fit_frozen(action, admitted, document, binding)
+    digest = _sha(artifact)
+    expected = frozen.predict_frozen(artifact, digest, binding, b"x,z\n1,2\n")
+    monkeypatch.setattr(frozen, "make_standard_estimator", lambda *a, **k: pytest.fail("Prediction must not refit."))
+    prediction = frozen.predict_frozen(artifact, digest, binding, b"x,z\n" + b"1,2\n" * 50_000)
+    assert prediction.shape == (50_000,)
+    np.testing.assert_allclose(prediction, expected[0], rtol=1e-9, atol=1e-9)
+
+
+@pytest.mark.parametrize("rows, columns, cell, message", [
+    (50_001, 2, b"1", "dimensions"),
+    (20_001, 64, b"1", "Expanded CSV cell count"),
+    (20_000, 64, b"0" * 14, "Expanded CSV cell count"),
+])
+def test_over_budget_input_rejected_before_full_csv_materialization(monkeypatch, rows, columns, cell, message):
+    original = frozen.csv.reader
+    passes = []
+    def watch(*args, **kwargs):
+        passes.append(True)
+        return original(*args, **kwargs)
+    monkeypatch.setattr(frozen.csv, "reader", watch)
+    with pytest.raises(ValueError, match=message):
+        frozen._read_csv(_repeated_csv(rows, columns, cell))
+    # The shared preflight alone inspects the rejected input; the subsequent
+    # full row-list parser must not run.
+    assert passes == [True]
+
+
+def test_legacy_rectangle_expanded_bytes_and_original_csv_field_rules():
+    header, records = frozen._read_csv(_repeated_csv(20_000, 64))
+    assert len(header) == 64 and len(records) == 20_000 and records[-1] == ["1"] * 64
+    raw = _repeated_csv(17_000, 1, b"0" * 1024)
+    assert len(raw) > 16 * 1024**2
+    header, records = frozen._read_csv(raw)
+    assert header == ["c0"] and len(records) == 17_000 and records[-1] == ["0" * 1024]
+    raw = b'\xef\xbb\xbf ,"' + b'x' * 1024 + b'"\r\n"1","2\r\n3"\r\n'
+    assert frozen._read_csv(raw) == ([" ", "x" * 1024], [["1", "2\r\n3"]])
+    for invalid in (
+        b"\n1\n", b"c,c\n1,2\n", b"x" * 1025 + b"\n1\n",
+        b"x\n\n1\n", b"x\n" + b"1" * 1025 + b"\n",
+    ):
+        with pytest.raises(ValueError):
+            frozen._read_csv(invalid)
+
+
+def test_engine_mismatch_never_uses_frozen_input_or_refits(monkeypatch):
+    action, admitted, document, binding, *_ = _case("regression", "linear_regularized")
+    artifact = frozen.fit_frozen(action, admitted, document, binding)
+    digest = _sha(artifact)
+    monkeypatch.setattr(referee, "_engine_digest", lambda: "b" * 64)
+    monkeypatch.setattr(frozen, "_read_csv", lambda *a, **k: pytest.fail("Mismatched engine must not read features."))
+    monkeypatch.setattr(frozen, "make_standard_estimator", lambda *a, **k: pytest.fail("Mismatched engine must not refit."))
+    with pytest.raises(ValueError, match="exact current pinned evaluation engine"):
+        frozen.read_frozen_manifest(artifact, digest, binding)
+    with pytest.raises(ValueError, match="exact current pinned evaluation engine"):
+        frozen.predict_frozen(artifact, digest, binding, b"x,z\n1,2\n")
+
+
 @pytest.mark.parametrize("damage", ["cycle", "shared", "unreachable", "feature", "width", "nonnumeric"])
 def test_artifact_tree_topology_rejected_even_with_matching_bytes_digest(damage):
     action, admitted, document, binding, *_ = _case("multiclass", "hist_gbdt")

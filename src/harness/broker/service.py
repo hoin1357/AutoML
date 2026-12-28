@@ -317,10 +317,11 @@ class AutoMessageBroker:
                     context = replace(context, messages=(("system", context.messages[0][1] + PRE_DESIGN_CAPABILITY_NOTE
                         + "\n이번 전달 경로는 별도 사전 평가 계획을 명시적으로 정하는 평가 연구용입니다. "
                           "지금은 연구 선택만 가능하며 실제 평가 승인·점수·배포 권한은 없습니다. "
-                          "정적 표가 행 하나당 관측 한 건이고 별도 식별 열이 없다면 grain_columns=[]와 "
-                          "row_grain_table에 실제 표 ID를 명시하세요. 없는 식별 열을 만들지 마세요. "
+                          "원천 내부에서만 유일한 행 번호·순번과 원천 간에도 같은 관측을 가리키는 식별자를 구분하세요. "
+                          "원천 간 고유성은 근거가 있을 때만 주장하세요. 정적 단일 표의 행 하나가 관측 한 건이고 검증된 식별자가 없다면 "
+                          "grain_columns=[]와 row_grain_table의 실제 표 ID를 쓰거나 근거 있는 다른 관측 키를 제안하세요. 없는 식별 열을 만들지 마세요. "
                           "온톨로지는 해당 합의에서만 key_columns=[] 및 source_status=documented인 실제 표의 직접 속성을 제시할 수 있습니다. "
-                          "물리 키가 있는 경우 row_grain_table=null. 행 단위나 물리 키를 모두 비워 두지 마세요."),
+                          "근거 있는 물리 관측 키를 선택한 경우 row_grain_table=null. 행 단위나 물리 키를 모두 비워 두지 마세요."),
                         ("user", canonical_json(facts))))
             request = BrokerRequest(
                 request_id=request_id,

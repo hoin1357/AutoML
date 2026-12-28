@@ -457,7 +457,8 @@ def test_allowlisted_final_stage_diagnostic_is_private_one_shot(tmp_path, monkey
     assert doc == {"schema_version":"sealed-final-failure.v1","phase":"holdout","error_code":code,
         "ledger_status":ledger_status,"retry_permitted":False,"fixture_only":True,"score_committed":False,
         "final_binding_sha256":kwargs["binding"].digest(),
-        "custody_binding_sha256":kwargs["custody"].binding_sha256(reservation)}
+        "custody_binding_sha256":kwargs["custody"].binding_sha256(reservation),
+        **({"overlap_kind": "registered_row_ids"} if stage == "overlap" else {})}
     assert private_text not in raw.decode() and private_text not in str(error)
     assert os.stat(path).st_mode & 0o077 == 0
     assert kwargs["result_path"].exists() is (stage=="commit")

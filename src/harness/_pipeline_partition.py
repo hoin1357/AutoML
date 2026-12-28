@@ -13,6 +13,7 @@ import pandas as pd
 
 from ._artifact_io import read_artifact_bytes, require_plain, sha256
 from .source_intake_reservation import SourceIntakeLedger, SourceIntakeReceipt
+from .evaluator_failure import safe_overlap_kind
 from .model_lab._referee_data import (
     MaturityLag, _DERIVED_TARGET_ON, _names, _period_end, _target_maturity_days, _target_maturity_times, _timestamp, _timestamp_series,
     check_ranking_query_partition, validate_static_ranking_split,
@@ -285,7 +286,16 @@ def _deferred_external_inputs(partition, holdout_path, recipe, report):
 
 
 class PartitionOverlapError(ValueError):
-    """The registered source populations intersect; remains a ValueError."""
+    """The registered source populations intersect; remains a ValueError.
+
+    The optional fixed kind identifies the first failing existing check only.
+    It is not a row example, population count or permission to reopen data.
+    Legacy callers without a known kind retain the generic overlap failure.
+    """
+
+    def __init__(self, *args, overlap_kind=None):
+        super().__init__(*args)
+        self.overlap_kind = safe_overlap_kind(overlap_kind)
 
 
 def _validate_supplied_csv(development, held, header, records, *, auxiliary, row_ids,
@@ -293,30 +303,35 @@ def _validate_supplied_csv(development, held, header, records, *, auxiliary, row
                            times, time_column, cutoff, origin_column, target_on_column, maturity_days):
     """Shared raw partition checks, independent of the caller's ownership/access policy."""
     if development == held:
-        raise PartitionOverlapError("Development input matches the held-out CSV.")
+        raise PartitionOverlapError("Development input matches the held-out CSV.",
+                                    overlap_kind="identical_content")
     held_header, held_records = _parse_csv(held)
     if set(header) - auxiliary != set(held_header) - auxiliary:
         raise ValueError("Development and held-out CSVs must have the same columns.")
     if row_ids is not None and set(row_ids).intersection(_keys(held_header, held_records, row_id_column, unique=True)):
-        raise PartitionOverlapError("Development and holdout share registered row IDs.")
+        raise PartitionOverlapError("Development and holdout share registered row IDs.",
+                                    overlap_kind="registered_row_ids")
     if strategy == "chronological":
         held_times = _times(held_header, held_records, time_column)
         _settlement_times(held_header, held_records, origin_column, target_on_column, maturity_days)
         if cutoff is None:
             cutoff = held_times.min()
         if times.ge(cutoff).any() or held_times.lt(cutoff).any():
-            raise PartitionOverlapError("Supplied CSVs cross the registered holdout time boundary.")
+            raise PartitionOverlapError("Supplied CSVs cross the registered holdout time boundary.",
+                                        overlap_kind="time_boundary")
     elif strategy == "group_kfold":
         held_groups = _keys(held_header, held_records, group_column)
         if static_ranking:
             check_ranking_query_partition(groups, held_groups, boundary="Development and Holdout")
         elif set(groups).intersection(held_groups):
-            raise PartitionOverlapError("Development and holdout share registered groups.")
+            raise PartitionOverlapError("Development and holdout share registered groups.",
+                                        overlap_kind="registered_groups")
     elif row_ids is None:
         comparable = [name for name in header if name not in auxiliary]
         held_values = set(_input_vectors(held_header, held_records, comparable))
         if any(row in held_values for row in _input_vectors(header, records, comparable)):
-            raise PartitionOverlapError("Development and holdout share CSV rows. Register distinct row IDs for repeated observations.")
+            raise PartitionOverlapError("Development and holdout share CSV rows. Register distinct row IDs for repeated observations.",
+                                        overlap_kind="identical_rows")
     return held_header, held_records, cutoff
 
 

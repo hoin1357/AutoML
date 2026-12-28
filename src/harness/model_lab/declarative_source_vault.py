@@ -13,9 +13,9 @@ import json
 import re
 import secrets
 
+from .declarative_limits import MAX_DATA_BYTES as _MAX_SOURCE_BYTES
 
 _MAGIC = b"HARNESS-SEALED-SOURCE-v1\0"
-_MAX_SOURCE_BYTES = 16 * 1024 * 1024
 _MAX_HEADER_BYTES = 4096
 
 

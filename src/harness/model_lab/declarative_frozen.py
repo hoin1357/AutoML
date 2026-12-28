@@ -23,9 +23,10 @@ from ._referee_data import _classes, parse_recipe, prepare_frame, resolve_classe
 from .components.estimators import make_standard_estimator
 from ._referee_metrics import objective_for
 from .declarative_dev import (
-    MAX_ACTION_BYTES, MAX_CLASSES, MAX_COLUMNS, MAX_DATA_BYTES, MAX_FEATURES, MAX_ROWS, MAX_FOLDS,
+    MAX_ACTION_BYTES, MAX_CLASSES, MAX_FOLDS,
     _SUPPORTED_METRICS, _numeric, _spec, parameter_limits,
 )
+from .declarative_limits import MAX_DATA_BYTES, MAX_FEATURES, MAX_ROWS, validate_csv_bounds
 
 MAX_ARTIFACT_BYTES = 16 * 1024 * 1024
 MAX_RECIPE_BYTES = 256 * 1024
@@ -79,23 +80,17 @@ def _bounded_bytes(raw, limit):
 
 
 def _read_csv(raw):
-    _bounded_bytes(raw, MAX_DATA_BYTES)
+    # Preflight the entire immutable input before constructing the row list.
+    # Honor this reader's existing header rules (nonempty, at most 1024
+    # characters; a whitespace-only name was not excluded) and strict rows.
+    validate_csv_bounds(raw, allow_whitespace_header=True, max_header_chars=1024)
     try:
         with io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8-sig", newline="") as stream:
             rows = csv.reader(stream, strict=True)
             header = next(rows, [])
-            if (not 0 < len(header) <= MAX_COLUMNS or len(set(header)) != len(header)
-                    or any(not name or len(name) > 1024 for name in header)):
-                raise ValueError("Invalid numeric model CSV header.")
-            records = []
-            for row in rows:
-                if len(records) >= MAX_ROWS or len(row) != len(header) or any(len(v) > 1024 for v in row):
-                    raise ValueError("Numeric model CSV dimensions exceed limits.")
-                records.append(row)
+            records = list(rows)
     except (UnicodeError, csv.Error):
         raise ValueError("Invalid numeric model CSV encoding.") from None
-    if not records:
-        raise ValueError("Numeric model CSV contains no data.")
     return header, records
 
 

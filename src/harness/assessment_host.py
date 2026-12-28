@@ -26,11 +26,11 @@ from ._artifact_io import require_plain, sha256
 from .broker.codex_transport import CODEX_EFFORTS
 from .contracts.common import Contract, SHA256, canonical_sha256
 from .evaluator_reservation import CustodyContext, CustodyLedger
+from .model_lab.declarative_limits import MAX_DATA_BYTES, validate_csv_bounds
 from .source_intake_reservation import ApprovedSource, SourceIntakeLedger, SourceIntakeReceipt
 
 _SCHEMA = "prospective-assessment-host.v1"
 _MAX_UPLOAD_BYTES = 70_000_000
-_MAX_DEVELOPMENT_BYTES = 16 * 1024 * 1024
 _MAX_RESPONSE_BYTES = 2_000_000
 
 
@@ -404,8 +404,8 @@ class AssessmentHostRegistry:
         _hex(project_id, 32)
         _digest(approved_scope_sha256)
         upload_sha = _read_bytes_digest(upload_bytes, _MAX_UPLOAD_BYTES)
-        development_sha = _read_bytes_digest(upload_bytes if development_bytes is None else development_bytes,
-                                              _MAX_DEVELOPMENT_BYTES)
+        development = upload_bytes if development_bytes is None else development_bytes
+        development_sha = _read_bytes_digest(development, MAX_DATA_BYTES)
         claim_id = uuid4().hex
         with self._transaction(True) as db:
             authority, status, _ = self._lookup(db, handle)
@@ -416,6 +416,9 @@ class AssessmentHostRegistry:
                     draft_id, project_id, upload_sha, development_sha, approved_scope_sha256):
                 raise ValueError("Launch differs from the exact authorized draft, project, bytes or scope.")
             self._current(authority)
+            # Only parse the exact registered development side, never an unmatched
+            # body. Reject resource overflow before consuming the one-shot launch.
+            validate_csv_bounds(development, skip_blank_rows=True)
             db.execute("UPDATE authorities SET status='claimed',claim_id=? WHERE handle=?", (claim_id, handle))
         with self._transaction(False) as db:
             if self._lookup(db, handle) != (authority, "claimed", claim_id):

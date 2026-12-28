@@ -32,6 +32,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
 from . import _dashboard, studio_desktop as desktop, studio_lifecycle as lifecycle
 from ._append_ledger import ledger_lock
 from ._artifact_io import ArtifactIntegrityError, read_artifact_bytes, read_json, require_plain, write_atomic_bytes
+from .model_lab.declarative_limits import MAX_DATA_BYTES
 from .paths import project_root
 from .studio_connection import Connection
 from .studio_data import build_config, prepare_data
@@ -1203,7 +1204,7 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
             # Studio has retained the normalized staged CSV, not the raw
             # original upload. Both registered digests must match these exact
             # immutable bytes; different raw/transform bindings fail closed.
-            content = read_artifact_bytes(data, limit=16 * 1024 * 1024)
+            content = read_artifact_bytes(data, limit=MAX_DATA_BYTES)
             claim = assessment_registry.claim(body.assessment_handle, draft_id=body.draft, project_id=body.draft,
                 upload_bytes=content, development_bytes=content,
                 approved_scope_sha256=assessment_scope_sha256(body.message, body.research_mode))
@@ -1230,13 +1231,13 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
         try:
             folder.mkdir(mode=0o700)
             write_atomic_bytes(folder / "input.csv", content)
-            if read_artifact_bytes(folder / "input.csv", limit=16 * 1024 * 1024) != content:
+            if read_artifact_bytes(folder / "input.csv", limit=MAX_DATA_BYTES) != content:
                 raise ValueError("Claimed normalized data changed during staging.")
             _save(folder / "meta.json", meta)
             _save(folder / "state.json", {"status": "running", "messages": [], "tokens": 0, "turn": 0,
                                           "offer": False, "generation": generation, "usage_missing": True})
             # An external mutation must not be discarded as the approved draft.
-            if read_artifact_bytes(data, limit=16 * 1024 * 1024) != content:
+            if read_artifact_bytes(data, limit=MAX_DATA_BYTES) != content:
                 raise ValueError("Draft changed after the host claim.")
             _discard_draft(draft)
             with ledger_lock(folder / "supervisor"):
@@ -1561,8 +1562,6 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
 
     def run_prediction(folder, *, file=None, selection=None):
         if _is_assessment(read_json(folder / "meta.json")):
-            from .model_lab.declarative_dev import MAX_DATA_BYTES
-
             if selection is not None or file is None:
                 raise HTTPException(409, "검증된 평가의 입력 양식에 맞는 CSV 파일을 첨부하세요.")
             if assessment_publication is None:

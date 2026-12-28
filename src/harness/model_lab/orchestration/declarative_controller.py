@@ -85,7 +85,7 @@ def _run_prospective_search(controller, package, compilation, development_path, 
             or budget.allow_library_install or budget.max_tokens is not None
             or budget.max_turns is None or not 1 <= budget.max_turns <= 24
             or budget.max_runtime_seconds is None or not 0 < budget.max_runtime_seconds <= 1800):
-        raise ValueError("Require an explicit prospective fixture Search capability, not a DEV upgrade.")
+        raise ValueError("Require an explicit prospective assessment Search capability, not a DEV upgrade.")
     prospective = {"assessment_authority": compilation.authority_sha256,
                    "assessment_host_authority": host_authority_sha256,
                    "assessment_plan": compilation.plan_sha256, "assessment_plan_receipt": plan_receipt_sha256,
@@ -94,21 +94,35 @@ def _run_prospective_search(controller, package, compilation, development_path, 
                                    search_eda_dir=search_eda_dir, _prospective_fixture=prospective)
 
 
+def _search_role_capability(prospective_binding):
+    """Describe the already-admitted Search phase consistently in every role field.
+
+    This builds the request only. It does not admit a host, score, freeze, or
+    confer any authorization. Both prospective modes intentionally share the
+    same closed schema so the finish-evidence verifier reconstructs its wire.
+    """
+    if prospective_binding is None:
+        return (design_context.trusted_declarative_dev_instruction(),
+                canonical_json(design_schema.declarative_dev_schema()), "DeclarativeDevDesignTurn", None)
+    phase = {"fixture_only": prospective_binding.get("fixture_only", True),
+             "comparison_rule_id": prospective_binding["comparison_rule_id"],
+             "finish_action": design_schema.ASSESSMENT_SEARCH_FINISH_ACTION, "official_evaluation": False}
+    mode = "fixture" if phase["fixture_only"] else "app-owned"
+    return (design_context.trusted_declarative_dev_instruction(assessment_mode=mode),
+            canonical_json(design_schema.declarative_assessment_search_schema()),
+            "DeclarativeAssessmentSearchTurn", phase)
+
+
 def run_trusted_declarative(controller, package, contract, development_path, output_dir, *, search_eda_dir=None,
                             _prospective_fixture=None):
-    """Called only by recognized DEV or explicit prospective fixture entrypoints."""
+    """Called only by recognized DEV or explicit prospective assessment entrypoints."""
     transport, budget = controller.transport, controller.budget
-    instruction = design_context.trusted_declarative_dev_instruction()
     prospective = _prospective_fixture is not None
     if prospective:
         from harness.broker.dot_assessment_transport import DotAssessmentResearchTransport
         if type(transport) is not DotAssessmentResearchTransport:
             raise ValueError("Prospective Search requires an explicitly authorized research relay.")
-        mode = "fixture" if _prospective_fixture.get("fixture_only", True) else "app-owned"
-        instruction += (f"\nThis is a prospective {mode} Search stage. You may finish_search_for_assessment after measured evidence is sufficient. "
-                        "The model and baseline are NOT chosen by that action; a separate app freeze decision follows. "
-                        "You may instead report_dev_results or needs_enrichment. No protected data or evaluation action here.")
-    wire = canonical_json(design_schema.declarative_assessment_search_schema() if prospective else design_schema.declarative_dev_schema())
+    instruction, wire, schema_name, assessment_phase = _search_role_capability(_prospective_fixture)
     raw = read_artifact_bytes(development_path, limit=MAX_DATA_BYTES)
     document = execution_contract_to_referee_recipe(contract)
     recipe = referee.parse_recipe(document)
@@ -249,13 +263,11 @@ def run_trusted_declarative(controller, package, contract, development_path, out
                     class_resolution_failed=recipe.task in {"binary", "multiclass"} and class_resolution is None,
                     search_layout_failed=layout is None,
                 )
-                if prospective:
-                    view["prospective_assessment"] = {"fixture_only": _prospective_fixture.get("fixture_only", True),
-                        "comparison_rule_id": _prospective_fixture["comparison_rule_id"],
-                        "finish_action": "finish_search_for_assessment", "official_evaluation": False}
+                if assessment_phase is not None:
+                    view["prospective_assessment"] = assessment_phase
                 validate_output(view, instruction)
                 request = RoleContext(messages=(("system", instruction), ("user", canonical_json(view))),
-                                      role="model_design", schema_name="DeclarativeAssessmentSearchTurn" if prospective else "DeclarativeDevDesignTurn",
+                                      role="model_design", schema_name=schema_name,
                                       schema_json=wire, timeout_seconds=available["runtime_seconds"])
                 state["turns"] += 1
                 checkpoint("WAIT_FOR_DESIGN", "declarative_turn_reserved")
