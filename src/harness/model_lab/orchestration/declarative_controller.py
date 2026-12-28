@@ -36,11 +36,48 @@ def _engine_digest():
     return canonical_sha256({"referee": referee._engine_digest(), "orchestration": files})
 
 
-def run_trusted_declarative(controller, package, contract, development_path, output_dir, *, search_eda_dir=None):
-    """Called only by the recognized, explicitly configured Dot DEV runtime."""
+def run_prospective_fixture_search(controller, package, compilation, development_path, output_dir, *,
+                                   plan_receipt_sha256, host_authority_sha256, search_eda_dir=None):
+    """Explicit fixture-capability relay only, never promote normal DEV or evaluate."""
+    import re
+    from harness.broker.dot_assessment_transport import DotAssessmentResearchTransport
+    from harness.model_lab.declarative_assessment import _verified_compilation
+    from harness.model_lab.design_package import ValidatedDesignPackage, build_execution_contract
+
+    plan, contract, document, _, baseline = _verified_compilation(compilation)
+    transport, budget = controller.transport, controller.budget
+    package = ValidatedDesignPackage.model_validate(package.model_dump(mode="json"))
+    if (type(transport) is not DotAssessmentResearchTransport
+            or transport.run_spec().get("assessment_authority_sha256") != host_authority_sha256
+            or any(type(v) is not str or not re.fullmatch(r"[a-f0-9]{64}", v) for v in (plan_receipt_sha256, host_authority_sha256))
+            or build_execution_contract(package, contract.model_dump(mode="json")) != contract
+            or not controller.llm_owned_research or budget.search_only is not True or budget.reserve_finalization
+            or budget.allow_library_install or budget.max_tokens is not None
+            or budget.max_turns is None or not 1 <= budget.max_turns <= 24
+            or budget.max_runtime_seconds is None or not 0 < budget.max_runtime_seconds <= 1800):
+        raise ValueError("Require an explicit prospective fixture Search capability, not a DEV upgrade.")
+    prospective = {"assessment_authority": compilation.authority_sha256,
+                   "assessment_host_authority": host_authority_sha256,
+                   "assessment_plan": compilation.plan_sha256, "assessment_plan_receipt": plan_receipt_sha256,
+                   "comparison_rule_id": baseline["rule_id"] if baseline else None}
+    return run_trusted_declarative(controller, package, contract, Path(development_path), Path(output_dir),
+                                   search_eda_dir=search_eda_dir, _prospective_fixture=prospective)
+
+
+def run_trusted_declarative(controller, package, contract, development_path, output_dir, *, search_eda_dir=None,
+                            _prospective_fixture=None):
+    """Called only by recognized DEV or explicit prospective fixture entrypoints."""
     transport, budget = controller.transport, controller.budget
     instruction = design_context.trusted_declarative_dev_instruction()
-    wire = canonical_json(design_schema.declarative_dev_schema())
+    prospective = _prospective_fixture is not None
+    if prospective:
+        from harness.broker.dot_assessment_transport import DotAssessmentResearchTransport
+        if type(transport) is not DotAssessmentResearchTransport:
+            raise ValueError("Prospective Search requires an explicitly authorized research relay.")
+        instruction += ("\nThis is a prospective fixture Search stage. You may finish_search_for_assessment after measured evidence is sufficient. "
+                        "The model and baseline are NOT chosen by that action; a separate app freeze decision follows. "
+                        "You may instead report_dev_results or needs_enrichment. No protected data or evaluation action here.")
+    wire = canonical_json(design_schema.declarative_assessment_search_schema() if prospective else design_schema.declarative_dev_schema())
     raw = read_artifact_bytes(development_path, limit=MAX_DATA_BYTES)
     document = execution_contract_to_referee_recipe(contract)
     recipe = referee.parse_recipe(document)
@@ -54,6 +91,9 @@ def run_trusted_declarative(controller, package, contract, development_path, out
                "engine": engine, "budget": canonical_sha256(budget.model_dump(mode="json")),
                "instruction": hashlib.sha256(instruction.encode()).hexdigest(),
                "schema": hashlib.sha256(wire.encode()).hexdigest(), "decision_policy": EXECUTION_KIND}
+    if prospective:
+        binding.update({k:v for k,v in _prospective_fixture.items() if k != "comparison_rule_id"},
+                       decision_policy="trusted_declarative_assessment")
     from harness.service_ontology.search_eda import load_search_eda
 
     journal = DesignJournal(output_dir)
@@ -96,6 +136,7 @@ def run_trusted_declarative(controller, package, contract, development_path, out
             "declarative_measurements": [], "dev_only_unmetered": True, "provider_verified": False,
             "unknown_usage_calls": 0, "total_provider_tokens": None, "provider_cost": None,
             "official_evaluation": False,
+            **({"fixture_only": True, "prospective_assessment_search": True} if prospective else {}),
             **({"class_resolution": class_resolution} if class_resolution is not None else {}),
         }
         started = time.monotonic()
@@ -177,13 +218,22 @@ def run_trusted_declarative(controller, package, contract, development_path, out
                     class_resolution_failed=recipe.task in {"binary", "multiclass"} and class_resolution is None,
                     search_layout_failed=layout is None,
                 )
+                if prospective:
+                    view["prospective_assessment"] = {"fixture_only": True,
+                        "comparison_rule_id": _prospective_fixture["comparison_rule_id"],
+                        "finish_action": "finish_search_for_assessment", "official_evaluation": False}
                 validate_output(view, instruction)
                 request = RoleContext(messages=(("system", instruction), ("user", canonical_json(view))),
-                                      role="model_design", schema_name="DeclarativeDevDesignTurn",
+                                      role="model_design", schema_name="DeclarativeAssessmentSearchTurn" if prospective else "DeclarativeDevDesignTurn",
                                       schema_json=wire, timeout_seconds=available["runtime_seconds"])
                 state["turns"] += 1
                 checkpoint("WAIT_FOR_DESIGN", "declarative_turn_reserved")
-                response = send_attempt(transport, request)
+                if prospective:
+                    from harness.broker.dot_assessment_transport import send_assessment_research_attempt
+                    response = send_assessment_research_attempt(transport, request,
+                        assessment_authority_sha256=_prospective_fixture["assessment_host_authority"])
+                else:
+                    response = send_attempt(transport, request)
                 state["unknown_usage_calls"] += 1
                 state["transport_status"] = response.status
                 if response.status != "completed":
@@ -196,11 +246,28 @@ def run_trusted_declarative(controller, package, contract, development_path, out
                         raise ValueError("Oversized response.")
                     decoded = _llm_json.loads(response.output)
                     validate_output(decoded, instruction)
-                    turn = design_schema.decode_declarative_dev_turn(decoded, execution_contract_id=contract.contract_id)
+                    decoder = design_schema.decode_declarative_assessment_search_turn if prospective else design_schema.decode_declarative_dev_turn
+                    turn = decoder(decoded, execution_contract_id=contract.contract_id)
                 except Exception:
                     feedback("invalid", "rejected", "invalid_declarative_turn", charge=True)
                     continue
                 action = turn["action"]
+                if prospective and action == "finish_search_for_assessment":
+                    finished = [m for m in measurements if m["evaluation_status"] == "completed"]
+                    comparison = _prospective_fixture["comparison_rule_id"]
+                    if (not any(m["action"] != "measure_baseline" for m in finished)
+                            or (comparison is not None and not any(m["action"] == "measure_baseline"
+                                and m["experiment"] == {"rule_id": comparison} for m in finished))):
+                        feedback(action, "rejected", "declarative_report_no_measurement", charge=True)
+                        continue
+                    state["research"]["decision"] = {"action": action, "source": "researcher"}
+                    state["search_finish_receipt"] = {"schema_version": "prospective-search-finish.v1",
+                        "request_context_sha256": canonical_sha256({"messages": request.messages, "schema": request.schema_json}),
+                        "raw_response_sha256": hashlib.sha256(response.output.encode()).hexdigest(),
+                        "official_access_authorized": False, "provider_verified": False}
+                    state.update(status="search_completed_for_assessment", stop_reason=action, stop_rationale=turn["reason"])
+                    checkpoint("DONE", "researcher_finished_prospective_search")
+                    return result()
                 if action == "report_dev_results":
                     completed = {m["experiment_id"] for m in measurements if m["evaluation_status"] == "completed"}
                     completed_models = {m["experiment_id"] for m in measurements if m["evaluation_status"] == "completed"

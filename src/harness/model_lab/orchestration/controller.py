@@ -173,6 +173,10 @@ class IterativeDesignController:
 
     def run(self, design_package, execution_contract, development_path, output_dir, *, resume=False,
             search_eda_dir=None, skip_remaining_comparisons=False) -> dict:
+        from harness.broker.dot_assessment_transport import DotAssessmentResearchTransport
+
+        if type(self.transport) is DotAssessmentResearchTransport:
+            raise ValueError("Prospective assessment requires a separately authorized Search entrypoint.")
         if self.dot_dev and (resume or not self.llm_owned_research or not self.budget.search_only
                              or self.budget.reserve_finalization or self.budget.allow_library_install
                              or self.budget.max_tokens is not None or self.budget.max_turns is None

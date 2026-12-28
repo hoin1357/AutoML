@@ -101,7 +101,7 @@ class DotAgentMailboxTransport:
         return self._exchange(context, timeout=self._timeout, max_response_bytes=_MAX_RESPONSE_BYTES)
 
     def _exchange(self, context: RoleContext, *, timeout: float, max_response_bytes: int,
-                  dev_action: bool = False, cancelled=None) -> TransportResult:
+                  dev_action: bool = False, cancelled=None, assessment_authority_sha256: str | None = None) -> TransportResult:
         try:
             self._mailbox.mkdir(mode=0o700, parents=True, exist_ok=True)
             parent = require_plain(self._mailbox)
@@ -117,6 +117,15 @@ class DotAgentMailboxTransport:
                     "requested_model": self._model, "requested_effort": self._effort,
                     "messages": [list(item) for item in context.messages], "schema_json": schema,
                     "agent_message": prompt + "\n\n<output_schema>\n" + schema + "\n</output_schema>"}
+            response_eligibility_key = "dev_response_eligible"
+            if assessment_authority_sha256 is not None:
+                # Separate trusted relay-binding metadata is not forwarded as
+                # instruction text. Existing DEV calls supply no such fields.
+                if (type(assessment_authority_sha256) is not str
+                        or not re.fullmatch(r"[a-f0-9]{64}", assessment_authority_sha256)):
+                    return TransportResult("rejected")
+                body.update(relay_scope="assessment_research_only", assessment_authority_sha256=assessment_authority_sha256)
+                response_eligibility_key = "research_response_eligible"
             request_hash = sha256(json_bytes(body))
             write_atomic_bytes(folder / "request.json", json_bytes({**body, "request_sha256": request_hash}))
             timeout = min(timeout, context.timeout_seconds or timeout)
@@ -148,7 +157,7 @@ class DotAgentMailboxTransport:
                 raw = reply["raw_response"]
                 status = _schema_status(raw, schema)
                 self._record(folder, request_hash, "raw_response_received", response_sha256=sha256(raw.encode("utf-8")),
-                             schema_status=status, dev_response_eligible=dev_action and status == "schema_valid")
+                             schema_status=status, **{response_eligibility_key: dev_action and status == "schema_valid"})
                 # No provider token counts or attestations are available. The
                 # raw response remains in the dedicated DEV mailbox for audit;
                 # it cannot be used as an accepted research/design response.

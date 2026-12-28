@@ -124,6 +124,26 @@ def declarative_dev_schema() -> dict:
     return {"type": "object", "additionalProperties": False, "required": list(fields), "properties": fields}
 
 
+def declarative_assessment_search_schema() -> dict:
+    """Prospective-only Search action; the normal DEV wire is unchanged."""
+    schema = declarative_dev_schema()
+    schema["properties"]["action"]["enum"].append("finish_search_for_assessment")
+    schema["properties"]["action"]["description"] += " In a prospective fixture only, finish Search for a separate freeze choice."
+    schema["properties"]["reason"]["description"] += " Required for finish_search_for_assessment."
+    return schema
+
+
+def decode_declarative_assessment_search_turn(raw: dict, *, execution_contract_id: str | None = None) -> dict:
+    if isinstance(raw, dict) and raw.get("action") == "finish_search_for_assessment":
+        if (set(raw) != set(declarative_assessment_search_schema()["required"])
+                or raw.get("experiment") is not None or raw.get("recommended_bundle_id") is not None
+                or raw.get("missing_signals") is not None or type(raw.get("reason")) is not str
+                or not 0 < len(raw["reason"].strip()) <= 500 or len(raw["reason"]) > 500):
+            raise ValueError("Finish Search only; no model selection or evaluation authority here.")
+        return dict(raw)
+    return decode_declarative_dev_turn(raw, execution_contract_id=execution_contract_id)
+
+
 def decode_declarative_dev_turn(raw: dict, *, execution_contract_id: str | None = None) -> dict:
     """Decode one narrow experiment or report request; no arbitrary candidate code."""
     fields = declarative_dev_schema()["properties"]

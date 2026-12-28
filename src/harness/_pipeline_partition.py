@@ -12,6 +12,7 @@ import re
 import pandas as pd
 
 from ._artifact_io import read_artifact_bytes, require_plain, sha256
+from .source_intake_reservation import SourceIntakeLedger, SourceIntakeReceipt
 from .model_lab._referee_data import (
     MaturityLag, _DERIVED_TARGET_ON, _names, _period_end, _target_maturity_days, _target_maturity_times, _timestamp, _timestamp_series,
     check_ranking_query_partition, validate_static_ranking_split,
@@ -24,17 +25,35 @@ _STATIC_MODES = frozenset({"kfold", "group_kfold", "stratified_kfold"})
 @dataclass(frozen=True)
 class ReservedDataset:
     development_path: Path
-    holdout_path: Path
+    holdout_path: Path | None
     holdout_sha256: str
     time_column: str | None
     holdout_start: str | None
     metadata: dict
 
+    def __post_init__(self):
+        # None is reserved for an explicit, host-verified metadata-only mode.
+        # This DTO is not itself proof of the receipt; the trusted partition
+        # entrypoint verifies the pinned intake ledger before constructing it.
+        descriptor_only = self.metadata.get("external_holdout_descriptor_only") is True
+        if self.holdout_path is None:
+            receipt = self.metadata.get("source_intake_receipt_sha256")
+            if (not descriptor_only or self.metadata.get("external_holdout_deferred") is not True
+                    or self.metadata.get("supplied_holdout") is not True
+                    or self.metadata.get("holdout_rows") is not None
+                    or self.metadata.get("holdout_sha256") != self.holdout_sha256
+                    or not isinstance(self.holdout_sha256, str) or not re.fullmatch("[0-9a-f]{64}", self.holdout_sha256)
+                    or not isinstance(receipt, str) or not re.fullmatch("[0-9a-f]{64}", receipt)):
+                raise ValueError("A missing Holdout path requires a verified descriptor-only partition.")
+        elif descriptor_only:
+            raise ValueError("Descriptor-only external Holdout cannot have a research-workspace path.")
+
 
 def index_observations(partition: ReservedDataset) -> ReservedDataset:
     """Derive row keys or calendar coordinates without changing the seal or membership."""
     temporal = partition.metadata["strategy"] == "chronological"
-    if partition.metadata["strategy"] not in {"kfold", "chronological"} or partition.metadata["supplied_holdout"]:
+    if (partition.holdout_path is None or partition.metadata["strategy"] not in {"kfold", "chronological"}
+            or partition.metadata["supplied_holdout"]):
         raise ValueError("Indexing requires an internally split static or dated dataset.")
     with partition.development_path.open(encoding="utf-8-sig", newline="") as stream:
         header = next(csv.reader(stream))
@@ -89,6 +108,8 @@ def group_development_copies(partition: ReservedDataset) -> ReservedDataset:
     from array import array
 
     columns = partition.metadata.get("duplicate_group_columns")
+    if partition.holdout_path is None and (columns or partition.metadata.get("duplicate_unit_col")):
+        raise ValueError("Descriptor-only external Holdout cannot transform duplicate-group partitions.")
     if not columns or partition.metadata.get("duplicate_unit_col"):
         return partition
     source = partition.development_path
@@ -243,6 +264,8 @@ def _deferred_external_inputs(partition, holdout_path, recipe, report):
     """
     if (not isinstance(partition, ReservedDataset)
             or partition.metadata.get("external_holdout_deferred") is not True
+            or partition.metadata.get("external_holdout_descriptor_only") is True
+            or partition.holdout_path is None or holdout_path is None
             or partition.holdout_path != Path(holdout_path)
             or partition.holdout_sha256 != recipe.holdout_sha256
             or partition.metadata["holdout_sha256"] != recipe.holdout_sha256):
@@ -327,9 +350,28 @@ def partition_dataset(
     split_mode: str | None = None,
     task: str | None = None,
     defer_external_holdout: bool = False,
+    external_holdout_receipt: SourceIntakeReceipt | None = None,
+    external_holdout_ledger: SourceIntakeLedger | None = None,
 ) -> ReservedDataset:
-    """Reserve rows in a CSV or a staged Studio Parquet table before intake."""
+    """Reserve rows before intake.
+
+    Explicit descriptor-only mode is trusted evaluator host input, not a
+    research role option. It verifies custody metadata against an existing
+    pinned source-intake store and preserves all supplied TRAIN bytes without
+    resolving/materializing a Holdout file. It grants no scoring authority.
+    """
     dataset_path = Path(dataset_path)
+    descriptor_only = external_holdout_receipt is not None or external_holdout_ledger is not None
+    receipt_sha256 = None
+    if descriptor_only:
+        if (not isinstance(external_holdout_receipt, SourceIntakeReceipt)
+                or not isinstance(external_holdout_ledger, SourceIntakeLedger)
+                or defer_external_holdout is not True or holdout_path is not None
+                or holdout_sha256 != external_holdout_receipt.normalized_sha256):
+            raise ValueError("Descriptor-only external Holdout requires an exact normalized digest, receipt and pinned existing ledger; no path.")
+        receipt_sha256 = external_holdout_ledger.verify_receipt(external_holdout_receipt)
+        if duplicate_group_columns is not None:
+            raise ValueError("Descriptor-only external Holdout cannot transform duplicate-group partitions.")
     if defer_external_holdout and holdout_path is not None:
         if not isinstance(holdout_sha256, str) or not re.fullmatch("[0-9a-fA-F]{64}", holdout_sha256):
             raise ValueError("Deferred external Holdout requires a registered SHA-256 before intake.")
@@ -337,10 +379,10 @@ def partition_dataset(
             raise ValueError("Development input matches the sealed holdout.")
     parquet = dataset_path.suffix.casefold() == ".parquet"
     if parquet:
+        if holdout_path is not None or descriptor_only:
+            raise ValueError("A supplied holdout requires a CSV development input.")
         from ._parquet_partition import parquet_header, partition_parquet
 
-        if holdout_path is not None:
-            raise ValueError("A supplied holdout requires a CSV development input.")
         header = parquet_header(dataset_path)
     else:
         development = read_artifact_bytes(dataset_path)
@@ -397,10 +439,13 @@ def partition_dataset(
                 or {target, row_id_column, *auxiliary}.intersection(duplicate_group_columns)):
             raise ValueError("duplicate_group_columns must name unique input columns excluding target and row ID.")
     static_ranking = task == "ranking" and not chronological
-    holdout_supplied = holdout_path is not None
+    holdout_supplied = holdout_path is not None or descriptor_only
     deferred = holdout_supplied and defer_external_holdout
     if deferred:
-        if sha256(development) == holdout_sha256.lower():
+        held_digests = {holdout_sha256.lower()}
+        if descriptor_only:
+            held_digests.add(external_holdout_receipt.raw_sha256)
+        if sha256(development) in held_digests:
             raise ValueError("Development input matches the sealed holdout.")
         if duplicate_group_columns:
             raise ValueError("Deferred external Holdout cannot yet transform duplicate-group partitions.")
@@ -517,7 +562,10 @@ def partition_dataset(
         with development_path.open("xb") as stream:
             stream.write(development)
         metadata["external_holdout_deferred"] = True
-        return ReservedDataset(development_path, Path(holdout_path), digest, time_column, boundary, metadata)
+        if descriptor_only:
+            metadata.update(external_holdout_descriptor_only=True, source_intake_receipt_sha256=receipt_sha256)
+        return ReservedDataset(development_path, None if descriptor_only else Path(holdout_path),
+                               digest, time_column, boundary, metadata)
     if not chronological and (target is not None or duplicate_group_columns):
         hidden = {row_id_column, group_column, target, *auxiliary}
         columns = duplicate_group_columns or [c for c in header if c not in hidden]
