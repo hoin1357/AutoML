@@ -225,7 +225,12 @@ class NativeEquivalenceTurn:
 
 
 def _replay(turn, scope, context, stage, parent):
-    _need(type(turn) is NativeEquivalenceTurn and all(type(raw) is bytes and 0<len(raw)<=limit
+    return _replay_native_wire(turn, scope, context, NativeEquivalenceTurn, _fields(scope,stage,parent))
+
+
+def _replay_native_wire(turn, scope, context, turn_type, fields):
+    """Exact bytes replay shared by two explicitly typed, separately domain-bound protocols."""
+    _need(type(turn) is turn_type and all(type(raw) is bytes and 0<len(raw)<=limit
           for raw,limit in zip((turn.request_json,turn.response_json,turn.diagnostic_json),
           (2_000_000,6*scope.max_response_bytes+4096,16384),strict=True)), "wire")
     req,resp = map(_llm_json.loads,(turn.request_json,turn.response_json))
@@ -233,7 +238,6 @@ def _replay(turn, scope, context, stage, parent):
     _need(type(rid) is str and re.fullmatch(r"[a-f0-9]{32}",rid) is not None, "wire")
     prompt = "\n\n".join(_prompt_message(k,v,context.schema_name) for k,v in context.messages)
     schema = wire_schema_json(context,prompt)
-    fields = _fields(scope,stage,parent)
     body = dict(request_id=rid, role=context.role,schema_name=context.schema_name,requested_model=scope.model,
              requested_effort=scope.effort,messages=context.messages,schema_json=schema,
              agent_message=prompt+"\n\n<output_schema>\n"+schema+"\n</output_schema>",**fields)
@@ -326,17 +330,17 @@ def load_equivalence_binding(raw, *, expected_binding_sha256, source):
         raise EquivalenceRelayError("binding") from None
 
 
-class DotEquivalenceTransport:
-    """One live origin for all seven explicit decisions. No generic send/driver interface."""
+class _NativeMailboxSession:
+    """Shared nonportable lifecycle mechanics, not a transport or dispatch capability.
+
+    Only the two concrete protocols pass the independent exact-type exchange gate.
+    Each supplies its own role builders, portable binding and evidence domains.
+    """
     live = True
     provider_verified = source_access_authorized = official_evaluation_authorized = False
 
-    def __init__(self, mailbox, *, scope, expected_planning_sha256, source, publisher_descriptor, descriptor,
-                 accepted_goal, research_mode, cancelled=None):
-        _need(type(self) is DotEquivalenceTransport and not hasattr(self,"_owner")
-              and (cancelled is None or callable(cancelled)), "settings")
-        start = monotonic()
-        self._doc = _document(scope,expected_planning_sha256,source,publisher_descriptor,descriptor,accepted_goal,research_mode)
+    def _start_session(self, mailbox, source, expected_planning_sha256, scope, start, cancelled):
+        _need(not hasattr(self,"_owner"), "session_owner")
         self._source = ApprovedSource(**asdict(source))
         self._pin = expected_planning_sha256
         self._deadline = start + scope.max_seconds
@@ -351,10 +355,6 @@ class DotEquivalenceTransport:
         _need(stat.S_ISDIR(info.st_mode) and (os.name=="nt" or not info.st_mode & 0o077), "mailbox")
         self._owner,self._pid,self._lock = self,os.getpid(),Lock()
 
-    def _guard(self):
-        _need(type(self) is DotEquivalenceTransport and getattr(self,"_owner",None) is self and self._pid==os.getpid(),
-              "session_owner")
-
     def _no_copy(self,*args):
         raise EquivalenceRelayError("session_owner")
 
@@ -365,14 +365,14 @@ class DotEquivalenceTransport:
     publisher_descriptor = property(lambda self: self._doc.publisher_descriptor)
     descriptor = property(lambda self: self._doc.descriptor)
     calls_consumed = property(lambda self: self._calls)
-    planning_calls_consumed = property(lambda self: min(self._calls,2))
+    planning_calls_consumed = property(lambda self: min(self._calls,len(self._planning_stages)))
     remaining_calls = property(lambda self: self.scope.max_calls-self._calls)
     deadline_monotonic = property(lambda self: self._deadline)
     remaining_seconds = property(lambda self: max(0.,self._deadline-monotonic()))
 
     def run_spec(self):
         self._guard()
-        return dict(provider="dot-equivalence-native-mailbox",relay_scope=_SCOPE,model=self._model,
+        return dict(provider=self._provider,relay_scope=self._scope_name,model=self._model,
                     reasoning_effort=self._effort,max_calls=self.scope.max_calls,max_seconds=self.scope.max_seconds,
                     max_response_bytes=self.scope.max_response_bytes,provider_verified=False,usage_available=False,
                     usage_accounting="unknown",provider_request_id=None,actual_model=None,input_tokens=None,
@@ -406,35 +406,23 @@ class DotEquivalenceTransport:
         _need(type(rid) is str and re.fullmatch(r"[a-f0-9]{32}",rid) is not None, "request_id")
         path = self._mailbox/rid
         _need(stat.S_ISDIR(require_plain(self._mailbox).st_mode) and stat.S_ISDIR(require_plain(path).st_mode), "mailbox")
-        return NativeEquivalenceTurn(*(read_artifact_bytes(path/name,limit=limit) for name,limit in (
+        return self._turn_type(*(read_artifact_bytes(path/name,limit=limit) for name,limit in (
                ("request.json",2_000_000),("response.json",6*self.scope.max_response_bytes+4096),("diagnostic.json",16384))))
 
     def _dispatch(self, stage, context):
         self.check_live()
-        stages = tuple(_ROLES)
+        stages = self._stages
         position = stages.index(stage)
         _need(not self._terminal and self._calls==position and len(self._turns)==position
               and self.remaining_calls >= len(stages)-position, "phase")
         # Independently reconstruct the role context: even private exchange
         # machinery is not a caller-supplied system prompt or schema endpoint.
-        if stage=="outer":
-            expected = _plan_context(self._doc,"outer")
-        elif stage=="inner":
-            prior = self.stage_evidence("outer")
-            expected = _plan_context(self._doc,"inner",_outer_choice(self._doc,prior.answer))
-        elif stage in ("consultation","ontology"):
-            expected = _locked_context(self._doc,self._binding,stage)
-        else:
-            from harness.equivalence_actual_controller import verify_equivalence_research_packet
-            payload = _llm_json.loads(context.messages[1][1])
-            schema = _llm_json.loads(context.schema_json)
-            _need(verify_equivalence_research_packet(stage,payload,schema,self._binding) is True, "research_packet")
-            expected = _context(stage,payload,schema)
+        expected = self._expected_context(stage, context)
         _need(type(context) is RoleContext and context==expected and self._started, "app_context")
         for previous in stages[:position]:
             self.stage_evidence(previous)
         parent = self._turns[stages[position-1]][0].evidence_sha256 if position else None
-        fields = _fields(self.scope,stage,parent)
+        fields = self._wire_fields(self.scope,stage,parent)
         captured = []
         def capture(*values):
             captured.append(values)
@@ -443,7 +431,7 @@ class DotEquivalenceTransport:
         try:
             ans = DotAgentMailboxTransport._exchange(self,context,timeout=self.remaining_seconds,
                     max_response_bytes=self.scope.max_response_bytes,dev_action=True,cancelled=self._cancelled,
-                    on_equivalence_settlement=capture)
+                    **{self._settlement_key:capture})
             self.check_live()
             _need(ans.status=="completed" and len(captured)==1, "unsettled")
             rid,status,*pins = captured[0]
@@ -452,7 +440,7 @@ class DotEquivalenceTransport:
             _need([sha256(getattr(turn,k)) for k in ("request_json","response_json","diagnostic_json")]==pins
                   and _llm_json.loads(turn.request_json)["request_id"]==rid
                   and _llm_json.loads(turn.response_json)["raw_response"]==ans.output, "settlement")
-            _replay(turn,self.scope,context,stage,parent)
+            self._replay_wire(turn,self.scope,context,stage,parent)
             self.check_live()
             self._turns[stage] = (turn,rid,context,parent,turn.evidence_sha256)
             return turn
@@ -471,10 +459,8 @@ class DotEquivalenceTransport:
             _need(not self._started, "session_spent")
             self._started = True
             try:
-                first = self._dispatch("outer",_plan_context(self._doc,"outer"))
-                outer = _outer_choice(self._doc,first.answer)
-                second = self._dispatch("inner",_plan_context(self._doc,"inner",outer))
-                self._binding = _bind(self._doc,first,second)
+                turns = [self._dispatch(stage,self._expected_context(stage,None)) for stage in self._planning_stages]
+                self._binding = self._bind_wires(self._doc,*turns)
                 return self.require_verified_binding(self._binding.binding_sha256)
             except EquivalenceRelayError:
                 self._terminal = True
@@ -490,7 +476,7 @@ class DotEquivalenceTransport:
         try:
             current = self._files(rid)
             _need(current==turn and current.evidence_sha256==pin,"settlement")
-            _replay(current,self.scope,ctx,stage,parent)
+            self._replay_wire(current,self.scope,ctx,stage,parent)
         except (ArtifactIntegrityError,ValueError,TypeError,OSError,KeyError,AttributeError,RecursionError,OverflowError):
             self._terminal = True
             raise EquivalenceRelayError("settlement") from None
@@ -503,18 +489,17 @@ class DotEquivalenceTransport:
     def require_verified_binding(self, expected_binding_sha256):
         self.check_live()
         binding = self._binding
-        _need(not self._terminal and type(binding) is EquivalenceBinding and _pin(expected_binding_sha256)
+        _need(not self._terminal and type(binding) is self._binding_type and _pin(expected_binding_sha256)
               and binding.binding_sha256==expected_binding_sha256, "binding")
-        self.turn_evidence(binding.outer_wire,"outer")
-        self.turn_evidence(binding.inner_wire,"inner")
-        _need(_bind(self._doc,binding.outer_wire,binding.inner_wire)==binding,"binding")
+        turns = [self.turn_evidence(getattr(binding,stage+"_wire"),stage) for stage in self._planning_stages]
+        _need(self._bind_wires(self._doc,*turns)==binding,"binding")
         self.check_live()
         return binding
 
     def _locked_turn(self, stage):
         with self._lock:
             binding = self.require_verified_binding(self._binding.binding_sha256 if self._binding else None)
-            turn = self._dispatch(stage,_locked_context(self._doc,binding,stage))
+            turn = self._dispatch(stage,self._expected_context(stage,None))
             if turn.answer["action"]!="confirm":
                 self._terminal = True
                 raise EquivalenceDeferred()
@@ -536,7 +521,7 @@ class DotEquivalenceTransport:
                 raw = json_bytes([payload,schema])
                 _need(len(raw)<=1_000_000, "request_bounds")
                 payload,schema = _llm_json.loads(raw)
-                turn = self._dispatch(stage,_context(stage,payload,schema))
+                turn = self._dispatch(stage,self._research_context(stage,payload,schema))
             except EquivalenceRelayError:
                 raise
             except (ValueError,TypeError,KeyError,AttributeError,RecursionError,OverflowError):
@@ -544,3 +529,42 @@ class DotEquivalenceTransport:
             if turn.answer["action"] in {"defer","hold","report"}:
                 self._terminal = True
             return turn
+
+
+class DotEquivalenceTransport(_NativeMailboxSession):
+    """One live origin for all seven explicit decisions. No generic send/driver interface."""
+    _stages = tuple(_ROLES)
+    _planning_stages = ("outer","inner")
+    _provider, _scope_name = "dot-equivalence-native-mailbox", _SCOPE
+    _turn_type, _binding_type = NativeEquivalenceTurn, EquivalenceBinding
+    _wire_fields, _replay_wire, _bind_wires = staticmethod(_fields), staticmethod(_replay), staticmethod(_bind)
+    _research_context = staticmethod(_context)
+    _settlement_key = "on_equivalence_settlement"
+
+    def __init__(self, mailbox, *, scope, expected_planning_sha256, source, publisher_descriptor, descriptor,
+                 accepted_goal, research_mode, cancelled=None):
+        _need(type(self) is DotEquivalenceTransport and not hasattr(self,"_owner")
+              and (cancelled is None or callable(cancelled)), "settings")
+        start = monotonic()
+        self._doc = _document(scope,expected_planning_sha256,source,publisher_descriptor,descriptor,accepted_goal,research_mode)
+        self._start_session(mailbox,source,expected_planning_sha256,scope,start,cancelled)
+
+    def _guard(self):
+        _need(type(self) is DotEquivalenceTransport and getattr(self,"_owner",None) is self and self._pid==os.getpid(),
+              "session_owner")
+
+    def _expected_context(self, stage, context):
+        if stage=="outer":
+            expected = _plan_context(self._doc,"outer")
+        elif stage=="inner":
+            prior = self.stage_evidence("outer")
+            expected = _plan_context(self._doc,"inner",_outer_choice(self._doc,prior.answer))
+        elif stage in ("consultation","ontology"):
+            expected = _locked_context(self._doc,self._binding,stage)
+        else:
+            from harness.equivalence_actual_controller import verify_equivalence_research_packet
+            payload = _llm_json.loads(context.messages[1][1])
+            schema = _llm_json.loads(context.schema_json)
+            _need(verify_equivalence_research_packet(stage,payload,schema,self._binding) is True, "research_packet")
+            expected = _context(stage,payload,schema)
+        return expected

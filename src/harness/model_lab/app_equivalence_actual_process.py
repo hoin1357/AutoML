@@ -141,7 +141,10 @@ class ActualEquivalenceMeasurement:
     schema_version: str = "native-equivalence-measurement.v1"
 
     def __post_init__(self):
-        _need(self.schema_version == "native-equivalence-measurement.v1"
+        self._validate("native-equivalence-measurement.v1")
+
+    def _validate(self,schema):
+        _need(self.schema_version == schema
               and self.transport_kind in (_TEST, _ACTUAL) and self.phase in ("confirmation", "final")
               and self.metric in _METRICS and type(self.rows) is int and 0 < self.rows <= MAX_ROWS
               and all(type(s) is float and math.isfinite(s) and s >= 0 for s in (self.model_score,self.baseline_score))
@@ -170,6 +173,9 @@ def _wire_grant(g, phase, r, prev):
 def _check_manifest(artifact, g, receipt, binding):
     from .declarative_equivalence_actual_frozen import read_actual_frozen_manifest
     m = read_actual_frozen_manifest(artifact, g["artifact_sha256"])
+    return _check_numeric_manifest(m,g,receipt,binding)
+
+def _check_numeric_manifest(m,g,receipt,binding):
     c = _commit(receipt)
     _need(all(m[k] == getattr(c,k) for k in ("source_binding_sha256","descriptor_sha256","outer_plan_sha256",
                "inner_plan_sha256","outer_derivation_sha256","search_projection_sha256","nested_receipt_sha256",
@@ -190,11 +196,11 @@ def _confirmed(manifest, prev):
     _need(math.isfinite(gain) and gain >= p["minimum_gain"], "confirmation_failed")
 
 
-def _frozen(phase, receipt, m, g, authority):
+def _frozen(phase, receipt, m, g, authority, *, version="native-equivalence-phase-binding.v1"):
     s = receipt.source
     # Durable key binds the separately registered source+alias identity, frozen
     # candidate, goal/role claim and chained phase grant. Neither score in key.
-    contract = canonical_sha256({"version":"native-equivalence-phase-binding.v1",
+    contract = canonical_sha256({"version":version,
             "authority_sha256":authority.authority_sha256,"source_receipt_sha256":receipt.receipt_sha256,"grant":g})
     return FrozenEvaluation(s.family, s.edition, s.aliases,
         receipt.nested.confirmation_sha256 if phase == "confirmation" else receipt.holdout_sha256,
@@ -282,14 +288,20 @@ def _acquire(pipe, deadline, mode, s, norm, binding, reg, intake, root):
 
 def _phase(pipe, deadline, mode, phase, data, artifact, r, b, a, ledger, root, prev):
     from .declarative_equivalence_actual_frozen import score_actual_frozen
+    return _run_numeric_phase(pipe,deadline,mode,phase,data,artifact,r,b,a,ledger,root,prev,
+            _check_manifest, _frozen, score_actual_frozen, ActualEquivalenceMeasurement, _parse_measurement)
+
+def _run_numeric_phase(pipe,deadline,mode,phase,data,artifact,r,b,a,ledger,root,prev,
+                       check_manifest, frozen_for, score_frozen, receipt_type, parse_receipt, *, on_committed=None):
+    """Ledger spend and score are inseparable; codec/record types set by trusted child."""
     g = _wire_grant(_llm_json.loads(_recv(pipe,_GRANT_LIMIT,deadline)),phase,r,prev)
     if phase == "confirmation":
         artifact = _recv(pipe,_ARTIFACT_LIMIT,deadline)
-    m = _check_manifest(artifact,g,r,b)
+    m = check_manifest(artifact,g,r,b)
     if phase == "final": _confirmed(m,prev)
     if phase == "confirmation":
         _write_once(root/"artifact.json",artifact)
-    frozen = _frozen(phase,r,m,g,a)
+    frozen = frozen_for(phase,r,m,g,a)
     _live(deadline)
     attempt = ledger.reserve(frozen)
     try:
@@ -297,18 +309,20 @@ def _phase(pipe, deadline, mode, phase, data, artifact, r, b, a, ledger, root, p
         _need(_recv(pipe,32,deadline) == b"score")
         # Only touch the selected scoring population AFTER persistent reservation.
         _need(sha256(data) == frozen.holdout_sha256, "population")
-        result = score_actual_frozen(artifact,g["artifact_sha256"],data)
+        result = score_frozen(artifact,g["artifact_sha256"],data)
         _need(type(result) is dict and set(result) == {"rows","candidate_score","baseline_score"}, "score")
-        measure = ActualEquivalenceMeasurement(**g,model_score=result["candidate_score"],baseline_score=result["baseline_score"],
+        measure = receipt_type(**g,model_score=result["candidate_score"],baseline_score=result["baseline_score"],
             rows=result["rows"],source_receipt_sha256=r.receipt_sha256,transport_kind=mode,authority_sha256=a.authority_sha256)
         _verify_measured(measure,r,g,a,mode)
         raw = json_bytes(asdict(measure))
         _live(deadline)
         _write_once(root/(phase+".json"),raw)
-        verified = _parse_measurement(_read_body(root/(phase+".json"),_RECEIPT_LIMIT))
+        verified = parse_receipt(_read_body(root/(phase+".json"),_RECEIPT_LIMIT))
         _need(verified == measure and verified.receipt_sha256 == measure.receipt_sha256, "receipt")
         state = ledger.finish(frozen,attempt,result_sha256=verified.receipt_sha256)
         _need(state == LedgerState("committed",verified.receipt_sha256) and ledger.state(frozen) == state, "score_commit")
+        if on_committed is not None:
+            on_committed(verified)  # optional postcommit side artifact, never a new score
         pipe.send_bytes(raw)
         return verified, artifact
     except BaseException:
@@ -358,8 +372,8 @@ def _child(pipe):
         pipe.close()
 
 
-def _search(r, raw_folds, data):
-    c = _commit(r)
+def _search(r, raw_folds, data, *, release_type=ActualEquivalenceSearchRelease,commit_for=_commit):
+    c = commit_for(r)
     d = _llm_json.loads(raw_folds)
     _need(type(d) is list and 2 <= len(d) <= 5)
     folds = []
@@ -373,27 +387,20 @@ def _search(r, raw_folds, data):
     validate_equivalence_search_view(v,expected_projection_sha256=c.search_projection_sha256)
     _need(v.search_sha256 == r.nested.search_sha256
           and len(folds[0].train_indices)+len(folds[0].validation_indices) == r.nested.search_rows)
-    return ActualEquivalenceSearchRelease(v,c,r)
+    return release_type(v,c,r)
 
 
-class ActualEquivalenceEvaluator:
-    """Host-only process owner. No implicit network fallback or reusable score grant."""
-    def __init__(self, *, registry, state_dir, authority, approved_publisher_host, normalization,
-                 enable_actual=False, test_transport=None):
-        from harness.broker.dot_equivalence_transport import DotEquivalenceTransport
-        _need(type(self) is ActualEquivalenceEvaluator and not hasattr(self,"_owner")
-              and type(authority) is DotEquivalenceTransport and type(enable_actual) is bool
-              and type(normalization) is NormalizationPlan, "configuration")
-        _need((enable_actual and test_transport is None) or
-              (not enable_actual and type(test_transport) is bytes and 0 < len(test_transport) <= MAX_DATA_BYTES),
-              "source_mode")
+class _NativeNumericEvaluator:
+    """Shared nonportable process owner. Concrete subtypes wire native-only
+    codecs, relay/permit types, child entrypoint, source intake and claim."""
+    def _init_state(self,registry,state_dir,authority,approved_publisher_host,enable_actual,test_transport):
+        _need(not hasattr(self,"_owner"),"already_initialized")
         self._authority = authority
         self._registry = registry
         self._mode = _ACTUAL if enable_actual else _TEST
         self._test = test_transport
-        self._source, self._host, self._norm = authority.source, approved_publisher_host, normalization
+        self._source, self._host = authority.source, approved_publisher_host
         _source_mode(self._source,self._host,self._mode)
-        _need(self._source.normalization_sha256 == normalization.digest, "source_scope")
         self._config = _registry_config(registry)
         root = Path(state_dir).absolute()
         _private(root.parent)
@@ -461,18 +468,14 @@ class ActualEquivalenceEvaluator:
                 self._check()
                 self._binding_pin = binding.binding_sha256
                 _need(self._authority.require_verified_binding(self._binding_pin) is binding
-                      and self._authority.calls_consumed == 2 and self._authority.remaining_calls >= 5, "planning")
+                      and self._authority.calls_consumed == self._planning_calls and self._authority.remaining_calls >= 5, "planning")
                 self._binding = binding
-                _authorized(self._source,self._host,self._norm,self._mode,binding)
-                doc = json_bytes({"schema":"native-equivalence-evaluator.v1","registry":self._config,
-                        "source":asdict(self._source),"normalization":normalization_plan_document(self._norm),
-                        "state_dir":str(self.state_dir),"mode":self._mode,"deadline":self._deadline,
-                        "approved_host":self._host,"binding":binding.to_bytes().decode(),"binding_sha256":self._binding_pin})
+                doc = self._config_doc(binding)
                 _need(len(doc) <= _CONFIG_LIMIT)
                 ctx = multiprocessing.get_context("spawn")
                 self._pipe, remote = ctx.Pipe(duplex=True)
                 try:
-                    self._proc = ctx.Process(target=_child,args=(remote,),daemon=True)
+                    self._proc = ctx.Process(target=self._child_entry,args=(remote,),daemon=True)
                     self._proc.start()
                 finally:
                     remote.close()
@@ -484,12 +487,10 @@ class ActualEquivalenceEvaluator:
                 if self._mode == _TEST:
                     self._pipe.send_bytes(self._test)
                     self._test = None
-                receipt = equivalence_source_receipt_from_json(self._receive(_RECEIPT_LIMIT))
-                _need(receipt.binding == EquivalenceIntakeBinding.from_planning(self._source,binding)
-                      and self._registry._intake.verify_equivalence_receipt(receipt) == receipt.receipt_sha256,
-                      "source_commit")
+                receipt = self._intake_readback(binding)
                 self._pipe.send_bytes(b"search")
-                result = _search(receipt,self._receive(_FOLDS_LIMIT),self._receive(MAX_DATA_BYTES))
+                result = _search(receipt,self._receive(_FOLDS_LIMIT),self._receive(MAX_DATA_BYTES),
+                                 release_type=self._release_type,commit_for=self._commit_for)
                 self._check()
                 self._release = result
                 self._release_pin = receipt.receipt_sha256
@@ -501,23 +502,22 @@ class ActualEquivalenceEvaluator:
 
     def verify_returned_release(self, release):
         self._own()
-        _need(type(release) is ActualEquivalenceSearchRelease and release is self._release
+        _need(type(release) is self._release_type and release is self._release
               and release.source_receipt.receipt_sha256 == self._release_pin
-              and release.commitment == _commit(release.source_receipt), "unverified_release")
+              and release.commitment == self._commit_for(release.source_receipt), "unverified_release")
         validate_equivalence_search_view(release.search_view,expected_projection_sha256=release.commitment.search_projection_sha256)
         return release.commitment
 
     def bind_claim(self, claim):
-        from .declarative_equivalence_registry import EquivalenceClaimedHost
         self._own()
         with self._lock:
             _need(self._state == "awaiting_claim", "claim_spent")
             self._state = "binding_claim"
             try:
                 self._check()
-                _need(type(claim) is EquivalenceClaimedHost)
+                _need(type(claim) is self._claim_type())
                 ref = {"claim_id":claim.claim_id,"handle":claim.handle,"authority_sha256":claim.authority_sha256}
-                self._claim = _claim(self._registry,ref,self._binding,self._release.source_receipt,self._mode)
+                self._claim = self._claim_for(self._registry,ref,self._binding,self._release.source_receipt,self._mode)
                 self._pipe.send_bytes(json_bytes(ref))
                 _need(self._receive(32) == b"claim-bound")
                 self._state = "confirmation"
@@ -526,14 +526,13 @@ class ActualEquivalenceEvaluator:
                 raise ActualEquivalenceRejected("equivalence_actual_claim_failed") from None
 
     def _score(self, phase, artifact, permit):
-        from harness.equivalence_actual_controller import ActualEquivalenceController
         self._own()
         with self._lock:
             _need(self._state == phase, "phase_spent")
             self._state = "scoring"
             try:
                 self._check()
-                _need(type(permit) is ActualEquivalenceController and permit.relay is self._authority
+                _need(type(permit) is self._permit_type() and permit.relay is self._authority
                       and (self._controller is None or permit is self._controller)
                       and type(artifact) is bytes and 0 < len(artifact) <= _ARTIFACT_LIMIT, "permit")
                 self._controller = permit
@@ -548,7 +547,7 @@ class ActualEquivalenceEvaluator:
                 _need(self._receive(32) == b"score-reserved")
                 self._check()
                 self._pipe.send_bytes(b"score")
-                result = _parse_measurement(self._receive(_RECEIPT_LIMIT))
+                result = self._parse_measurement(self._receive(_RECEIPT_LIMIT))
                 _verify_measured(result,r,g,self._claim,self._mode)
                 self._receipts[phase] = (result,result.receipt_sha256)
                 self._state = "final" if phase == "confirmation" else "done"
@@ -566,9 +565,54 @@ class ActualEquivalenceEvaluator:
 
     def verify_measurement(self, receipt):
         self._own()
-        _need(type(receipt) is ActualEquivalenceMeasurement and receipt.phase in self._receipts
+        _need(type(receipt) is self._measure_type and receipt.phase in self._receipts
               and self._receipts[receipt.phase][0] is receipt
               and self._receipts[receipt.phase][1] == receipt.receipt_sha256, "unverified_measurement")
+        return receipt
+
+
+class ActualEquivalenceEvaluator(_NativeNumericEvaluator):
+    _planning_calls=2
+    _commit_for=staticmethod(_commit)
+    _child_entry=staticmethod(_child)
+    _release_type=ActualEquivalenceSearchRelease
+    _claim_for=staticmethod(_claim)
+    _measure_type=ActualEquivalenceMeasurement
+    _parse_measurement=staticmethod(_parse_measurement)
+    @staticmethod
+    def _claim_type():
+        from .declarative_equivalence_registry import EquivalenceClaimedHost
+        return EquivalenceClaimedHost
+    @staticmethod
+    def _permit_type():
+        from harness.equivalence_actual_controller import ActualEquivalenceController
+        return ActualEquivalenceController
+    def __init__(self, *, registry, state_dir, authority, approved_publisher_host, normalization,
+                 enable_actual=False, test_transport=None):
+        from harness.broker.dot_equivalence_transport import DotEquivalenceTransport
+        _need(type(self) is ActualEquivalenceEvaluator and not hasattr(self,"_owner")
+              and type(authority) is DotEquivalenceTransport and type(enable_actual) is bool
+              and type(normalization) is NormalizationPlan, "configuration")
+        _need((enable_actual and test_transport is None) or
+              (not enable_actual and type(test_transport) is bytes and 0 < len(test_transport) <= MAX_DATA_BYTES),
+              "source_mode")
+        self._norm=normalization
+        _need(authority.source.normalization_sha256 == normalization.digest, "source_scope")
+        self._init_state(registry,state_dir,authority,approved_publisher_host,enable_actual,test_transport)
+
+    def _config_doc(self,binding):
+        _authorized(self._source,self._host,self._norm,self._mode,binding)
+        doc = json_bytes({"schema":"native-equivalence-evaluator.v1","registry":self._config,
+                "source":asdict(self._source),"normalization":normalization_plan_document(self._norm),
+                "state_dir":str(self.state_dir),"mode":self._mode,"deadline":self._deadline,
+                "approved_host":self._host,"binding":binding.to_bytes().decode(),"binding_sha256":self._binding_pin})
+        return doc
+
+    def _intake_readback(self,binding):
+        receipt = equivalence_source_receipt_from_json(self._receive(_RECEIPT_LIMIT))
+        _need(receipt.binding == EquivalenceIntakeBinding.from_planning(self._source,binding)
+              and self._registry._intake.verify_equivalence_receipt(receipt) == receipt.receipt_sha256,
+              "source_commit")
         return receipt
 
 

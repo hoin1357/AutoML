@@ -60,3 +60,10 @@ test('equivalence card states tuple-only scope and separates invented results',(
   assert.match(html,/개체·시간·통계적 독립성을 입증하지 않습니다/)
   assert.match(html,/합성 검증용 · 실제 데이터 아님/)
 })
+
+test('bundle card separates the joined dataset from the estimator-selected lookup features',()=>{
+  const html=renderToStaticMarkup(createElement(CombinedCardList,{cards:[sample],kind:'bundle',disabled:false,select:noop}))
+  assert.match(html,/승인된 정적 참조표 결합 연구/)
+  assert.match(html,/동결 모델이 실제 선택한 참조표 특성/)
+  assert.match(html,/합성 검증용/)
+})

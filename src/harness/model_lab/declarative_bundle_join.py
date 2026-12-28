@@ -312,6 +312,17 @@ def apply_bundle_join(admission: dict, plan: dict, members: dict[str, bytes], *,
     for member, raw in zip(ordered, blobs, strict=True):
         _require(_sha(raw) == member.digest, "member_digest")
 
+    return _execute_literal_join(c, blobs)
+
+
+def _execute_literal_join(c, blobs, *, projection=None):
+    """Single row/cardinality engine for validated training and target-free inference.
+
+    Private callers have already bound the exact roster, member order, digests
+    and header. In inference the fact schema has NO outcome columns, and
+    projection is the frozen model's ordered physical feature positions.
+    No training receipt or fabricated outcome is created in that branch.
+    """
     budget = [MAX_EXPANDED_CELLS]  # Total cells processed across all input CSVs.
     counts = []
     indices = []
@@ -326,14 +337,16 @@ def apply_bundle_join(admission: dict, plan: dict, members: dict[str, bytes], *,
 
     out = _CSVOutput()
     writer = csv.writer(out, lineterminator="\r\n")
-    writer.writerow(c.header)
-    lineage = hashlib.sha256(b"bundle-join-lineage.v1\0" + bytes.fromhex(c.join_sha256))
+    writer.writerow(c.header if projection is None else [c.header[i] for i in projection])
+    lineage = (hashlib.sha256(b"bundle-join-lineage.v1\0" + bytes.fromhex(c.join_sha256))
+               if projection is None else None)
     seen = [set() if step.cardinality == "1:1" else None for step in c.steps]
     matched = [0] * len(c.steps)
     n = 0
     for n, fact_row in enumerate(_rows(blobs[0], c.fact, budget), 1):
         _require(n * len(c.header) <= MAX_EXPANDED_CELLS, "output_bounds")
-        lineage.update(n.to_bytes(8, "big"))
+        if lineage is not None:
+            lineage.update(n.to_bytes(8, "big"))
         additions = []
         for i, step in enumerate(c.steps):
             key = _literal_key(fact_row[step.fact_index])
@@ -349,10 +362,14 @@ def apply_bundle_join(admission: dict, plan: dict, members: dict[str, bytes], *,
                 ordinal, cells = relation
                 matched[i] += 1
                 additions.extend(cells)
-            lineage.update(ordinal.to_bytes(8, "big"))
-        writer.writerow(fact_row + additions)
+            if lineage is not None:
+                lineage.update(ordinal.to_bytes(8, "big"))
+        row = fact_row + additions
+        writer.writerow(row if projection is None else [row[j] for j in projection])
 
     joined = out.sink.getvalue()
+    if projection is not None:
+        return joined
     counts.insert(0, MemberReceipt(c.fact.name, c.fact.digest, len(blobs[0]), n))
     receipt = BundleReceipt("bundle-join-receipt.v1", c.admission_sha256, c.plan_sha256,
         c.join_sha256, tuple(counts), tuple(StepReceipt(s.member.name, m, n-m)

@@ -144,21 +144,25 @@ def _eligible(policy, score):
     return math.isfinite(gain) and gain>=policy["minimum_gain"]
 
 
-def _fit_child(pipe,args):
+def _fit_child(pipe,args,*,bundle=False):
     try:
         from .model_lab.app_evaluator_process import _harden_child
         _harden_child()
-        pipe.send_bytes(frozen.fit_actual_frozen(**args))
+        if bundle:
+            from .model_lab import declarative_bundle_actual_frozen as codec
+        else:
+            codec=frozen
+        pipe.send_bytes(codec.fit_actual_frozen(**args))
     except Exception:
         pipe.send_bytes(b"")
     finally:
         pipe.close()
 
 
-def _fit(relay, **args):
+def _fit(relay, *, bundle=False, **args):
     ctx=multiprocessing.get_context("spawn")
     r,w=ctx.Pipe(False)
-    proc=ctx.Process(target=_fit_child,args=(w,args),daemon=True)
+    proc=ctx.Process(target=_fit_child,args=(w,args),kwargs={"bundle":bundle},daemon=True)
     try:
         relay.check_live()
         proc.start()
@@ -194,15 +198,26 @@ class ActualEquivalenceResult:
         return _llm_json.loads(self._summary)
 
 
-class ActualEquivalenceController:
-    def __init__(self,*,relay,evaluator,binding,release,on_stage=None):
-        from .broker.dot_equivalence_transport import DotEquivalenceTransport, EquivalenceBinding
-        from .model_lab.app_equivalence_actual_process import ActualEquivalenceEvaluator, ActualEquivalenceSearchRelease
-        _need(type(self) is ActualEquivalenceController and not hasattr(self,"_owner")
-              and type(relay) is DotEquivalenceTransport and type(evaluator) is ActualEquivalenceEvaluator
-              and type(binding) is EquivalenceBinding and type(release) is ActualEquivalenceSearchRelease
-              and (on_stage is None or callable(on_stage)) and evaluator.authority is relay
-              and evaluator.binding is binding and relay.require_verified_binding(binding.binding_sha256) is binding)
+class _NativeNumericStudy:
+    """Execution policy common to exact-tuple Search views of trusted native intakes.
+
+    Concrete controllers must authenticate all live owners before initializing;
+    evaluator interfaces check the exact concrete controller type, never the base.
+    """
+    _codec=frozen
+    _namespace="equivalence"
+    _bundle=False
+    _result_type=ActualEquivalenceResult
+
+    def _validate_features(self, b, spec, view):
+        describe_equivalence_feature_scope(b.outer_plan,spec.features,expected_plan_sha256=view.outer_plan_sha256)
+
+    def _deferral(self):
+        from .broker.dot_equivalence_transport import EquivalenceDeferred
+        return EquivalenceDeferred
+
+    def _init_state(self,relay,evaluator,binding,release,on_stage):
+        _need(not hasattr(self,"_owner"),"already_initialized")
         self._relay,self._evaluator,self._release,self._binding=relay,evaluator,release,binding
         self._commit=evaluator.verify_returned_release(release)
         self._turns,self._payloads={},{}
@@ -265,7 +280,7 @@ class ActualEquivalenceController:
         turn=self._verify_turn("search",packet,_search_schema(self._binding.outer_plan.task))
         answer=dict(turn.answer)
         _need(json_bytes(answer.pop("confirmation_policy"))==self._policy and json_bytes(answer)==self._choice,"choice")
-        return sha256(json_bytes(dict(kind="equivalence-paired-search-measurement.v1",source=self._source(),
+        return sha256(json_bytes(dict(kind=self._namespace+"-paired-search-measurement.v1",source=self._source(),
             engine=self._engine,turn=turn.evidence_sha256,comparison=sha256(self._scores),
             choice=sha256(self._choice),policy=sha256(self._policy),candidate_id=self._cid)))
 
@@ -281,7 +296,7 @@ class ActualEquivalenceController:
         action=_accept(turn.answer,stage,self._cid)
         expected="freeze" if stage=="freeze" else "evaluate_final"
         _need(action==expected,"unapproved")
-        chain=dict(kind="equivalence-decision.v1",stage=stage,measurement=self._measurement_pin,
+        chain=dict(kind=self._namespace+"-decision.v1",stage=stage,measurement=self._measurement_pin,
                    candidate_id=self._cid,turn=turn.evidence_sha256,action=action)
         if stage=="prefinal":
             chain.update(freeze=self._freeze_pin,artifact=self._artifact_pin,confirmation=self._confirmation.receipt_sha256)
@@ -295,7 +310,7 @@ class ActualEquivalenceController:
               and evaluator_session is self._evaluator and release is self._release,"unarmed")
         _need(self._measurement()==self._measurement_pin and self._decision("freeze")==self._freeze_pin
               and sha256(self._artifact)==self._artifact_pin,"chain")
-        manifest=frozen.read_actual_frozen_manifest(self._artifact,self._artifact_pin)
+        manifest=self._codec.read_actual_frozen_manifest(self._artifact,self._artifact_pin)
         _need(all(manifest[k]==v for k,v in self._pins().items()) and manifest["confirmation_policy"]==_llm_json.loads(self._policy),
               "artifact")
         decision=self._freeze_pin
@@ -307,7 +322,7 @@ class ActualEquivalenceController:
         grant=dict(phase=phase,metric=self._names["metric_id"],artifact_sha256=self._artifact_pin,
               search_projection_sha256=self._commit.search_projection_sha256,previous_receipt_sha256=previous,
               selection_sha256=self._freeze_pin,measurement_sha256=self._measurement_pin)
-        grant["grant_sha256"]=sha256(json_bytes(dict(kind="equivalence-native-score-permit.v1",grant=grant,decision=decision)))
+        grant["grant_sha256"]=sha256(json_bytes(dict(kind=self._namespace+"-native-score-permit.v1",grant=grant,decision=decision)))
         return grant
 
     def _pins(self):
@@ -315,7 +330,7 @@ class ActualEquivalenceController:
                                      choice_sha256=sha256(self._choice),engine_sha256=self._engine)
 
     def _terminal(self,stage,action="hold",**facts):
-        return ActualEquivalenceResult(json_bytes(dict(status="reported" if action=="report" else "deferred",
+        return self._result_type(json_bytes(dict(status="reported" if action=="report" else "deferred",
                                                        stage=stage,**facts)))
 
     def run(self):
@@ -329,19 +344,19 @@ class ActualEquivalenceController:
             self._armed=None
 
     def _run(self):
-        from .broker.dot_equivalence_transport import EquivalenceDeferred
+        deferred=self._deferral()
         relay,e,b=self._relay,self._evaluator,self._binding
         for stage,dispatch in (("consultation",relay.consult),("ontology",relay.ontology)):
             self._emit(stage)
             try:
                 turn=dispatch()
-            except EquivalenceDeferred:
+            except deferred:
                 return self._terminal(stage)
             self._turns[stage]=relay.turn_evidence(turn,stage)
         self._emit("search")
         view=self._release.search_view
         self._profile=_profile(b,view,self._commit.search_projection_sha256)
-        self._engine=frozen.engine_sha256()
+        self._engine=self._codec.engine_sha256()
         policy_answer=self._turn("search",_search_payload(self._profile,len(view.folds)),_search_schema(b.outer_plan.task))
         answer=dict(policy_answer)
         _need("confirmation_policy" in answer,"policy")
@@ -351,7 +366,7 @@ class ActualEquivalenceController:
             return self._terminal("search")
         scope,spec,obj,rule=frozen.require_numeric(answer,self._profile)
         frozen.check_policy(policy,obj.metric_id)
-        describe_equivalence_feature_scope(b.outer_plan,spec.features,expected_plan_sha256=view.outer_plan_sha256)
+        self._validate_features(b,spec,view)
         self._policy,self._choice=json_bytes(policy),json_bytes(answer)
         measured=numeric._measure(relay,view,self._commit.search_projection_sha256,scope,spec,obj,rule)
         _need(measured["fold_count"]==len(view.folds) and measured["search_rows"]==self._profile["row_count"],"measurement")
@@ -365,7 +380,7 @@ class ActualEquivalenceController:
         if action!="freeze":
             return self._terminal("freeze",action,**facts)
         self._freeze_pin=self._decision("freeze")
-        self._artifact=_fit(relay,search_view=view,pins=self._pins(),header=[c.name for c in b.publisher_descriptor.columns],
+        self._artifact=_fit(relay,bundle=self._bundle,search_view=view,pins=self._pins(),header=[c.name for c in b.publisher_descriptor.columns],
                             profile=self._profile,measure_choice=self._choice,policy=policy)
         self._artifact_pin=sha256(self._artifact)
         self._emit("confirmation")
@@ -389,5 +404,17 @@ class ActualEquivalenceController:
         e.verify_measurement(result)
         _need(result.artifact_sha256==self._artifact_pin and result.previous_receipt_sha256==self._confirmation.receipt_sha256,
               "final")
-        return ActualEquivalenceResult(json_bytes(dict(status="completed",stage="final",**facts,confirmation=c,
+        return self._result_type(json_bytes(dict(status="completed",stage="final",**facts,confirmation=c,
               final=_held(result,"final",obj.metric_id))),self._artifact,self._artifact_pin,result)
+
+
+class ActualEquivalenceController(_NativeNumericStudy):
+    def __init__(self,*,relay,evaluator,binding,release,on_stage=None):
+        from .broker.dot_equivalence_transport import DotEquivalenceTransport, EquivalenceBinding
+        from .model_lab.app_equivalence_actual_process import ActualEquivalenceEvaluator, ActualEquivalenceSearchRelease
+        _need(type(self) is ActualEquivalenceController and not hasattr(self,"_owner")
+              and type(relay) is DotEquivalenceTransport and type(evaluator) is ActualEquivalenceEvaluator
+              and type(binding) is EquivalenceBinding and type(release) is ActualEquivalenceSearchRelease
+              and (on_stage is None or callable(on_stage)) and evaluator.authority is relay
+              and evaluator.binding is binding and relay.require_verified_binding(binding.binding_sha256) is binding)
+        self._init_state(relay,evaluator,binding,release,on_stage)

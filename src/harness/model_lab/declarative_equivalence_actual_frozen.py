@@ -92,17 +92,25 @@ def _numeric(p):
                 model=p["candidate"]["model"])
 
 
-def _context(p):
-    return sha256(json_bytes({k:p[k] for k in _FIELDS | _LAYOUT}))
+# Versioned native artifact codecs share numeric arithmetic, not wire formats.
+# A caller selects a codec BEFORE fitting/loading; never dynamically accept an
+# embedded family tag or translate a legacy/fixture artifact.
+_FMT = (_PAIR,_MODEL,_BASE,tuple(PINS))
+def _fields(fmt):
+    return _FIELDS | set(fmt[3])
+
+def _context(p,fmt):
+    return sha256(json_bytes({k:p[k] for k in _fields(fmt) | _LAYOUT}))
 
 
-def _load(blob, expected):
+def _load(blob, expected, fmt=_FMT):
+    pair_tag,model_tag,base_tag,pins=fmt
     try:
         _check(_pin(expected) and type(blob) is bytes and 0 < len(blob) <= MAX_ARTIFACT_BYTES and sha256(blob)==expected)
         p = _llm_json.loads(blob)
-        _check(type(p) is dict and set(p)==_FIELDS | _LAYOUT | _COMPONENTS | {"schema_version"}
-               and p["schema_version"]==_PAIR and json_bytes(p)==blob
-               and all(_pin(p[k]) for k in (*PINS,"candidate_sha256","baseline_sha256"))
+        _check(type(p) is dict and set(p)==_fields(fmt) | _LAYOUT | _COMPONENTS | {"schema_version"}
+               and p["schema_version"]==pair_tag and json_bytes(p)==blob
+               and all(_pin(p[k]) for k in (*pins,"candidate_sha256","baseline_sha256"))
                and p["engine_sha256"] == engine_sha256() and p["split_claim"]==_SCOPE)
         _check(_names(p["original_header"], MAX_COLS) and _names(p["tuple_cols"],MAX_FEATURES)
                and _names(p["feature_cols"],MAX_FEATURES)
@@ -122,12 +130,12 @@ def _load(blob, expected):
                and p["seed"] == scope.seed)
         check_policy(p["confirmation_policy"], p["metric_id"])
         c,b = p["candidate"],p["baseline"]
-        context = _context(p)
+        context = _context(p,fmt)
         _check(type(c) is dict and set(c)=={"schema_version","context_sha256","transform_state","model","parity_max_error"}
-               and c["schema_version"]==_MODEL and type(c["parity_max_error"]) is float
+               and c["schema_version"]==model_tag and type(c["parity_max_error"]) is float
                and 0 <= c["parity_max_error"] <= _PARITY_TOLERANCE and sha256(json_bytes(c))==p["candidate_sha256"]
                and type(b) is dict and set(b)=={"schema_version","context_sha256","rule_id","prediction"}
-               and b["schema_version"]==_BASE and c["context_sha256"]==b["context_sha256"]==context
+               and b["schema_version"]==base_tag and c["context_sha256"]==b["context_sha256"]==context
                and b["rule_id"]==rule and sha256(json_bytes(b))==p["baseline_sha256"]
                and _baseline_value_ok(scope.task,p["classes"],rule,b["prediction"]))
         width = validate_transform_state(c["transform_state"],expected_feature_cols=p["feature_cols"],
@@ -141,8 +149,12 @@ def _load(blob, expected):
 
 def fit_actual_frozen(*, search_view, pins, profile, header, measure_choice, policy):
     """Fit the measured recipe on all Search observations, including duplicates."""
+    return _fit_pair(_FMT, search_view,pins,profile,header,measure_choice,policy)
+
+def _fit_pair(fmt, search_view,pins,profile,header,measure_choice,policy):
+    pair_tag,model_tag,base_tag,expected_pins=fmt
     try:
-        _check(type(pins) is dict and set(pins)==set(PINS) and all(_pin(v) for v in pins.values())
+        _check(type(pins) is dict and set(pins)==set(expected_pins) and all(_pin(v) for v in pins.values())
                and pins["engine_sha256"]==engine_sha256() and type(measure_choice) is bytes
                and sha256(measure_choice)==pins["choice_sha256"])
         view = validate_equivalence_search_view(search_view, expected_projection_sha256=pins["search_projection_sha256"])
@@ -179,26 +191,29 @@ def fit_actual_frozen(*, search_view, pins, profile, header, measure_choice, pol
             _check(error<=_PARITY_TOLERANCE)
         constant = fit_baselines(scope.task,pd.DataFrame({scope.target_col:truth}),scope.target_col,
                                  classes=tuple(classes))[rule]["prediction"]
-        p = dict(schema_version=_PAIR,**pins,split_claim=_SCOPE,task=scope.task,target_col=scope.target_col,
+        p = dict(schema_version=pair_tag,**pins,split_claim=_SCOPE,task=scope.task,target_col=scope.target_col,
                  tuple_cols=list(scope.column_types),tuple_types=scope.column_types,feature_cols=list(spec.features),
                  metric_id=metric.metric_id,rule_id=rule,seed=scope.seed,training_rows=len(rows),classes=classes,
                  estimator_id=spec.estimator_id,confirmation_policy=policy,original_header=header,measure_choice=choice)
-        context = _context(p)
-        model = dict(schema_version=_MODEL,context_sha256=context,model=numeric["model"],transform_state=state,
+        context = _context(p,fmt)
+        model = dict(schema_version=model_tag,context_sha256=context,model=numeric["model"],transform_state=state,
                      parity_max_error=error)
-        base = dict(schema_version=_BASE,context_sha256=context,rule_id=rule,
+        base = dict(schema_version=base_tag,context_sha256=context,rule_id=rule,
                     prediction=np.asarray(constant,dtype=float).tolist() if classes else float(constant))
         p.update(candidate=model,baseline=base,candidate_sha256=sha256(json_bytes(model)),baseline_sha256=sha256(json_bytes(base)))
         blob = json_bytes(p)
-        _load(blob,sha256(blob))
+        _load(blob,sha256(blob),fmt)
         return blob
     except Exception:
         raise ValueError("equivalence_actual_artifact_fit_failed") from None
 
 
 def read_actual_frozen_manifest(artifact, expected_sha256):
-    p = _load(artifact,expected_sha256)
-    return {k:p[k] for k in _FIELDS | {"schema_version","candidate_sha256","baseline_sha256"}} | {
+    return _manifest(_FMT,artifact,expected_sha256)
+
+def _manifest(fmt,artifact,expected_sha256):
+    p = _load(artifact,expected_sha256,fmt)
+    return {k:p[k] for k in _fields(fmt) | {"schema_version","candidate_sha256","baseline_sha256"}} | {
         "training_objective": p["measure_choice"]["experiment"]["objective"]}
 
 
@@ -207,7 +222,10 @@ def _pred(p, rows):
 
 
 def predict_actual_frozen(artifact, expected_sha256, feature_csv):
-    p = _load(artifact,expected_sha256)
+    return _predict_pair(_FMT,artifact,expected_sha256,feature_csv)
+
+def _predict_pair(fmt,artifact,expected_sha256,feature_csv):
+    p = _load(artifact,expected_sha256,fmt)
     try:
         rows,_ = _rows(feature_csv,p["feature_cols"],p["feature_cols"],p["task"],None)
         return _pred(p,rows)
@@ -217,7 +235,10 @@ def predict_actual_frozen(artifact, expected_sha256, feature_csv):
 
 def score_actual_frozen(artifact, expected_sha256, held_csv):
     """Evaluator arithmetic, called only after the evaluator's irreversible spend."""
-    p = _load(artifact,expected_sha256)
+    return _score_pair(_FMT,artifact,expected_sha256,held_csv)
+
+def _score_pair(fmt,artifact,expected_sha256,held_csv):
+    p = _load(artifact,expected_sha256,fmt)
     try:
         rows,truth = _rows(held_csv,p["original_header"],p["feature_cols"],p["task"],p["target_col"])
         classes = tuple(p["classes"])

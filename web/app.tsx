@@ -98,6 +98,7 @@ function Results({job,reload,desktop,recovery}:{job:Project,reload:()=>void,desk
   const predictionAvailable=job.assessment_mode===true
     ?job.assessment_verified===true&&job.assessment_prediction_available===true&&(fixture?job.fixture_prediction_available===true:job.official_evaluation===true&&job.can_predict===true)
     :job.can_predict
+  const bundle=job.assessment_source_kind==='static-lookup-bundle'
   const nativePrediction=desktop&&!job.assessment_mode
   const formats=job.assessment_mode?job.report_formats??[]:null
   const devReport=job.status==='development_report_completed'&&job.development_report_verified===true
@@ -137,19 +138,19 @@ function Results({job,reload,desktop,recovery}:{job:Project,reload:()=>void,desk
       window.location.assign(url+'pdf')
     }catch(e){setPdfError((e as Error).message)}finally{setPrinting(false)}
   }
-  async function predict(choice:NativeSelection|File){
+  async function predict(choice:NativeSelection|File,retained=false){
     notify('');fail('')
     const native=!(choice instanceof File)
-    const r=await api<{rows:number,actions?:number}>(base+(native?'/desktop-predict':'/predict'),native?choice:upload(choice))
+    const r=await api<{rows:number,actions?:number}>(base+(bundle?(retained?'/predict-bundle-fact':'/predict-bundle'):native?'/desktop-predict':'/predict'),native?choice:upload(choice))
     notify(nice(r.rows)+'건을 예측했어요.'+(r.actions!=null?' 이 중 '+nice(r.actions)+'건이 검토 대상입니다.':''))
     reload()
   }
   const picker=useNativePicker(nativePrediction&&predictionAvailable,fail,predict,true)
-  async function browserPredict(files:File[]){
+  async function browserPredict(files:File[],retained=false){
     if(busy)return
     if(files.length!==1){fail('예측할 파일 하나를 선택하세요.');return}
     wait(true)
-    try{await predict(files[0])}catch(e){fail((e as Error).message)}finally{wait(false)}
+    try{await predict(files[0],retained)}catch(e){fail((e as Error).message)}finally{wait(false)}
   }
   return <div className="results">
     <small className="eyebrow"><FileCheck2/>{result?'학습 결과':'연구 결과'}</small>
@@ -171,6 +172,7 @@ function Results({job,reload,desktop,recovery}:{job:Project,reload:()=>void,desk
     {score?.score!=null&&<div className="scores"><div>{fixture?'합성 평가':'최종 독립 평가'} · {metric(score.primary_metric)}<b>{nice(score.score)}</b></div>
       {score.baseline_score!=null&&<div>같은 조건의 비교 규칙<b>{nice(score.baseline_score)}</b></div>}
       {reduction!=null&&Math.abs(reduction)>=0.05&&<div>규칙 대비 {reduction>0?'감소':'증가'}<b className={reduction>0?'gain':''}>{Math.abs(reduction).toFixed(1)}%</b></div>}</div>}
+    {bundle&&job.assessment_verified&&<p className="well">{job.lookup_feature_selected?'동결 모델의 참조표 입력: '+job.selected_features?.filter(x=>x.source==='lookup').map(x=>x.feature+' ('+x.member+' / '+x.column+')').join(', '):'결합은 수행했지만 동결 모델은 사실표의 특성만 사용합니다.'}</p>}
     {job.assessment_source_kind==='full-predictor-equivalence'&&<p className="well">전체 입력 튜플이 겹치지 않는 평가입니다. 개체·시간·통계적 독립성을 입증하지 않습니다.</p>}
     {job.assessment_source_kind==='retrospective-archive-derived'&&
       <p className="well">회고적 같은 기간의 자료 관계 검증입니다. 미래 예측 또는 실시간 특성 이용 가능성을 증명하지 않아요.</p>}
@@ -198,10 +200,12 @@ function Results({job,reload,desktop,recovery}:{job:Project,reload:()=>void,desk
         {busy?'예측 중…':'합의한 기간으로 예측'}</button>
         <p>마지막 기록일에 자료가 있는 대상에 대해 검증한 관측 주기만큼 앞을 예측해요.</p></>}
       <h3>새 데이터로 예측</h3>
-      <p>{job.assessment_mode?'입력 양식에 맞춘 타깃 없는 CSV 파일을 선택하세요. 고정된 동일 모델로 예측해요.':nativePrediction?'입력 양식에 맞춘 파일이나 폴더를 끌어 놓거나 선택하세요.':'입력 양식에 맞춘 CSV나 XLSX를 이곳에 끌어 놓거나 선택하세요.'}</p>
+      <p>{bundle?'보고서에 표시된 원래 파일 이름과 폴더 구조를 유지해, 타깃 없는 새 사실표 CSV와 같은 판본의 참조표 원본을 ZIP 하나로 올려 주세요. 결과는 새 사실표의 행 순서와 같습니다.':job.assessment_mode?'입력 양식에 맞춘 타깃 없는 CSV 파일을 선택하세요. 고정된 동일 모델로 예측해요.':nativePrediction?'입력 양식에 맞춘 파일이나 폴더를 끌어 놓거나 선택하세요.':'입력 양식에 맞춘 CSV나 XLSX를 이곳에 끌어 놓거나 선택하세요.'}</p>
       <div className="row wrap">{busy||picker.busy?<LoaderCircle className="spin"/>:nativePrediction?<><button className="primary" onClick={()=>picker.pick('files')}><Paperclip/>예측할 파일 선택</button>
-        <button className="soft" onClick={()=>picker.pick('folder')}><FolderOpen/>폴더 선택</button></>:<FilePicker label="예측할 파일 선택" choose={browserPredict} filled/>}
-      {(!formats||formats.includes('template'))&&<a className="plain" href={url+'template'}><FileDown/>입력 양식 받기</a>}</div>
+        <button className="soft" onClick={()=>picker.pick('folder')}><FolderOpen/>폴더 선택</button></>:<FilePicker label={bundle?"예측할 ZIP 선택":"예측할 파일 선택"} accept={bundle?".zip":undefined} choose={browserPredict} filled/>}
+      {(!formats||formats.includes('template'))&&<a className="plain" href={url+'template'}><FileDown/>{bundle?"새 사실표 CSV 양식":"입력 양식 받기"}</a>}</div>
+      {bundle&&job.retained_reference_available&&<><p>참조표 원본은 앱에도 그대로 보관되어 있어요. 새 사실표 CSV만 선택하면 같은 참조표와 결합합니다.</p>
+        {!busy&&<FilePicker label="새 사실표만 선택" accept=".csv" choose={files=>browserPredict(files,true)}/>}</>}
       {picker.dialog}
       {notice&&<p role="status">{notice}</p>}{error&&<p role="alert">{error}</p>}
       {job.predictions.map(p=><a className="history" href={url+p.id} key={p.id}><FileDown/>{job.reference_only?'참고용 ':''}예측 결과 CSV<span>{new Date(p.created*1000).toLocaleString('ko-KR')}</span></a>)}
@@ -302,7 +306,7 @@ function Workspace({job,reload,apply,retry,desktop}:{job:Project,reload:()=>void
   <div className="working">
     <div className="mainpane">{tab==='report'?<Results job={job} reload={reload} desktop={desktop} recovery={recovery}/>:tab==='trials'?<Experiments job={job}/>:<>
       <div className="scroll"><div className="thread">
-        {job.study_mode==='full_predictor_tuple_equivalence'?<section className="well">
+        {(job.study_mode==='full_predictor_tuple_equivalence'||job.study_mode==='static_lookup_bundle')?<section className="well">
           <strong>{job.filename}</strong><p>원본 행은 평가자가 보관합니다. 앱의 승인된 입력 설명만 표시합니다.</p>
           {job.status==='research_stopped'&&<p>연구 역할이 {job.assessment_status==='reported'?'개발 결과 보고를 선택':'진행을 보류'}했습니다. 검증된 최종 보고서나 저장 모델 예측은 없습니다.</p>}
         </section>:<FileInfo profile={job.source_profile??{...job.profile,filename:job.filename}}/>}
@@ -544,7 +548,7 @@ function App(){
               <button disabled={busy||picker.busy} onClick={()=>choose()}><Table2/>예시 자료로 시작<ChevronRight/></button></div>
           </ProjectEntry>
           {!!conn&&<><CombinedEntry disabled={busy||picker.busy||!!profile} onProject={load}/>
-            <CombinedEntry kind="archive" disabled={busy||picker.busy||!!profile} onProject={load}/><CombinedEntry kind="equivalence" disabled={busy||picker.busy||!!profile} onProject={load}/></>}
+            <CombinedEntry kind="archive" disabled={busy||picker.busy||!!profile} onProject={load}/><CombinedEntry kind="equivalence" disabled={busy||picker.busy||!!profile} onProject={load}/><CombinedEntry kind="bundle" disabled={busy||picker.busy||!!profile} onProject={load}/></>}
           {(drag||picker.drag)&&<div className="drop">파일이나 폴더를 여기에 놓으세요</div>}
         </div>
         {!inspectionOnly&&<div className="hintbottom">이 PC에 프로젝트가 저장되고, 상담과 연구에 연결한 AI 계정이 사용돼요.</div>}
