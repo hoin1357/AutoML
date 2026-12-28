@@ -924,6 +924,49 @@ def test_cancel_and_prepare_new_project(browser, prepared):
     assert browser.get(url).json()["status"] == "cancelled"
 
 
+def test_explicit_bounded_dot_dev_start_is_per_project_and_never_retryable(browser, prepared, monkeypatch):
+    body, launched = prepared
+    mode = {"provider": "dot-dev-mailbox", "model": "fixture-agent", "effort": "medium",
+            "max_calls": 24, "max_response_bytes": 200_000}
+    request = {**body, "dot_dev": mode, "search_only": True, "max_tokens": None, "max_seconds": 1800}
+    before = browser.get("/api/settings").json()
+    monkeypatch.delenv("HARNESS_STUDIO_DOT_DEV_MAILBOX", raising=False)
+    assert browser.post("/api/projects", json=request).status_code == 400
+    monkeypatch.setenv("HARNESS_STUDIO_DOT_DEV_MAILBOX", "1")
+    for change in (
+        {"search_only": False}, {"public_research": True}, {"max_tokens": 10000},
+        {"max_seconds": None}, {"max_seconds": 1801}, {"input_price": 0}, {"output_price": 0},
+        {"options": {"mode": "auto", "holdout": "not-authorized"}},
+        {"dot_dev": {**mode, "max_calls": 25}}, {"dot_dev": {**mode, "max_response_bytes": 2_000_001}},
+        {"dot_dev": {**mode, "effort": ""}}, {"dot_dev": {**mode, "model": "codex-default"}},
+        {"dot_dev": {**mode, "mailbox": "/unapproved"}}, {"dot_dev": {**mode, "provider": "openai"}},
+    ):
+        assert browser.post("/api/projects", json={**request, **change}).status_code in (400, 422)
+    assert launched == []
+    response = browser.post("/api/projects", json=request)
+    assert response.is_success, response.text
+    project = response.json()
+    folder, settings = launched[0]
+    meta = studio.read_json(folder / "meta.json")
+    assert settings["provider"] == meta["provider"] == "dot-dev-mailbox"
+    assert settings["model"] == meta["model"] == mode["model"]
+    assert settings["effort"] == meta["effort"] == mode["effort"]
+    assert settings["dev_only"] is meta["dev_only"] is True
+    assert settings["max_calls"] == meta["max_calls"] == 24
+    assert settings["max_response_bytes"] == meta["max_response_bytes"] == mode["max_response_bytes"]
+    assert meta["max_seconds"] == 1800 and meta["max_tokens"] is None
+    assert meta["search_only"] and meta["reasoning_effort_policy"] == "as_selected"
+    assert project["provider_verified"] is project["usage_available"] is False
+    assert "key" not in settings and browser.get("/api/settings").json() == before
+    url = "/api/projects/" + project["id"]
+    assert browser.post(url + "/cancel").is_success
+    assert browser.post(url + "/retry").status_code == 409
+    assert browser.post(url + "/resume").status_code == 409
+    assert not browser.get(url).json()["can_resume"]
+    assert not browser.get(url).json()["can_predict"]
+    assert len(launched) == 1
+
+
 def test_search_scores_only_expose_comparable_metrics(tmp_path):
     folder = tmp_path / "07_design_run"
     folder.mkdir()

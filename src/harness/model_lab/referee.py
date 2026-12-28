@@ -128,7 +128,7 @@ def _engine_digest():
     modules["mlkit/__init__.py"] = _digest((root.parents[1] / "mlkit" / "__init__.py").read_bytes())
     # Include trusted helpers used for first-open reservation and raw sealed
     # partition validation, even though they live outside model_lab.
-    for name in ("_pipeline_partition.py", "_artifact_io.py", "_append_ledger.py"):
+    for name in ("_pipeline_partition.py", "_artifact_io.py", "_append_ledger.py", "evaluator_reservation.py"):
         modules[f"harness/{name}"] = _digest((root.parent / name).read_bytes())
     dependencies = {}
     for name in _ENGINE_DEPENDENCIES:
@@ -267,6 +267,7 @@ class HoldoutTicket:
     recipe_sha256: str
     model_sha256: str
     holdout_identity_sha256: str | None = None
+    custody_binding_sha256: str | None = None
 
     @property
     def claim_paths(self):
@@ -278,6 +279,8 @@ class HoldoutTicket:
         seal = asdict(self)
         if self.holdout_identity_sha256 is None:
             seal.pop("holdout_identity_sha256")
+        if self.custody_binding_sha256 is None:
+            seal.pop("custody_binding_sha256")
         return seal
 
     @property
@@ -1750,7 +1753,7 @@ def _ranking_query_digests(keys):
     return sorted(_digest(key.encode("utf-8")) for key in set(keys))
 
 
-def _holdout_artifacts(run_dir, ticket, state):
+def _holdout_artifacts(run_dir, ticket, state, *, custody=None):
     """Publish the trusted completed scores and any approved row artifact."""
     checkpoint = ticket.checkpoint
     encoded = (checkpoint / "holdout.json").read_bytes()
@@ -1760,10 +1763,21 @@ def _holdout_artifacts(run_dir, ticket, state):
         raise ValueError("The claimed holdout has no matching official receipt.")
     artifacts = {"holdout.json": encoded, "evaluation.json": encoded}
     if rows := result.get("holdout_row_report"):
+        if custody is not None:
+            raise ValueError("An isolated evaluation cannot publish row-level results.")
         rows_content = (checkpoint / "holdout_rows.csv").read_bytes()
         if rows["file"] != "holdout_rows.csv" or rows["sha256"] != _digest(rows_content):
             raise ValueError("The official Holdout row report does not match its receipt.")
         artifacts = {"holdout_rows.csv": rows_content, **artifacts}
+    if custody is not None:
+        # A verified, existing checkpoint is the only input to transaction
+        # recovery. Never compute a score or open a Holdout in this path.
+        for name, content in artifacts.items():
+            destination = run_dir / name
+            if destination.exists() and destination.read_bytes() != content:
+                raise ValueError("The claimed holdout has no matching official receipt.")
+        ledger, frozen = custody
+        ledger._commit_verified_receipt(frozen, _digest(encoded))
     for name, content in artifacts.items():
         destination = run_dir / name
         if destination.exists():
@@ -1861,7 +1875,51 @@ class ReservedWithoutScoreReceipt(ValueError):
     """A verified one-shot attempt was reserved, but its score is not confirmed."""
 
 
-def _publish_holdout(run_dir, ticket, state, forward_binding, *, verify_files=None):
+def _isolated_ticket(ticket, files, recipe, context):
+    """Recognize the evaluator's pinned deployment mode, never a role decision."""
+    pinned = os.environ.get("HARNESS_ISOLATED_EVALUATOR_STORE_ID")
+    if context is None:
+        if pinned is not None:
+            raise ValueError("Isolated evaluator custody is required by this deployment.")
+        return ticket, None
+    from harness.evaluator_reservation import CustodyContext, FrozenEvaluation
+
+    if not isinstance(context, CustodyContext) or pinned != context.ledger.store_id:
+        raise ValueError("Isolated evaluator custody must match the deployment store pin.")
+    if recipe.release_error_examples or recipe.release_regression_holdout_rows:
+        raise ValueError("Isolated evaluation requires aggregate-only Holdout reporting.")
+    # Include both original and materialized digests from the frozen recipe,
+    # plus any known alternate encodings registered by the evaluator host.
+    if not isinstance(context.holdout_alias_digests, tuple):
+        raise ValueError("Expected a tuple of registered alternate holdout digests.")
+    alternate = (set(recipe.holdout_digests) | set(context.holdout_alias_digests)) - {ticket.holdout_sha256}
+    frozen = FrozenEvaluation(
+        context.family, context.edition, context.aliases,
+        ticket.holdout_sha256, ticket.manifest_sha256, ticket.recipe_sha256,
+        # A rule-only freeze has no source module. Its exact frozen report
+        # identifies the chosen rule, and policy.pkl is its model artifact.
+        ticket.candidate_sha256 or files["report.json"], ticket.model_sha256,
+        tuple(sorted(alternate)),
+    )
+    ticket = replace(ticket, custody_binding_sha256=context.binding_sha256(frozen))
+    return ticket, (context.ledger, frozen)
+
+
+def _publish_holdout(run_dir, ticket, state, forward_binding, *, verify_files=None, custody=None):
+    if custody is not None:
+        ledger, frozen = custody
+        registered = ledger.state(frozen)
+        if registered.status == "unattempted":
+            raise ValueError("There is no matching custody reservation for this Holdout.")
+        if registered.status == "closed_without_result":
+            raise ReservedWithoutScoreReceipt("The isolated evaluation was closed without a confirmed score.")
+        if registered.status == "committed" and (
+                state is None or state.get("result_sha256") != registered.result_sha256):
+            raise ValueError("The committed custody result differs from the local Holdout claim.")
+        if registered.status == "reserved" and state is None:
+            raise ReservedWithoutScoreReceipt("The custody reservation is spent; no confirmed score is available.")
+        if registered.status == "reserved" and state.get("status") == "committed":
+            raise ValueError("The local Holdout was published before its custody result was committed.")
     if state is None:
         raise ValueError("The official Holdout result has no matching claim.")
     if not ticket.checkpoint.is_dir():
@@ -1884,30 +1942,46 @@ def _publish_holdout(run_dir, ticket, state, forward_binding, *, verify_files=No
         for name in ("development.pkl", "policy.pkl", "candidate_pipeline.py", "model.joblib"):
             if name in verify_files:
                 _snapshot(run_dir, verify_files, name)
-    result, digest = _holdout_artifacts(run_dir, ticket, state)
+    result, digest = _holdout_artifacts(run_dir, ticket, state, **({"custody": custody} if custody else {}))
     if state["status"] != "committed":
         ticket.commit(forward_binding, digest)
     return result
 
 
 @_module_scope
-def recover_holdout_receipt(run_dir, *, approve_rule=False):
+def recover_holdout_receipt(run_dir, *, approve_rule=False, isolated_custody=None):
     """Repair publication only. This path cannot access the sealed input or execute a model."""
-    ticket, files, _, _, _ = _verified_holdout_run(run_dir, approve_rule)
+    ticket, files, recipe, _, _ = _verified_holdout_run(run_dir, approve_rule)
+    ticket, custody = _isolated_ticket(ticket, files, recipe, isolated_custody)
     with ticket.locked():
-        return _publish_holdout(Path(run_dir), ticket, ticket.state(None), None, verify_files=files)
+        return _publish_holdout(Path(run_dir), ticket, ticket.state(None), None, verify_files=files,
+                                **({"custody": custody} if custody else {}))
 
 
 @_module_scope
 def freeze_and_evaluate_holdout(run_dir, holdout_path, *, approve_rule=False, _forward_evidence=None,
                                 _forward_binding=None, _reuse_committed=False,
-                                _deferred_partition=None,
+                                _deferred_partition=None, isolated_custody=None,
                                 extra_allowed_modules: Iterable[str] = ()):
     """Verify the frozen run, claim a preregistered holdout once and report aggregate scores."""
     run_dir = Path(run_dir)
     ticket, files, recipe, report, decision = _verified_holdout_run(run_dir, approve_rule)
+    ticket, custody = _isolated_ticket(ticket, files, recipe, isolated_custody)
+    if custody is not None and (_forward_evidence is not None or _forward_binding is not None):
+        raise ValueError("Forward callbacks are not supported by the isolated evaluator.")
     with ticket.locked():
         state = ticket.state(_forward_binding)
+        if custody is not None:
+            ledger, frozen = custody
+            registered = ledger.state(frozen)
+            if registered.status != "unattempted":
+                if (registered.status == "committed" and state is not None
+                        and state["status"] == "committed" and not _reuse_committed):
+                    raise ValueError("This holdout has already been claimed for its one-time official evaluation.")
+                return _publish_holdout(run_dir, ticket, state, _forward_binding, verify_files=files,
+                                        custody=custody)
+            if state is not None or ticket.checkpoint.exists():
+                raise ValueError("The local Holdout record has no matching custody reservation.")
         if state is not None and state["status"] == "committed" and not _reuse_committed:
             raise ValueError("This holdout has already been claimed for its one-time official evaluation.")
         if state is not None or ticket.checkpoint.exists():
@@ -1942,6 +2016,11 @@ def freeze_and_evaluate_holdout(run_dir, holdout_path, *, approve_rule=False, _f
         # Opening the sealed input consumes this first attempt, even if reading,
         # digest verification or parsing fails. Verify every claim alias under
         # the existing lock before the first read, not just before scoring.
+        if custody is not None:
+            # Burn the durable family/alias reservation first. A crash or
+            # uncertainty before the legacy ticket is written cannot retry the
+            # first read in this evaluator, even in a new worker/process.
+            ledger.reserve(frozen)
         ticket.reserve(_forward_binding)
         if ticket.state(_forward_binding) != {"status": "pending", "seal": ticket.seal,
                                              "forward_binding": _forward_binding}:
@@ -1957,7 +2036,8 @@ def freeze_and_evaluate_holdout(run_dir, holdout_path, *, approve_rule=False, _f
                                       held, ticket.seal, _forward_evidence, prepared)
         state = ticket.bind_result(_forward_binding, _digest(_json_bytes(result)))
         _save_holdout_result(ticket, result, rows)
-        return _publish_holdout(run_dir, ticket, state, _forward_binding)
+        return _publish_holdout(run_dir, ticket, state, _forward_binding,
+                                **({"custody": custody} if custody else {}))
 
 
 def _preflight_holdout(held, recipe, development, policy):

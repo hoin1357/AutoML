@@ -338,6 +338,10 @@ def _run_holdout(output, summary, service_client, run_dir, design, contract, par
                  evaluate_holdout, llm_owned_research, recipe_path, development_path, package):
     """Apply the app's chosen research policy, not a flag supplied by its wire transport."""
     from .model_lab import referee
+    from .broker.transport import is_dot_dev_runtime
+
+    if is_dot_dev_runtime(service_client) and evaluate_holdout:
+        raise ValueError("Dot DEV diagnostics cannot dispatch official evaluation.")
 
     status = design["status"]
     pre_holdout_recommendation = "deploy_ml" if status == "ready_for_holdout" else status
@@ -604,10 +608,26 @@ def run_pipeline(
     from .model_lab.split_designer import UnresolvedEvaluationCriteria, design_splits_with_llm
     from .reporting.customer_report import build_consultation_report, build_report_from_run
     from .service_ontology.search_eda import explore_search
+    from .broker.transport import is_dot_dev_runtime
 
     if type(llm_owned_research) is not bool:
         raise ValueError("The app research policy must be a boolean.")
     config = _config_object(config)
+    dot_dev = is_dot_dev_runtime(service_client)
+    if dot_dev:
+        if (evaluate_holdout is not False or not llm_owned_research or no_public_data is not True
+                or offline or holdout is not None or holdout_sha256 is not None
+                or config.get("holdout_sha256") is not None
+                or sources is not None or data is None or agreement is not None or customer_card is not None
+                or not callable(customer_client)
+                or getattr(service_client, "consultation_prefix", None) is not None
+                or set(ontology_options or {}) - {"public_research"}
+                or (ontology_options or {}).get("public_research") is True):
+            raise ValueError("Dot DEV diagnostics require a fresh app-owned Search-only study on one development source.")
+        if not callable(design_budget) and (
+            not isinstance(design_budget, DesignBudget) or not design_budget.search_only
+        ):
+            raise ValueError("Dot DEV diagnostics require a Search-only design budget.")
     from .studio_composite_contract import reject_unapproved_composite_options
     # Preserve the existing, explicit duplicate-row constraint. It is not the new opt-in route.
     reject_unapproved_composite_options({k: v for k, v in config.items() if k != "duplicate_group_columns"})
@@ -640,6 +660,9 @@ def run_pipeline(
                "output_dir": str(output), "stages": {}}
     if llm_owned_research:
         summary["research_execution_policy"] = "llm-owned-v1"
+    if dot_dev:
+        summary["dev_only"] = True
+        summary["provider_verified"] = False
     summary_path = output / "pipeline_summary.json"
     # Claim this output directory once, including when two backend requests arrive together.
     try:
@@ -819,6 +842,8 @@ def run_pipeline(
         # An interactive host can allocate just the budget left after intake and EDA.
         if callable(design_budget):
             design_budget = design_budget()
+        if dot_dev and (not isinstance(design_budget, DesignBudget) or not design_budget.search_only):
+            raise ValueError("Dot DEV diagnostics require a Search-only design budget.")
         if repeat_search and not design_budget.search_only:
             raise ValueError("A repeated development study cannot enable confirmation.")
         if offline or no_public_data:
@@ -840,6 +865,10 @@ def run_pipeline(
             package_path, contract_path, development_path, run_dir, search_eda_dir=eda_path.parent, resume=resume,
             skip_remaining_comparisons=resume and prior.get("skip_remaining_comparisons") is True,
         )
+        if dot_dev and (design["status"] in {"ready_for_holdout", "deploy_ml", "deploy_rule"}
+                        or any((run_dir / name).exists()
+                               for name in ("confirmation", "rule_evaluation", "ready_for_holdout.json"))):
+            raise ValueError("Dot DEV diagnostics cannot freeze or promote a deployment candidate.")
         finished_design = monotonic()
         atomic_json(run_dir / "design_result.json", design)
         step.update(outcome=design["status"], selected_bundle_id=design.get("selected_bundle_id"),
@@ -860,7 +889,7 @@ def run_pipeline(
     )
 
     review_phase = assessment_phase(summary)
-    if review_phase:
+    if review_phase and not dot_dev:
         _review_study_assessment(output, summary, service_client, review_phase)
 
     def supplement(report):
@@ -885,5 +914,5 @@ def run_pipeline(
         run_dir, design_package_path=package_path, ontology_path=eda_path,
         operator_requests_path=intake.operator_requests_path,
     ), pdf, service_client=service_client, prompts_dir=root / "prompts",
-        supplement=(supplement if not review_phase and not choice_required
+        supplement=(supplement if not dot_dev and not review_phase and not choice_required
                     and (package.decision_terms or {}).get("alternative_outcomes") else None))

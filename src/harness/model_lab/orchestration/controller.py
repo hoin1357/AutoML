@@ -15,7 +15,7 @@ from harness.broker import APITransport, RoleContext
 from harness.broker.injection_guard import InjectionBlocked, validate_output
 from harness.broker.release import autonomous_model_design_instruction, canonical_json
 from harness.broker.transport import (
-    TRANSIENT_TRANSPORT_STATUSES, send_attempt, transport_retry_delay,
+    TRANSIENT_TRANSPORT_STATUSES, is_dot_dev_runtime, send_attempt, transport_retry_delay,
 )
 from harness.contracts.common import canonical_sha256
 
@@ -163,6 +163,7 @@ class IterativeDesignController:
         self.llm_owned_research = llm_owned_research
         self.prompts_dir = Path(prompts_dir)
         self.budget = budget or DesignBudget()
+        self.dot_dev = is_dot_dev_runtime(transport)
         self.evaluator = evaluator or referee.run_development
         self.screener = screener
         self.library_installer = library_installer or _install
@@ -170,6 +171,12 @@ class IterativeDesignController:
 
     def run(self, design_package, execution_contract, development_path, output_dir, *, resume=False,
             search_eda_dir=None, skip_remaining_comparisons=False) -> dict:
+        if self.dot_dev and (resume or not self.llm_owned_research or not self.budget.search_only
+                             or self.budget.reserve_finalization or self.budget.allow_library_install
+                             or self.budget.max_tokens is not None or self.budget.max_turns is None
+                             or self.budget.max_turns > 24 or self.budget.max_runtime_seconds is None
+                             or self.budget.max_runtime_seconds > 1800):
+            raise ValueError("Dot DEV runtime requires a fresh bounded Search-only design run.")
         if skip_remaining_comparisons:
             raise ValueError("No host-selected comparisons are available in an LLM-owned study.")
         try:
@@ -292,6 +299,9 @@ class IterativeDesignController:
                          "screened_candidates": [], "inspected_candidates": [],
                          "feedback": [], "candidates": [], "confirmation": None, "selected_bundle_id": None,
                          "research": research_state(self.budget)}
+                if self.dot_dev:
+                    state.update(dev_only_unmetered=True, provider_verified=False, unknown_usage_calls=0,
+                                 total_provider_tokens=None, provider_cost=None)
                 journal.record(state, "validated")
             research = state["research"]
             researcher = None
@@ -762,8 +772,10 @@ class IterativeDesignController:
                         elif self.transport.live and response.output:
                             usage["estimated_tokens"] += len(response.output.encode("utf-8"))
                         state["transport_status"] = response.status
+                        if self.dot_dev:
+                            state["unknown_usage_calls"] += 1
                         if strict_rule and response.status == "completed" and self.transport.live and None in (
-                                response.input_tokens, response.output_tokens):
+                                response.input_tokens, response.output_tokens) and not self.dot_dev:
                             state.update(status="transport_failed", stop_reason="transport_usage_unknown")
                             record_search_evidence()
                             feedback(action, "rejected", "transport_usage_unknown",
@@ -1131,7 +1143,10 @@ class IterativeDesignController:
                 "stop_rationale": state.get("stop_rationale"),
                 **({"research_note": state["research_note"]} if "research_note" in state else {}),
                 "elapsed_seconds": state["elapsed_seconds"], "token_usage": state["token_usage"],
-                "tokens_used": sum(state["token_usage"].values()),
+                "tokens_used": None if state.get("dev_only_unmetered") else sum(state["token_usage"].values()),
+                **({"dev_only_unmetered": True, "provider_verified": False, "total_provider_tokens": None,
+                    "provider_cost": None, "unknown_usage_calls": state["unknown_usage_calls"]}
+                   if state.get("dev_only_unmetered") else {}),
                 **({"token_budget_overrun": actual - limit} if limit is not None and actual > limit else {}),
                 "confirmation_attempts": int(state["confirmation"] is not None),
                 "extra_allowed_modules": state["extra_allowed_modules"], "output_dir": str(output_dir),

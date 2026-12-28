@@ -57,6 +57,26 @@ class APITransport(Protocol):
     def send(self, context: RoleContext) -> TransportResult: ...
 
 
+class DotDevRuntimeSession:
+    """Marker for Studio's real bounded DEV session wrapping the concrete mailbox."""
+
+
+def is_dot_dev_runtime(transport: APITransport | None) -> bool:
+    """Recognize only the explicit bounded DEV implementation, not a spec claim.
+
+    Imports are delayed because the mailbox and Studio session use this module.
+    The caller must separately require Search-only/never-Confirmation execution.
+    """
+    from .dot_transport import DotDevMailboxTransport
+
+    if type(transport) is DotDevMailboxTransport:
+        return True
+    # Native Studio wraps its concrete transport to persist the call budget.
+    if isinstance(transport, DotDevRuntimeSession):
+        return type(getattr(transport, "transport", None)) is DotDevMailboxTransport
+    return False
+
+
 def normalize_transport_result(result: TransportResult) -> TransportResult:
     """Keep only known statuses and require text for a completed attempt."""
     if not isinstance(result, TransportResult):
@@ -158,7 +178,7 @@ def send_attempt(transport: APITransport, context: RoleContext) -> TransportResu
             response = TransportResult("unavailable")
         result = normalize_transport_result(response)
         if (context.role == "model_design" and transport.live and result.status == "completed"
-                and None in (result.input_tokens, result.output_tokens)):
+                and None in (result.input_tokens, result.output_tokens) and not is_dot_dev_runtime(transport)):
             # A delivered answer is not authorization to execute. Withhold the
             # action, but preserve known usage and the provider receipt for the audit.
             result = replace(result, status="usage_unconfirmed", output=None)

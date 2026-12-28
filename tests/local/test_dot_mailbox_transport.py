@@ -8,9 +8,9 @@ from time import monotonic, sleep
 import pytest
 
 from harness._artifact_io import json_bytes, sha256, write_atomic_bytes
-from harness.broker import ContextBuilder, PromptRelease, RoleArtifact, RoleScope
-from harness.broker.dot_transport import DotAgentMailboxTransport
-from harness.broker.transport import send_attempt
+from harness.broker import ContextBuilder, PromptRelease, RoleArtifact, RoleContext, RoleScope, TransportResult
+from harness.broker.dot_transport import DotAgentMailboxTransport, DotDevMailboxTransport
+from harness.broker.transport import is_dot_dev_runtime, send_attempt
 
 
 pytestmark = pytest.mark.local_contract
@@ -100,3 +100,101 @@ def test_timeout_and_nonconsultation_do_not_authorize(tmp_path):
     assert provider.send(role).status == "unsupported"
     with pytest.raises(ValueError):
         DotAgentMailboxTransport(tmp_path, model="gpt-6.2-astra", reasoning_effort="ultra", dev_only=False)
+
+
+def dev_transport(mailbox, *, max_calls=1, max_response_bytes=1024):
+    return DotDevMailboxTransport(mailbox, model="gpt-6.2-astra", reasoning_effort="ultra", dev_only=True,
+                                  max_calls=max_calls, max_seconds=5, max_response_bytes=max_response_bytes)
+
+
+@pytest.mark.parametrize("oversize", [False, True])
+def test_bounded_dev_model_design_response_not_metered_or_provider_verified(tmp_path, oversize):
+    provider = dev_transport(tmp_path / "mailbox")
+    # Local transport regression only; no LLM, training, or final score.
+    role = RoleContext((("system", "test fixture"), ("user", "example")), "model_design", "Fixture",
+                       '{"type":"object","properties":{"x":{"type":"string"}},"required":["x"]}')
+    outcomes = []
+    t = Thread(target=lambda: outcomes.append(send_attempt(provider, role)))
+    t.start()
+    try:
+        path, request = await_request(tmp_path / "mailbox")
+        raw = json.dumps({"x": "x" * 2048 if oversize else "valid"})
+        response = {"request_id": request["request_id"], "request_sha256": request["request_sha256"],
+                    "raw_response": raw}
+        write_atomic_bytes(path.parent / "response.json", json_bytes(response))
+    finally:
+        t.join(6)
+    assert not t.is_alive()
+    result = outcomes[0]
+    assert result.status == ("rejected" if oversize else "completed")
+    assert result.output == (None if oversize else raw)
+    assert result.input_tokens is result.output_tokens is result.actual_model is result.provider_request_id is None
+    info = json.loads((path.parent / "diagnostic.json").read_bytes())
+    assert info["official_action_authorized"] is info["provider_authenticated_authority"] is False
+    if not oversize: assert info["dev_response_eligible"] is True
+    assert provider.live is True and is_dot_dev_runtime(provider)
+    assert provider.remaining_calls == 0
+    assert provider.send(role).status == "unsupported"
+    assert len(list((tmp_path / "mailbox").glob("*/request.json"))) == 1
+    with pytest.raises(FileExistsError): dev_transport(tmp_path / "mailbox")
+
+
+def test_fake_dev_spec_does_not_relax_stock_unmetered_guard():
+    class Fake:
+        live = True
+        def run_spec(self): return {"provider": "dot-dev-mailbox", "dev_only": True, "search_only": True}
+        def send(self, context): return TransportResult("completed", "{}")
+    role = RoleContext((("user", "fixture"),), "model_design", "Fixture", "{}")
+    assert not is_dot_dev_runtime(Fake())
+    assert send_attempt(Fake(), role).status == "usage_unconfirmed"
+
+
+def test_dev_controller_never_enters_confirmation_or_resumes(tmp_path):
+    from harness.model_lab.orchestration import DesignBudget, IterativeDesignController
+    transport = dev_transport(tmp_path / "mailbox")
+    for changes, resume in [({"search_only": False}, False), ({}, True), ({"allow_library_install": True}, False)]:
+        budget = DesignBudget(max_turns=1, max_runtime_seconds=5, max_tokens=None, allow_library_install=False,
+                              search_only=True).model_copy(update=changes)
+        controller = IterativeDesignController(transport, prompts_dir=ROOT / "prompts", budget=budget,
+                                               llm_owned_research=True)
+        with pytest.raises(ValueError, match="fresh bounded Search-only"):
+            controller.run(None, None, None, None, resume=resume)
+
+
+def test_dev_session_unknown_usage_is_not_zero_total_and_budget_is_finite(tmp_path):
+    from harness.studio_worker import _DotDevSession, _Stopped
+    provider = dev_transport(tmp_path / "mailbox", max_calls=2)
+    meta = {"dev_only": True, "search_only": True, "max_tokens": None,
+            "reasoning_effort_policy": "as_selected", "max_seconds": 5, "message": "fixture"}
+    state = {"tokens": 0}
+    session = _DotDevSession(tmp_path, meta, provider, state)
+    assert is_dot_dev_runtime(session) and session.live
+    assert session.state["total_tokens"] is session.state["provider_cost"] is None
+    assert session.state["usage_missing"] is True
+    assert session.design_budget().search_only and session.design_budget().max_turns == 2
+    role = context()
+    raw = json.dumps({"action": "ask_questions", "payload": {"source_turn_ids": ["u0"],
+                      "questions": ["자료가 있나요?"], "open_questions": []}}, ensure_ascii=False)
+    for i in range(2):
+        outcomes = []
+        t = Thread(target=lambda: outcomes.append(send_attempt(session, role)))
+        t.start()
+        deadline = monotonic() + 4
+        try:
+            while monotonic() < deadline:
+                pending = [p for p in (tmp_path / "mailbox").glob("*/request.json") if not (p.parent / "response.json").exists()]
+                if pending: break
+                sleep(0.02)
+            assert pending
+            path = pending[0]
+            request = json.loads(path.read_bytes())
+            write_atomic_bytes(path.parent / "response.json", json_bytes({"request_id": request["request_id"],
+                "request_sha256": request["request_sha256"], "raw_response": raw}))
+        finally:
+            t.join(6)
+        assert outcomes[0].status == "completed"
+        assert session.state["unknown_usage_calls"] == i + 1
+        assert session.state["total_tokens"] is None and session.state["provider_cost"] is None
+        assert session.state["dev_calls_remaining"] == 1 - i
+    with pytest.raises(_Stopped, match="호출 수 한도"):
+        session.send(role)

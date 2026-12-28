@@ -1,8 +1,9 @@
-"""DEV-only diagnostic mailbox for a real, app-authored Dot agent round trip.
+"""Explicit DEV-only mailboxes for real, app-authored Dot agent round trips.
 
-The calling host, not this transport, invokes the selected Dot agent. A returned
-raw answer is NOT a provider-authenticated receipt. No answer from this bridge
-authorizes a broker action, model fit or official evaluation.
+The calling host invokes the selected Dot agent. A returned raw answer is NOT a
+provider-authenticated receipt. The diagnostic transport authorizes nothing;
+the bounded DEV transport may feed app Search/consultation only, never an
+independent Confirmation or final evaluation.
 """
 
 import json
@@ -11,6 +12,7 @@ import os
 import re
 import stat
 from pathlib import Path
+from threading import Lock
 from time import monotonic, sleep
 from uuid import uuid4
 
@@ -25,6 +27,10 @@ _MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z")
 # design, prediction, file-reading or post-fit contexts may cross this bridge.
 _DEV_ROLES = frozenset({"consultation"})
 _MAX_RESPONSE_BYTES = 2_000_000
+# Only app roles used before private candidate confirmation. The report role
+# can describe DEV evidence, but cannot authorize deployment or prediction.
+_DEV_ACTION_ROLES = frozenset({"consultation", "ontology_preview", "ontology", "ontology_search_eda",
+                               "split_designer", "model_design", "customer_report"})
 
 
 def _strict_json(raw):
@@ -92,6 +98,10 @@ class DotAgentMailboxTransport:
         if self._used or context.role not in _DEV_ROLES:
             return TransportResult("unsupported")
         self._used = True
+        return self._exchange(context, timeout=self._timeout, max_response_bytes=_MAX_RESPONSE_BYTES)
+
+    def _exchange(self, context: RoleContext, *, timeout: float, max_response_bytes: int,
+                  dev_action: bool = False, cancelled=None) -> TransportResult:
         try:
             self._mailbox.mkdir(mode=0o700, parents=True, exist_ok=True)
             parent = require_plain(self._mailbox)
@@ -109,12 +119,17 @@ class DotAgentMailboxTransport:
                     "agent_message": prompt + "\n\n<output_schema>\n" + schema + "\n</output_schema>"}
             request_hash = sha256(json_bytes(body))
             write_atomic_bytes(folder / "request.json", json_bytes({**body, "request_sha256": request_hash}))
-            timeout = min(self._timeout, context.timeout_seconds or self._timeout)
+            timeout = min(timeout, context.timeout_seconds or timeout)
             deadline = monotonic() + timeout
             response_path = folder / "response.json"
             while monotonic() < deadline:
+                if cancelled is not None and cancelled():
+                    self._record(folder, request_hash, "cancelled")
+                    return TransportResult("unavailable")
                 try:
-                    encoded = read_artifact_bytes(response_path, limit=_MAX_RESPONSE_BYTES)
+                    # JSON quoting can expand raw response bytes; cap both the
+                    # envelope read and the decoded text itself.
+                    encoded = read_artifact_bytes(response_path, limit=6 * max_response_bytes + 4096)
                 except FileNotFoundError:
                     sleep(min(0.1, max(0, deadline - monotonic())))
                     continue
@@ -123,18 +138,25 @@ class DotAgentMailboxTransport:
                     valid_envelope = (isinstance(reply, dict)
                         and set(reply) == {"request_id", "request_sha256", "raw_response"}
                         and reply["request_id"] == request_id and reply["request_sha256"] == request_hash
-                        and isinstance(reply["raw_response"], str) and bool(reply["raw_response"].strip()))
+                        and isinstance(reply["raw_response"], str) and bool(reply["raw_response"].strip())
+                        and len(reply["raw_response"].encode("utf-8")) <= max_response_bytes)
                 except (ValueError, RecursionError):
                     valid_envelope = False
                 if not valid_envelope:
                     self._record(folder, request_hash, "invalid_envelope")
                     return TransportResult("rejected")
                 raw = reply["raw_response"]
+                status = _schema_status(raw, schema)
                 self._record(folder, request_hash, "raw_response_received", response_sha256=sha256(raw.encode("utf-8")),
-                             schema_status=_schema_status(raw, schema))
+                             schema_status=status, dev_response_eligible=dev_action and status == "schema_valid")
                 # No provider token counts or attestations are available. The
                 # raw response remains in the dedicated DEV mailbox for audit;
                 # it cannot be used as an accepted research/design response.
+                if dev_action:
+                    # Only this explicitly bounded, isolated DEV transport
+                    # publishes schema-conforming raw answers. Usages remain
+                    # unset; ordinary providers retain their strict guard.
+                    return TransportResult("completed", raw) if status == "schema_valid" else TransportResult("rejected")
                 return TransportResult("usage_unconfirmed")
             self._record(folder, request_hash, "timeout")
             return TransportResult("timeout")
@@ -146,4 +168,64 @@ class DotAgentMailboxTransport:
         write_atomic_bytes(folder / "diagnostic.json", json_bytes({"request_sha256": request_hash,
             "relay_status": relay_status, "provider_verified": False,
             "provider_request_id": None, "actual_model": None, "input_tokens": None,
-            "output_tokens": None, "research_action_authorized": False, **observed}))
+            "output_tokens": None, "cost": None, "official_action_authorized": False,
+            "provider_authenticated_authority": False,
+            **({} if observed.get("dev_response_eligible") else {"research_action_authorized": False}),
+            **observed}))
+
+
+class DotDevMailboxTransport(DotAgentMailboxTransport):
+    """Fresh one-run live DEV transport with an explicit count/time/byte budget.
+
+    A trusted local relay owns fresh agent invocation; no remote mailbox, API
+    keys, model selection heuristics or self-asserted provider metadata. No
+    restart/replay is admitted: a fresh private mailbox is required at birth.
+    The controller and pipeline must additionally require Search-only mode.
+    """
+
+    def __init__(self, mailbox: Path, *, model: str, reasoning_effort: str, dev_only: bool,
+                 max_calls: int, max_seconds: float, max_response_bytes: int, cancelled=None):
+        if (type(max_calls) is not int or not 1 <= max_calls <= 24
+                or type(max_response_bytes) is not int or not 1024 <= max_response_bytes <= _MAX_RESPONSE_BYTES
+                or type(max_seconds) not in (int, float) or not math.isfinite(max_seconds)
+                or not 0 < max_seconds <= 1800):
+            raise ValueError("A finite DEV role-count, runtime and response-byte budget is required.")
+        super().__init__(mailbox, model=model, reasoning_effort=reasoning_effort, dev_only=dev_only,
+                         timeout_seconds=max_seconds)
+        # Interrupted calls consume their reservation, and never reopen an old
+        # mailbox in a new process. A new project is required for a new run.
+        self._mailbox.mkdir(mode=0o700, exist_ok=False)
+        self._max_calls, self._max_seconds, self._max_response_bytes = max_calls, max_seconds, max_response_bytes
+        self._deadline = monotonic() + max_seconds
+        self._calls = 0
+        self._terminal = False
+        self._lock = Lock()
+        self._cancelled = cancelled
+
+    @property
+    def remaining_calls(self) -> int:
+        return 0 if self._terminal or monotonic() >= self._deadline else max(0, self._max_calls - self._calls)
+
+    @property
+    def remaining_seconds(self) -> float:
+        return max(0., self._deadline - monotonic())
+
+    def run_spec(self) -> dict:
+        return {"provider": "dot-dev-mailbox", "model": self._model, "reasoning_effort": self._effort,
+                "dev_only": True, "search_only": True, "provider_verified": False,
+                "usage_available": False, "usage_accounting": "unknown", "cost": None,
+                "max_calls": self._max_calls, "max_seconds": self._max_seconds,
+                "max_response_bytes": self._max_response_bytes}
+
+    def send(self, context: RoleContext) -> TransportResult:
+        with self._lock:
+            if context.role not in _DEV_ACTION_ROLES or not self.remaining_calls or (self._cancelled and self._cancelled()):
+                return TransportResult("unsupported")
+            self._calls += 1  # debit before any request becomes visible
+            result = self._exchange(context, timeout=self.remaining_seconds,
+                                    max_response_bytes=self._max_response_bytes, dev_action=True, cancelled=self._cancelled)
+            # No automatic repetition after an unknown/abandoned relay. This
+            # also prevents a late reply authorizing an extra live call.
+            if result.status != "completed":
+                self._terminal = True
+            return result

@@ -204,3 +204,39 @@ def test_live_non_studio_path_cannot_take_frozen_or_named_rule_final_score(tmp_p
                                         recipe_path=None, development_path=None, package=None)
     assert not session.calls and required is False
     assert record["holdout"] == {"status": "skipped", "reason": "disabled"}
+
+
+def test_bounded_dot_dev_pipeline_rejects_any_official_external_or_resumed_study_before_intake(tmp_path):
+    from harness.broker.dot_transport import DotDevMailboxTransport
+    from harness.model_lab.orchestration import DesignBudget
+
+    transport = DotDevMailboxTransport(
+        tmp_path / "mailbox", model="fixture-agent", reasoning_effort="medium", dev_only=True,
+        max_calls=24, max_seconds=120, max_response_bytes=100_000,
+    )
+    options = dict(
+        data=tmp_path / "never-read-development.csv", output_dir=tmp_path / "run",
+        service_client=transport, customer_client=lambda _: "unused",
+        evaluate_holdout=False, llm_owned_research=True, no_public_data=True,
+        design_budget=DesignBudget(search_only=True),
+    )
+    for change in (
+        {"evaluate_holdout": True}, {"holdout": tmp_path / "never-read-holdout.csv"},
+        {"holdout_sha256": "a" * 64}, {"config": {"holdout_sha256": "a" * 64}},
+        {"llm_owned_research": False}, {"no_public_data": False},
+        {"design_budget": DesignBudget(search_only=False)}, {"design_budget": None},
+        {"ontology_options": {"approved_local_tables": [{"path": "never-read.csv"}]}},
+        {"agreement": {}}, {"sources": {"other": "never-read.csv"}},
+    ):
+        with pytest.raises(ValueError, match="Dot DEV"):
+            pipeline.run_pipeline(**{**options, **change})
+    assert transport.remaining_calls == 24 and not list((tmp_path / "mailbox").iterdir())
+    assert not (tmp_path / "run").exists()
+    transport.consultation_prefix = {}
+    with pytest.raises(ValueError, match="fresh"):
+        pipeline.run_pipeline(**options)
+    record = summary(tmp_path)
+    with pytest.raises(ValueError, match="Dot DEV"):
+        pipeline._run_holdout(tmp_path, record, transport, tmp_path, {"status": "ready_for_holdout"},
+                              None, None, evaluate_holdout=True, llm_owned_research=True,
+                              recipe_path=None, development_path=None, package=None)

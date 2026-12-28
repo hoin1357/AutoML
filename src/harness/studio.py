@@ -21,6 +21,7 @@ import webbrowser
 from contextlib import contextmanager, suppress
 from functools import lru_cache
 from importlib import import_module
+from typing import Literal
 
 import psutil
 from fastapi import FastAPI, HTTPException, Request, UploadFile
@@ -45,6 +46,16 @@ class Settings(BaseModel):
     save: bool = False
 
 
+class DotDevStart(BaseModel):
+    """Explicit, per-project diagnostics. Never a saved provider connection."""
+    model_config = ConfigDict(extra="forbid")
+    provider: Literal["dot-dev-mailbox"]
+    model: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
+    effort: str
+    max_calls: int = Field(strict=True, ge=1, le=24)
+    max_response_bytes: int = Field(strict=True, ge=1024, le=2_000_000)
+
+
 class Start(BaseModel):
     model_config = ConfigDict(extra="forbid")
     draft: str
@@ -59,6 +70,28 @@ class Start(BaseModel):
     consent: bool
     public_research: bool = Field(default=False, strict=True)
     search_only: bool = Field(default=False, strict=True)
+    dot_dev: DotDevStart | None = None
+
+
+def _dot_dev_settings(body: Start, profile: dict):
+    """Validate the app's explicit DEV-only launch before claiming the draft."""
+    if body.dot_dev is None:
+        return None
+    from .broker.codex_transport import CODEX_EFFORTS
+
+    mode = body.dot_dev
+    if os.environ.get("HARNESS_STUDIO_DOT_DEV_MAILBOX") != "1":
+        raise ValueError("Dot DEV 실행은 관리자가 명시적으로 켠 경우에만 가능합니다.")
+    if (not body.search_only or body.public_research or body.max_tokens is not None
+            or body.max_seconds is None or not 60 <= body.max_seconds <= 1800
+            or body.input_price is not None or body.output_price is not None
+            or profile.get("tables")
+            or set(body.options or {}) - {"mode", "id", "group", "origin", "settled", "lag"}
+            or mode.model.lower().startswith("sk-") or mode.model == "codex-default"
+            or mode.effort not in CODEX_EFFORTS):
+        raise ValueError("Dot DEV는 명시적 모델·추론 설정, 호출·시간 한도와 단일 개발 자료만 사용합니다. 공식 평가와 외부 자료는 사용할 수 없습니다.")
+    return {**mode.model_dump(), "max_seconds": body.max_seconds, "dev_only": True,
+            "allow_brief_effort": False}
 
 
 class Reply(BaseModel):
@@ -242,6 +275,8 @@ def _registered_study(folder, prefix):
 def _consultation_checkpoint(folder, meta, state):
     """Resume a verified interview or restart accepted research before confirmation."""
     from .studio_grouped_preview import INTENT, BOUND, FROZEN
+    if meta.get("dev_only") is True or meta.get("provider") == "dot-dev-mailbox":
+        return None
     if any((folder / marker).exists() for marker in (INTENT, BOUND, FROZEN)):
         return None
     if meta.get("resume_contract") != lifecycle.resume_contract():
@@ -546,7 +581,11 @@ def _details(folder):
         review = summary.get("prediction_review") if pending else None
         automatic = automatic_forecast(review)
     reference = bool(review and review.get("mode") in ("new_rows", "next_period", "next_day"))
-    can_predict = complete and report and (report_dir / "input_template.csv").is_file() and (
+    dev_only = meta.get("dev_only") is True or meta.get("provider") == "dot-dev-mailbox"
+    if dev_only:
+        pending = reference = automatic = False
+        review = None
+    can_predict = not dev_only and complete and report and (report_dir / "input_template.csv").is_file() and (
         meta.get("large") or snapshot.get("deployment_recommendation") in ("deploy_ml", "deploy_rule") or reference
     )
     results = []
@@ -558,7 +597,7 @@ def _details(folder):
         snapshot["rechecking"] = (run / "03_ontology/development_checks.json").is_file()
     usage = (summary or {}).get("llm_usage", {}).get("total", {})
     cost = None
-    if (meta.get("input_price") is not None and meta.get("output_price") is not None
+    if (not dev_only and meta.get("input_price") is not None and meta.get("output_price") is not None
             and not (state.get("llm_in_flight") or state.get("usage_missing"))
             and usage.get("unknown_usage_calls") == 0 and usage.get("known_tokens") == state.get("tokens")):
         cost = (usage["input_tokens"] * meta["input_price"] + usage["output_tokens"] * meta["output_price"]) / 1e6
@@ -604,6 +643,8 @@ _RECOVERY_ERRORS = (OSError, psutil.Error, ArtifactIntegrityError, ValueError, K
 def _finish_interrupted_report(folder):
     """Redeem only a durable result. No consultation, fit, evaluation or remote calls here."""
     meta = read_json(folder / "meta.json")
+    if meta.get("dev_only") is True or meta.get("provider") == "dot-dev-mailbox":
+        return False
     state = _get(folder / "state.json", {})
     if (meta.get("resume_contract") != lifecycle.resume_contract()
             or state.get("status") not in {"running", "failed"}
@@ -695,6 +736,9 @@ class RunSupervisor:
                                 or any(p["id"] != ident and p["status"] in ("running", "recovering")
                                        for p in self.projects())):
                             return
+                        meta = read_json(folder / "meta.json")
+                        if meta.get("dev_only") is True or meta.get("provider") == "dot-dev-mailbox":
+                            return  # No replay of a possibly executed external agent call.
                         process = _restart(folder, self.settings(), False, True)
                         generation = lifecycle.worker_ref(folder)["generation"]
                         self.watching[ident] = generation
@@ -952,8 +996,9 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None)
                 from .studio_composite_contract import reject_unapproved_composite_options
 
                 reject_unapproved_composite_options(body.options)
+                diagnostic = _dot_dev_settings(body, profile)
                 cfg = {} if body.options is None or profile.get("tables") else build_config(profile, body.options)
-                settings = conn.settings()
+                settings = diagnostic if diagnostic is not None else conn.settings()
                 _input_files(draft, profile)
             except (OSError, ArtifactIntegrityError):
                 raise HTTPException(400, "첨부한 파일을 확인할 수 없어요. 다시 첨부하세요.") from None
@@ -972,6 +1017,10 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None)
                     "model": settings["model"], "provider": settings["provider"], "effort": settings.get("effort", ""),
                     "reasoning_effort_policy": ("adaptive" if settings.get("allow_brief_effort", True)
                                                 else "as_selected")}
+            if diagnostic is not None:
+                meta.update(dev_only=True, provider_verified=False, usage_available=False,
+                            dot_dev=body.dot_dev.model_dump(),
+                            max_calls=diagnostic["max_calls"], max_response_bytes=diagnostic["max_response_bytes"])
             if profile.get("tables"):
                 meta.update(source_profile=profile, desktop=native)
             data = _draft_data(profile)
@@ -1076,6 +1125,8 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None)
 
     def copy_for_retry(folder):
         meta, state = _status(folder)
+        if meta.get("dev_only") is True or meta.get("provider") == "dot-dev-mailbox":
+            raise HTTPException(409, "Dot DEV 응답 확인 기록은 재시도하거나 복제하지 않아요.")
         if state["status"] not in ("failed", "cancelled"):
             raise HTTPException(409, "중단된 의뢰만 다시 준비할 수 있습니다.")
         profile = meta.get("source_profile", meta["profile"]).copy()

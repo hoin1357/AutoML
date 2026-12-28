@@ -11,8 +11,9 @@ from ._artifact_io import read_json
 from ._resources import plan_resources
 from .broker import BrokerError
 from .broker.codex_transport import CodexCLITransport
+from .broker.dot_transport import DotDevMailboxTransport
 from .broker.transport import (
-    OpenAIResponsesTransport, TransportFailure, TransportResult, normalize_transport_result, note_studio_codex,
+    DotDevRuntimeSession, OpenAIResponsesTransport, TransportFailure, TransportResult, normalize_transport_result, note_studio_codex,
     observe_attempts,
 )
 from .model_lab.kitchen import worker_deadline
@@ -40,9 +41,26 @@ class _BudgetExhausted(_Stopped):
         super().__init__(f"남은 {resource} 한도로 다음 연구 단계를 진행하기 어려워 추가 AI 호출을 중단했어요.")
 
 
-def _transport(settings):
+def _transport(settings, *, project=None, meta=None):
     model = settings["model"]
     effort = settings.get("effort") or None
+    if settings["provider"] == "dot-dev-mailbox":
+        limits = (meta or {}).get("dot_dev") or {}
+        if (project is None or meta is None or os.environ.get("HARNESS_STUDIO_DOT_DEV_MAILBOX") != "1"
+                or settings.get("dev_only") is not True or meta.get("dev_only") is not True
+                or meta.get("search_only") is not True or meta.get("public_research") is not False
+                or meta.get("max_tokens") is not None or settings.get("key")
+                or meta.get("provider") != "dot-dev-mailbox" or meta.get("model") != model
+                or meta.get("effort") != effort or meta.get("reasoning_effort_policy") != "as_selected"
+                or meta.get("max_seconds") != settings.get("max_seconds")
+                or limits.get("provider") != "dot-dev-mailbox" or limits.get("model") != model
+                or limits.get("effort") != effort
+                or limits.get("max_calls") != settings.get("max_calls")
+                or limits.get("max_response_bytes") != settings.get("max_response_bytes")):
+            raise _Stopped("명시된 DEV 전용 Dot 연결과 연구 한도를 확인해 주세요.")
+        return DotDevMailboxTransport(project / "dot-dev-mailbox", model=model, reasoning_effort=effort,
+            dev_only=True, max_calls=settings["max_calls"], max_seconds=settings["max_seconds"],
+            max_response_bytes=settings["max_response_bytes"], cancelled=lambda: (project / "cancel").exists())
     if settings["provider"] == "codex-cli":
         return CodexCLITransport(model, executable=os.environ.get("CODEX_APP_RUNTIME_CLI_PATH") or "codex",
                                  reasoning_effort=effort)
@@ -318,6 +336,82 @@ class _Session:
         return text
 
 
+class _DotDevSession(_Session, DotDevRuntimeSession):
+    """Bounded unmetered relay, visibly separate from ordinary metered providers.
+
+    No attempt to settle an unknown cost. The integer `tokens` remains only
+    the known-provider subtotal for the existing Studio/report interface; the
+    actual total and cost stay null. Only this session may continue after a
+    schema-valid response with unknown usage, under its call-count budget.
+    """
+
+    def __init__(self, project, meta, transport, state):
+        if (type(transport) is not DotDevMailboxTransport or meta.get("dev_only") is not True
+                or meta.get("search_only") is not True or meta.get("max_tokens") is not None
+                or meta.get("reasoning_effort_policy") != "as_selected"):
+            raise ValueError("Invalid DEV-only Dot session.")
+        super().__init__(project, meta, transport, state, allow_brief_effort=False)
+        self.deadline = monotonic() + min(self.transport.remaining_seconds, meta["max_seconds"])
+        self.publish(dev_only=True, provider_verified=False, usage_missing=True,
+                     usage_accounting="unknown", unknown_usage_calls=0, total_tokens=None,
+                     known_provider_tokens=0, provider_cost=None, dev_calls_remaining=transport.remaining_calls)
+
+    def remaining(self):
+        self.check_cancel()
+        seconds = min(self.deadline - monotonic(), self.transport.remaining_seconds)
+        if seconds <= 0:
+            raise _BudgetExhausted("runtime_exhausted")
+        if self.state.get("llm_in_flight"):
+            raise _Stopped("미확정 Dot 호출이 남아 있어 추가 호출을 중단했습니다.")
+        return seconds, None
+
+    def design_budget(self):
+        seconds, _ = self.remaining()
+        return DesignBudget(research_mode=self.meta.get("research_mode", "guided"),
+                            max_turns=self.transport.remaining_calls, max_tokens=None,
+                            max_runtime_seconds=seconds, allow_library_install=False,
+                            reserve_finalization=False, search_only=True)
+
+    def send(self, context):
+        seconds, _ = self.remaining()
+        if self.transport.remaining_calls <= 0:
+            raise _Stopped("DEV 전용 Dot 호출 수 한도에 도달했습니다.")
+        if context.is_recovery:
+            self.publish(recoveries=self.state.get("recoveries", 0) + 1)
+        request = replace(context, brief=False, timeout_seconds=min(seconds, context.timeout_seconds or seconds))
+        self.publish(llm_in_flight=True, llm_calls=self.state.get("llm_calls", 0) + 1,
+                     llm_receipt={"role": context.role, "schema": context.schema_name,
+                                  "transport_status": "pending", "provider_verified": False,
+                                  "input_tokens": None, "output_tokens": None, "cost": None})
+        # The concrete transport reserves before publishing and enforces a hard
+        # wall deadline. Unknown/failed relay outcomes cannot become successes.
+        result = normalize_transport_result(self.transport.send(request))
+        self.publish(llm_in_flight=False, usage_missing=True, total_tokens=None, provider_cost=None,
+            unknown_usage_calls=self.state.get("unknown_usage_calls", 0) + 1,
+            dev_calls_remaining=self.transport.remaining_calls,
+            llm_receipt={**self.state["llm_receipt"], "transport_status": result.status})
+        self.check_cancel()
+        if result.status != "completed":
+            error = _Stopped("DEV 전용 Dot 응답을 확인하지 못해 추가 호출을 중단했습니다.")
+            error.settled_result = result
+            raise error
+        return result
+
+    def wait_for_reply(self, **changes):
+        self.remaining()
+        turn = self.state["turn"] + 1
+        self.publish(status="waiting", turn=turn, waiting_since=time(), **changes)
+        waiting = monotonic()
+        reply = self.project / f"reply-{turn}.json"
+        while not reply.exists():
+            self.remaining()  # DEV wall-clock limit includes customer pauses.
+            sleep(0.2)
+        self.remaining()
+        self.publish(status="running", offer=False, waiting_since=None,
+                     waited_seconds=self.state.get("waited_seconds", 0) + monotonic() - waiting)
+        return read_json(reply)
+
+
 def _error_message(error, project):
     if isinstance(error, (_Stopped, TableResourceError)):
         return str(error)
@@ -440,6 +534,9 @@ def review_completed_prediction(project, settings):
 
 
 def run(project, settings, *, prior_intake=None):
+    if settings.get("provider") == "dot-dev-mailbox" and (
+            prior_intake is not None or (project / "dot-dev-mailbox").exists()):
+        raise _Stopped("DEV Dot 프로젝트는 새 실행만 허용하며 이전 호출을 재사용하지 않습니다.")
     state = dict(status="running", messages=[], turn=0, offer=False, tokens=0, waited_seconds=0,
                  error="", started=time(), ended=None)
     if prior_intake:
@@ -449,8 +546,13 @@ def run(project, settings, *, prior_intake=None):
     atomic_json(project / "state.json", state)
     try:
         meta = read_json(project / "meta.json")
-        session = _Session(project, meta, _transport(settings), state,
-                           allow_brief_effort=settings.get("allow_brief_effort", True))
+        transport = (_transport(settings, project=project, meta=meta)
+                     if settings.get("provider") == "dot-dev-mailbox" else _transport(settings))
+        if type(transport) is DotDevMailboxTransport:
+            session = _DotDevSession(project, meta, transport, state)
+        else:
+            session = _Session(project, meta, transport, state,
+                               allow_brief_effort=settings.get("allow_brief_effort", True))
         session.check_cancel()
         # Classify before partitioning and include these calls in the intake budget.
         intake_attempts = []

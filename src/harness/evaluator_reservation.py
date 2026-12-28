@@ -8,6 +8,7 @@ A reservation consumes permission before opening data, not proof that scoring ra
 """
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -168,6 +169,52 @@ class CustodyLedger:
             elif row[2:] != (status, result_sha256):
                 raise ValueError("Terminal evaluation outcome cannot change.")
         return self.state(frozen)
+
+
+    def _commit_verified_receipt(self, frozen, result_sha256):
+        """Publication-only recovery, after the host has verified its result checkpoint.
+
+        Never acquires or returns permission to evaluate. The trusted referee
+        must verify its frozen seal, local claim and immutable result digest
+        first. A matching already-committed digest is an idempotent recovery.
+        """
+        _digest(result_sha256)
+        expected = LedgerState("committed", result_sha256)
+        with self._transaction(True) as db:
+            row = self._read(db, frozen)
+            if row is None:
+                raise ValueError("No matching custody reservation.")
+            if row[2] == "reserved":
+                db.execute("UPDATE attempts SET status='committed',result=? WHERE family=?",
+                           (result_sha256, frozen.family))
+            elif row[2:] != ("committed", result_sha256):
+                raise ValueError("Terminal evaluation outcome cannot change.")
+        if self.state(frozen) != expected:
+            raise ValueError("Could not verify the committed evaluation result.")
+        return expected
+
+
+@dataclass(frozen=True)
+class CustodyContext:
+    """Trusted evaluator deployment input; never accept from a research role or upload.
+
+    Source identities/aliases come from the already reviewed source registry.
+    The evaluator host owns the existing pinned store, not the model designer.
+    """
+    ledger: CustodyLedger
+    family: str
+    edition: str
+    aliases: tuple[str, ...] = ()
+    holdout_alias_digests: tuple[str, ...] = ()
+
+    def __post_init__(self):
+        if not isinstance(self.ledger, CustodyLedger):
+            raise ValueError("An existing pinned evaluator ledger is required.")
+
+    def binding_sha256(self, frozen):
+        # Only an opaque hash goes into the referee's public result seal.
+        return sha256(("evaluator-custody-v1\0" + self.ledger.store_id + "\0" +
+                       _binding(frozen)).encode("utf-8")).hexdigest()
 
 
 def _binding(frozen):
