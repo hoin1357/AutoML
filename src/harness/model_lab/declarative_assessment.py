@@ -18,6 +18,7 @@ import stat
 
 from harness import _llm_json
 from harness._artifact_io import json_bytes, sha256, require_plain
+from harness.broker.codex_transport import CODEX_EFFORTS
 from harness.broker.injection_guard import validate_output
 from harness.broker.release import canonical_json
 from harness.contracts.common import canonical_sha256
@@ -29,6 +30,7 @@ from .declarative_dev import resolve_declarative_search_layout
 from .declarative_dev_evidence import measured_dev_rows
 from .declarative_final_choice import build_final_choice, build_freeze_choice, decode_assessment_choice
 from .declarative_final_plan import FinalPlanCompilation, decode_final_split_plan
+from .declarative_finish_evidence import verify_prospective_search_finish
 from .declarative_frozen import FrozenTrainingBinding, fit_frozen, predict_frozen, read_frozen_manifest
 from .declarative_partition import materialize_static_dev_partitions
 from .design_package import ExecutionContract, execution_contract_to_referee_recipe
@@ -153,6 +155,34 @@ def _selected_entry(state, ident, *, is_baseline):
     return entry
 
 
+def _verified_finish(state, *, request_json, response_json, diagnostic_json,
+                     expected_host_authority_sha256, expected_model, expected_effort):
+    """Actual prospective mailbox runs must carry their exact finish evidence.
+
+    Hand-built unit fixtures have no prospective mailbox markers and must not
+    claim relay evidence; this separation is not production authorization.
+    """
+    evidence = (request_json, response_json, diagnostic_json, expected_host_authority_sha256,
+                expected_model, expected_effort)
+    if state.get("prospective_assessment_search") is not True:
+        if ("prospective_assessment_search" in state or "search_finish_receipt" in state
+                or "assessment_host_authority" in state["binding"]
+                or state.get("stop_reason") == "finish_search_for_assessment"
+                or any(value is not None for value in evidence)):
+            raise ValueError("Prospective relay evidence cannot be downgraded to a scripted fixture.")
+        return None
+    if (any(value is None for value in evidence) or type(expected_model) is not str
+            or expected_model.lower().startswith("sk-") or expected_model == "codex-default"
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", expected_model)
+            or type(expected_effort) is not str or expected_effort not in CODEX_EFFORTS):
+        raise ValueError("Require exact prospective Search finish relay records and trusted host/model/effort pin.")
+    _digest(expected_host_authority_sha256)
+    return verify_prospective_search_finish(state=state, request_json=request_json,
+        response_json=response_json, diagnostic_json=diagnostic_json,
+        expected_host_authority_sha256=expected_host_authority_sha256,
+        expected_model=expected_model, expected_effort=expected_effort)
+
+
 def _verified_custody(custody, confirmation_ledger, holdout_path):
     if (type(custody) is not CustodyContext or type(custody.ledger) is not CustodyLedger
             or type(confirmation_ledger) is not CustodyLedger or os.name != "posix"
@@ -182,7 +212,10 @@ class FixtureAssessmentCoordinator:
 
     def __init__(self, *, compilation: FinalPlanCompilation, plan_receipt_sha256: str,
                  search_state: dict, search_state_sha256: str, development_csv: bytes,
-                 custody: CustodyContext, confirmation_ledger: CustodyLedger, holdout_path, output_dir):
+                 custody: CustodyContext, confirmation_ledger: CustodyLedger, holdout_path, output_dir,
+                 finish_request_json: bytes | None = None, finish_response_json: bytes | None = None,
+                 finish_diagnostic_json: bytes | None = None, expected_host_authority_sha256: str | None = None,
+                 expected_model: str | None = None, expected_effort: str | None = None):
         if type(development_csv) is not bytes:
             raise ValueError("Require admitted immutable synthetic development CSV bytes.")
         # Reject non-fixture or wrong-store requests before interpreting even
@@ -192,6 +225,10 @@ class FixtureAssessmentCoordinator:
         state, measured, layout = _verified_search(search_state, search_state_sha256,
             compilation=compilation, contract=contract, recipe=recipe, development_csv=development_csv,
             plan_receipt_sha256=plan_receipt_sha256)
+        finish_digest = _verified_finish(state, request_json=finish_request_json,
+            response_json=finish_response_json, diagnostic_json=finish_diagnostic_json,
+            expected_host_authority_sha256=expected_host_authority_sha256,
+            expected_model=expected_model, expected_effort=expected_effort)
         output = Path(output_dir).absolute()
         if not stat.S_ISDIR(require_plain(output.parent).st_mode):
             raise ValueError("Require an existing plain private fixture parent directory.")
@@ -199,6 +236,7 @@ class FixtureAssessmentCoordinator:
         self._phase = "search_completed_for_assessment"
         self._plan_digest, self._authority = compilation.plan_sha256, compilation.authority_sha256
         self._plan_receipt, self._search_pin = plan_receipt_sha256, search_state_sha256
+        self._finish_digest = finish_digest
         self._state, self._measured, self._layout = state, measured, layout
         self._recipe_doc, self._recipe = recipe_doc, recipe
         self._recipe_bytes, self._development = json_bytes(recipe_doc), development_csv
@@ -217,6 +255,10 @@ class FixtureAssessmentCoordinator:
             "search_state_sha256": self._search_pin, "recipe_sha256": canonical_sha256(recipe_doc),
             "contract_sha256": state["binding"]["contract"], "engine_sha256": state["binding"]["engine"],
             "baseline_plan_sha256": self._baseline_plan_digest,
+            **({"prospective_search_finish_sha256": finish_digest,
+                "assessment_host_authority_sha256": expected_host_authority_sha256,
+                "requested_model": expected_model, "requested_effort": expected_effort}
+               if finish_digest is not None else {}),
         }))
         _write_once(output / "plan.json", json_bytes(plan.model_dump(mode="json")))
         if baseline is not None:
@@ -234,9 +276,16 @@ class FixtureAssessmentCoordinator:
 
     def freeze_packet(self):
         self._require_phase("search_completed_for_assessment")
-        return build_freeze_choice(self._state, authority_sha256=self._authority,
+        packet = build_freeze_choice(self._state, authority_sha256=self._authority,
             recipe_sha256=canonical_sha256(self._recipe_doc),
             comparison_rule_id=self._baseline_plan["rule_id"] if self._baseline_plan else None)
+        # The app decision packet itself now commits to the admitted relay
+        # finish, not just the measured Search state. No relay logs enter the role.
+        if self._finish_digest is not None:
+            packet = replace(packet, choice_binding_sha256=canonical_sha256({
+                "search_choice_binding_sha256": packet.choice_binding_sha256,
+                "prospective_search_finish_sha256": self._finish_digest}))
+        return packet
 
     def _accept(self, packet, raw_response, request_sha256, name):
         if packet.digest() != _digest(request_sha256):
@@ -274,7 +323,8 @@ class FixtureAssessmentCoordinator:
         model_decision = {"plan_receipt_sha256": self._plan_receipt,
             "plan_sha256": self._plan_digest, "search_state_sha256": self._search_pin,
             "choice_receipt_sha256": canonical_sha256(receipt),
-            "selected_measurement_sha256": model_entry["measurement_sha256"]}
+            "selected_measurement_sha256": model_entry["measurement_sha256"],
+            **({"prospective_search_finish_sha256": self._finish_digest} if self._finish_digest is not None else {})}
         freeze_digest = canonical_sha256(model_decision)
         binding = FrozenTrainingBinding(part["source_sha256"], part["training_sha256"], part["recipe_sha256"],
             referee._engine_digest(), model_entry["binding"]["spec_sha256"], freeze_digest, part["class_order_sha256"])
@@ -286,7 +336,8 @@ class FixtureAssessmentCoordinator:
                 "plan_receipt_sha256": self._plan_receipt, "search_state_sha256": self._search_pin,
                 "freeze_choice_receipt_sha256": canonical_sha256(receipt),
                 "selected_baseline_id": self._baseline_id,
-                "selected_baseline_measurement_sha256": baseline_entry["measurement_sha256"]}
+                "selected_baseline_measurement_sha256": baseline_entry["measurement_sha256"],
+                **({"prospective_search_finish_sha256": self._finish_digest} if self._finish_digest is not None else {})}
             baseline_digest = canonical_sha256(baseline_selection)
             self._baseline = freeze_target_baseline(self._baseline_plan["rule_id"], baseline_digest,
                 partitions.training_csv, self._recipe_bytes, binding)

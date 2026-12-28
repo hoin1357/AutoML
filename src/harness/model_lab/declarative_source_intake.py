@@ -13,13 +13,14 @@ import io
 import os
 from pathlib import Path
 import stat
+from tempfile import NamedTemporaryFile
 from urllib.parse import urlsplit
 from urllib.request import Request, HTTPRedirectHandler, build_opener
 
 from harness.contracts.common import canonical_sha256
 from harness.source_intake_reservation import ApprovedSource, SourceIntakeLedger
 from harness._artifact_io import require_plain
-from .declarative_source_vault import seal_source
+from .declarative_source_vault import seal_source, verify_vault_available
 
 _MAX_BYTES = 16 * 1024 * 1024
 _MAX_ROWS = 20_000
@@ -113,6 +114,18 @@ def _store_sealed(path, artifact):
         raise ValueError("Sealed source readback does not match the produced artifact.")
 
 
+def _preflight_destination(parent):
+    # Verify storage durability on disposable invented bytes, not held input.
+    with NamedTemporaryFile(dir=parent, prefix=".intake-preflight-") as stream:
+        stream.write(b"assessment-intake-preflight-only")
+        stream.flush(); os.fsync(stream.fileno()); stream.seek(0)
+        if stream.read() != b"assessment-intake-preflight-only":
+            raise ValueError("Evaluator storage preflight failed.")
+    fd = os.open(parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try: os.fsync(fd)
+    finally: os.close(fd)
+
+
 def acquire_approved_source(*, source: ApprovedSource, pinned_source_binding_sha256: str,
                             normalization: NormalizationPlan, intake_ledger: SourceIntakeLedger,
                             pinned_store_id: str, approved_publisher_host: str, evaluator_key: bytes,
@@ -136,6 +149,10 @@ def acquire_approved_source(*, source: ApprovedSource, pinned_source_binding_sha
     try: path.lstat()
     except FileNotFoundError: pass
     else: raise ValueError("Sealed destination already exists.")
+    # Dependency and storage readiness must be checked before consuming a
+    # one-use source intake, using disposable invented bytes only.
+    verify_vault_available(evaluator_key)
+    _preflight_destination(path.parent)
     # No protected body access is possible above this verified commit.
     attempt = intake_ledger.reserve(source)
     try:

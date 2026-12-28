@@ -172,12 +172,30 @@ def test_descriptor_parquet_not_supported_without_read(admitted, tmp_path, monke
         partitioner.partition_dataset(data.with_suffix(".parquet"), tmp_path / "research", **_options(store, receipt))
 
 
+def test_descriptor_does_not_infer_clock_or_split_from_date_like_values(admitted, tmp_path, monkeypatch):
+    data, store, receipt = admitted
+    train = b"label,irrelevant_date,x,y\r\nA,2024-01-01,1,10\r\nB,2024-01-02,2,20\r\n"
+    data.write_bytes(train)
+    opts = _options(store, receipt)
+    with monkeypatch.context() as patch:
+        patch.setattr(partitioner, "read_artifact_bytes", lambda *a, **k: pytest.fail("unregistered semantics read TRAIN"))
+        with pytest.raises(ValueError, match="explicit registered split mode"):
+            partitioner.partition_dataset(data, tmp_path / "unregistered", **{**opts, "split_mode": None})
+        with pytest.raises(ValueError, match="explicit split clock, origin"):
+            partitioner.partition_dataset(data, tmp_path / "missing-origin", **{**opts,
+                "split_mode": "chronological", "time_column": "irrelevant_date", "holdout_start": "2024-02-01"})
+    part = partitioner.partition_dataset(data, tmp_path / "static", **opts)
+    assert part.time_column is None and part.holdout_start is None
+    assert part.metadata["strategy"] == "kfold"
+    assert part.development_path.read_bytes() == train
+
+
 def test_descriptor_chronological_requires_mature_full_train(admitted, tmp_path):
     data, store, receipt = admitted
     train = b"date,y\r\n2024-01-01,10\r\n2024-01-02,20\r\n"
     data.write_bytes(train)
     opts = {**_options(store, receipt), "split_mode": "chronological", "time_column": "date",
-            "target_maturity_days": 0, "target": "y"}
+            "origin_column": "date", "target_maturity_days": 0, "target": "y"}
     with pytest.raises(ValueError, match="registered holdout_start"):
         partitioner.partition_dataset(data, tmp_path / "missing-cutoff", **opts)
     with pytest.raises(ValueError, match="partitioned and mature"):

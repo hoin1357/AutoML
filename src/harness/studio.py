@@ -27,7 +27,7 @@ import psutil
 from fastapi import FastAPI, HTTPException, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
 
 from . import _dashboard, studio_desktop as desktop, studio_lifecycle as lifecycle
 from ._append_ledger import ledger_lock
@@ -72,6 +72,34 @@ class Start(BaseModel):
     public_research: bool = Field(default=False, strict=True)
     search_only: bool = Field(default=False, strict=True)
     dot_dev: DotDevStart | None = None
+    assessment_handle: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$", strict=True)
+
+    @model_validator(mode="before")
+    @classmethod
+    def assessment_consent_is_explicit(cls, value):
+        if isinstance(value, dict) and value.get("assessment_handle") is not None and type(value.get("consent")) is not bool:
+            raise ValueError("Prospective assessment requires an explicit consent value.")
+        return value
+
+
+def assessment_scope_sha256(message: str, research_mode: str) -> str:
+    """Canonical browser goal to match a separately approved host scope.
+
+    Display name is not research authority. Never accept a caller-provided
+    digest in place of the independently approved actual goal and mode.
+    """
+    from .contracts.common import canonical_sha256
+    if (type(message) is not str or not message.strip() or type(research_mode) is not str
+            or research_mode not in {"guided", "team", "legacy"}):
+        raise ValueError("Invalid prospective assessment scope.")
+    return canonical_sha256({"schema_version": "studio-assessment-scope.v1", "goal": message.strip(),
+                             "research_mode": research_mode})
+
+
+def _is_assessment(meta):
+    return (meta.get("assessment_mode") is True
+            or meta.get("execution_kind") == "trusted_declarative_assessment"
+            or meta.get("provider") == "dot-assessment-research-mailbox")
 
 
 def _dot_dev_settings(body: Start, profile: dict):
@@ -276,7 +304,7 @@ def _registered_study(folder, prefix):
 def _consultation_checkpoint(folder, meta, state):
     """Resume a verified interview or restart accepted research before confirmation."""
     from .studio_grouped_preview import INTENT, BOUND, FROZEN
-    if meta.get("dev_only") is True or meta.get("provider") == "dot-dev-mailbox":
+    if _is_assessment(meta) or meta.get("dev_only") is True or meta.get("provider") == "dot-dev-mailbox":
         return None
     if any((folder / marker).exists() for marker in (INTENT, BOUND, FROZEN)):
         return None
@@ -579,8 +607,49 @@ def _column_coverage(path, modified_ns):
     return {"rows": rows, "columns": len(columns), "missing": missing}
 
 
+def _assessment_details(meta, state):
+    """Admission-only view: never publish a claim, vault path, or alleged score.
+
+    No verified assessment worker/report integration exists yet. A runner's
+    own assertion or file name is not a verified evaluator result. Do not
+    read unverified report/prediction artifacts or merge private worker state.
+    """
+    worker_status = state.get("status", "failed")
+    if type(worker_status) is not str or worker_status not in {"running", "waiting", "completed", "failed", "cancelled"}:
+        worker_status = "failed"
+    # The legacy UI's completed status means the study is complete. Keep an
+    # unverified terminal worker separate; its own completed flag is not proof.
+    status = "failed" if worker_status == "completed" else worker_status
+    assessment_status = {"completed": "worker_ended_unverified", "failed": "launch_or_worker_failed",
+                         "cancelled": "cancelled_unverified"}.get(worker_status, "admitted_pending_verification")
+    public = {name: meta[name] for name in ("id", "name", "filename", "message", "created", "research_mode", "model",
+        "effort", "max_calls", "max_seconds", "max_response_bytes", "final_capable") if name in meta}
+    profile = meta.get("profile", {})
+    public["profile"] = {name: profile[name] for name in ("id", "filename", "columns", "rows", "warnings", "dates", "ids")
+                         if name in profile}
+    # All messages shown at this seam are browser-owned input, not unverified
+    # worker output. A future verified runner will project approved role turns.
+    goal = public.get("message", "")
+    return {**public, "provider": "dot-assessment-research-mailbox", "execution_kind": "trusted_declarative_assessment",
+            "assessment_mode": True, "assessment_status": assessment_status, "worker_status": worker_status,
+            "assessment_verified": False, "official_evaluation_authorized": False,
+            "provider_verified": False, "usage_available": False, "usage_missing": True,
+            "usage_accounting": "unknown", "tokens": 0, "total_tokens": None, "known_provider_tokens": 0,
+            "provider_cost": None, "cost": None, "max_tokens": None, "input_price": None, "output_price": None,
+            "status": status, "messages": [{"role": "user", "text": goal}] if goal else [], "turn": 0, "offer": False,
+            "error": ("실행은 끝났지만 검증된 평가 결과는 아직 없습니다." if worker_status == "completed" else
+                      "평가 작업을 시작하거나 확인하지 못했습니다. 이미 사용한 실행 권한은 다시 쓰지 않아요." if status == "failed" else ""),
+            "progress": {"status": status, "stages": {}}, "report": False, "can_predict": False,
+            "evaluation_attempt": None, "can_review_prediction": False, "prediction_guidance": None,
+            "reference_only": False, "can_forecast": False, "public_research_summary": None, "can_resume": False,
+            "resume_research": False, "resume_design": False, "can_skip_comparisons": False,
+            "coverage": None, "experiments": [], "predictions": [], "reasoning_effort_policy": "as_selected"}
+
+
 def _details(folder):
     meta, state = _status(folder)
+    if _is_assessment(meta):
+        return _assessment_details(meta, state)
     run = folder / "run"
     summary = _get(run / "pipeline_summary.json", None)
     interrupted = state["status"] == "failed" and (summary or {}).get("status") == "running"
@@ -660,7 +729,7 @@ _RECOVERY_ERRORS = (OSError, psutil.Error, ArtifactIntegrityError, ValueError, K
 def _finish_interrupted_report(folder):
     """Redeem only a durable result. No consultation, fit, evaluation or remote calls here."""
     meta = read_json(folder / "meta.json")
-    if meta.get("dev_only") is True or meta.get("provider") == "dot-dev-mailbox":
+    if _is_assessment(meta) or meta.get("dev_only") is True or meta.get("provider") == "dot-dev-mailbox":
         return False
     state = _get(folder / "state.json", {})
     if (meta.get("resume_contract") != lifecycle.resume_contract()
@@ -715,6 +784,8 @@ class RunSupervisor:
                 meta = read_json(folder / "meta.json")
                 if meta.get("id") != folder.name or meta.get("resume_contract") != lifecycle.resume_contract():
                     continue
+                if _is_assessment(meta):
+                    continue  # Assessment needs a separately verified recovery receiver.
                 with ledger_lock(folder / "supervisor"):
                     lifecycle.reconcile_restart(folder)
                     state = _get(folder / "state.json", {})
@@ -745,6 +816,8 @@ class RunSupervisor:
                         if (process := _process(folder)) is not None:
                             # A Windows launcher may exit before its registered Python child.
                             continue
+                        if _is_assessment(read_json(folder / "meta.json")):
+                            return  # Never enter ordinary recovery for a consumed host claim.
                         lifecycle.reconcile_restart(folder)
                         if (lifecycle.worker_ref(folder).get("generation") != generation
                                 or _finish_interrupted_report(folder)):
@@ -775,7 +848,7 @@ class RunSupervisor:
             data = read(folder)
             if generation == self.watching.get(folder.name):
                 break
-        if generation and data["status"] == "failed":
+        if generation and data["status"] == "failed" and not _is_assessment(read_json(folder / "meta.json")):
             data.update(status="recovering", running=True, error="", offer=False, can_resume=False)
         return data
 
@@ -783,7 +856,12 @@ class RunSupervisor:
         return self.visible(folder, _details)
 
 
-def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None):
+def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
+               assessment_registry=None, assessment_launcher=None):
+    # No default host or evaluator: CLI, native and ordinary DEV launch have
+    # no assessment authority. Only a trusted host explicitly injecting both
+    # dependencies can claim a handle. The callback owns registration of the
+    # worker generation before releasing its private launch capability.
     root = root or project_root()
     web = root / "web" / "public"
     storage.mkdir(parents=True, exist_ok=True)
@@ -991,20 +1069,101 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None)
             with suppress(OSError, KeyError, ValueError):
                 meta = read_json(folder / "meta.json")
                 state = supervisor.visible(folder, lambda project: _status(project)[1])
+                public_status = _assessment_details(meta, state)["status"] if _is_assessment(meta) else state["status"]
                 items.append({"id": folder.name, "name": meta["name"], "created": meta["created"],
-                              "status": state["status"]})
+                              "status": public_status})
         return sorted(items, key=lambda r: r["created"], reverse=True)
 
     supervisor = RunSupervisor(lock, in_use, conn.settings, projects)
     supervisor.reattach(storage)
+
+    def start_assessment(body: Start, draft, profile):
+        """Claim one exact normalized draft and pass the private ticket only to the host launcher."""
+        from .assessment_host import AssessmentHostRegistry, ClaimedAssessmentHost
+        # Never allow browser controls to override a prospective host scope.
+        if (type(assessment_registry) is not AssessmentHostRegistry or not callable(assessment_launcher)
+                or body.dot_dev is not None or body.search_only or body.public_research
+                or body.options is not None or any(value is not None for value in (
+                    body.max_tokens, body.max_seconds, body.input_price, body.output_price))
+                or profile.get("id") != body.draft or profile.get("tables")
+                or profile.get("local_parquet_inspection") or _draft_data(profile) != "input.csv"):
+            raise HTTPException(409, "이 평가 작업은 별도로 승인된 연결과 단일 개발 CSV가 필요합니다.")
+        folder = storage / body.draft  # Studio project identity equals its draft identity.
+        if folder.exists() or any(p["status"] in ("running", "recovering") for p in projects()):
+            raise HTTPException(409, "다른 작업이 처리 중이거나 프로젝트가 이미 있습니다.")
+        try:
+            require_plain(draft)
+            data, = _input_files(draft, profile)
+            # Studio has retained the normalized staged CSV, not the raw
+            # original upload. Both registered digests must match these exact
+            # immutable bytes; different raw/transform bindings fail closed.
+            content = read_artifact_bytes(data, limit=16 * 1024 * 1024)
+            claim = assessment_registry.claim(body.assessment_handle, draft_id=body.draft, project_id=body.draft,
+                upload_bytes=content, development_bytes=content,
+                approved_scope_sha256=assessment_scope_sha256(body.message, body.research_mode))
+            if type(claim) is not ClaimedAssessmentHost:
+                raise ValueError("Invalid host launch ticket.")
+        except Exception:
+            # Host errors may contain private source/store information. An
+            # uncertain registry commit remains spent; never retry or fallback.
+            raise HTTPException(409, "승인된 평가 작업과 입력 자료 또는 실행 범위를 확인할 수 없습니다.") from None
+        authority = claim.authority
+        # Claim is durable at this point. Preserve draft on failure and never
+        # rerun the handle. Store only the public capability description; no
+        # handle, claim ID, vault/key/path, private receipt or authority object.
+        meta = {"id": folder.name, "name": body.name.strip(), "filename": profile["filename"],
+                "message": body.message.strip(), "profile": profile, "created": time.time(),
+                "resume_contract": lifecycle.resume_contract(), "research_mode": body.research_mode,
+                "model": authority.model, "effort": authority.effort, "provider": "dot-assessment-research-mailbox",
+                "execution_kind": "trusted_declarative_assessment", "assessment_mode": True,
+                "max_calls": authority.max_calls, "max_seconds": authority.max_seconds,
+                "max_response_bytes": authority.max_response_bytes, "final_capable": authority.final_capable,
+                "provider_verified": False, "usage_available": False, "official_evaluation_authorized": False,
+                "reasoning_effort_policy": "as_selected"}
+        generation = uuid.uuid4().hex
+        try:
+            folder.mkdir(mode=0o700)
+            write_atomic_bytes(folder / "input.csv", content)
+            if read_artifact_bytes(folder / "input.csv", limit=16 * 1024 * 1024) != content:
+                raise ValueError("Claimed normalized data changed during staging.")
+            _save(folder / "meta.json", meta)
+            _save(folder / "state.json", {"status": "running", "messages": [], "tokens": 0, "turn": 0,
+                                          "offer": False, "generation": generation, "usage_missing": True})
+            # An external mutation must not be discarded as the approved draft.
+            if read_artifact_bytes(data, limit=16 * 1024 * 1024) != content:
+                raise ValueError("Draft changed after the host claim.")
+            _discard_draft(draft)
+            with ledger_lock(folder / "supervisor"):
+                process = assessment_launcher(folder, claim, generation)
+                ref = lifecycle.worker_ref(folder)
+                if (not callable(getattr(process, "wait", None)) or type(getattr(process, "pid", None)) is not int
+                        or ref.get("pid") != process.pid or ref.get("generation") != generation
+                        or type(ref.get("born")) not in (int, float) or not 0 < ref["born"] or not math.isfinite(ref["born"])):
+                    raise ValueError("Assessment launcher did not register the exact generation.")
+                supervisor.watch(folder, process)
+        except Exception:
+            # No automatic retry even if the host launch outcome is unknown.
+            # If staging did produce a project, retain the facts and request
+            # cooperative cancellation; otherwise return a sanitized failure.
+            if not (folder / "meta.json").is_file():
+                raise HTTPException(409, "평가 실행 권한이 사용되었지만 프로젝트를 준비하지 못했습니다.") from None
+            with suppress(OSError):
+                (folder / "cancel").touch()
+            _save(folder / "state.json", {"status": "failed", "messages": [], "turn": 0, "tokens": 0,
+                                          "offer": False, "usage_missing": True, "generation": generation})
+        return supervisor.details(folder)
 
     @app.post("/api/projects")
     def start(body: Start):
         if not body.consent or not body.message.strip() or not body.name.strip():
             raise HTTPException(400, "분석 목표와 프로젝트 이름을 입력하고 전송 범위를 확인하세요.")
         with lock:
+            if body.assessment_handle is not None and (assessment_registry is None or assessment_launcher is None):
+                raise HTTPException(409, "별도로 승인된 평가 연결이 아직 준비되지 않았습니다.")
             draft = _checked(drafts, body.draft)
             profile = read_json(draft / "profile.json")
+            if body.assessment_handle is not None:
+                return start_assessment(body, draft, profile)
             if "local_parquet_inspection" in profile:
                 from .studio_native_parquet import _CHECK_MESSAGE
 
@@ -1080,7 +1239,9 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None)
     def reply(ident: str, body: Reply):
         folder = _checked(storage, ident)
         with lock:
-            _, state = _status(folder)
+            meta, state = _status(folder)
+            if _is_assessment(meta):
+                raise HTTPException(409, "검증된 평가 상담 연결을 아직 사용할 수 없습니다.")
             answer = {"text": body.text.strip()}
             if state["status"] != "waiting" or body.turn != state["turn"] or not answer["text"]:
                 raise HTTPException(409, "이미 답한 질문이거나 빈 답변입니다. 최신 질문을 확인하세요.")
@@ -1124,6 +1285,8 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None)
     def resume(ident: str, skip_remaining_comparisons: bool = False):
         with lock:
             folder = _checked(storage, ident)
+            if _is_assessment(read_json(folder / "meta.json")):
+                raise HTTPException(409, "이미 사용된 평가 실행 권한은 재개하거나 다시 실행하지 않아요.")
             if (folder / "cancel").exists() and _process(folder):
                 raise HTTPException(409, "이전 연구를 중단하고 있어요. 잠시 후 다시 시도하세요.")
             if ident in in_use or any(p["status"] in ("running", "recovering") for p in projects()):
@@ -1142,6 +1305,8 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None)
 
     def copy_for_retry(folder):
         meta, state = _status(folder)
+        if _is_assessment(meta):
+            raise HTTPException(409, "이미 사용된 평가 실행 권한은 재시도하거나 복제하지 않아요.")
         if meta.get("dev_only") is True or meta.get("provider") == "dot-dev-mailbox":
             raise HTTPException(409, "Dot DEV 응답 확인 기록은 재시도하거나 복제하지 않아요.")
         if state["status"] not in ("failed", "cancelled"):

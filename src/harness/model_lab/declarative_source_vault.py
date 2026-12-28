@@ -51,6 +51,16 @@ def _cipher(key):
     return AESGCM(key)
 
 
+def verify_vault_available(key: bytes) -> None:
+    """Test crypto availability with invented bytes before any real reservation."""
+    cipher = _cipher(key)
+    nonce = secrets.token_bytes(12)
+    marker = b"assessment-vault-preflight-only"
+    encoded = cipher.encrypt(nonce, marker, _MAGIC)
+    if cipher.decrypt(nonce, encoded, _MAGIC) != marker:
+        raise ValueError("Authenticated source vault preflight failed.")
+
+
 def _bounded(data):
     if type(data) is not bytes or not 0 < len(data) <= _MAX_SOURCE_BYTES:
         raise ValueError("Expected bounded immutable source bytes.")

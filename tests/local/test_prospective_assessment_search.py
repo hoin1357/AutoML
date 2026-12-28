@@ -66,5 +66,15 @@ def test_prospective_search_bound_before_first_role_and_finish_not_eval(tmp_path
     assert state["selected_bundle_id"] is None and state["search_finish_receipt"]["official_access_authorized"] is False
     packet=build_freeze_choice(state,authority_sha256=compilation.authority_sha256,recipe_sha256=canonical_sha256(compilation.recipe),comparison_rule_id="constant_median")
     assert "freeze_for_confirmation" in packet.available_actions
+    from harness.model_lab.declarative_finish_evidence import verify_prospective_search_finish
+    finish_folder=next(p.parent for p in mailbox.glob("*/response.json") if json.loads(json.loads(p.read_bytes())["raw_response"])["action"]=="finish_search_for_assessment")
+    evidence={"state":state,"request_json":(finish_folder/"request.json").read_bytes(),
+        "response_json":(finish_folder/"response.json").read_bytes(),"diagnostic_json":(finish_folder/"diagnostic.json").read_bytes(),
+        "expected_host_authority_sha256":host,"expected_model":"gpt-6.2-astra","expected_effort":"ultra"}
+    assert len(verify_prospective_search_finish(**evidence))==64
+    from copy import deepcopy
+    altered=deepcopy(state);altered.pop("search_finish_receipt")
+    with pytest.raises(ValueError):verify_prospective_search_finish(**(evidence|{"state":altered}))
+    with pytest.raises(ValueError):verify_prospective_search_finish(**(evidence|{"expected_host_authority_sha256":"d"*64}))
     assert "finish_search_for_assessment" not in declarative_dev_schema()["properties"]["action"]["enum"]
     with pytest.raises(ValueError):decode_declarative_dev_turn(replies[-1])

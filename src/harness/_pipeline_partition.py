@@ -370,6 +370,13 @@ def partition_dataset(
                 or holdout_sha256 != external_holdout_receipt.normalized_sha256):
             raise ValueError("Descriptor-only external Holdout requires an exact normalized digest, receipt and pinned existing ledger; no path.")
         receipt_sha256 = external_holdout_ledger.verify_receipt(external_holdout_receipt)
+        # Descriptor-only admission must never infer timing/split semantics
+        # from TRAIN data. The trusted caller supplies the registered role
+        # decision; no date-like values or arbitrary names choose a split.
+        if split_mode not in {"chronological", *_STATIC_MODES}:
+            raise ValueError("Descriptor-only external Holdout requires an explicit registered split mode.")
+        if split_mode == "chronological" and (not time_column or not origin_column or not holdout_start):
+            raise ValueError("Descriptor-only chronological Holdout requires explicit split clock, origin and registered holdout_start.")
         if duplicate_group_columns is not None:
             raise ValueError("Descriptor-only external Holdout cannot transform duplicate-group partitions.")
     if defer_external_holdout and holdout_path is not None:

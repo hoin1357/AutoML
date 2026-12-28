@@ -1,0 +1,333 @@
+"""Host-owned fixture-only sealed final receiver; not a production route.
+
+The trusted host independently authenticates the prospective study, exact
+frozen candidate and actual prefinal relay files, and pins the binding before
+calling. Hash matching cannot establish provider authentication or operator
+authority. Keys and the sealed artifact belong to an evaluator, not a role or
+research workspace. Never copy/reset the pinned stores. Only this receiver's
+final reservation permits its one decryption; no plaintext Holdout file exists
+on this path. Physical isolation and durable remote custody remain prerequisites.
+"""
+from dataclasses import asdict, dataclass, replace
+import json
+import math
+import os
+from pathlib import Path
+import re
+import stat
+from tempfile import mkstemp
+
+import pandas as pd
+
+from harness import _llm_json
+from harness._artifact_io import json_bytes, require_plain, sha256
+from harness.broker.codex_transport import CODEX_EFFORTS, _prompt_message
+from harness.broker.injection_guard import validate_output
+from harness.broker.release import canonical_json
+from harness.broker.transport import wire_schema_json
+from harness.contracts.common import canonical_sha256
+from harness.evaluator_reservation import CustodyContext, FrozenEvaluation, LedgerState
+from harness.source_intake_reservation import SourceIntakeLedger, SourceIntakeReceipt
+from harness._pipeline_partition import _validate_deferred_external
+from . import declarative_judge as judge, declarative_source_vault as vault
+from .declarative_dev import MAX_DATA_BYTES, _numeric
+from .declarative_final_choice import build_final_choice, decode_assessment_choice
+from .declarative_frozen import _read_csv, predict_frozen
+from .declarative_partition import materialize_static_dev_partitions
+from .declarative_baseline import predict_target_baseline
+from ._referee_data import prepare_frame
+from ._referee_metrics import score_objective
+
+_SCHEMA = "sealed-synthetic-final-binding.v1"
+_RESULT_SCHEMA = "sealed-synthetic-final-receipt.v1"
+_MAX_SEALED_BYTES = 2 * MAX_DATA_BYTES + 8192
+
+
+def _digest(value):
+    if type(value) is not str or not re.fullmatch(r"[0-9a-f]{64}", value):
+        raise ValueError("Require an exact pinned SHA-256 digest.")
+    return value
+
+
+@dataclass(frozen=True)
+class PrefinalRelayEvidence:
+    """Exact immutable app relay files, previously authenticated by the host."""
+    request_json: bytes
+    response_json: bytes
+    diagnostic_json: bytes
+
+    def __post_init__(self):
+        for raw, limit in ((self.request_json, 2_000_000), (self.response_json, 32768), (self.diagnostic_json, 16384)):
+            if type(raw) is not bytes or not 0 < len(raw) <= limit:
+                raise ValueError("Require bounded immutable prefinal relay evidence.")
+
+    def digest(self):
+        return canonical_sha256({"request_file_sha256": sha256(self.request_json),
+            "response_file_sha256": sha256(self.response_json), "diagnostic_file_sha256": sha256(self.diagnostic_json)})
+
+
+@dataclass(frozen=True)
+class SealedFixtureFinalBinding:
+    """Separate host pin that includes the actual post-Confirmation choice."""
+    manifest_sha256: str
+    intake_receipt_sha256: str
+    intake_store_id: str
+    partition_receipt_sha256: str
+    confirmation_receipt_sha256: str
+    authority_sha256: str
+    candidate_id: str
+    baseline_id: str | None
+    prefinal_request_sha256: str
+    prefinal_choice_sha256: str
+    prefinal_relay_evidence_sha256: str
+    requested_model: str
+    requested_effort: str
+
+    def __post_init__(self):
+        for name in ("manifest_sha256", "intake_receipt_sha256", "partition_receipt_sha256",
+                     "confirmation_receipt_sha256", "authority_sha256", "prefinal_request_sha256",
+                     "prefinal_choice_sha256", "prefinal_relay_evidence_sha256"):
+            _digest(getattr(self, name))
+        judge._store_pin(self.intake_store_id)
+        if (type(self.candidate_id) is not str or not re.fullmatch(r"decl-[0-9a-f]{24}", self.candidate_id)
+                or (self.baseline_id is not None and (type(self.baseline_id) is not str
+                    or not re.fullmatch(r"decl-[0-9a-f]{24}", self.baseline_id) or self.baseline_id == self.candidate_id))
+                or type(self.requested_model) is not str or self.requested_model.lower().startswith("sk-")
+                or self.requested_model.lower() == "codex-default"
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", self.requested_model)
+                or type(self.requested_effort) is not str or self.requested_effort not in CODEX_EFFORTS):
+            raise ValueError("Require the exact prefinal role identity and selected research configuration.")
+
+    def digest(self):
+        return canonical_sha256({"schema_version": _SCHEMA, "fixture_only": True, **asdict(self)})
+
+    def frozen(self, manifest):
+        if type(manifest) is not judge.SyntheticJudgeManifest or manifest.digest() != self.manifest_sha256:
+            raise ValueError("Sealed final binding requires the exact synthetic frozen model manifest.")
+        return FrozenEvaluation(manifest.family, manifest.edition, manifest.aliases, manifest.holdout_sha256,
+            self.digest(), manifest.recipe_file_sha256, manifest.binding.experiment_sha256,
+            manifest.model_sha256, manifest.holdout_alias_digests)
+
+
+def build_sealed_fixture_final_packet(*, manifest, confirmation, confirmation_receipt_sha256,
+                                     authority_sha256, candidate_id, baseline_id):
+    """Build the same aggregate-only choice packet; host verifies Confirmation first."""
+    packet = build_final_choice(authority_sha256=authority_sha256, frozen_manifest_sha256=manifest.digest(),
+        confirmation_receipt_sha256=confirmation_receipt_sha256, candidate_id=candidate_id,
+        confirmation_passed=confirmation["confirmation_passed"], baseline_id=baseline_id)
+    payload = json.loads(packet.role_context.messages[1][1])
+    payload["confirmation_measurement"] = {name: confirmation[name] for name in
+        ("metric_id", "rows", "score", "baseline_rule_id", "baseline_score", "baseline_gain",
+         "baseline_gain_passed") if name in confirmation}
+    validate_output(payload, packet.role_context.messages[0][1])
+    context = replace(packet.role_context,
+        messages=(packet.role_context.messages[0], ("user", canonical_json(payload))))
+    return replace(packet, role_context=context)
+
+
+def _verified_prefinal(binding, relay, packet):
+    if (type(relay) is not PrefinalRelayEvidence or relay.digest() != binding.prefinal_relay_evidence_sha256
+            or packet.digest() != binding.prefinal_request_sha256):
+        raise ValueError("Require exact approved prefinal packet and actual host relay evidence.")
+    request, response, diagnostic = map(_llm_json.loads,
+        (relay.request_json, relay.response_json, relay.diagnostic_json))
+    if type(request) is not dict or type(response) is not dict or type(diagnostic) is not dict:
+        raise ValueError("Invalid prefinal relay evidence.")
+    request_id = request.get("request_id")
+    if type(request_id) is not str or not re.fullmatch(r"[0-9a-f]{32}", request_id):
+        raise ValueError("Require an actual admitted relay request identity.")
+    context = packet.role_context
+    prompt = "\n\n".join(_prompt_message(role, text, context.schema_name) for role, text in context.messages)
+    schema = wire_schema_json(context, prompt)
+    body = {"request_id": request_id, "role": context.role, "schema_name": context.schema_name,
+            "requested_model": binding.requested_model, "requested_effort": binding.requested_effort,
+            "messages": [list(item) for item in context.messages], "schema_json": schema,
+            "agent_message": prompt + "\n\n<output_schema>\n" + schema + "\n</output_schema>",
+            "relay_scope": "assessment_research_only", "assessment_authority_sha256": binding.authority_sha256}
+    request_hash = sha256(json_bytes(body))
+    raw = response.get("raw_response")
+    if (request != {**body, "request_sha256": request_hash} or type(raw) is not str
+            or response != {"request_id": request_id, "request_sha256": request_hash, "raw_response": raw}):
+        raise ValueError("Prefinal response does not bind the exact app-authored relay request.")
+    expected_diagnostic = {"request_sha256": request_hash, "assessment_authority_sha256": binding.authority_sha256,
+        "relay_status": "raw_response_received", "relay_scope": "assessment_research_only",
+        "provider_verified": False, "provider_request_id": None, "actual_model": None,
+        "input_tokens": None, "output_tokens": None, "cost": None, "official_action_authorized": False,
+        "source_access_authorized": False, "provider_authenticated_authority": False,
+        "research_action_authorized": False, "research_response_eligible": True,
+        "response_sha256": sha256(raw.encode("utf-8")), "schema_status": "schema_valid"}
+    if (diagnostic != expected_diagnostic
+            or any(type(diagnostic[k]) is not type(v) for k, v in expected_diagnostic.items())):
+        raise ValueError("Prefinal relay is not an admitted research-only response.")
+    choice = decode_assessment_choice(packet, raw)
+    if (canonical_sha256(choice) != binding.prefinal_choice_sha256
+            or choice["decision"]["action"] != "evaluate_frozen"):
+        raise ValueError("Accepted prefinal choice does not request this exact frozen evaluation.")
+
+
+def _verify_intake(manifest, binding, custody, confirmation_ledger, intake_ledger, intake_receipt):
+    if (type(intake_ledger) is not SourceIntakeLedger or type(intake_receipt) is not SourceIntakeReceipt
+            or intake_ledger.store_id != binding.intake_store_id
+            or intake_receipt.store_id != binding.intake_store_id
+            or intake_receipt.receipt_sha256 != binding.intake_receipt_sha256
+            or intake_receipt.source.family != manifest.family
+            or intake_receipt.source.edition != manifest.edition
+            or intake_receipt.source.aliases != manifest.aliases
+            or intake_receipt.normalized_sha256 != manifest.holdout_sha256
+            or (intake_receipt.raw_sha256 != intake_receipt.normalized_sha256
+                and intake_receipt.raw_sha256 not in manifest.holdout_alias_digests)):
+        raise ValueError("Committed source identity/aliases/digests differ from the frozen final manifest.")
+    details = require_plain(intake_ledger.path)
+    if (not stat.S_ISREG(details.st_mode)
+            or intake_ledger.store_id in (custody.ledger.store_id, confirmation_ledger.store_id)
+            or any(intake_ledger.path.samefile(other.path) for other in (custody.ledger, confirmation_ledger))):
+        raise ValueError("Source intake requires its own existing pinned store.")
+    if intake_ledger.verify_receipt(intake_receipt) != binding.intake_receipt_sha256:
+        raise ValueError("Could not verify committed source intake custody.")
+
+
+def _score(raw, *, development_csv, recipe, info, objective, model_bytes, manifest, baseline_bytes):
+    if sha256(raw) != manifest.holdout_sha256:
+        raise ValueError("Opened input differs from the exact normalized source digest.")
+    _, records = _read_csv(raw)
+    # Compare ALL admitted publisher TRAIN rows (including Confirmation), not
+    # just the fitted Search population. Stock raw overlap rules are reused;
+    # no unsupported overlap transformation or source-specific exception.
+    _validate_deferred_external(development_csv, raw, recipe)
+    frame = prepare_frame(raw, recipe, holdout=True)
+    if len(frame) != len(records):
+        raise ValueError("Evaluation row population changed.")
+    numeric = _numeric(frame, info["feature_cols"])
+    feature_csv = pd.DataFrame(numeric, columns=info["feature_cols"]).to_csv(index=False).encode()
+    prediction = predict_frozen(model_bytes, manifest.model_sha256, manifest.binding, feature_csv)
+    score = score_objective(recipe.task, objective, frame[recipe.target_col], prediction, classes=recipe.classes)
+    if score is None or not math.isfinite(float(score)):
+        raise ValueError("Registered evaluation metric is undefined.")
+    baseline_score = None
+    if baseline_bytes is not None:
+        rule = predict_target_baseline(baseline_bytes, manifest.baseline_sha256, manifest.binding,
+            manifest.baseline_rule_id, manifest.baseline_decision_sha256, len(frame))
+        baseline_score = score_objective(recipe.task, objective, frame[recipe.target_col], rule, classes=recipe.classes)
+        if baseline_score is None or not math.isfinite(float(baseline_score)):
+            raise ValueError("Registered baseline metric is undefined.")
+        baseline_score = float(baseline_score)
+    return len(frame), float(score), baseline_score
+
+
+def _probe_result_storage(result_path):
+    """Check disposable write/readback and file/directory fsync BEFORE spending."""
+    marker = b"sealed-fixture-result-storage-probe-v1"
+    fd, name = mkstemp(prefix=".sealed-result-preflight-", dir=result_path.parent)
+    probe = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(marker)
+            stream.flush()
+            os.fsync(stream.fileno())
+        directory = os.open(result_path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+        if judge._read_body(probe, len(marker)) != marker:
+            raise OSError("Could not verify disposable aggregate result storage.")
+    finally:
+        probe.unlink()
+        directory = os.open(result_path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+
+
+def evaluate_sealed_fixture_final(*, manifest, binding, approved_final_binding_sha256,
+        custody, confirmation_ledger, intake_ledger, intake_receipt, sealed_path, evaluator_key,
+        development_csv, recipe_bytes, model_bytes, baseline_bytes, confirmation_receipt_path,
+        prefinal_relay, result_path):
+    """Consume one sealed synthetic final attempt, return committed aggregates only."""
+    if (os.name != "posix" or type(binding) is not SealedFixtureFinalBinding
+            or binding.digest() != _digest(approved_final_binding_sha256)
+            or type(evaluator_key) is not bytes or len(evaluator_key) != 32):
+        raise ValueError("Require approved sealed fixture final receiver binding and private evaluator key.")
+    recipe, info, objective, minimize = judge._validate_host(manifest, binding.manifest_sha256,
+        custody, confirmation_ledger, recipe_bytes, model_bytes, baseline_bytes)
+    _verify_intake(manifest, binding, custody, confirmation_ledger, intake_ledger, intake_receipt)
+    if (recipe.duplicate_unit_col or recipe.holdout_identity_sha256 not in (None, recipe.holdout_sha256)
+            or (binding.baseline_id is None) != (manifest.baseline_rule_id is None)):
+        raise ValueError("Transformed Holdout or unbound baseline is unsupported by the sealed fixture receiver.")
+    parts = materialize_static_dev_partitions(development_csv, recipe_bytes,
+        expected_development_sha256=manifest.binding.source_sha256,
+        expected_recipe_sha256=manifest.binding.recipe_sha256)
+    part = parts.receipt
+    if (canonical_sha256(part) != binding.partition_receipt_sha256
+            or part["training_sha256"] != manifest.binding.training_sha256
+            or part["confirmation_sha256"] != manifest.confirmation_sha256
+            or part["class_order_sha256"] != manifest.binding.class_order_sha256
+            or part["training_rows"] != info["training_rows"]):
+        raise ValueError("Frozen model/Confirmation do not match the exact admitted DEV split.")
+
+    sealed = Path(sealed_path).absolute()
+    details, parent = require_plain(sealed), require_plain(sealed.parent)
+    if (not stat.S_ISREG(details.st_mode) or details.st_mode & 0o077
+            or not stat.S_ISDIR(parent.st_mode) or parent.st_mode & 0o077
+            or any(sealed.samefile(ledger.path) for ledger in (custody.ledger, confirmation_ledger, intake_ledger))):
+        raise ValueError("Require a private evaluator-owned sealed artifact, not a research or ledger path.")
+    confirmation_path = Path(confirmation_receipt_path).absolute()
+    if confirmation_path.samefile(sealed):
+        raise ValueError("Confirmation receipt aliases the sealed artifact.")
+    result_path = judge._output_path(result_path)
+
+    proof = judge._valid_confirmation(confirmation_path, manifest, recipe, objective, minimize, confirmation_ledger)
+    if proof != binding.confirmation_receipt_sha256:
+        raise ValueError("Committed Confirmation differs from approved prefinal proof.")
+    confirmation_bytes = judge._read_body(confirmation_path, judge._MAX_RECEIPT)
+    if sha256(confirmation_bytes) != proof:
+        raise ValueError("Committed Confirmation receipt changed.")
+    confirmation = _llm_json.loads(confirmation_bytes)
+    if confirmation["rows"] != part["confirmation_rows"]:
+        raise ValueError("Committed Confirmation population differs from the admitted partition.")
+    packet = build_sealed_fixture_final_packet(manifest=manifest, confirmation=confirmation,
+        confirmation_receipt_sha256=proof, authority_sha256=binding.authority_sha256,
+        candidate_id=binding.candidate_id, baseline_id=binding.baseline_id)
+    _verified_prefinal(binding, prefinal_relay, packet)
+
+    # A missing crypto backend or unsupported result filesystem is a
+    # reversible deployment failure: detect it before spending a final attempt.
+    # These probes use only fixed invented bytes, never the sealed artifact.
+    vault.verify_vault_available(evaluator_key)
+    _probe_result_storage(result_path)
+    frozen = binding.frozen(manifest)
+    attempt = custody.ledger.reserve(frozen)
+    try:
+        # This is the first sealed artifact-body read and the only decryption.
+        # The source ledger is revalidated inside the authenticated vault.
+        encrypted = judge._read_body(sealed, _MAX_SEALED_BYTES)
+        raw = vault.open_committed_source(artifact=encrypted, key=evaluator_key,
+            intake_ledger=intake_ledger, intake_receipt=intake_receipt)
+        rows, score, baseline_score = _score(raw, development_csv=development_csv, recipe=recipe,
+            info=info, objective=objective, model_bytes=model_bytes, manifest=manifest, baseline_bytes=baseline_bytes)
+        absolute_passed = judge._passes(recipe, score, minimize)
+        if baseline_score is not None:
+            gain, gain_passed = judge._gain_and_gate(recipe, objective, score, baseline_score)
+    except Exception:
+        custody.ledger.finish(frozen, attempt)  # no result; no second read, even on repair
+        raise ValueError("Sealed fixture final evaluation failed; reservation consumed.") from None
+
+    result = {"schema_version": _RESULT_SCHEMA, "phase": "holdout", "fixture_only": True,
+        "synthetic": True, "official_evaluation": False, "provider_verified": False,
+        "final_binding_sha256": binding.digest(), "frozen_manifest_sha256": manifest.digest(),
+        "model_sha256": manifest.model_sha256, "custody_binding_sha256": custody.binding_sha256(frozen),
+        "source_intake_receipt_sha256": binding.intake_receipt_sha256,
+        "confirmation_receipt_sha256": proof, "prefinal_choice_sha256": binding.prefinal_choice_sha256,
+        "metric_id": objective.metric_id, "rows": rows, "score": score,
+        "absolute_gate_passed": absolute_passed, "final_gate_passed": absolute_passed}
+    if baseline_score is not None:
+        result.update(baseline_rule_id=manifest.baseline_rule_id, baseline_sha256=manifest.baseline_sha256,
+            baseline_decision_sha256=manifest.baseline_decision_sha256, baseline_score=baseline_score,
+            baseline_gain=gain, baseline_gain_passed=gain_passed, strict_baseline_improvement=gain > 0,
+            comparative_passed=gain_passed and gain > 0,
+            final_gate_passed=absolute_passed and gain_passed and gain > 0)
+    digest = judge._durable_result(result_path, result)
+    if custody.ledger.finish(frozen, attempt, result_sha256=digest) != LedgerState("committed", digest):
+        raise ValueError("Sealed fixture final aggregate commit could not be verified.")
+    return result

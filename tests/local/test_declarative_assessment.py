@@ -237,3 +237,107 @@ def test_nonsynthetic_custody_denied_before_development_interpretation(tmp_path,
     monkeypatch.setattr(assessment, "resolve_declarative_search_layout", _no)
     with pytest.raises(ValueError, match="synthetic fixture"):
         assessment.FixtureAssessmentCoordinator(**args)
+
+
+def test_actual_prospective_fixture_mailbox_finish_is_required_and_bound_to_freeze(tmp_path, monkeypatch):
+    """Real app Search engine + scripted fixture relay; no live provider or scoring."""
+    from threading import Thread
+    from time import monotonic, sleep
+    from harness._artifact_io import json_bytes, write_atomic_bytes
+    from harness.broker.dot_assessment_transport import DotAssessmentResearchTransport
+    from harness.model_lab.declarative_finish_evidence import verify_prospective_search_finish
+    from harness.model_lab.declarative_final_choice import build_freeze_choice
+    from harness.model_lab.orchestration import DesignBudget, IterativeDesignController
+    from harness.model_lab.orchestration.declarative_controller import run_prospective_fixture_search
+
+    args, _ = _make(tmp_path, monkeypatch)
+    package, _, _ = case()
+    source = tmp_path / "development.csv"
+    source.write_bytes(args["development_csv"])
+    mailbox = tmp_path / "finish-mailbox"
+    host = sha256(b"synthetic admitted host authority")
+    transport = DotAssessmentResearchTransport(mailbox, model="gpt-6.2-astra", reasoning_effort="ultra",
+        assessment_authority_sha256=host, max_calls=3, max_seconds=60, max_response_bytes=100_000)
+    budget = DesignBudget(search_only=True, max_turns=3, max_tokens=None, max_runtime_seconds=60,
+                          allow_library_install=False)
+    controller = IterativeDesignController(transport, prompts_dir=Path(__file__).resolve().parents[2] / "prompts",
+                                            budget=budget, llm_owned_research=True)
+    output = tmp_path / "prospective-search"
+    outcomes, errors = [], []
+    def run():
+        try:
+            outcomes.append(run_prospective_fixture_search(controller, package, args["compilation"], source, output,
+                plan_receipt_sha256=args["plan_receipt_sha256"], host_authority_sha256=host))
+        except BaseException as exc:
+            errors.append(exc)
+    worker = Thread(target=run, daemon=True)
+    worker.start()
+    requested = set()
+    replies = [
+        {"action":"submit_candidate", "experiment":json.dumps({"estimator_id":"linear_regularized",
+            "objective":"mse","feature_cols":["x"],"params":{"alpha":1}}), "reason":None,
+            "recommended_bundle_id":None, "missing_signals":None},
+        {"action":"measure_baseline","experiment":json.dumps({"rule_id":"constant_median"}),"reason":None,
+            "recommended_bundle_id":None,"missing_signals":None},
+        {"action":"finish_search_for_assessment","experiment":None,"reason":"Measured fixture has exact comparator; request a separate freeze.",
+            "recommended_bundle_id":None,"missing_signals":None},
+    ]
+    deadline = monotonic() + 30
+    finish_folder = None
+    while worker.is_alive() and monotonic() < deadline:
+        for path in mailbox.glob("*/request.json"):
+            if path in requested:
+                continue
+            request = json.loads(path.read_bytes())
+            index = len(requested)
+            requested.add(path)
+            if index == 2:
+                finish_folder = path.parent
+            write_atomic_bytes(path.parent / "response.json", json_bytes({"request_id":request["request_id"],
+                "request_sha256":request["request_sha256"],"raw_response":json.dumps(replies[index])}))
+        sleep(.01)
+    worker.join(.1)
+    assert not worker.is_alive()
+    if errors:
+        raise errors[0]
+    assert outcomes[0]["status"] == "search_completed_for_assessment"
+    state = json.loads((output / "orchestration_state.json").read_bytes())
+    args.update(search_state=state, search_state_sha256=canonical_sha256(state))
+    evidence = {"finish_request_json": (finish_folder / "request.json").read_bytes(),
+                "finish_response_json": (finish_folder / "response.json").read_bytes(),
+                "finish_diagnostic_json": (finish_folder / "diagnostic.json").read_bytes(),
+                "expected_host_authority_sha256": host, "expected_model":"gpt-6.2-astra", "expected_effort":"ultra"}
+    verified = verify_prospective_search_finish(state=state, request_json=evidence["finish_request_json"],
+        response_json=evidence["finish_response_json"], diagnostic_json=evidence["finish_diagnostic_json"],
+        expected_host_authority_sha256=host, expected_model="gpt-6.2-astra", expected_effort="ultra")
+    monkeypatch.setattr(judge, "evaluate_synthetic_confirmation", _no)
+    monkeypatch.setattr(judge, "evaluate_synthetic_holdout", _no)
+    with pytest.raises(ValueError, match="finish relay records"):
+        assessment.FixtureAssessmentCoordinator(**args)
+    for changes in ({"expected_host_authority_sha256":"d"*64}, {"expected_model":"another-model"},
+                    {"expected_effort":"high"}, {"finish_response_json":b"{}"}, {"finish_diagnostic_json":b"{}"},
+                    {"finish_request_json":b"{}"}):
+        with pytest.raises(ValueError):
+            assessment.FixtureAssessmentCoordinator(**args, **(evidence | changes))
+    downgraded = deepcopy(state)
+    downgraded.pop("prospective_assessment_search")
+    with pytest.raises(ValueError, match="downgraded"):
+        assessment.FixtureAssessmentCoordinator(**(args | {"search_state":downgraded,
+                                                        "search_state_sha256":canonical_sha256(downgraded)}))
+    assert not args["output_dir"].exists()
+    instance = assessment.FixtureAssessmentCoordinator(**args, **evidence)
+    admission = json.loads((args["output_dir"] / "admission.json").read_bytes())
+    assert admission["prospective_search_finish_sha256"] == verified
+    assert admission["assessment_host_authority_sha256"] == host
+    packet = instance.freeze_packet()
+    original = build_freeze_choice(state, authority_sha256=args["compilation"].authority_sha256,
+        recipe_sha256=canonical_sha256(args["compilation"].recipe), comparison_rule_id="constant_median")
+    assert packet.digest() != original.digest()
+    raw = _choice("freeze_for_confirmation", packet.candidate_ids[0], packet.baseline_ids[0])
+    with pytest.raises(ValueError, match="exact app-authored"):
+        instance.freeze(raw, request_sha256=original.digest())
+    result = instance.freeze(raw, request_sha256=packet.digest())
+    assert result["status"] == "frozen"
+    binding = json.loads((args["output_dir"] / "freeze_binding.json").read_bytes())
+    assert binding["model_decision"]["prospective_search_finish_sha256"] == verified
+    assert binding["baseline_selection"]["prospective_search_finish_sha256"] == verified
