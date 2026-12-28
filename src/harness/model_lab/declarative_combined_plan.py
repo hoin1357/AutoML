@@ -51,6 +51,24 @@ _FAILURES = {
         "Position hashing requires a documented observation description and evidence of independent observations "
         "in this scope. Consider a documented group boundary only if supported, or defer."
     ),
+    # These are expressibility limits of the existing inner engine, not a
+    # new decision rule or evidence of dataset semantics. Only appear on a
+    # retry after the exact role choice was verified and rejected pre-body.
+    "combined_scope_group_identity_conflict": (
+        "The current inner engine binds physical observation identity and grouping separately; the same physical "
+        "column cannot be both. Choose distinct documented expressible constraints (or explicit row grain where "
+        "the reviewed observation meaning supports it), or defer. Do not substitute a key automatically."
+    ),
+    "combined_scope_composite_grain_unsupported": (
+        "The current inner engine supports at most one physical observation identity column or explicitly "
+        "documented row grain. Do not truncate a required composite key. Choose another documented expressible "
+        "grain only if consistent with the accepted scope, or defer."
+    ),
+    "combined_scope_composite_group_unsupported": (
+        "The current inner engine supports at most one physical grouping column. Do not discard part of a "
+        "required composite grouping key. Choose another documented expressible split only if supported by "
+        "the accepted scope and independence evidence, or defer."
+    ),
 }
 
 

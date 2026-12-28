@@ -179,12 +179,25 @@ def _case(tmp_path,*,actual=False,change=None,named_baseline=False,max_calls=12,
     assert not thread.is_alive()
     if errors:raise errors[0]
     result=results[0]
-    assert result.ready_for_admission_review and len(seen)==1
+    assert len(seen)==1
     deadline=relay.deadline_monotonic
     path=seen[0].parent
+    if result.ready_for_admission_review:
+        evidence=result.evidence
+    else:
+        # Planning now also rejects a named-comparator call-budget deficit.
+        # Deliberately bypass that one host gate in this *invented* test
+        # to independently prove the child rejects the exact settled wire
+        # before any source reservation.
+        assert named_baseline and max_calls==7 and result.status=="research_budget_exhausted"
+        from harness.model_lab.declarative_archive_plan import verify_archive_admission_evidence
+        evidence=verify_archive_admission_evidence(descriptor=descriptor,accepted_goal=GOAL,
+            attempt_ordinal=1,previous_validation_error=None,expected_planning_authority_sha256=planning.planning_authority_sha256,
+            expected_model=MODEL,expected_effort=EFFORT,**{name:(path/file).read_bytes() for name,file in (
+                ("request_json","request.json"),("response_json","response.json"),("diagnostic_json","diagnostic.json"))})
     return dict(source=source,normalization=normalization,descriptor=descriptor,planning=planning,
         expected_planning_authority_sha256=planning.planning_authority_sha256,expected_plan_sha256=plan.plan_sha256,
-        expected_role_evidence_sha256=result.evidence.role_evidence_sha256,accepted_goal=GOAL,previous_validation_error=None,
+        expected_role_evidence_sha256=evidence.role_evidence_sha256,accepted_goal=GOAL,previous_validation_error=None,
         request_json=(path/"request.json").read_bytes(),response_json=(path/"response.json").read_bytes(),
         diagnostic_json=(path/"diagnostic.json").read_bytes(),observed_admission_calls=result.calls_consumed,
         observed_admission_elapsed_seconds=planning.max_seconds-(deadline-monotonic()),
@@ -240,7 +253,12 @@ def test_archive_prebody_invalid_wire_and_mode_never_consume(tmp_path,monkeypatc
     monkeypatch.setattr(process,"_send",guarded)
     with process.ArchiveAppEvaluatorProcess(root/"fixture",registry) as child:
         with pytest.raises(ValueError):child.acquire(**case)
-        with pytest.raises(EvaluatorProcessFailure):child.acquire_fixture(fixture_bytes=raw,**case)
+        with pytest.raises(EvaluatorProcessFailure) as failure:child.acquire_fixture(fixture_bytes=raw,**case)
+        assert failure.value.error_code=="archive_acquire_metadata_rejected"
+        assert failure.value.ledger_status=="unattempted"
+        assert failure.value.failure_receipt_recorded
+        record=json.loads((root/"fixture"/"acquisition.failure.json").read_bytes())
+        assert record["reserve_call_invoked"] is False and record["retry_permitted"] is False
     with process.ArchiveAppEvaluatorProcess(root/"actual",registry,fixture_only=False) as child:
         with pytest.raises(ValueError):child.acquire_fixture(fixture_bytes=raw,**case)
         with pytest.raises(ValueError):child.acquire(**case) # synthetic identity in actual mode
@@ -272,8 +290,10 @@ def test_archive_actual_reserved_fetch_order_invented_fake_no_network(tmp_path,m
     monkeypatch.setattr(process,"_send",send)
     result=process._acquire_in_child(None,destination,intake,b"x"*32,command,False)
     assert len(observed)==1 and result[5].receipt_sha256
-    with pytest.raises(ValueError):
+    with pytest.raises(EvaluatorProcessFailure) as failure:
         process._acquire_in_child(None,destination,intake,b"x"*32,command,False)
+    assert failure.value.error_code=="archive_acquire_reservation_failed"
+    assert failure.value.ledger_status=="committed"
     assert len(observed)==1
 
 
@@ -480,3 +500,164 @@ def test_archive_duplicate_timestamp_after_acquisition_reservation_is_spent(tmp_
     with process.ArchiveAppEvaluatorProcess(root/"duplicate-ts-replay",registry) as child:
         with pytest.raises(EvaluatorProcessFailure):
             child.acquire_fixture(fixture_bytes=raw,**case)
+
+
+def _invented_command(case):
+    from harness.model_lab.declarative_source_intake import normalization_plan_document
+    return json.loads(json_bytes({**case,"source":asdict(case["source"]),
+        "normalization":normalization_plan_document(case["normalization"]),
+        "descriptor":case["descriptor"].model_dump(mode="json"),"planning":asdict(case["planning"]),
+        **{name:process._encode(case[name]) for name in ("request_json","response_json","diagnostic_json")}}))
+
+
+def _assert_acquisition_failure(error,destination,code,status,*,fixture_only,canary="PRIVATE-INVENTED-CANARY"):
+    assert type(error) is EvaluatorProcessFailure
+    assert (error.stage,error.error_code,error.ledger_status,error.failure_receipt_recorded)==("acquire",code,status,True)
+    assert error.envelope()["retry_permitted"] is False
+    assert canary not in str(error) and canary not in json.dumps(error.envelope())
+    raw=(destination/"acquisition.failure.json").read_bytes()
+    assert len(raw)<4096 and canary.encode() not in raw and b"example.invalid" not in raw
+    record=json.loads(raw)
+    assert record["phase"]=="acquire" and record["error_code"]==code
+    assert record["fixture_only"] is fixture_only and record["retry_permitted"] is False
+    return record
+
+
+@pytest.mark.parametrize("kind,code",[
+    ("http","archive_acquire_fetch_http"),("timeout","archive_acquire_fetch_timeout"),
+    ("transport","archive_acquire_fetch_transport"),("contract","archive_acquire_fetch_contract"),
+    ("other","archive_acquire_fetch_failed")])
+def test_archive_fake_fetch_typed_failure_consumes_one_attempt(tmp_path,monkeypatch,kind,code):
+    from urllib.error import HTTPError, URLError
+    pytest.importorskip("cryptography")
+    root,registry,intake,_,_=provision(tmp_path)
+    case,_,raw=_case(tmp_path,actual=True)
+    destination=root/"fake-fetch";destination.mkdir(mode=0o700)
+    command=_invented_command(case)
+    canary="PRIVATE-INVENTED-CANARY"
+    errors={"http":HTTPError("https://example.invalid/"+canary,403,canary,None,None),
+        "timeout":TimeoutError(canary),"transport":URLError(canary),"contract":ValueError(canary),"other":TypeError(canary)}
+    calls=[]
+    def fail(locator,*,deadline_monotonic):
+        assert intake.state_combined(case["source"],**pins(case)).status=="reserved"
+        calls.append(True)
+        raise errors[kind]
+    monkeypatch.setattr(process,"_fetch_exact",fail)
+    with pytest.raises(EvaluatorProcessFailure) as caught:
+        process._acquire_in_child(None,destination,intake,b"x"*32,command,False)
+    record=_assert_acquisition_failure(caught.value,destination,code,"closed_without_receipt",fixture_only=False)
+    assert record["reserve_call_invoked"] is True and record["ledger_status"]=="closed_without_receipt"
+    assert not (destination/"source.sealed").exists() and not (destination/"source_receipt.json").exists()
+    replay=root/"replay";replay.mkdir(mode=0o700)
+    with pytest.raises(EvaluatorProcessFailure) as rejected:
+        process._acquire_in_child(None,replay,intake,b"x"*32,command,False)
+    assert rejected.value.error_code=="archive_acquire_reservation_failed"
+    assert rejected.value.ledger_status=="closed_without_receipt" and calls==[True]
+
+
+@pytest.mark.parametrize("kind,code",[
+    ("header","archive_acquire_normalization_header"),
+    ("encoding","archive_acquire_normalization_encoding"),
+    ("shape","archive_acquire_normalization_shape"),
+    ("format","archive_acquire_normalization_format"),
+    ("date","archive_acquire_date_invalid"),
+    ("identity","archive_acquire_identity_invalid"),
+    ("numeric","archive_acquire_search_numeric_invalid"),
+    ("partition","archive_acquire_partition_invalid"),
+])
+def test_archive_fixture_bad_body_safe_specific_reason_spent(tmp_path,kind,code):
+    pytest.importorskip("cryptography")
+    root,registry,intake,_,_=provision(tmp_path)
+    canary=b"PRIVATE-INVENTED-CANARY"
+    case,_,raw=_case(tmp_path)
+    if kind=="header":
+        raw=raw.replace(b"period,hour,a,b,observed",canary+b",hour,a,b,observed",1)
+    elif kind=="encoding":
+        raw=raw+b"\xff"+canary
+    elif kind=="shape":
+        raw=raw+canary+b",1\n"
+    elif kind=="format":
+        raw=raw+b'"'+canary
+    elif kind=="date":
+        raw=raw.replace(day(58).encode(),canary,1)
+    elif kind=="identity":
+        raw=raw.replace(day(58).encode()+b",12,",day(58).encode()+b",0.0,",1)
+    elif kind=="numeric":
+        raw=raw.replace(day(10).encode()+b",0,10,",day(10).encode()+b",0,"+canary+b",",1)
+    elif kind=="partition":
+        raw=b"\n".join(line for line in raw.splitlines() if not day(0)<=line.split(b",")[0].decode()<=day(20))+b"\n"
+    target=root/"bad"
+    with process.ArchiveAppEvaluatorProcess(target,registry) as child:
+        with pytest.raises(EvaluatorProcessFailure) as caught:
+            child.acquire_fixture(fixture_bytes=raw,**case)
+    record=_assert_acquisition_failure(caught.value,target,code,"closed_without_receipt",fixture_only=True)
+    assert record["reserve_call_invoked"] is True
+    assert intake.state_combined(case["source"],**pins(case)).status=="closed_without_receipt"
+    assert not (target/"source.sealed").exists()
+
+
+@pytest.mark.parametrize("stage,code,status",[
+    ("reservation_readback","archive_acquire_reservation_failed","reserved"),
+    ("seal","archive_acquire_seal_failed","closed_without_receipt"),
+    ("storage","archive_acquire_storage_failed","closed_without_receipt"),
+    ("commit_readback","archive_acquire_commit_unconfirmed","committed"),
+    ("release","archive_acquire_release_failed","committed"),
+])
+def test_archive_invented_failure_stages_do_not_reset_or_reacquire(tmp_path,monkeypatch,stage,code,status):
+    pytest.importorskip("cryptography")
+    root,registry,intake,_,_=provision(tmp_path)
+    case,_,raw=_case(tmp_path,actual=True)
+    command=_invented_command(case);target=root/"stage";target.mkdir(mode=0o700)
+    calls=[]
+    def fetch(locator,*,deadline_monotonic):
+        assert intake.state_combined(case["source"],**pins(case)).status=="reserved"
+        calls.append(True);return raw,locator
+    monkeypatch.setattr(process,"_fetch_exact",fetch)
+    def fail(*args,**kwargs):
+        raise OSError("PRIVATE-INVENTED-CANARY")
+    if stage=="reservation_readback":
+        original=type(intake).reserve_combined
+        def lost(self,*args,**kwargs):
+            original(self,*args,**kwargs)
+            fail()
+        monkeypatch.setattr(type(intake),"reserve_combined",lost)
+    elif stage=="seal":
+        monkeypatch.setattr(process,"seal_combined_source",fail)
+    elif stage=="storage":
+        monkeypatch.setattr(process,"_store_sealed",fail)
+    elif stage=="commit_readback":
+        original=type(intake).commit_combined
+        def lost(self,*args,**kwargs):
+            original(self,*args,**kwargs)
+            fail()
+        monkeypatch.setattr(type(intake),"commit_combined",lost)
+    elif stage=="release":
+        monkeypatch.setattr(process,"_send_search",fail)
+    with pytest.raises(EvaluatorProcessFailure) as caught:
+        process._acquire_in_child(None,target,intake,b"x"*32,command,False)
+    record=_assert_acquisition_failure(caught.value,target,code,status,fixture_only=False)
+    assert record["reserve_call_invoked"] is True
+    assert intake.state_combined(case["source"],**pins(case)).status==status
+    assert calls==([] if stage=="reservation_readback" else [True])
+
+
+def test_archive_parent_ipc_failure_after_child_commit_is_not_unattempted(tmp_path,monkeypatch):
+    root,registry,intake,_,_=provision(tmp_path)
+    case,_,raw=_case(tmp_path)
+    target=root/"lost"
+    original=process._await_response
+    def lost(pipe,phase,**kwargs):
+        item=original(pipe,phase,**kwargs)
+        if item.get("kind")=="admission":
+            # Child commits the source before any Search delivery.
+            assert intake.state_combined(case["source"],**pins(case)).status=="committed"
+            raise EOFError("PRIVATE-INVENTED-CANARY")
+        return item
+    monkeypatch.setattr(process,"_await_response",lost)
+    with process.ArchiveAppEvaluatorProcess(target,registry) as child:
+        with pytest.raises(EvaluatorProcessFailure) as caught:
+            child.acquire_fixture(fixture_bytes=raw,**case)
+    error=caught.value
+    assert error.error_code in {"archive_acquire_release_failed","archive_acquire_ipc_failed"}
+    _assert_acquisition_failure(error,target,error.error_code,"committed",fixture_only=True)
+    assert intake.state_combined(case["source"],**pins(case)).status=="committed"

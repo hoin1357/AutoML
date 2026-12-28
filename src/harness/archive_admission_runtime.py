@@ -22,6 +22,7 @@ from uuid import uuid4
 from urllib.parse import urlsplit
 
 from ._artifact_io import json_bytes,read_artifact_bytes,require_plain,sha256
+from .admission_progress import archive_acquisition_journal_reason,public_admission_reason
 from .assessment_host import AssessmentHostRegistry
 from .contracts.common import canonical_sha256
 from .broker.dot_archive_planning_transport import DotArchivePlanningTransport,MIN_POST_PLANNING_CALLS
@@ -265,7 +266,7 @@ class ArchiveAdmissionRuntime:
     @staticmethod
     def _public(row):
         ident, status, reason, calls, cancelled = row
-        return {"id": ident, "status": status, "reason": reason, "calls_consumed": calls,
+        return {"id": ident, "status": status, **public_admission_reason(status,reason,archive=True), "calls_consumed": calls,
                 "cancel_requested": bool(cancelled), "project_id": ident if status == "started" else None,
                 "provider_verified": False, "usage_available": False, "total_provider_tokens": None,
                 "provider_cost": None, "official_evaluation_authorized": False}
@@ -422,13 +423,32 @@ class ArchiveAdmissionRuntime:
             if cancelled():
                 self._transition(ident,"cancelled",reason="cancelled",calls=calls);return
             # No whole development body is returned to this coordinator.
-            receipt=admitted.dev_receipt
-            if (receipt.plan_sha256!=plan.plan_sha256
-                    or receipt.role_evidence_sha256!=design.evidence.role_evidence_sha256
-                    or admitted.source_receipt.source!=card.source
-                    or sha256(admitted.frozen_search_csv)!=receipt.frozen_search.csv_sha256
-                    or validate_csv_bounds(admitted.frozen_search_csv)!=receipt.frozen_search.rows):
-                raise ValueError("Archive evaluator admitted a different Search population.")
+            try:
+                receipt=admitted.dev_receipt
+                if (receipt.plan_sha256!=plan.plan_sha256
+                        or receipt.role_evidence_sha256!=design.evidence.role_evidence_sha256
+                        or admitted.source_receipt.source!=card.source
+                        or sha256(admitted.frozen_search_csv)!=receipt.frozen_search.csv_sha256
+                        or validate_csv_bounds(admitted.frozen_search_csv)!=receipt.frozen_search.rows):
+                    raise ValueError("Archive evaluator admitted a different Search population.")
+            except Exception:
+                # A release can fail after the original source receipt has
+                # committed. Recheck ONLY the exact source/plan/evidence
+                # metadata against the pinned ledger; never fetch, open, or
+                # infer a committed evaluation from the returned payload.
+                from .evaluator_failure import EvaluatorProcessFailure
+                from .model_lab.declarative_archive_receipt import verify_archive_source_receipt
+                ledger_status="unknown"
+                with suppress(Exception):
+                    original=admitted.source_receipt
+                    proof=original.partition_receipt
+                    if (original.source==card.source and proof.plan_sha256==plan.plan_sha256
+                            and proof.descriptor_sha256==card.descriptor.descriptor_sha256
+                            and proof.role_evidence_sha256==design.evidence.role_evidence_sha256
+                            and verify_archive_source_receipt(original,intake_ledger=self.registry._ledgers()[0],
+                                expected_receipt_sha256=original.receipt_sha256)==original.receipt_sha256):
+                        ledger_status="committed"
+                raise EvaluatorProcessFailure("acquire","archive_acquire_release_failed",ledger_status,False) from None
             phase="staging";self._transition(ident,phase,calls=calls)
             prepared=_PreparedArchive(ident,name,card.descriptor,planning,card.accepted_goal,card.research_mode,
                 admitted,design,files,relay.deadline_monotonic,evaluator,card.fixture_only)
@@ -437,12 +457,17 @@ class ArchiveAdmissionRuntime:
             stage_and_start(prepared)
             started=True
             self._transition(ident,"started",calls=calls)
-        except Exception:
+        except Exception as error:
             if relay is not None:
                 calls=relay.run_spec()["max_calls"]-relay.remaining_calls
             with suppress(Exception):
-                self._transition(ident,"cancelled" if cancelled() else "failed",
-                    reason="cancelled" if cancelled() else phase+"_failed",calls=calls)
+                # A typed acquire failure identifies only the evaluator's
+                # observed custody state. No inferred failure/score and no
+                # replay, even when the source ledger is still unattempted.
+                reason=archive_acquisition_journal_reason(error) if phase=="acquiring" else phase+"_failed"
+                was_cancelled=cancelled()
+                self._transition(ident,"cancelled" if was_cancelled else "failed",
+                    reason="cancelled" if was_cancelled else reason,calls=calls)
         finally:
             if evaluator is not None and not started:
                 with suppress(Exception):evaluator.close()

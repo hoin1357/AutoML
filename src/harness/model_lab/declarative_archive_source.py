@@ -22,6 +22,16 @@ from .declarative_temporal_partition import (
 from .declarative_temporal_receipt import TemporalPopulation
 
 
+class ArchivePartitionRejected(ValueError):
+    """Fixed private mechanical category; never includes physical row values."""
+    _CATEGORIES=frozenset({"date_invalid","identity_invalid","partition_shape",
+        "partition_invalid","search_numeric_invalid","partition_failed"})
+
+    def __init__(self,category,message):
+        self.category=category if type(category) is str and category in self._CATEGORIES else "partition_failed"
+        super().__init__(message)
+
+
 @dataclass(frozen=True, repr=False)
 class ArchiveSourceMetadata:
     source: ApprovedSource
@@ -29,10 +39,14 @@ class ArchiveSourceMetadata:
     descriptor_sha256: str
     plan_sha256: str
 
+    def document(self):
+        from dataclasses import asdict
+        from .declarative_source_intake import normalization_plan_document
+        return {**asdict(self),"normalization":normalization_plan_document(self.normalization)}
+
     @property
     def metadata_sha256(self):
-        from dataclasses import asdict
-        return canonical_sha256({"schema_version":"archive-source-metadata.v1",**asdict(self)})
+        return canonical_sha256({"schema_version":"archive-source-metadata.v1",**self.document()})
 
 
 def validate_archive_source_metadata(descriptor,plan,*,source,normalization,
@@ -77,7 +91,10 @@ def _boundary_day(value):
 
 def _scan(raw, plan, descriptor):
     """Check actual observation dates and documentary grain, not outcomes."""
-    count=validate_csv_bounds(raw,max_header_chars=256)
+    try:
+        count=validate_csv_bounds(raw,max_header_chars=256)
+    except ValueError:
+        raise ArchivePartitionRejected("partition_shape","Invalid bounded archive CSV structure.") from None
     dates=[]
     seen=set()
     coverage=descriptor.observation_coverage
@@ -86,19 +103,22 @@ def _scan(raw, plan, descriptor):
         reader=csv.reader(stream,strict=True)
         header=next(reader)
         if header!=[col.name for col in descriptor.columns]:
-            raise ValueError("Archive schema differs from the approved descriptor.")
+            raise ArchivePartitionRejected("partition_shape","Archive schema differs from the approved descriptor.")
         date_pos=header.index(plan.observation_date_col)
         grain=[(header.index(name),descriptor.columns[header.index(name)].data_type) for name in plan.grain_columns]
         unique_date=descriptor.documented_row_grain.kind=="one_observation_per_date"
         seen_dates=set()
         for row in reader:
             if any("\x00" in value for value in row):
-                raise ValueError("Invalid archive row structure.")
-            date=_observation_day(row[date_pos],plan)
+                raise ArchivePartitionRejected("partition_shape","Invalid archive row structure.")
+            try:
+                date=_observation_day(row[date_pos],plan)
+            except (ValueError,TypeError,OverflowError):
+                raise ArchivePartitionRejected("date_invalid","Invalid exact declared archive observation date.") from None
             if not low<=date<high:
-                raise ValueError("Observation date outside approved archive coverage.")
+                raise ArchivePartitionRejected("date_invalid","Observation date outside approved archive coverage.")
             if unique_date and date in seen_dates:
-                raise ValueError("Archive observation-date grain overlaps.")
+                raise ArchivePartitionRejected("identity_invalid","Archive observation-date grain overlaps.")
             if unique_date:
                 seen_dates.add(date)
             if grain:
@@ -109,15 +129,18 @@ def _scan(raw, plan, descriptor):
                 for pos,kind in grain:
                     value=row[pos]
                     if not value or value!=value.strip():
-                        raise ValueError("Archive physical observation grain is incomplete or ambiguous.")
+                        raise ArchivePartitionRejected("identity_invalid","Archive physical observation grain is incomplete or ambiguous.")
                     if kind in {"number","integer"}:
-                        parse_temporal_numeric(value)
+                        try:
+                            parse_temporal_numeric(value)
+                        except ValueError:
+                            raise ArchivePartitionRejected("identity_invalid","Invalid archive numeric grain.") from None
                         try:
                             key=Decimal(value)
                             if kind=="integer" and key!=key.to_integral_value():
-                                raise ValueError("Archive integer grain is not integral.")
+                                raise ArchivePartitionRejected("identity_invalid","Archive integer grain is not integral.")
                         except InvalidOperation:
-                            raise ValueError("Archive numeric grain is not canonical.") from None
+                            raise ArchivePartitionRejected("identity_invalid","Archive numeric grain is not canonical.") from None
                         values.append((kind,key))
                     else:
                         # Exact documented physical key identity. The
@@ -128,11 +151,11 @@ def _scan(raw, plan, descriptor):
                         values.append((kind,value))
                 identity=tuple(values)
                 if identity in seen:
-                    raise ValueError("Archive physical observation grain overlaps.")
+                    raise ArchivePartitionRejected("identity_invalid","Archive physical observation grain overlaps.")
                 seen.add(identity)
             dates.append(date)
     if len(dates)!=count:
-        raise ValueError("Archive population differs from its exact row count.")
+        raise ArchivePartitionRejected("partition_shape","Archive population differs from its exact row count.")
     return header,dates
 
 
@@ -156,7 +179,7 @@ def materialize_archive_partitions(normalized_csv,plan,descriptor,*,expected_sou
     if (type(normalized_csv) is not bytes or not 0<len(normalized_csv)<=MAX_DATA_BYTES
             or sha256(normalized_csv)!=expected_source_sha256
             or plan.plan_sha256!=expected_plan_sha256 or descriptor.descriptor_sha256!=descriptor_sha256):
-        raise ValueError("Archive source or plan identity differs.")
+        raise ArchivePartitionRejected("partition_invalid","Archive source or plan identity differs.")
     # Metadata only, including the held dates and declared grain. Numeric
     # outcomes/inputs outside Search are not inspected before their judge.
     header,dates=_scan(normalized_csv,plan,descriptor)
@@ -166,7 +189,7 @@ def materialize_archive_partitions(normalized_csv,plan,descriptor,*,expected_sou
     dev=tuple(i for i,date in enumerate(dates) if date<fstart)
     confirmation=tuple(i for i,date in enumerate(dates) if cstart<=date<cend)
     if len(dev)+len(final)!=len(dates) or len(final)<MIN_VALIDATION_ROWS or len(confirmation)<MIN_CONFIRMATION_ROWS:
-        raise ValueError("Archive Confirmation or Final interval lacks required observations.")
+        raise ArchivePartitionRejected("partition_invalid","Archive Confirmation or Final interval lacks required observations.")
     folds=[]
     frozen=set()
     for window in plan.search_windows:
@@ -174,11 +197,11 @@ def materialize_archive_partitions(normalized_csv,plan,descriptor,*,expected_sou
         training=tuple(i for i,date in enumerate(dates) if date<cutoff)
         validation=tuple(i for i,date in enumerate(dates) if start<=date<end)
         if len(training)<MIN_TRAINING_ROWS or len(validation)<MIN_VALIDATION_ROWS:
-            raise ValueError("Archive Search fold lacks required observations.")
+            raise ArchivePartitionRejected("partition_invalid","Archive Search fold lacks required observations.")
         frozen.update(training);frozen.update(validation)
         folds.append((window,training,validation))
     if frozen & (set(confirmation)|set(final)) or not frozen<=set(dev):
-        raise ValueError("Archive chronological population overlaps.")
+        raise ArchivePartitionRejected("partition_invalid","Archive chronological population overlaps.")
     frozen=tuple(sorted(frozen))
     excluded=tuple(sorted(set(dev)-set(frozen)-set(confirmation)))
     memberships=[dev,final,frozen,confirmation,excluded,*[indices for _,train,valid in folds for indices in (train,valid)]]
@@ -191,13 +214,16 @@ def materialize_archive_partitions(normalized_csv,plan,descriptor,*,expected_sou
         writers=[csv.writer(stream,lineterminator="\r\n") for stream in streams]
         reader=csv.reader(source,strict=True)
         if next(reader)!=header:
-            raise ValueError("Archive header changed.")
+            raise ArchivePartitionRejected("partition_shape","Archive header changed.")
         for writer in writers:
             writer.writerow(header)
         for ordinal,row in enumerate(reader):
             if ordinal in sets[2]:
                 for pos in numeric_positions:
-                    parse_temporal_numeric(row[pos])
+                    try:
+                        parse_temporal_numeric(row[pos])
+                    except ValueError:
+                        raise ArchivePartitionRejected("search_numeric_invalid","Invalid exact archive Search numeric value.") from None
             for members,writer in zip(sets,writers,strict=True):
                 if ordinal in members:
                     writer.writerow(row)
@@ -206,18 +232,24 @@ def materialize_archive_partitions(normalized_csv,plan,descriptor,*,expected_sou
         data=[buf.getvalue() for buf in buffers]
     for indices,raw in zip(memberships,data,strict=True):
         if indices:
-            validate_shape_bounds(len(indices),len(header),len(raw))
+            try:
+                validate_shape_bounds(len(indices),len(header),len(raw))
+            except ValueError:
+                raise ArchivePartitionRejected("partition_shape","Archive projected population exceeds shape bounds.") from None
         elif len(raw)>MAX_DATA_BYTES:
-            raise ValueError("Archive projected empty slice exceeds capacity.")
+            raise ArchivePartitionRejected("partition_shape","Archive projected empty slice exceeds capacity.")
     dev_raw,held_raw,frozen_raw,c_raw,excluded_raw=data[:5]
     fold_parts=tuple(ArchiveFoldMaterialization(window.fold_id,train,valid,data[5+2*i],data[6+2*i])
                      for i,(window,train,valid) in enumerate(folds))
-    receipt=build_archive_partition_receipt(plan=plan,normalized_csv=normalized_csv,
-        expected_full_sha256=expected_source_sha256,expected_plan_sha256=expected_plan_sha256,
-        descriptor_sha256=descriptor_sha256,role_evidence_sha256=role_evidence_sha256,
-        development_csv=dev_raw,development_indices=dev,final_csv=held_raw,final_indices=final,
-        folds=fold_parts,frozen_search_csv=frozen_raw,frozen_search_indices=frozen,
-        confirmation_csv=c_raw,confirmation_indices=confirmation,excluded_csv=excluded_raw,excluded_indices=excluded)
+    try:
+        receipt=build_archive_partition_receipt(plan=plan,normalized_csv=normalized_csv,
+            expected_full_sha256=expected_source_sha256,expected_plan_sha256=expected_plan_sha256,
+            descriptor_sha256=descriptor_sha256,role_evidence_sha256=role_evidence_sha256,
+            development_csv=dev_raw,development_indices=dev,final_csv=held_raw,final_indices=final,
+            folds=fold_parts,frozen_search_csv=frozen_raw,frozen_search_indices=frozen,
+            confirmation_csv=c_raw,confirmation_indices=confirmation,excluded_csv=excluded_raw,excluded_indices=excluded)
+    except ValueError:
+        raise ArchivePartitionRejected("partition_invalid","Archive partition proof differs from exact commitment.") from None
     full,dev_pop,held_pop=receipt.full_source,receipt.full_development,receipt.final
     derivation=CombinedDerivation(full.csv_sha256,dev_pop.csv_sha256,held_pop.csv_sha256,
         full.rows,dev_pop.rows,held_pop.rows,dev_pop.membership_sha256,held_pop.membership_sha256,

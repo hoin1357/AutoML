@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, replace
 import math
+import csv
 import multiprocessing
 import os
 from pathlib import Path
@@ -19,12 +20,13 @@ import secrets
 from threading import Lock, Thread
 from time import monotonic
 from urllib.parse import urlsplit
+from urllib.error import HTTPError, URLError
 
 from harness import _llm_json
 from harness._artifact_io import json_bytes, sha256
 from harness.contracts.common import canonical_sha256
 from harness.evaluator_reservation import LedgerState, CustodyContext
-from harness.evaluator_failure import EvaluatorProcessFailure
+from harness.evaluator_failure import (EvaluatorProcessFailure, ARCHIVE_ACQUIRE_ERROR_CODES, ARCHIVE_SOURCE_LEDGER_STATES)
 from harness.source_intake_reservation import ApprovedSource
 from .app_evaluator_process import (
     _encode, _decode, _private_dir, _write_once, _harden_child, _registry_config,
@@ -40,10 +42,11 @@ from .declarative_archive_receipt import (
     archive_source_receipt_json,archive_source_receipt_from_json,verify_archive_source_receipt,
 )
 from .declarative_archive_source import (
-    ArchiveSourceMetadata,validate_archive_source_metadata,materialize_archive_partitions,validate_archive_judge_population,
+    ArchiveSourceMetadata,ArchivePartitionRejected,validate_archive_source_metadata,materialize_archive_partitions,
+    validate_archive_judge_population,
 )
 from .declarative_limits import MAX_DATA_BYTES
-from .app_temporal_evaluator_process import _deadline_remaining,_source,_normalizer,_feature_view,_commit_result,_close_failed
+from .app_temporal_evaluator_process import _deadline_remaining,_source,_feature_view,_commit_result,_close_failed
 from . import declarative_judge as judge
 
 _MODEL_MAX = 16*1024*1024
@@ -54,7 +57,8 @@ _LOCAL_TIMEOUT = 180
 
 
 def _metadata_from_doc(doc):
-    return ArchiveSourceMetadata(_source(doc["source"]),_normalizer(doc["normalization"]),
+    from .declarative_source_intake import normalization_plan_from_document
+    return ArchiveSourceMetadata(_source(doc["source"]),normalization_plan_from_document(doc["normalization"]),
         doc["descriptor_sha256"],doc["plan_sha256"])
 
 
@@ -65,11 +69,16 @@ def _validate_source_mode(source,fixture_only):
     if (fixture_only and not all(markers)) or (not fixture_only and any(markers)):
         raise ValueError("Archive actual and fixture source identities cannot cross.")
 
+class _ArchiveDeadlineRejected(ValueError):
+    """Private marker distinguishing exhausted/unverifiable live deadline."""
+
+
 def _metadata_options(command,fixture_only):
     from .declarative_archive_contracts import ArchivePlanningAuthority, ArchiveScopeLock
     planning=ArchivePlanningAuthority(**command["planning"])
     descriptor=ArchivePublisherDescriptor.model_validate(command["descriptor"])
-    source,normalization=_source(command["source"]),_normalizer(command["normalization"])
+    from .declarative_source_intake import normalization_plan_from_document
+    source,normalization=_source(command["source"]),normalization_plan_from_document(command["normalization"])
     _validate_source_mode(source,fixture_only)
     if (planning.fixture_only is not fixture_only
             or planning.planning_authority_sha256!=command["expected_planning_authority_sha256"]
@@ -83,9 +92,13 @@ def _metadata_options(command,fixture_only):
             or planning.max_calls-command["observed_admission_calls"]<6
             or type(command["observed_admission_elapsed_seconds"]) not in (int,float)
             or not math.isfinite(command["observed_admission_elapsed_seconds"])
-            or not 0<=command["observed_admission_elapsed_seconds"]<planning.max_seconds
-            or _deadline_remaining(command["planning_deadline_monotonic"],60.)>
-                planning.max_seconds-command["observed_admission_elapsed_seconds"]):
+            or not 0<=command["observed_admission_elapsed_seconds"]<planning.max_seconds):
+        raise ValueError("Archive authority or original research budget differs.")
+    try:
+        remaining=_deadline_remaining(command["planning_deadline_monotonic"],60.)
+    except ValueError:
+        raise _ArchiveDeadlineRejected("Archive live planning deadline unavailable.") from None
+    if remaining>planning.max_seconds-command["observed_admission_elapsed_seconds"]:
         raise ValueError("Archive authority or original research budget differs.")
     wires={name:_decode(command[name],limit) for name,limit in (
         ("request_json",2_000_000),("response_json",6*planning.max_response_bytes+4096),("diagnostic_json",16_384))}
@@ -171,7 +184,7 @@ def _consume_fixture(pipe):
 
 def _send_search(pipe,metadata,parts,receipt):
     # Single bounded frame per binary slice, after the one committed intake.
-    _send(pipe,{"status":"ok","kind":"admission","metadata":asdict(metadata),
+    _send(pipe,{"status":"ok","kind":"admission","metadata":metadata.document(),
         "archive_receipt":_encode(archive_source_receipt_json(receipt))})
     _send(pipe,{"status":"ok","kind":"frozen_search","indices":list(parts.frozen_search_indices),
         "body":_encode(parts.frozen_search_csv)})
@@ -182,48 +195,162 @@ def _send_search(pipe,metadata,parts,receipt):
                 "indices":list(indices),"body":_encode(raw)})
 
 
-def _acquire_in_child(pipe,root,intake,key,command,fixture_only):
-    planning,descriptor,plan,metadata,evidence,wires=_metadata_options(command,fixture_only)
-    verify_vault_available(key)
-    _preflight_destination(root)
-    deadline=command["planning_deadline_monotonic"]
-    _deadline_remaining(deadline,60.)
-    pins={"plan_sha256":plan.plan_sha256,"role_evidence_sha256":evidence.role_evidence_sha256}
-    source=metadata.source
-    # One globally shared family/alias/content reservation BEFORE either
-    # actual GET or receipt of a synthetic fixture-body frame.
-    attempt=intake.reserve_combined(source,**pins)
+_ACQUISITION_FAILURE_SCHEMA="archive-source-acquisition-failure.v1"
+_ACQUISITION_FAILURE_FILENAME="acquisition.failure.json"
+
+
+def _source_ledger_status(intake,source,pins):
+    """Read exact existing reservation metadata only; errors are unknown."""
+    if intake is None or source is None or pins is None:
+        return "unknown"
     try:
+        state=intake.state_combined(source,**pins).status
+        if type(state) is str and state in ARCHIVE_SOURCE_LEDGER_STATES:
+            return state
+    except Exception:
+        pass
+    return "unknown"
+
+
+def _record_acquisition_failure(root,code,status,fixture_only,*,reserve_call_invoked=None):
+    """Write an immutable fixed diagnostic. No row, locator, provider exception or score."""
+    failure=EvaluatorProcessFailure("acquire",code,status)
+    if (failure.error_code not in ARCHIVE_ACQUIRE_ERROR_CODES or type(fixture_only) is not bool
+            or reserve_call_invoked is not None and type(reserve_call_invoked) is not bool):
+        return EvaluatorProcessFailure("acquire","archive_acquire_ipc_failed")
+    record={"schema_version":_ACQUISITION_FAILURE_SCHEMA,"phase":"acquire",
+        "error_code":failure.error_code,"ledger_status":failure.ledger_status,"fixture_only":fixture_only,
+        "reserve_call_invoked":reserve_call_invoked,"retry_permitted":False}
+    recorded=False
+    try:
+        _write_once(root/_ACQUISITION_FAILURE_FILENAME,json_bytes(record))
+        recorded=True
+    except Exception:
+        pass
+    return EvaluatorProcessFailure("acquire",failure.error_code,failure.ledger_status,recorded)
+
+
+def _read_acquisition_failure(root,fixture_only):
+    """Recover only pre-defined diagnostic metadata after a lost child response."""
+    try:
+        doc=_llm_json.loads(judge._read_body(root/_ACQUISITION_FAILURE_FILENAME,4096))
+        if (type(doc) is not dict or set(doc)!={"schema_version","phase","error_code","ledger_status",
+                "fixture_only","reserve_call_invoked","retry_permitted"}
+                or doc["schema_version"]!=_ACQUISITION_FAILURE_SCHEMA or doc["phase"]!="acquire"
+                or type(doc["error_code"]) is not str or doc["error_code"] not in ARCHIVE_ACQUIRE_ERROR_CODES
+                or type(doc["ledger_status"]) is not str or doc["ledger_status"] not in ARCHIVE_SOURCE_LEDGER_STATES
+                or doc["fixture_only"] is not fixture_only or doc["retry_permitted"] is not False
+                or doc["reserve_call_invoked"] is not None and type(doc["reserve_call_invoked"]) is not bool):
+            return None
+        return doc
+    except Exception:
+        return None
+
+
+def _fetch_failure_code(error,deadline):
+    # Classify by typed exceptions or controlled phase, never format exception text.
+    if monotonic()>=deadline:
+        return "archive_acquire_deadline_exhausted"
+    if isinstance(error,HTTPError):
+        return "archive_acquire_fetch_http"
+    if isinstance(error,TimeoutError) or isinstance(error,URLError) and isinstance(error.reason,TimeoutError):
+        return "archive_acquire_fetch_timeout"
+    if isinstance(error,(URLError,OSError)):
+        return "archive_acquire_fetch_transport"
+    if isinstance(error,ValueError):
+        return "archive_acquire_fetch_contract"
+    return "archive_acquire_fetch_failed"
+
+
+def _acquire_in_child(pipe,root,intake,key,command,fixture_only):
+    source=pins=attempt=None
+    reserve_call_invoked=False
+    code="archive_acquire_metadata_rejected"
+    try:
+        try:
+            planning,descriptor,plan,metadata,evidence,wires=_metadata_options(command,fixture_only)
+        except _ArchiveDeadlineRejected:
+            code="archive_acquire_deadline_exhausted"
+            raise
+        pins={"plan_sha256":plan.plan_sha256,"role_evidence_sha256":evidence.role_evidence_sha256}
+        source=metadata.source
+        code="archive_acquire_preflight_failed"
+        verify_vault_available(key)
+        _preflight_destination(root)
+        deadline=command["planning_deadline_monotonic"]
+        code="archive_acquire_deadline_exhausted"
+        _deadline_remaining(deadline,60.)
+        # One globally shared family/alias/content reservation BEFORE either
+        # actual GET or receipt of a synthetic fixture-body frame.
+        code="archive_acquire_reservation_failed"
+        reserve_call_invoked=True
+        attempt=intake.reserve_combined(source,**pins)
+        code="archive_acquire_deadline_exhausted"
         _deadline_remaining(deadline,60.)
         if fixture_only:
+            code="archive_acquire_body_protocol"
             _send(pipe,{"status":"fixture_body_ready"})
             raw=_consume_fixture(pipe)
             actual_locator=source.locator
         else:
-            raw,actual_locator=_fetch_exact(source.locator,deadline_monotonic=deadline)
+            code="archive_acquire_fetch_failed"
+            try:
+                raw,actual_locator=_fetch_exact(source.locator,deadline_monotonic=deadline)
+            except Exception as error:
+                code=_fetch_failure_code(error,deadline)
+                raise
+        code="archive_acquire_deadline_exhausted"
         _deadline_remaining(deadline,60.)
+        code="archive_acquire_fetch_contract"
         if actual_locator!=source.locator:
             raise ValueError("Archive retrieval locator differs.")
-        normalized=_normalize(raw,metadata.normalization)
-        parts=materialize_archive_partitions(normalized,plan,descriptor,expected_source_sha256=sha256(normalized),
-            expected_plan_sha256=plan.plan_sha256,descriptor_sha256=descriptor.descriptor_sha256,
-            role_evidence_sha256=evidence.role_evidence_sha256)
+        code="archive_acquire_normalization_failed"
+        try:
+            normalized=_normalize(raw,metadata.normalization)
+        except Exception as error:
+            from .declarative_source_intake import SourceNormalizationRejected
+            if isinstance(error,SourceNormalizationRejected):
+                candidate="archive_acquire_normalization_"+error.error_code
+                if candidate in ARCHIVE_ACQUIRE_ERROR_CODES:
+                    code=candidate
+            elif isinstance(error,UnicodeError):
+                code="archive_acquire_normalization_encoding"
+            elif isinstance(error,csv.Error):
+                code="archive_acquire_normalization_format"
+            raise
+        code="archive_acquire_partition_failed"
+        try:
+            parts=materialize_archive_partitions(normalized,plan,descriptor,expected_source_sha256=sha256(normalized),
+                expected_plan_sha256=plan.plan_sha256,descriptor_sha256=descriptor.descriptor_sha256,
+                role_evidence_sha256=evidence.role_evidence_sha256)
+        except ArchivePartitionRejected as error:
+            candidate="archive_acquire_"+error.category
+            if candidate in ARCHIVE_ACQUIRE_ERROR_CODES:
+                code=candidate
+            raise
+        code="archive_acquire_deadline_exhausted"
         _deadline_remaining(deadline,60.)
+        code="archive_acquire_seal_failed"
         sealed=seal_combined_source(raw_bytes=raw,holdout_bytes=parts.holdout_csv,derivation=parts.derivation,key=key,
             source_binding_sha256=source.binding_sha256,intake_attempt_id=attempt)
+        code="archive_acquire_storage_failed"
         _store_sealed(root/"source.sealed",sealed.artifact)
+        code="archive_acquire_commit_unconfirmed"
         low=intake.commit_combined(source,attempt,retrieved_locator=actual_locator,
             raw_sha256=sealed.raw_sha256,normalized_sha256=sealed.normalized_sha256,
             custody_artifact_sha256=sealed.custody_artifact_sha256,derivation=parts.derivation)
         aliases=tuple(sorted({low.raw_sha256,low.normalized_sha256}-{low.holdout_sha256}))
         receipt=ArchiveSourceReceipt(low,parts.receipt,aliases)
         verify_archive_source_receipt(receipt,intake_ledger=intake,expected_receipt_sha256=receipt.receipt_sha256)
+        code="archive_acquire_storage_failed"
         _write_once(root/"source_receipt.json",archive_source_receipt_json(receipt))
         _write_once(root/"dev_receipt.json",archive_partition_receipt_json(parts.receipt))
-        _write_once(root/"source_metadata.json",json_bytes(asdict(metadata)))
+        _write_once(root/"source_metadata.json",json_bytes(metadata.document()))
         for name,value in wires.items():
             _write_once(root/("admission_"+name),value)
+        code="archive_acquire_deadline_exhausted"
         elapsed=planning.max_seconds-_deadline_remaining(deadline,60.)
+        code="archive_acquire_storage_failed"
         details={"planning":asdict(planning),"descriptor":descriptor.model_dump(mode="json"),
             "plan":plan.model_dump(mode="json"),"accepted_goal":command["accepted_goal"],
             "previous_validation_error":command["previous_validation_error"],
@@ -231,18 +358,26 @@ def _acquire_in_child(pipe,root,intake,key,command,fixture_only):
             "prebody_elapsed_seconds":command["observed_admission_elapsed_seconds"],
             "admission_elapsed_floor":elapsed,"planning_deadline_monotonic":deadline,"fixture_only":fixture_only}
         _write_once(root/"archive_admission.json",json_bytes(details))
+        code="archive_acquire_deadline_exhausted"
         _deadline_remaining(deadline,60.)
+        code="archive_acquire_release_failed"
         _send_search(pipe,metadata,parts,receipt)
         # No full normalized/raw or final plaintext survives in child state.
         # Only private Confirmation bytes remain until its scoring reserve.
         return planning,descriptor,plan,metadata,parts.receipt,receipt,parts.confirmation_csv,details,wires
     except Exception:
-        try:
-            if intake.state_combined(source,**pins).status=="reserved":
+        # Never close an attempt without this call's exact reservation ID.
+        # reserve_combined may have committed before its own readback failed;
+        # a missing returned ID is not evidence of an unattempted source.
+        status=_source_ledger_status(intake,source,pins)
+        if attempt is not None and status=="reserved":
+            try:
                 intake.close_combined_without_receipt(source,attempt,**pins)
-        except Exception:
-            pass
-        raise ValueError("Archive source attempt failed; no retry.") from None
+            except Exception:
+                pass
+            status=_source_ledger_status(intake,source,pins)
+        raise _record_acquisition_failure(root,code,status,fixture_only,
+            reserve_call_invoked=reserve_call_invoked) from None
 
 
 def _claim_ref(claim):
@@ -687,9 +822,9 @@ class ArchiveAppEvaluatorProcess:
         ctx=multiprocessing.get_context("spawn")
         self._pipe,child_pipe=ctx.Pipe(duplex=True)
         self._process=ctx.Process(target=_child,args=(child_pipe,config,str(root),fixture_only))
-        self._process.start()
-        child_pipe.close()
         try:
+            self._process.start()
+            child_pipe.close()
             if not self._pipe.poll(30):
                 raise ValueError("Archive fixture evaluator startup unavailable.")
             ready=_receive(self._pipe)
@@ -698,9 +833,16 @@ class ArchiveAppEvaluatorProcess:
             if ready!=expected:
                 raise ValueError("Archive evaluator process hardening not verified.")
             self.boundary=ready
-        except BaseException:
-            self.close()
-            raise
+        except BaseException as error:
+            try:
+                child_pipe.close()
+                self.close()
+            except Exception:
+                pass
+            if not isinstance(error,Exception):
+                raise
+            raise _record_acquisition_failure(root,"archive_acquire_preflight_failed","unknown",
+                fixture_only,reserve_call_invoked=False) from None
 
     def acquire_fixture(self,*,fixture_bytes,**kwargs):
         if not self.fixture_only or type(fixture_bytes) is not bytes or not 0<len(fixture_bytes)<=MAX_DATA_BYTES:
@@ -717,16 +859,20 @@ class ArchiveAppEvaluatorProcess:
             request_json,response_json,diagnostic_json,observed_admission_calls,observed_admission_elapsed_seconds,
             planning_deadline_monotonic,approved_publisher_host,fixture_bytes):
         from .declarative_archive_contracts import ArchivePlanningAuthority
+        from .declarative_source_intake import normalization_plan_document
         _validate_source_mode(source,self.fixture_only)
         if (type(planning) is not ArchivePlanningAuthority or planning.fixture_only is not self.fixture_only
                 or type(descriptor) is not ArchivePublisherDescriptor or type(normalization) is not NormalizationPlan
                 or self.fixture_only!=(fixture_bytes is not None)):
             raise ValueError("Require exact archive source, authority, metadata and evaluator mode.")
         with self._lock:
-            if self._worker_bound or self._acquired or not self._process.is_alive():
+            if self._worker_bound or self._acquired:
                 raise ValueError("Archive evaluator acquisition unavailable.")
+            if not self._process.is_alive():
+                raise self._acquisition_failure(source,expected_plan_sha256,expected_role_evidence_sha256,
+                    EvaluatorProcessFailure("acquire","archive_acquire_ipc_failed"))
             try:
-                _send(self._pipe,{"command":"acquire","source":asdict(source),"normalization":asdict(normalization),
+                _send(self._pipe,{"command":"acquire","source":asdict(source),"normalization":normalization_plan_document(normalization),
                     "descriptor":descriptor.model_dump(mode="json"),"planning":asdict(planning),
                     "expected_planning_authority_sha256":expected_planning_authority_sha256,
                     "expected_plan_sha256":expected_plan_sha256,"expected_role_evidence_sha256":expected_role_evidence_sha256,
@@ -765,13 +911,42 @@ class ArchiveAppEvaluatorProcess:
                             raise ValueError("Invalid archive Search fold.")
                         slices.append((tuple(item["indices"]),_decode(item["body"],MAX_DATA_BYTES)))
                     folds.append(ArchiveFoldMaterialization(fold.fold_id,slices[0][0],slices[1][0],slices[0][1],slices[1][1]))
-                _deadline_remaining(planning_deadline_monotonic,60.)
+                try:
+                    _deadline_remaining(planning_deadline_monotonic,60.)
+                except ValueError:
+                    raise EvaluatorProcessFailure("acquire","archive_acquire_deadline_exhausted") from None
                 result=ArchiveAdmission(metadata,receipt,tuple(folds),frozen_indices,frozen_csv)
                 self._acquired=True
                 return result
-            except BaseException:
-                self._stop_child()
-                raise
+            except BaseException as error:
+                # Kill/join the private child first. Never release partial
+                # Search frames or close/reacquire an unowned source attempt.
+                try:
+                    self._stop_child()
+                except Exception:
+                    pass
+                if not isinstance(error,Exception):
+                    raise
+                raise self._acquisition_failure(source,expected_plan_sha256,expected_role_evidence_sha256,error) from None
+
+    def _acquisition_failure(self,source,plan_sha256,role_evidence_sha256,error):
+        # Reconcile only exact durable metadata after a child exit. A pipe
+        # timeout/loss after commit is not a failed body fetch or unattempted
+        # source. A conflicting identity, unverifiable store or live process
+        # is conservatively unknown.
+        status="unknown"
+        try:
+            if not self._process.is_alive():
+                status=_source_ledger_status(self._registry._ledgers()[0],source,
+                    {"plan_sha256":plan_sha256,"role_evidence_sha256":role_evidence_sha256})
+        except Exception:
+            pass
+        record=_read_acquisition_failure(self.state_dir,self.fixture_only)
+        if record is not None:
+            return EvaluatorProcessFailure("acquire",record["error_code"],status,True)
+        code=error.error_code if (isinstance(error,EvaluatorProcessFailure) and error.stage=="acquire"
+            and error.error_code in ARCHIVE_ACQUIRE_ERROR_CODES) else "archive_acquire_ipc_failed"
+        return _record_acquisition_failure(self.state_dir,code,status,self.fixture_only)
 
     def _call(self,command):
         with self._lock:

@@ -10,7 +10,27 @@ FINAL_ERROR_CODES = frozenset({
     "final_scoring_failed", "final_result_assembly_failed", "final_result_storage_failed",
     "final_result_commit_unconfirmed",
 })
-EVALUATOR_ERROR_CODES = FINAL_ERROR_CODES | frozenset({
+# Archive intake failure details are source-custody states, not C/final
+# evaluation states. Codes are phase-scoped and carry no protected content.
+ARCHIVE_ACQUIRE_ERROR_CODES = frozenset({
+    "archive_acquire_metadata_rejected", "archive_acquire_preflight_failed",
+    "archive_acquire_deadline_exhausted", "archive_acquire_reservation_failed",
+    "archive_acquire_fetch_http", "archive_acquire_fetch_timeout",
+    "archive_acquire_fetch_transport", "archive_acquire_fetch_contract", "archive_acquire_fetch_failed",
+    "archive_acquire_body_protocol", "archive_acquire_normalization_header",
+    "archive_acquire_normalization_encoding", "archive_acquire_normalization_shape",
+    "archive_acquire_normalization_checksum", "archive_acquire_normalization_format",
+    "archive_acquire_normalization_failed", "archive_acquire_date_invalid",
+    "archive_acquire_identity_invalid", "archive_acquire_partition_shape",
+    "archive_acquire_partition_invalid", "archive_acquire_search_numeric_invalid",
+    "archive_acquire_partition_failed", "archive_acquire_seal_failed",
+    "archive_acquire_storage_failed", "archive_acquire_commit_unconfirmed",
+    "archive_acquire_release_failed", "archive_acquire_ipc_failed",
+})
+ARCHIVE_SOURCE_LEDGER_STATES = frozenset({
+    "unattempted", "reserved", "closed_without_receipt", "committed", "unknown",
+})
+EVALUATOR_ERROR_CODES = FINAL_ERROR_CODES | ARCHIVE_ACQUIRE_ERROR_CODES | frozenset({
     "evaluator_startup_failed", "evaluator_acquire_failed", "evaluator_confirm_failed",
     "evaluator_final_pre_reservation_failed", "evaluator_protocol_failed",
     "evaluator_response_lost", "evaluator_response_timeout", "evaluator_unavailable",
@@ -58,9 +78,12 @@ class EvaluatorProcessFailure(RuntimeError):
     def __init__(self, stage, code, ledger_status="unknown", receipt_recorded=False):
         self.stage = _known(stage, EVALUATOR_STAGES, "unknown")
         self.error_code = _known(code, EVALUATOR_ERROR_CODES, "evaluator_protocol_failed")
-        if self.error_code in FINAL_ERROR_CODES and self.stage != "final":
+        if ((self.error_code in FINAL_ERROR_CODES and self.stage != "final")
+                or (self.error_code in ARCHIVE_ACQUIRE_ERROR_CODES and self.stage != "acquire")):
             self.error_code = "evaluator_protocol_failed"
-        self.ledger_status = _known(ledger_status, LEDGER_STATES, "unknown")
+        states = ARCHIVE_SOURCE_LEDGER_STATES if (self.stage == "acquire"
+            and self.error_code in ARCHIVE_ACQUIRE_ERROR_CODES) else LEDGER_STATES
+        self.ledger_status = _known(ledger_status, states, "unknown")
         self.failure_receipt_recorded = receipt_recorded is True
         super().__init__("App evaluator failed at " + self.stage + " (" + self.error_code + "); no automatic retry.")
 
@@ -75,7 +98,11 @@ class EvaluatorProcessFailure(RuntimeError):
         if (type(value) is not dict or set(value) != fields or value["status"] != "failed"
                 or value["stage"] != expected_stage or type(value["error_code"]) is not str
                 or value["error_code"] not in EVALUATOR_ERROR_CODES or type(value["ledger_status"]) is not str
-                or value["ledger_status"] not in LEDGER_STATES or type(value["failure_receipt_recorded"]) is not bool
+                or (value["error_code"] in ARCHIVE_ACQUIRE_ERROR_CODES and expected_stage != "acquire")
+                or value["ledger_status"] not in (
+                    ARCHIVE_SOURCE_LEDGER_STATES if expected_stage == "acquire"
+                    and value["error_code"] in ARCHIVE_ACQUIRE_ERROR_CODES else LEDGER_STATES)
+                or type(value["failure_receipt_recorded"]) is not bool
                 or value["retry_permitted"] is not False):
             return cls(expected_stage, "evaluator_protocol_failed")
         return cls(value["stage"], value["error_code"], value["ledger_status"], value["failure_receipt_recorded"])

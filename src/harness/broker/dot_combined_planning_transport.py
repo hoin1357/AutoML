@@ -45,6 +45,8 @@ MIN_POST_PLANNING_CALLS = 6
 _RETRYABLE = frozenset({
     "invalid_combined_plan_schema", "combined_unknown_target", "combined_undocumented_grain",
     "combined_undocumented_group", "combined_position_independence_unverified",
+    "combined_scope_group_identity_conflict", "combined_scope_composite_grain_unsupported",
+    "combined_scope_composite_group_unsupported",
 })
 _SETTLED_SCHEMA = frozenset({"schema_valid", "schema_invalid", "invalid_json"})
 
@@ -190,7 +192,10 @@ class DotCombinedPlanningTransport:
         corrected version produced by this app transport.
         """
         from harness.model_lab.declarative_combined_plan import (
-            verify_combined_admission_evidence, verify_combined_admission_relay,
+            CombinedPublisherDescriptor, verify_combined_admission_evidence, verify_combined_admission_relay,
+        )
+        from harness.model_lab.declarative_combined_scope import (
+            CombinedScopeRejected, validate_combined_outer_lock,
         )
 
         with self._lock:
@@ -273,6 +278,21 @@ class DotCombinedPlanningTransport:
                     # remains ineligible and is never parsed as a chosen plan.
                     raise CombinedPlanRejected("invalid_combined_plan_schema")
                 evidence = verify_combined_admission_evidence(**args)
+                # A schema-valid outer plan is not necessarily expressible
+                # by the existing inner engine. Run the very same pure
+                # metadata lock the source-intake gate uses, *before* the
+                # transport reports an accepted plan. The LLM, not the app,
+                # may correct its exact choice in the original budget.
+                chosen = evidence.proposal
+                if chosen.plan is not None:
+                    try:
+                        validate_combined_outer_lock(
+                            chosen.plan, CombinedPublisherDescriptor.model_validate(descriptor),
+                            expected_plan_sha256=evidence.receipt["plan_sha256"],
+                            expected_descriptor_sha256=evidence.receipt["descriptor_sha256"],
+                        )
+                    except CombinedScopeRejected as error:
+                        raise CombinedPlanRejected(error.code) from None
             except CombinedPlanRejected as error:
                 reason = error.code
                 if reason not in _RETRYABLE:

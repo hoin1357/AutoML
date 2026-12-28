@@ -10,7 +10,7 @@ export type CombinedSourceCard={
 }
 type AdmissionStatus={
   id:string,status:'planning'|'acquiring'|'staging'|'started'|'deferred'|'failed'|'cancelled',
-  reason:string|null,calls_consumed:number,cancel_requested:boolean,project_id:string|null
+  reason:string|null,reason_message?:string,calls_consumed:number,cancel_requested:boolean,project_id:string|null
 }
 type SourceKind='combined'|'archive'
 const archiveScope='기록된 같은 기간의 수치 관계를 회고적으로 검증합니다. 미래 예측이나 실시간 특성 이용 가능성을 확인하지 않습니다.'
@@ -39,6 +39,13 @@ export function CombinedCardList({cards,disabled,select,kind='combined'}:{cards:
       </button>
     </div>)}
   </div>
+}
+
+// The authenticated app projects finite Korean diagnostics. Never render
+// the raw journal reason, evaluator exception, or role's free-form text.
+export function AdmissionReason({admission}:{admission?:Pick<AdmissionStatus,'status'|'reason_message'>}){
+  return admission?.status==='failed'&&admission.reason_message?
+    <p role="status">{admission.reason_message}</p>:null
 }
 
 export function CombinedEntry({disabled,onProject,kind='combined'}:{disabled:boolean,onProject:(id:string)=>void,kind?:SourceKind}){
@@ -121,6 +128,7 @@ export function CombinedEntry({disabled,onProject,kind='combined'}:{disabled:boo
       select={card=>{setSelected(card);setConsent(false);setFailure('')}}/>}
     {(admission||admissionId)&&<section className="well combined-progress" aria-live="polite">
       <strong>{admission&&statusText[admission.status]||'승인된 접수 상태를 확인하고 있어요.'}</strong>
+      <AdmissionReason admission={admission}/>
       {!!admissionId&&<div className="row wrap"><LoaderCircle className="spin"/>
         <button type="button" className="soft" disabled={busy||!!admission?.cancel_requested} onClick={cancel}>
           {admission?.cancel_requested?'중단 요청됨':'접수 중단'}

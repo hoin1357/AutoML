@@ -41,7 +41,10 @@ from .app_evaluator_process import (
     _encode, _decode, _private_dir, _write_once, _harden_child, _registry_config,
     _open_registry, _send, _receive, _receipt,
 )
-from .declarative_source_intake import NormalizationPlan, _normalize, _store_sealed, _preflight_destination
+from .declarative_source_intake import (
+    NormalizationPlan, _normalize, _store_sealed, _preflight_destination,
+    normalization_plan_document, normalization_plan_from_document,
+)
 from .declarative_source_vault import verify_vault_available, seal_source, open_committed_source
 from .declarative_temporal_plan import TemporalPublisherDescriptor, verify_temporal_admission_evidence, MAX_TEMPORAL_PLAN_ATTEMPTS
 from .declarative_temporal_partition import materialize_temporal_dev_partitions, parse_temporal_numeric
@@ -84,11 +87,7 @@ def _source(doc):
 
 
 def _normalizer(doc):
-    values = dict(doc)
-    if type(values.get("columns")) is not list:
-        raise ValueError("Invalid fixture schema.")
-    values["columns"] = tuple(values["columns"])
-    return NormalizationPlan(**values)
+    return normalization_plan_from_document(doc)
 
 
 def _metadata_from_doc(doc):
@@ -209,7 +208,7 @@ def _consume_fixture(pipe, kind):
 def _send_search(pipe, metadata, parts, binding):
     # One bounded frame per binary slice; do not encode repeated fold bytes
     # into one unbounded JSON message. Receipt committed before any release.
-    _send(pipe,{"status":"ok","kind":"admission","metadata":asdict(metadata),
+    _send(pipe,{"status":"ok","kind":"admission","metadata":metadata.document(),
         "dev_receipt":_encode(temporal_dev_receipt_json(parts.receipt)),
         "final_binding":_encode(temporal_final_source_binding_json(binding))})
     _send(pipe,{"status":"ok","kind":"frozen_search","indices":list(parts.frozen_search_indices),
@@ -264,7 +263,7 @@ def _acquire_in_child(pipe, root, intake, key, command):
         _write_once(root/"dev_receipt.json",temporal_dev_receipt_json(parts.receipt))
         _write_once(root/"final_source_binding.json",temporal_final_source_binding_json(binding))
         _write_once(root/"source_receipt.json",json_bytes(asdict(receipt)))
-        _write_once(root/"source_metadata.json",json_bytes(asdict(metadata)))
+        _write_once(root/"source_metadata.json",json_bytes(metadata.document()))
         for name,raw in wires.items():
             _write_once(root/("admission_"+name),raw)
         elapsed=planning.max_seconds-_deadline_remaining(deadline,60.)
@@ -736,8 +735,8 @@ class TemporalAppEvaluatorProcess:
                 raise ValueError("Temporal fixture evaluator acquisition unavailable.")
             try:
                 _send(self._pipe,{"command":"acquire","development_source":asdict(development_source),
-                    "final_source":asdict(final_source),"development_normalization":asdict(development_normalization),
-                    "final_normalization":asdict(final_normalization),"descriptor":descriptor.model_dump(mode="json"),
+                    "final_source":asdict(final_source),"development_normalization":normalization_plan_document(development_normalization),
+                    "final_normalization":normalization_plan_document(final_normalization),"descriptor":descriptor.model_dump(mode="json"),
                     "planning":asdict(planning),"expected_planning_authority_sha256":expected_planning_authority_sha256,
                     "expected_plan_sha256":expected_plan_sha256,"expected_role_evidence_sha256":expected_role_evidence_sha256,
                     "accepted_goal":accepted_goal,"previous_validation_error":previous_validation_error,

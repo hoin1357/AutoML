@@ -23,6 +23,7 @@ from time import monotonic, time
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from .admission_progress import public_admission_reason
 from ._artifact_io import json_bytes, read_artifact_bytes, require_plain, sha256, write_atomic_bytes
 from .assessment_host import AssessmentHostRegistry
 from .combined_assessment_authority import CombinedAssessmentHostAuthority, CombinedPlanningAuthority
@@ -262,7 +263,7 @@ class CombinedAdmissionRuntime:
     @staticmethod
     def _public(row):
         ident, status, reason, calls, cancelled = row
-        return {"id": ident, "status": status, "reason": reason, "calls_consumed": calls,
+        return {"id": ident, "status": status, **public_admission_reason(status,reason), "calls_consumed": calls,
                 "cancel_requested": bool(cancelled), "project_id": ident if status == "started" else None,
                 "provider_verified": False, "usage_available": False, "total_provider_tokens": None,
                 "provider_cost": None, "official_evaluation_authorized": False}

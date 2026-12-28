@@ -45,6 +45,7 @@ MIN_POST_PLANNING_CALLS = 6
 _RETRYABLE = frozenset({
     "invalid_archive_plan_schema", "archive_undocumented_date", "archive_undocumented_target", "archive_undocumented_feature",
     "archive_undocumented_grain", "archive_coverage_unavailable", "archive_window_outside_coverage",
+    "archive_window_capacity_impossible",
 })
 _SETTLED_SCHEMA = frozenset({"schema_valid", "schema_invalid", "invalid_json"})
 
@@ -310,6 +311,15 @@ class DotArchivePlanningTransport:
             if evidence.proposal.action == "defer":
                 attempts.append(ArchivePlanningAttempt(ordinal, "deferred", None, request_id, *pins))
                 return self._result("deferred", None, attempts, evidence)
+            # Match the evaluator's pre-reservation call floor: consultation,
+            # ontology, one model, Search finish, freeze and prefinal, plus a
+            # separate baseline measurement if the exact proposal names one.
+            # Another role call could not repair an insufficient residual
+            # budget; never change/remove the LLM's comparison choice.
+            needed = MIN_POST_PLANNING_CALLS + int(evidence.proposal.plan.method.comparison_rule_id is not None)
+            if self.remaining_calls < needed:
+                attempts.append(ArchivePlanningAttempt(ordinal, "rejected", "research_budget_exhausted", request_id, *pins))
+                return self._result("research_budget_exhausted", "research_budget_exhausted", attempts)
             attempts.append(ArchivePlanningAttempt(ordinal, "accepted", None, request_id, *pins))
             if monotonic() >= self._planning_cutoff:
                 return self._result("research_budget_exhausted", "research_budget_exhausted", attempts)

@@ -33,6 +33,7 @@ from .declarative_temporal_plan import (
     TemporalColumnDescriptor, TemporalOriginCoverage, TemporalSearchWindow,
     _metadata_text, _physical_name, _close_schema, parse_temporal_clock,
 )
+from .declarative_temporal_partition import MIN_TRAINING_ROWS, MIN_VALIDATION_ROWS, MIN_CONFIRMATION_ROWS
 
 MAX_ARCHIVE_PLAN_ATTEMPTS = 3
 MAX_ARCHIVE_FOLDS = 5
@@ -86,6 +87,14 @@ _FAILURES = {
     "archive_undocumented_grain": "Choose a documented observation key set or documented row grain, or defer.",
     "archive_coverage_unavailable": "Documented archive period coverage is needed; do not infer the dates.",
     "archive_window_outside_coverage": "Choose earlier Search and Confirmation and a complete later held suffix within the documented period, or defer.",
+    "archive_window_capacity_impossible": (
+        "The reviewed one-observation-per-day documentation or the selected exact physical day-valued observation key "
+        "allows at most one observation per calendar day. The current tool requires "
+        f"at least {MIN_TRAINING_ROWS} training rows and {MIN_VALIDATION_ROWS} validation rows per Search fold, "
+        f"{MIN_CONFIRMATION_ROWS} Confirmation rows and {MIN_VALIDATION_ROWS} Final rows. The proposed intervals "
+        "cannot reach these minima even if every day has an observation. Choose wider documented chronological "
+        "intervals within the approved scope, or defer. Calendar duration is only an upper bound, not a row count."
+    ),
 }
 
 
@@ -331,6 +340,20 @@ def validate_archive_plan_against_descriptor(plan,descriptor)->ArchiveChronology
     if (value.final_end!=coverage.end or any(not lo<clock(w.train_cutoff)<hi for w in value.search_windows)
             or not lo<clock(value.final_start)<hi):
         raise ArchivePlanRejected("archive_window_outside_coverage")
+    max_one_per_day = (descriptor.documented_row_grain.kind == "one_observation_per_date"
+        or (value.clock_format in {"iso-day", "dmy-slash-day"} and value.grain_columns == [value.observation_date_col]))
+    if max_one_per_day:
+        # The evaluator enforces unique days when documented, or unique
+        # physical observation keys. An exact day-only single key therefore
+        # has the same upper bound; a full local timestamp key does not.
+        # This is not inferred density: fewer dates than the tool minimum
+        # cannot work even if every covered day is present.
+        if (any((clock(w.train_cutoff)-lo).days < MIN_TRAINING_ROWS
+                or (clock(w.validation_end)-clock(w.validation_start)).days < MIN_VALIDATION_ROWS
+                for w in value.search_windows)
+                or (clock(value.confirmation_end)-clock(value.confirmation_start)).days < MIN_CONFIRMATION_ROWS
+                or (clock(value.final_end)-clock(value.final_start)).days < MIN_VALIDATION_ROWS):
+            raise ArchivePlanRejected("archive_window_capacity_impossible")
     return value
 
 

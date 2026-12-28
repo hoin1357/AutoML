@@ -11,7 +11,7 @@ const built=buildSync({entryPoints:[fileURLToPath(new URL('./combined.tsx',impor
   bundle:true,write:false,platform:'node',packages:'external'})
 const module={exports:{}}
 new Function('require','module','exports',built.outputFiles[0].text)(require,module,module.exports)
-const {CombinedCardList,CombinedEntry,combinedStartBody}=module.exports
+const {CombinedCardList,CombinedEntry,combinedStartBody,AdmissionReason}=module.exports
 const sample={handle:'a'.repeat(64),name:'Invented approved source',message:'Invented accepted goal',
   research_mode:'guided',fixture_only:true,model:'gpt-6.2-astra',effort:'ultra',max_calls:24,
   max_seconds:180,available:true}
@@ -43,4 +43,13 @@ test('archive card explicitly limits claims to retrospective same-period relatio
   assert.match(markup,/미래 예측이나 실시간 특성 이용 가능성을 확인하지 않습니다/)
   assert.match(markup,/합성 검증용/)
   assert.equal(renderToStaticMarkup(createElement(CombinedEntry,{disabled:false,onProject:noop,kind:'archive'})),'')
+})
+
+test('terminal admission displays only the app-projected diagnostic, never the raw reason',()=>{
+  const failure={status:'failed',reason:'INVENTED_PRIVATE_RAW_REASON',reason_message:'원본 취득 원장이 확정 영수증 없이 종료됐어요.'}
+  const markup=renderToStaticMarkup(createElement(AdmissionReason,{admission:failure}))
+  assert.match(markup,/원본 취득 원장이 확정 영수증 없이 종료됐어요/)
+  assert.doesNotMatch(markup,/INVENTED_PRIVATE_RAW_REASON/)
+  assert.equal(renderToStaticMarkup(createElement(AdmissionReason,{admission:{status:'acquiring',reason_message:'not terminal'}})),'')
+  assert.equal(renderToStaticMarkup(createElement(AdmissionReason,{admission:{status:'failed',reason:'INVENTED_PRIVATE_RAW_REASON'}})),'')
 })

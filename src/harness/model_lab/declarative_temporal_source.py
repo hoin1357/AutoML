@@ -28,7 +28,7 @@ from harness.contracts.common import canonical_json, canonical_sha256
 from harness.source_intake_reservation import ApprovedSource, SourceIntakeReceipt
 
 from .declarative_limits import MAX_DATA_BYTES, validate_csv_bounds
-from .declarative_source_intake import NormalizationPlan
+from .declarative_source_intake import NormalizationPlan, normalization_plan_document
 
 
 _CODES = frozenset({
@@ -78,9 +78,15 @@ class TemporalSourceMetadata:
     descriptor_sha256: str
     plan_sha256: str
 
+    def document(self):
+        doc=asdict(self)
+        doc["development_normalization"]=normalization_plan_document(self.development_normalization)
+        doc["final_normalization"]=normalization_plan_document(self.final_normalization)
+        return doc
+
     @property
     def metadata_sha256(self):
-        return canonical_sha256({"schema_version":"temporal-separated-source-metadata.v1", **asdict(self)})
+        return canonical_sha256({"schema_version":"temporal-separated-source-metadata.v1", **self.document()})
 
 
 def validate_temporal_source_metadata(descriptor, plan, *, development_source, final_source,

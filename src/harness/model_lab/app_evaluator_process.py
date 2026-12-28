@@ -45,7 +45,7 @@ from .declarative_partition import materialize_static_dev_partitions
 from .declarative_source_intake import (
     CombinedFixtureIntake, CombinedSourceIntake, NormalizationPlan, acquire_approved_combined_source,
     acquire_approved_source, acquire_combined_fixture, acquire_combined_verified_fixture, acquire_synthetic_source_fixture,
-    validate_development_csv_against_source_plan,
+    validate_development_csv_against_source_plan, normalization_plan_document, normalization_plan_from_document,
 )
 from .declarative_dev import MAX_DATA_BYTES, MAX_ROWS
 from .declarative_frozen import MAX_RECIPE_BYTES
@@ -297,8 +297,7 @@ def _child(pipe, config, state_dir, fixture_only):
                 synthetic = [v.startswith("synthetic:") for v in (source.family, source.edition, *source.aliases)]
                 if (fixture_only and not all(synthetic)) or (not fixture_only and any(synthetic)):
                     raise ValueError("Fixture and actual source identities cannot be mixed.")
-                plan = dict(command["normalization"]); plan["columns"] = tuple(plan["columns"])
-                source_plan = NormalizationPlan(**plan)
+                source_plan = normalization_plan_from_document(command["normalization"])
                 kwargs = dict(source=source, normalization=source_plan, intake_ledger=intake,
                     pinned_source_binding_sha256=command["source_binding_sha256"], pinned_store_id=intake.store_id,
                     approved_publisher_host=command["approved_publisher_host"], evaluator_key=key,
@@ -323,9 +322,8 @@ def _child(pipe, config, state_dir, fixture_only):
                 source = ApprovedSource(**doc)
                 if not all(value.startswith("synthetic:") for value in (source.family, source.edition, *source.aliases)):
                     raise ValueError("Require synthetic combined fixture identities.")
-                normalization = dict(command["normalization"]); normalization["columns"] = tuple(normalization["columns"])
                 admitted = acquire_combined_fixture(source=source,
-                    normalization=NormalizationPlan(**normalization),
+                    normalization=normalization_plan_from_document(command["normalization"]),
                     descriptor=CombinedPublisherDescriptor.model_validate(command["descriptor"]),
                     proposal=CombinedSourceAdmissionProposal.model_validate(command["proposal"]),
                     pinned_plan_sha256=command["plan_sha256"], role_evidence_sha256=command["role_evidence_sha256"],
@@ -355,8 +353,7 @@ def _child(pipe, config, state_dir, fixture_only):
                     raise ValueError("Invalid verified combined acquisition command.")
                 doc = dict(command["source"]); doc["aliases"] = tuple(doc["aliases"])
                 source = ApprovedSource(**doc)
-                normalization = dict(command["normalization"]); normalization["columns"] = tuple(normalization["columns"])
-                source_plan = NormalizationPlan(**normalization)
+                source_plan = normalization_plan_from_document(command["normalization"])
                 planning = CombinedPlanningAuthority(**command["planning"])
                 descriptor = CombinedPublisherDescriptor.model_validate(command["descriptor"])
                 combined_wires = {name:_decode(command[name], limit) for name,limit in (
@@ -622,7 +619,7 @@ class AppEvaluatorProcess:
             raise ValueError("Require exact approved publisher source metadata.")
         if self.fixture_only != (fixture_bytes is not None):
             raise ValueError("Synthetic and actual source acquisition cannot be mixed.")
-        result = self._call({"command": "acquire", "source": asdict(source), "normalization": asdict(normalization),
+        result = self._call({"command": "acquire", "source": asdict(source), "normalization": normalization_plan_document(normalization),
             "source_binding_sha256": pinned_source_binding_sha256, "approved_publisher_host": approved_publisher_host,
             "fixture": _encode(fixture_bytes) if fixture_bytes is not None else None})
         return _receipt(result["receipt"])
@@ -638,7 +635,7 @@ class AppEvaluatorProcess:
                 or not 0 < len(fixture_bytes) <= MAX_DATA_BYTES):
             raise ValueError("Require an explicitly synthetic combined fixture and exact planning metadata.")
         result = self._call({"command": "acquire_combined_fixture", "source": asdict(source),
-            "source_binding_sha256": pinned_source_binding_sha256, "normalization": asdict(normalization),
+            "source_binding_sha256": pinned_source_binding_sha256, "normalization": normalization_plan_document(normalization),
             "descriptor": descriptor.model_dump(mode="json"), "proposal": proposal.model_dump(mode="json"),
             "plan_sha256": pinned_plan_sha256, "role_evidence_sha256": role_evidence_sha256,
             "approved_publisher_host": approved_publisher_host, "fixture": _encode(fixture_bytes)})
@@ -672,7 +669,7 @@ class AppEvaluatorProcess:
                 or (not fixture_only and (any(markers) or fixture_bytes is not None))):
             raise ValueError("Verified synthetic fixture and actual combined source modes cannot be mixed.")
         command = {"command":"acquire_combined_verified_fixture" if fixture_only else "acquire_combined",
-            "source":asdict(source), "normalization":asdict(normalization),
+            "source":asdict(source), "normalization":normalization_plan_document(normalization),
             "descriptor":descriptor.model_dump(mode="json"), "planning":asdict(planning),
             "expected_planning_authority_sha256":expected_planning_authority_sha256,
             "expected_plan_sha256":expected_plan_sha256,"expected_role_evidence_sha256":expected_role_evidence_sha256,

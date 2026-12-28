@@ -135,3 +135,113 @@ def test_archive_bound_scope_json_rejection_retries_only_fresh_same_phase(tmp_pa
     assert relay.relay_evidence(recovered,res.output)[1]==(path.parent/"response.json").read_bytes()
     assert relay.send(packet(3)).status=="unsupported"
     assert relay.calls_consumed==2 and len(seen)==2
+
+
+def _one_day_capacity_fixture(*,fmt='iso-day',documented_one=True,single_day_key=False):
+    """Invented documentary facts and explicit plan; no observed data."""
+    doc=_descriptor_doc();p=_plan_doc(clock_format=fmt)
+    doc['clock_format']=fmt
+    if fmt=='local-timestamp-calendar-day':doc['columns'][0]['data_type']='timestamp'
+    if documented_one:
+        doc['observation_description']='One invented observation is documented for each represented calendar day.'
+        doc['documented_row_grain']={'kind':'one_observation_per_date','description':'Invented one-observation-per-day evidence.'}
+    if single_day_key:
+        doc['documented_grain_keys']=[['observed_date']]
+        p['grain_columns']=['observed_date']
+    bad=deepcopy(p)
+    bad['search_windows'][0].update(train_cutoff='2031-01-02',validation_start='2031-01-02',validation_end='2031-01-03')
+    return doc,p,bad
+
+
+@pytest.mark.parametrize('fmt,documented_one,single_day_key,impossible', [
+    ('iso-day',True,False,True),('dmy-slash-day',True,False,True),
+    ('local-timestamp-calendar-day',True,True,True),
+    ('iso-day',False,True,True),('dmy-slash-day',False,True,True),
+    ('local-timestamp-calendar-day',False,True,False),
+    ('iso-day',False,False,False),
+])
+def test_only_proven_day_capacity_limits_are_applied(fmt,documented_one,single_day_key,impossible):
+    from harness.model_lab.declarative_archive_plan import (
+        ArchivePublisherDescriptor,ArchiveChronologyPlan,ArchivePlanRejected,validate_archive_plan_against_descriptor,
+    )
+    doc,valid,bad=_one_day_capacity_fixture(fmt=fmt,documented_one=documented_one,single_day_key=single_day_key)
+    reviewed=ArchivePublisherDescriptor.model_validate(doc)
+    assert validate_archive_plan_against_descriptor(ArchiveChronologyPlan.model_validate(valid),reviewed).clock_format==fmt
+    candidate=ArchiveChronologyPlan.model_validate(bad) # chronological and schema-valid
+    if impossible:
+        with pytest.raises(ArchivePlanRejected,match='archive_window_capacity_impossible'):
+            validate_archive_plan_against_descriptor(candidate,reviewed)
+    else:
+        # Multiple observations per printed day are possible, including full
+        # timestamp grain keys. Never infer one row per day or reject merely
+        # because the date field is used to group partition membership.
+        assert validate_archive_plan_against_descriptor(candidate,reviewed)==candidate
+
+
+@pytest.mark.parametrize('which', ['train','validation','confirmation','final'])
+def test_each_one_day_bound_uses_unchanged_kernel_minimum(which):
+    from datetime import date,timedelta
+    from harness.model_lab.declarative_archive_plan import (
+        ArchivePublisherDescriptor,ArchiveChronologyPlan,ArchivePlanRejected,validate_archive_plan_against_descriptor,
+    )
+    from harness.model_lab.declarative_temporal_partition import MIN_TRAINING_ROWS,MIN_VALIDATION_ROWS,MIN_CONFIRMATION_ROWS
+    doc,p,_=_one_day_capacity_fixture()
+    reviewed=ArchivePublisherDescriptor.model_validate(doc)
+    boundary=date.fromisoformat(doc['observation_coverage']['start'])
+    p['search_windows'][0]['train_cutoff']=(boundary+timedelta(days=MIN_TRAINING_ROWS)).isoformat()
+    vstart=date.fromisoformat(p['search_windows'][0]['validation_start'])
+    p['search_windows'][0]['validation_end']=(vstart+timedelta(days=MIN_VALIDATION_ROWS)).isoformat()
+    cstart=date.fromisoformat(p['confirmation_start']);p['confirmation_end']=(cstart+timedelta(days=MIN_CONFIRMATION_ROWS)).isoformat()
+    fend=date.fromisoformat(p['final_end']);p['final_start']=(fend-timedelta(days=MIN_VALIDATION_ROWS)).isoformat()
+    # The upper bound exactly equals the minimum; accept without claiming
+    # density or a guaranteed actual row count in any interval.
+    assert validate_archive_plan_against_descriptor(ArchiveChronologyPlan.model_validate(p),reviewed)
+    bad=deepcopy(p)
+    if which=='train':bad['search_windows'][0]['train_cutoff']=(boundary+timedelta(days=MIN_TRAINING_ROWS-1)).isoformat()
+    elif which=='validation':bad['search_windows'][0]['validation_end']=(vstart+timedelta(days=MIN_VALIDATION_ROWS-1)).isoformat()
+    elif which=='confirmation':bad['confirmation_end']=(cstart+timedelta(days=MIN_CONFIRMATION_ROWS-1)).isoformat()
+    else:bad['final_start']=(fend-timedelta(days=MIN_VALIDATION_ROWS-1)).isoformat()
+    with pytest.raises(ArchivePlanRejected,match='archive_window_capacity_impossible'):
+        validate_archive_plan_against_descriptor(ArchiveChronologyPlan.model_validate(bad),reviewed)
+
+
+def test_prebody_exact_capacity_recovery_uses_role_correction(tmp_path):
+    from jsonschema import Draft202012Validator
+    doc,valid,bad=_one_day_capacity_fixture()
+    bad['rationale']='Invented distinct rejected rationale not carried to retry.'
+    rejected={'action':'propose','plan':bad,'reason':'Invented first explicit plan.'}
+    corrected={'action':'propose','plan':valid,'reason':'Invented corrected chronological window choice.'}
+    path=tmp_path/'capacity';relay=planning(path,descriptor=doc);deadline=relay.deadline_monotonic
+    result,paths=reply(relay,path,[rejected,corrected])
+    assert result.status=='plan_accepted' and result.calls_consumed==2 and result.remaining_calls==10
+    assert relay.deadline_monotonic==deadline
+    assert [a.status for a in result.attempts]==['rejected','accepted']
+    assert result.attempts[0].reason=='archive_window_capacity_impossible'
+    first,second=map(lambda p:json.loads(p.read_bytes()),paths)
+    assert Draft202012Validator(json.loads(first['schema_json'])).is_valid(rejected)
+    assert first['schema_json']==second['schema_json']
+    payload=json.loads(second['messages'][1][1])
+    assert payload['publisher_descriptor']==doc and payload['accepted_goal']==_GOAL
+    assert payload['previous_validation_error']['reason']=='archive_window_capacity_impossible'
+    assert payload['previous_validation_error']['approved_scope_unchanged'] is True
+    assert 'only an upper bound, not a row count' in payload['previous_validation_error']['guidance']
+    assert bad['rationale'] not in second['agent_message']
+    assert result.evidence.proposal.model_dump(mode='json')==corrected
+    assert result.evidence.receipt['previous_validation_error']=='archive_window_capacity_impossible'
+    assert result.source_access_authorized is False and result.official_evaluation_authorized is False
+
+
+@pytest.mark.parametrize('named,max_calls,expected', [(True,7,'research_budget_exhausted'),(True,8,'plan_accepted'),(False,7,'plan_accepted')])
+def test_exact_named_comparator_postplan_budget_gate(tmp_path,named,max_calls,expected):
+    p=_plan_doc()
+    if not named:p['method'].update(comparison_rule_id=None,criterion_mode='absolute',max_score=5.0,min_gain=None)
+    chosen={'action':'propose','plan':p,'reason':'Invented explicitly registered method.'}
+    path=tmp_path/'budget';relay=planning(path,max_calls=max_calls)
+    result,paths=reply(relay,path,[chosen])
+    assert result.status==expected and len(paths)==1 and result.remaining_calls==max_calls-1
+    assert result.source_access_authorized is False
+    if expected=='research_budget_exhausted':
+        assert result.evidence is None and not result.ready_for_admission_review
+        assert result.attempts[0].reason=='research_budget_exhausted'
+    else:
+        assert result.ready_for_admission_review and result.evidence.proposal.model_dump(mode='json')==chosen

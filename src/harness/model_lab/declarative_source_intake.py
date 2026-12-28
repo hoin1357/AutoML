@@ -38,6 +38,9 @@ _WHITESPACE_LINES = re.compile(r"[^\r\n\v\f\x1c-\x1e\x85\u2028\u2029]+")
 # possibly padded with ASCII spaces or horizontal tabs. Do not infer the
 # schema from values or convert them through floating point for serialization.
 _NUMERIC_TRIM_FORMAT = "csv_headerless_numeric_trim_ascii"
+_HEADER_ALIASES_FORMAT = "csv_header_aliases"
+_MAX_PHYSICAL_HEADERS = 8
+_MAX_HEADER_ALIAS_BYTES = 256 * 1024
 _NUMERIC_LITERAL = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 
 
@@ -53,11 +56,15 @@ class NormalizationPlan:
     preamble_comment_prefix: str | None = None
     preamble_max_lines: int | None = None
     header_missing_leading: int | None = None
+    # Complete ordered physical CSV header alternatives, reviewed pre-body.
+    # A matched header is renamed positionally to `columns`; no field value
+    # or column order is changed. No unregistered canonical-header fallback.
+    header_aliases: tuple[tuple[str, ...], ...] | None = None
 
     def __post_init__(self):
         if (type(self.format) is not str
                 or self.format not in {"csv_header", "csv_headerless", "whitespace_headerless", "csv_preamble_header",
-                                       _NUMERIC_TRIM_FORMAT}
+                                       _NUMERIC_TRIM_FORMAT, _HEADER_ALIASES_FORMAT}
                 or type(self.columns) is not tuple or not 0 < len(self.columns) <= MAX_COLS
                 or any(type(c) is not str or not c.strip() or len(c) > 1024 for c in self.columns)
                 or len(set(self.columns)) != len(self.columns)
@@ -80,19 +87,81 @@ class NormalizationPlan:
                 raise ValueError("Preamble normalization requires an exact approved comment, header and row-count contract.")
         elif any(value is not None for value in preamble):
             raise ValueError("Preamble options require the explicit CSV preamble header format.")
+        if self.format == _HEADER_ALIASES_FORMAT:
+            headers = self.header_aliases
+            def valid_name(name):
+                return (type(name) is str and bool(name.strip()) and len(name)<=1024
+                        and not any(ord(char)<32 or ord(char)==127 for char in name))
+            if (type(headers) is not tuple or not 1<=len(headers)<=_MAX_PHYSICAL_HEADERS
+                    or any(not valid_name(name) for name in self.columns)
+                    or any(type(header) is not tuple or len(header)!=len(self.columns)
+                           or any(not valid_name(name) for name in header)
+                           or len(set(header))!=len(header) for header in headers)
+                    or len(set(headers))!=len(headers)):
+                raise ValueError("Header alias normalization requires exact complete distinct reviewed CSV headers.")
+            # One physical spelling must never indicate different canonical
+            # columns across the admitted header alternatives. Include the
+            # canonical spellings as reserved positions, not implicit matches.
+            aliases = {name:index for index,name in enumerate(self.columns)}
+            try:
+                total_bytes=sum(len(name.encode("utf-8")) for header in (self.columns,*headers) for name in header)
+            except UnicodeError:
+                raise ValueError("Invalid UTF-8 header alias metadata.") from None
+            if total_bytes>_MAX_HEADER_ALIAS_BYTES:
+                raise ValueError("Header alias metadata exceeds its approved bounds.")
+            for header in headers:
+                for index,name in enumerate(header):
+                    if aliases.setdefault(name,index)!=index:
+                        raise ValueError("Header alias has conflicting documented canonical positions.")
+        elif self.header_aliases is not None:
+            raise ValueError("Header aliases require the explicit CSV header aliases format.")
         if self.expected_raw_sha256 is not None:
             if type(self.expected_raw_sha256) is not str or not re.fullmatch(r"[0-9a-f]{64}", self.expected_raw_sha256):
                 raise ValueError("Expected an actual publisher SHA-256 digest.")
 
     @property
     def digest(self):
-        metadata = asdict(self)
+        metadata = normalization_plan_document(self)
         if self.format != "csv_preamble_header":
             # Preserve every existing approved normalization digest when no
             # preamble capability is selected. Never restamp earlier receipts.
             for key in ("preamble_comment_prefix", "preamble_max_lines", "header_missing_leading"):
                 metadata.pop(key)
         return canonical_sha256({"schema_version": "publisher-normalization.v1", **metadata})
+
+
+def normalization_plan_document(plan: NormalizationPlan) -> dict:
+    """Exact private wire/digest shape; no new null field for old formats."""
+    if type(plan) is not NormalizationPlan:
+        raise ValueError("Require committed source normalization metadata.")
+    document=asdict(plan)
+    if plan.format!=_HEADER_ALIASES_FORMAT:
+        document.pop("header_aliases")
+    return document
+
+
+def normalization_plan_from_document(doc) -> NormalizationPlan:
+    """Restore explicit tuple schema and ordered alias alternatives from JSON."""
+    if (type(doc) is not dict or type(doc.get("columns")) not in (list,tuple)
+            or not 0<len(doc["columns"])<=MAX_COLS):
+        raise ValueError("Invalid approved source normalization metadata.")
+    values=dict(doc);values["columns"]=tuple(values["columns"])
+    headers=values.get("header_aliases")
+    if headers is not None:
+        if (type(headers) not in (list,tuple) or not 1<=len(headers)<=_MAX_PHYSICAL_HEADERS
+                or any(type(header) not in (list,tuple) or len(header)!=len(values["columns"]) for header in headers)):
+            raise ValueError("Require complete ordered header alias metadata.")
+        values["header_aliases"]=tuple(tuple(header) for header in headers)
+    return NormalizationPlan(**values)
+
+
+class SourceNormalizationRejected(ValueError):
+    """Typed mechanical failure category; legacy messages remain unchanged."""
+    _CODES=frozenset({"header","encoding","shape","checksum","format","failed"})
+
+    def __init__(self,error_code,message):
+        self.error_code=error_code if type(error_code) is str and error_code in self._CODES else "failed"
+        super().__init__(message)
 
 
 def _trim_numeric_fields(row):
@@ -103,7 +172,7 @@ def _trim_numeric_fields(row):
     for cell in row:
         value = cell.strip(" \t")
         if not _NUMERIC_LITERAL.fullmatch(value) or not math.isfinite(float(value)):
-            raise ValueError("Numeric source requires nonempty finite ASCII decimal literals.")
+            raise SourceNormalizationRejected("format","Numeric source requires nonempty finite ASCII decimal literals.")
         result.append(value)
     return result
 
@@ -154,22 +223,22 @@ def _preamble_records(stream, plan):
     while True:
         line = stream.readline()
         if not line:
-            raise ValueError("Source lacks the registered CSV header.")
+            raise SourceNormalizationRejected("header","Source lacks the registered CSV header.")
         if not line.strip() or line.startswith(plan.preamble_comment_prefix):
             skipped += 1
             if skipped > plan.preamble_max_lines or len(line) > 4096:
-                raise ValueError("Source preamble exceeds its approved bounds.")
+                raise SourceNormalizationRejected("format","Source preamble exceeds its approved bounds.")
             continue
         # The declared header is one physical CSV record at this position.
         # Never skip a mismatched header or derive the missing field name
         # from the following data. The output schema supplies it literally.
         header = next(csv.reader([line], strict=True), [])
         if header != list(plan.columns[plan.header_missing_leading:]):
-            raise ValueError("Source header differs from the approved declared subset.")
+            raise SourceNormalizationRejected("header","Source header differs from the approved declared subset.")
         break
     for row in csv.reader(stream, strict=True):
         if row and row[0].startswith(plan.preamble_comment_prefix):
-            raise ValueError("Comment records are not permitted after the registered header.")
+            raise SourceNormalizationRejected("format","Comment records are not permitted after the registered header.")
         yield row
 
 
@@ -184,31 +253,45 @@ def _source_records(raw, plan):
             return
         reader = csv.reader(stream, strict=True)
         if plan.format == "csv_header" and next(reader, []) != list(plan.columns):
-            raise ValueError("Source header differs from the approved schema.")
+            raise SourceNormalizationRejected("header","Source header differs from the approved schema.")
+        if plan.format == _HEADER_ALIASES_FORMAT and tuple(next(reader, [])) not in plan.header_aliases:
+            raise SourceNormalizationRejected("header","Source header differs from all approved physical header alternatives.")
         yield from reader
 
 
 def _normalize(raw, plan):
     if type(raw) is not bytes or not 0 < len(raw) <= MAX_DATA_BYTES:
-        raise ValueError("Invalid immutable source bytes.")
+        raise SourceNormalizationRejected("shape","Invalid immutable source bytes.")
     if plan.expected_raw_sha256 and hashlib.sha256(raw).hexdigest() != plan.expected_raw_sha256:
-        raise ValueError("Publisher checksum differs from its registered identity.")
+        raise SourceNormalizationRejected("checksum","Publisher checksum differs from its registered identity.")
     # Use the same csv.writer dialect/UTF-8 as before. Buffer one rendered row
     # so quoting, multi-byte values and added headers count before appending.
     target = io.BytesIO()
     record = io.StringIO(newline="")
-    writer = csv.writer(record, lineterminator="\n")
+    # Only the new exact-header-alias mode guarantees quoting of a
+    # literal embedded CR as well as LF; leave every legacy byte layout
+    # untouched. Strip the writer's final CRLF record terminator below
+    # to retain the normalized LF contract, never alter field bytes.
+    quote_cr=plan.format==_HEADER_ALIASES_FORMAT
+    writer = csv.writer(record, lineterminator="\r\n" if quote_cr else "\n")
 
     def emit(row, row_count):
         record.seek(0)
         record.truncate()
         writer.writerow(row)
         encoded = record.getvalue().encode("utf-8")
+        if quote_cr:
+            encoded=encoded[:-2]+b"\n"
         next_size = target.tell() + len(encoded)
         if next_size > MAX_DATA_BYTES:
-            raise ValueError("Normalized source exceeds its limit.")
+            raise SourceNormalizationRejected("shape","Normalized source exceeds its limit.")
         if row_count:
-            validate_shape_bounds(row_count, len(plan.columns), max(len(raw), next_size))
+            try:
+                validate_shape_bounds(row_count, len(plan.columns), max(len(raw), next_size))
+            except ValueError as error:
+                # Shared capacity validator emits fixed technical messages.
+                # Keep the legacy message; callers can now use typed category.
+                raise SourceNormalizationRejected("shape",str(error)) from None
         target.write(encoded)
 
     emit(plan.columns, 0)
@@ -218,12 +301,12 @@ def _normalize(raw, plan):
             continue
         count += 1
         if len(row) != len(plan.columns) or any(len(x) > 1024 for x in row):
-            raise ValueError("Source rows do not match the approved bounded schema.")
+            raise SourceNormalizationRejected("shape","Source rows do not match the approved bounded schema.")
         if plan.format == _NUMERIC_TRIM_FORMAT:
             row = _trim_numeric_fields(row)
         emit(row, count)
     if not count or (plan.expected_rows is not None and count != plan.expected_rows):
-        raise ValueError("Source row count differs from registered publisher metadata.")
+        raise SourceNormalizationRejected("shape","Source row count differs from registered publisher metadata.")
     return target.getvalue()
 
 
@@ -241,7 +324,7 @@ def normalize_development_csv(raw: bytes, plan: NormalizationPlan) -> bytes:
 
 
 def validate_development_csv_against_source_plan(raw: bytes, source_plan: NormalizationPlan) -> None:
-    """Fail closed if admitted DEV did not follow the opt-in numeric convention.
+    """Fail closed if admitted DEV did not follow its opt-in normalization convention.
 
     Already admitted DEV must remain byte-identical for its registered
     digests. Check decoded field values, not line-ending style (Studio
@@ -250,15 +333,17 @@ def validate_development_csv_against_source_plan(raw: bytes, source_plan: Normal
     """
     if type(source_plan) is not NormalizationPlan:
         raise ValueError("Require the committed source normalization plan.")
-    if source_plan.format != _NUMERIC_TRIM_FORMAT:
+    if source_plan.format not in {_NUMERIC_TRIM_FORMAT,_HEADER_ALIASES_FORMAT}:
         return  # no change to earlier registered normalization contracts
     validate_csv_bounds(raw)
     with io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8-sig", newline="") as stream:
         reader = csv.reader(stream, strict=True)
         if next(reader, []) != list(source_plan.columns):
+            if source_plan.format == _HEADER_ALIASES_FORMAT:
+                raise ValueError("Development header differs from the registered canonical alias schema.")
             raise ValueError("Development header differs from the registered numeric source schema.")
         for row in reader:
-            if _trim_numeric_fields(row) != row:
+            if source_plan.format == _NUMERIC_TRIM_FORMAT and _trim_numeric_fields(row) != row:
                 raise ValueError("Development values lack the registered numeric padding normalization.")
 
 
