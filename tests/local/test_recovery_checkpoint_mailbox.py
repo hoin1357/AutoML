@@ -18,7 +18,7 @@ M = RecoveryEpochManifest("2"*32, ("1"*32,), 1,
                          (HistoricalExclusion("old", "completed_report", ("old-alias",), ("9"*64,), "invented record"),))
 B = RecoveryEpochBinding(M.epoch_id, M.sha256, "3"*32, "4"*32, "5"*32, "6"*32, "a"*64, "b"*64)
 J = RecoveryCheckpointJournal(M.epoch_id, M.sha256, "c"*64)
-A = ApprovedSource("new", "fixture", ("alias",), "https://invented.invalid/meta", "d"*64, "e"*64)
+A = ApprovedSource("synthetic:new", "synthetic:fixture", ("synthetic:alias",), "https://invented.invalid/meta", "d"*64, "e"*64)
 PINS = dict(binding=B, expected_binding_sha256=B.sha256, manifest=M, expected_store_identity_sha256=J.store_identity_sha256)
 
 
@@ -71,7 +71,7 @@ def begin(g, phase="source", source=A, hashes=()):
 def finish(g, d, store, phase="source", hashes=()):
     path = request(d, g.current_version)
     t, ok, bad = begin(g, phase, hashes=hashes)
-    service_checkpoint_request(waitfile(path), store=store, **PINS)
+    service_checkpoint_request(waitfile(path), store=store, fixture_source=A, **PINS)
     t.join(2)
     assert not t.is_alive() and not bad and len(ok) == 1
     assert ok[0].phase == phase and ok[0].store_version == store.v
@@ -112,6 +112,19 @@ def test_wrong_source_order_history_type_or_exposure_no_request(tmp_path):
     assert s.cas == 2 and g.journal.events[-1].phase == "closed"
 
 
+@pytest.mark.parametrize('bad',['actual','unmarked','public_host','other_fixture'])
+def test_generic_service_never_accepts_nonfixture_or_wrong_fixture_pin(tmp_path,bad):
+    d=tmp_path/'mb'; s=Store(); g=gate(d); t,ok,bad_run=begin(g); p=waitfile(request(d,13))
+    wrong=replace(A,edition='synthetic:different')
+    if bad=='actual':wrong=replace(A,family='other',edition='other',aliases=(),locator='https://example.test/no-body')
+    elif bad=='unmarked':wrong=replace(A,aliases=('unmarked',))
+    elif bad=='public_host':wrong=replace(A,locator='https://example.test/no-body')
+    with pytest.raises(ValueError):service_checkpoint_request(p,store=s,fixture_source=wrong,**PINS)
+    assert s.cas==0 and not list(d.glob('*.response.json'))
+    t.join(2)
+    assert bad_run and not ok
+
+
 @pytest.mark.parametrize("bad", [
     {"expected_binding_sha256": "0"*64}, {"expected_store_identity_sha256": "1"*64},
     {"expected_initial_checkpoint_sha256": "2"*64}, {"initial_version": True},
@@ -142,8 +155,8 @@ def test_bad_cas_burns_claim_no_permit_even_after_restart(tmp_path, failure):
     d = tmp_path/"mb"; s = Fail(); cancel = Event(); g = gate(d, cancelled=cancel.is_set)
     t, ok, bad = begin(g)
     p = waitfile(request(d, s.v))
-    with pytest.raises((ValueError, OSError)): service_checkpoint_request(p, store=s, **PINS)
-    with pytest.raises((ValueError, OSError)): service_checkpoint_request(p, store=s, **PINS)
+    with pytest.raises((ValueError, OSError)): service_checkpoint_request(p, store=s, fixture_source=A, **PINS)
+    with pytest.raises((ValueError, OSError)): service_checkpoint_request(p, store=s, fixture_source=A, **PINS)
     cancel.set(); t.join(2)
     assert not ok and bad and s.cas == 1 and g.current_version == 13 and not list(d.glob("*.response.json"))
     with pytest.raises(ValueError, match="uncertain"):
@@ -156,7 +169,7 @@ def test_timeout_no_republish_prior_slot_or_accept_late_response(tmp_path):
     d = tmp_path/"mb"; g = gate(d, timeout_seconds=.013); s = Store()
     with pytest.raises(TimeoutError): g.checkpoint(source=A, phase="source", evidence_sha256="7"*64)
     p = request(d, 13)
-    with pytest.raises(ValueError, match="Abandoned"): service_checkpoint_request(p, store=s, **PINS)
+    with pytest.raises(ValueError, match="Abandoned"): service_checkpoint_request(p, store=s, fixture_source=A, **PINS)
     with pytest.raises(ValueError, match="uncertain"): g.checkpoint(source=A, phase="source", evidence_sha256="7"*64)
     with pytest.raises(ValueError, match="Previously used"): gate(d).checkpoint(source=A, phase="source", evidence_sha256="7"*64)
     assert s.cas == 0
@@ -190,7 +203,7 @@ def test_response_requires_exact_request_pins_and_readback(tmp_path, field):
     real = tmp_path/"app"; fake = tmp_path/"fake"; fake.mkdir(mode=0o700)
     g = gate(real); s = Store(); t, ok, bad = begin(g); p = waitfile(request(real, 13))
     copy = fake/p.name; copy.write_bytes(p.read_bytes())
-    ack = service_checkpoint_request(copy, store=s, **PINS)
+    ack = service_checkpoint_request(copy, store=s, fixture_source=A, **PINS)
     claim = next(fake.glob("*.claim")); (real/claim.name).write_bytes(claim.read_bytes())
     reply = json.loads(ack.read_bytes()); reply[field] = "invented-corrupt-field"
     (real/ack.name).write_bytes(json.dumps(reply, sort_keys=True, separators=(",", ":")).encode())
@@ -207,9 +220,9 @@ def test_request_tamper_and_double_phase_before_publish(tmp_path):
                          ("expected_version", True), ("prior_checkpoint_sha256","7"*64), ("unexpected","raw")):
         body = json.loads(p.read_bytes()); body[field] = value
         fake.write_bytes(json.dumps(body, sort_keys=True, separators=(",", ":")).encode())
-        with pytest.raises(ValueError): service_checkpoint_request(fake, store=s, **PINS)
+        with pytest.raises(ValueError): service_checkpoint_request(fake, store=s, fixture_source=A, **PINS)
     assert s.cas == 0
-    service_checkpoint_request(p, store=s, **PINS)
+    service_checkpoint_request(p, store=s, fixture_source=A, **PINS)
     t.join(2)
     assert ok and not bad
 
@@ -251,7 +264,7 @@ def test_readback_alone_not_a_valid_operator_envelope_and_no_version_before_sequ
     real = tmp_path/"app"; fake = tmp_path/"op"; fake.mkdir(mode=0o700)
     g = gate(real); store = Store(); t, ok, bad = begin(g); p = waitfile(request(real, 13))
     copy = fake/p.name; copy.write_bytes(p.read_bytes())
-    ack = service_checkpoint_request(copy, store=store, **PINS)
+    ack = service_checkpoint_request(copy, store=store, fixture_source=A, **PINS)
     (real/ack.name).write_bytes(ack.read_bytes())  # no consumed claim in the app's mailbox slot
     t.join(2)
     assert not ok and bad and g.blocked and g.journal.events == ()

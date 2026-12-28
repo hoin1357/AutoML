@@ -71,7 +71,7 @@ def _evidence(mailbox,b,r,*,bundle,prefinal):
     return turns,answers,inputs,last,entries,lock,src,engine,chain
 
 
-def _selected(evidence,manifest,blob,confirm,final=None):
+def _freeze(evidence,manifest):
     turns,answers,inputs,last,entries,lock,source,engine,chain=evidence
     freeze=answers[last]
     _need(freeze["action"]=="freeze")
@@ -83,16 +83,73 @@ def _selected(evidence,manifest,blob,confirm,final=None):
                      choice_sha256=sha256(json_bytes(choice)),engine_sha256=engine)
     m=manifest
     _need(all(m[k]==v for k,v in (pins|names).items()) and m["confirmation_policy"]==lock["confirmation_policy"])
+    return cid,names,scores,measured,selection
+
+
+def _score_grant(evidence,frozen_selection,artifact_sha256,phase,confirmation=None):
+    turns,answers,inputs,last,entries,lock,source,engine,chain=evidence
+    cid,names,scores,measured,selection=frozen_selection
+    previous=None; decision=selection
+    if phase=="final":
+        # Reconstruct the exact same Confirmation authorization before using
+        # its receipt as the predecessor for the explicit Final decision.
+        cgrant=ctrl._grant("confirmation",names["metric_id"],artifact_sha256,source["search_projection_sha256"],None,selection,measured,selection)
+        _need(confirmation is not None and all(getattr(confirmation,k)==v for k,v in cgrant.items()))
+        c=ctrl.common._held(confirmation,"confirmation",names["metric_id"])
+        _need(inputs["prefinal"]==packets.prefinal_packet(cid,names,c,lock["confirmation_policy"])[0]
+              and answers["prefinal"]==dict(action="evaluate_final",candidate_id=cid)
+              and ctrl.common._eligible(lock["confirmation_policy"],c))
+        previous=confirmation.receipt_sha256
+        decision=ctrl._decision("prefinal",cid,turns["prefinal"],measured,selection=selection,
+                                artifact=artifact_sha256,confirmation=previous)
+    else: _need(phase=="confirmation" and confirmation is None)
+    return ctrl._grant(phase,names["metric_id"],artifact_sha256,source["search_projection_sha256"],
+                       previous,selection,measured,decision)
+
+
+def verify_native_loop_score_role_witness(mailbox,binding,receipt,manifest,artifact_sha256,grant,*,bundle,confirmation=None):
+    """Reconstruct the exact pre-score ordered role decision without scoring.
+
+    Only the original private native mailbox at the exact score boundary is
+    accepted: Confirmation ends with freeze; Final ends with evaluate_final.
+    Callers independently authenticate the receipt, actual artifact/manifest,
+    and (for Final) committed Confirmation against the original immutable
+    ledgers. This method replays each original wire and validates the grant
+    against those facts, returning no role bodies, recipes or score values.
+    It cannot grant authority, open protected populations or advance a phase.
+    """
+    try:
+        _need(type(bundle) is bool and type(grant) is dict and type(artifact_sha256) is str and
+              re.fullmatch("[a-f0-9]{64}",artifact_sha256) and grant["phase"] in ("confirmation","final") and
+              grant["artifact_sha256"]==artifact_sha256)
+        phase=grant["phase"]
+        if phase=="final":
+            _need(type(confirmation) is (proc.BundleLoopMeasurement if bundle else proc.EquivalenceLoopMeasurement)
+                  and confirmation.source_receipt_sha256==receipt.receipt_sha256)
+        else: _need(confirmation is None)
+        # The existing evaluator's grant/manifest checks also apply offline;
+        # the manifest has already been read from the exact artifact by caller.
+        proc.flat._wire_grant(grant,phase,receipt,confirmation)
+        proc.flat._check_numeric_manifest(manifest,grant,receipt,binding)
+        ev=_evidence(mailbox,binding,receipt,bundle=bundle,prefinal=phase=="final")
+        turns,answers,inputs,last,entries,lock,source,engine,chain=ev
+        checked=_score_grant(ev,_freeze(ev,manifest),artifact_sha256,phase,confirmation)
+        _need(checked==grant)
+        return ctrl._role_witness(bundle=bundle,turns=turns,freeze_stage=last,cid=answers[last]["candidate_id"],
+                                  chain=chain,grant=checked)
+    except (OSError,ValueError,TypeError,KeyError,AttributeError,IndexError,OverflowError,RecursionError):
+        raise ValueError("native_loop_score_role_witness_unverified") from None
+
+
+def _selected(evidence,manifest,blob,confirm,final=None):
+    turns,answers,inputs,last,entries,lock,source,engine,chain=evidence
+    frozen_selection=_freeze(evidence,manifest)
+    cid,names,scores,measured,selection=frozen_selection
     model=sha256(blob); c=ctrl.common._held(confirm,"confirmation",names["metric_id"])
     _need(inputs["prefinal"]==packets.prefinal_packet(cid,names,c,lock["confirmation_policy"])[0])
     for phase,rec in (("confirmation",confirm),("final",final)):
         if rec is None: continue
-        prev=None; decision=selection
-        if phase=="final":
-            _need(answers["prefinal"]==dict(action="evaluate_final",candidate_id=cid) and ctrl.common._eligible(lock["confirmation_policy"],c))
-            prev=confirm.receipt_sha256
-            decision=ctrl._decision("prefinal",cid,turns["prefinal"],measured,selection=selection,artifact=model,confirmation=prev)
-        grant=ctrl._grant(phase,names["metric_id"],model,source["search_projection_sha256"],prev,selection,measured,decision)
+        grant=_score_grant(evidence,frozen_selection,model,phase,confirm if phase=="final" else None)
         _need(all(getattr(rec,k)==v for k,v in grant.items()))
     return dict(search=scores,candidates=_public(entries,lock),candidate_id=cid)
 

@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass, replace
 from functools import partial
 import os
 from pathlib import Path
+import stat
 
 from harness import _llm_json
 from harness._artifact_io import json_bytes, sha256
@@ -64,13 +65,17 @@ def _claim(reg,ref,b,r,mode):
     return a
 
 
-def _check_manifest(blob,g,r,b,*,bundle):
-    m=codec.read_actual_frozen_manifest(blob,g["artifact_sha256"],bundle=bundle)
+def _check_score_manifest(m,g,r,b,*,bundle):
     if bundle:
         from .declarative_bundle_plan import validate_bundle_feature_selection
         _need(all(m[k]==v for k,v in relational._bundle_pins(b,r).items()))
         validate_bundle_feature_selection(b.bundle_descriptor,b.join_plan,m["feature_cols"],expected_prebody_sha256=b.prebody_sha256)
     return flat._check_numeric_manifest(m,g,r,b)
+
+
+def _check_manifest(blob,g,r,b,*,bundle):
+    m=codec.read_actual_frozen_manifest(blob,g["artifact_sha256"],bundle=bundle)
+    return _check_score_manifest(m,g,r,b,bundle=bundle)
 
 
 def _frozen(phase,r,m,g,a,*,bundle):
@@ -91,6 +96,89 @@ def recovery_score_evidence(phase, receipt, manifest, grant, authority, *, bundl
     return sha256(json_bytes(dict(kind="native-loop-recovery-score-spend.v1",
                 source_receipt_sha256=receipt.receipt_sha256,authority_sha256=authority.authority_sha256,
                 grant=grant,frozen_sha256=sha256(json_bytes(asdict(frozen))))))
+
+
+
+def _review_manifest(manifest, *, bundle):
+    # Only the metadata needed to rebind the source, selection and immutable
+    # pair. Never copy class labels, training recipes, model parameters,
+    # baseline predictions, transform state or rows into an operator review.
+    keys=set(codec._fmt(bundle)[3]) | {
+        "schema_version","candidate_sha256","baseline_sha256","task","target_col",
+        "tuple_cols","feature_cols","metric_id","rule_id","estimator_id",
+        "training_objective","training_rows","confirmation_policy"}
+    _need(manifest["schema_version"]==codec._fmt(bundle)[0])
+    return {key:manifest[key] for key in keys}
+
+
+def _review_path(root, phase):
+    _need(phase in ("confirmation","final"))
+    return root/("score-"+phase+".review.json")
+
+
+def _review_bytes(phase, manifest, grant, *, bundle):
+    # The review is not a score ticket. An independent read of the claim,
+    # original role mailbox, committed previous phase and epoch cursor is
+    # required; the child rebinds the review to the actual received artifact.
+    return json_bytes(dict(schema="native-loop-score-review.v1",phase=phase,
+                           manifest=_review_manifest(manifest,bundle=bundle),grant=grant))
+
+
+def _read_review(root, phase, *, bundle):
+    from harness.equivalence_actual_audit import _fd
+    from .app_equivalence_fixture_process import _open_private_dir
+    with _fd(_open_private_dir(str(root))) as fd:
+        name=_review_path(root,phase).name
+        with os.fdopen(os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=fd),"rb") as stream:
+            before=os.fstat(stream.fileno())
+            _need(stat.S_ISREG(before.st_mode) and before.st_uid==os.geteuid()
+                  and stat.S_IMODE(before.st_mode) in (0o600,0o400)
+                  and before.st_nlink==1 and 0<before.st_size<=flat._CONFIG_LIMIT)
+            raw=stream.read(flat._CONFIG_LIMIT+1)
+            after=os.fstat(stream.fileno())
+            _need(len(raw)==before.st_size==after.st_size and after.st_nlink==1
+                  and before.st_mtime_ns==after.st_mtime_ns and before.st_ctime_ns==after.st_ctime_ns)
+    review=_llm_json.loads(raw)
+    m,g=review["manifest"],review["grant"]
+    _need(raw==_review_bytes(phase,m,g,bundle=bundle))
+    return m,g
+
+
+def _role_witness(mailbox,b,r,m,g,prev,*,bundle):
+    from harness.native_loop_audit import verify_native_loop_score_role_witness
+    return verify_native_loop_score_role_witness(mailbox,b,r,m,g["artifact_sha256"],g,
+                                                  bundle=bundle,confirmation=prev)
+
+
+def _score_scope(*, epoch_id,binding_sha256,manifest_sha256,store_identity_sha256,
+                 version,prior_sha256,source,receipt,authority,claim_id):
+    from harness.recovery_score_attestation import ScoreAttestationScope
+    return ScoreAttestationScope(epoch_id=epoch_id,binding_sha256=binding_sha256,
+              manifest_sha256=manifest_sha256,store_identity_sha256=store_identity_sha256,
+              expected_version=version,prior_checkpoint_sha256=prior_sha256,
+              source_binding_sha256=source.binding_sha256,source_receipt_sha256=receipt.receipt_sha256,
+              authority_sha256=authority.authority_sha256,claim_id_sha256=sha256(claim_id.encode("ascii")))
+
+
+def _score_attestation(scope, phase,r,m,g,a,witness,*,bundle):
+    from harness.recovery_score_attestation import ScoreAttestation,ScoreGrant
+    frozen=_frozen(phase,r,m,g,a,bundle=bundle)
+    att=ScoreAttestation(scope=scope,grant=ScoreGrant.from_wire(g),
+                         ordered_roles=witness.ordered_roles,frozen_sha256=sha256(json_bytes(asdict(frozen))))
+    _need(att.evidence_sha256==recovery_score_evidence(phase,r,m,g,a,bundle=bundle))
+    return att
+
+
+def _checked_previous(root, registry, r,b,a,mode,manifest,*,bundle):
+    # No model/body reads or scores. F is based on the exact one committed C.
+    prev=_parse(_read_body(root/"confirmation.json",flat._RECEIPT_LIMIT),bundle=bundle)
+    gc=flat._wire_grant({k:getattr(prev,k) for k in flat._GRANT_KEYS},"confirmation",r,None)
+    flat._verify_measured(prev,r,gc,a,mode)
+    _check_score_manifest(manifest,gc,r,b,bundle=bundle)
+    _need(registry._confirmation.state(_frozen("confirmation",r,manifest,gc,a,bundle=bundle))
+          ==LedgerState("committed",prev.receipt_sha256))
+    flat._confirmed(manifest,prev)
+    return prev
 
 
 def _loader(bundle):
@@ -155,8 +243,23 @@ def _child(pipe,*,bundle):
             if reader is None: return
             if phase=="final":
                 reader.verify(source=s,phase="confirmation_committed",evidence_sha256=prev.receipt_sha256)
-            reader.verify(source=s,phase=phase,evidence_sha256=recovery_score_evidence(
-                phase,r,manifest,grant,a,bundle=bundle))
+            # Reconstruct independently from the child's own verified
+            # artifact, original role files, registered claim and pinned
+            # checkpoint cursor. The wire request cannot supply this proof.
+            from harness.recovery_score_attestation import ScoreGrant,read_score_attestation
+            scope=_score_scope(epoch_id=d["recovery_proof"]["epoch_id"],
+                binding_sha256=d["recovery_proof"]["expected_binding_sha256"],
+                manifest_sha256=d["recovery_proof"]["expected_manifest_sha256"],
+                store_identity_sha256=d["recovery_proof"]["expected_store_identity_sha256"],
+                version=reader.current_version,prior_sha256=reader.checkpoint_sha256,
+                source=s,receipt=r,authority=a,claim_id=ref["claim_id"])
+            _need(_read_review(root,phase,bundle=bundle)==(_review_manifest(manifest,bundle=bundle),grant))
+            witness=_role_witness(root.parent/"mailbox",b,r,manifest,grant,prev,bundle=bundle)
+            expected=_score_attestation(scope,phase,r,manifest,grant,a,witness,bundle=bundle)
+            att=read_score_attestation(root.parent/"checkpoint",expected_scope=scope,
+                 expected_grant=ScoreGrant.from_wire(grant),expected_frozen_sha256=expected.frozen_sha256)
+            _need(att==expected)
+            reader.verify(source=s,phase=phase,evidence_sha256=expected.evidence_sha256)
         prev=artifact=None
         for phase,ledger,data in zip(("confirmation","final"),(conf,final),held,strict=True):
             prev,artifact=flat._run_numeric_phase(pipe,deadline,mode,phase,data,artifact,r,b,a,ledger,root,prev,
@@ -228,7 +331,30 @@ class _LoopEvaluator(flat._NativeNumericEvaluator):
         frozen=_frozen(phase,r,manifest,grant,self._claim,bundle=self._bundle)
         ledger=self._registry._confirmation if phase=="confirmation" else self._registry._final
         _need(ledger.state(frozen)==LedgerState("unattempted"))
-        self._checkpoint(phase,recovery_score_evidence(phase,r,manifest,grant,self._claim,bundle=self._bundle))
+        gate=self._recovery_gate
+        from harness.recovery_score_attestation import publish_score_attestation,verify_score_attestation
+        root=self.state_dir
+        flat._private(root.parent)
+        _need(root==root.parent/"evaluator" and self._authority._mailbox==root.parent/"mailbox"
+              and gate._directory==root.parent/"checkpoint")
+        # Obtain the original role witness from the live owner, then
+        # independently replay the exact ordered role files before publishing
+        # either review metadata or a score-spend checkpoint request.
+        live_witness=self._controller.verify_live_role_witness(phase,evaluator_session=self,release=self._release)
+        witness=_role_witness(root.parent/"mailbox",self._binding,r,manifest,grant,prev,bundle=self._bundle)
+        _need(live_witness==witness)
+        _write_once(_review_path(root,phase),_review_bytes(phase,manifest,grant,bundle=self._bundle))
+        att=read_native_loop_score_review(root.parent,self._registry,project_id=self._claim.project_id,
+              bundle=self._bundle,source=self._source,phase=phase,binding=gate.binding,
+              expected_binding_sha256=gate.expected_binding_sha256,
+              expected_store_identity_sha256=gate.expected_store_identity_sha256,
+              current_version=gate.current_version,current_journal=gate.journal)
+        _need(att.ordered_roles==witness.ordered_roles and
+              att.evidence_sha256==recovery_score_evidence(phase,r,manifest,grant,self._claim,bundle=self._bundle))
+        publish_score_attestation(root.parent/"checkpoint",attestation=att)
+        verify_score_attestation(root.parent/"checkpoint",expected=att,
+                                 current_version=gate.current_version,current_journal=gate.journal)
+        self._checkpoint(phase,att.evidence_sha256)
         # Stop on cancellation, expired role grants or modified decision files
         # during independent persistence. The external spend remains consumed.
         live=self._controller.verify_live(phase,evaluator_session=self,release=self._release)
@@ -326,6 +452,85 @@ def _claim_context(state_dir,registry,project_id,*,bundle):
     else:
         _need(r.binding==EquivalenceIntakeBinding.from_planning(r.source,b))
     return root,b,r,a,mode
+
+
+
+def read_native_loop_score_review(project_dir,registry,*,project_id,bundle,source,phase,binding,
+                                  expected_binding_sha256,expected_store_identity_sha256,
+                                  current_version,current_journal):
+    """Trusted operator read-only reconstruction from the pinned app project.
+
+    Neither checkpoint request nor attestation supplies the expected proof.
+    The parent review contains strictly limited metadata from the actual
+    frozen artifact and live controller. Re-read the independently committed
+    source/claim, original roles and C (for F); never open any population,
+    model bytes, alternate checkpoint files, or make another score attempt.
+    """
+    from harness.recovery_runtime_gate import recovery_marked,runtime_build_pins,_intent_pin
+    from harness.assessment_host import AssessmentHostRegistry
+    from harness.recovery_epoch_guard import RecoveryEpochBinding
+    from harness.recovery_epoch_journal import RecoveryCheckpointJournal
+    from harness.equivalence_admission_runtime import _private
+    from harness.native_loop_admission_runtime import VERSION
+    try:
+        directory=_private(Path(project_dir).absolute())
+        _need(type(bundle) is bool and type(source) is ApprovedSource and directory.name==project_id
+              and type(registry) is AssessmentHostRegistry and type(binding) is RecoveryEpochBinding and type(current_journal) is RecoveryCheckpointJournal
+              and current_journal.schema_version=="recovery-checkpoint-journal.v2"
+              and binding.sha256==expected_binding_sha256==expected_store_identity_sha256
+              and (current_journal.epoch_id,current_journal.history_manifest_sha256,current_journal.store_identity_sha256)==
+                  (binding.epoch_id,binding.manifest_sha256,expected_store_identity_sha256)
+              and (registry.store_id,*(l.store_id for l in registry._ledgers()))==
+                  (binding.registry_id,binding.intake_id,binding.confirmation_id,binding.final_id)
+              and type(current_version) is int and current_version>=len(current_journal.events)
+              and runtime_build_pins()==(binding.engine_sha256,binding.dependency_sha256)
+              and RecoveryCheckpointJournal.read(current_journal.bytes)==current_journal
+              and recovery_marked(registry))
+        with registry._transaction(False) as db:
+            _need(db.execute("SELECT version,private_root FROM loop16_location").fetchall()==
+                  [(VERSION,str(directory.parent))]
+                  and db.execute("SELECT recovery_binding_sha256 FROM identity").fetchall()==[(expected_binding_sha256,)])
+            run=db.execute("SELECT kind,source,authority,stage,cancelled FROM loop16_runs WHERE id=?",(project_id,)).fetchone()
+            reviewed=db.execute("SELECT card_sha256 FROM loop17_reviewed WHERE project_id=?",(project_id,)).fetchone()
+            _need(run is not None and run[0:2]==("bundle" if bundle else "equivalence",source.binding_sha256)
+                  and run[3:]==(phase,0) and reviewed is not None)
+        # The operator's cursor must also contain the exact earlier
+        # independently acknowledged intent for this reviewed project.
+        offset=2 if phase=="confirmation" else 4
+        intent=current_journal.events[-offset]
+        _need(intent.phase=="source" and intent.source_binding_sha256==source.binding_sha256
+              and intent.evidence_sha256==_intent_pin(project_id,source.binding_sha256,reviewed[0]))
+        root,b,r,a,mode=_claim_context(directory/"evaluator",registry,project_id,bundle=bundle)
+        _need(r.source==source and a.project_id==project_id and run[2]==a.planning_sha256)
+        publication=grants.native_loop_claimed_for_publication(registry,project_id)
+        _need(publication.authority==a)
+        manifest,grant=_read_review(root,phase,bundle=bundle)
+        prev=None if phase=="confirmation" else _checked_previous(root,registry,r,b,a,mode,manifest,bundle=bundle)
+        flat._wire_grant(grant,phase,r,prev)
+        _check_score_manifest(manifest,grant,r,b,bundle=bundle)
+        ledger=registry._confirmation if phase=="confirmation" else registry._final
+        _need(ledger.state(_frozen(phase,r,manifest,grant,a,bundle=bundle))==LedgerState("unattempted"))
+        witness=_role_witness(directory/"mailbox",b,r,manifest,grant,prev,bundle=bundle)
+        # Match the independent current cursor with the committed source or C
+        # before constructing any new phase evidence. No other family or
+        # intermediate event can substitute for the precise prior spend.
+        event=current_journal.events[-1]
+        _need(event.source_binding_sha256==source.binding_sha256 and event.family==source.family)
+        if phase=="confirmation":
+            _need(event.phase=="intake_committed" and event.evidence_sha256==r.receipt_sha256)
+        else:
+            _need(event.phase=="confirmation_committed" and event.evidence_sha256==prev.receipt_sha256)
+            old=current_journal.events[-2]
+            gc={k:getattr(prev,k) for k in flat._GRANT_KEYS}
+            _need(old.phase=="confirmation" and old.source_binding_sha256==source.binding_sha256
+                  and old.evidence_sha256==recovery_score_evidence("confirmation",r,manifest,gc,a,bundle=bundle))
+        scope=_score_scope(epoch_id=binding.epoch_id,binding_sha256=expected_binding_sha256,
+              manifest_sha256=binding.manifest_sha256,store_identity_sha256=expected_store_identity_sha256,
+              version=current_version,prior_sha256=current_journal.sha256,source=source,receipt=r,
+              authority=a,claim_id=publication.claim_id)
+        return _score_attestation(scope,phase,r,manifest,grant,a,witness,bundle=bundle)
+    except (ValueError, OSError, TypeError, AttributeError, IndexError, KeyError, OverflowError, RecursionError):
+        raise ValueError("native_loop_score_review_unverified") from None
 
 
 def _load(state_dir,registry,*,project_id,bundle,expected_binding_sha256=None,expected_source_receipt_sha256=None):

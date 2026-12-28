@@ -158,7 +158,7 @@ def test_durable_prebody_defer_and_publication_project_pin(tmp_path):
                 assert req['evidence_sha256']==reviewed_source_intent_sha256(pid,w)
                 assert not list((home/pid/'mailbox').glob('*/request.json'))
             phases.append(req['phase']);handled.add(p)
-            service_checkpoint_request(p,store=external,binding=c.binding,manifest=c.manifest,
+            service_checkpoint_request(p,store=external,fixture_source=w.base.source,binding=c.binding,manifest=c.manifest,
                         expected_store_identity_sha256=c.binding.sha256,expected_binding_sha256=c.binding.sha256)
         for p in sorted((home/pid/'mailbox').glob('*/request.json')):
             if p in handled:continue

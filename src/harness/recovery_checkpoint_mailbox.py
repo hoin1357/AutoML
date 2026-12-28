@@ -27,11 +27,12 @@ from .recovery_epoch_guard import (
 )
 from .recovery_epoch_journal import (
     CheckpointEvent, DurablePhasePermit, IndependentCheckpointStore, RecoveryCheckpointJournal,
-    _canonical, _hash, _unique,
+    _canonical, _fixture_only_source, _hash, _unique,
 )
 from .source_intake_reservation import ApprovedSource
 
 _REQ = "recovery-checkpoint-request.v1"
+_SCORE_REQ = "recovery-score-checkpoint-request.v2"
 _ACK = "recovery-checkpoint-readback.v1"
 _MAX_JOURNAL = 4 * 1024 * 1024
 _MAX_MESSAGE = 6 * 1024 * 1024
@@ -159,7 +160,10 @@ def _proposal(*, pins, expected_version, current, manifest, source, phase,
 def _request_payload(pins, expected_version, current, source, updated, request_id):
     nxt, event = updated.bytes, updated.events[-1]
     _need(len(nxt) <= _MAX_JOURNAL, "Independent checkpoint too large.")
-    return dict(schema_version=_REQ, **pins, request_id=_id(request_id),
+    # Intentionally incompatible with older operators for score reservations.
+    # Both producer and readback checker derive this from the actual event.
+    schema = _SCORE_REQ if event.phase in ('confirmation','final') else _REQ
+    return dict(schema_version=schema, **pins, request_id=_id(request_id),
                          expected_version=_version(expected_version), prior_checkpoint_sha256=current.sha256,
                          source=asdict(source), phase=event.phase, evidence_sha256=event.evidence_sha256,
                          observed_content_sha256=updated.events[-1].observed_content_sha256,
@@ -324,7 +328,8 @@ def claim_checkpoint_request(request_path, *, binding: RecoveryEpochBinding, exp
     _need(path == _path(path.parent, binding.epoch_id, current_version), "Checkpoint version path differs.")
     raw = _read(path)
     req = _decode_message(raw)
-    _need(set(req) == _REQ_FIELDS and req["schema_version"] == _REQ
+    _need(set(req) == _REQ_FIELDS
+          and req["schema_version"] == (_SCORE_REQ if req['phase'] in ('confirmation','final') else _REQ)
           and type(req["source"]) is dict and set(req["source"]) == _SOURCE_FIELDS
           and type(req["source"]["aliases"]) is list and type(req["observed_content_sha256"]) is list,
           "Unexpected checkpoint request fields.")
@@ -362,12 +367,22 @@ def confirm_checkpoint_readback(claim: ClaimedCheckpoint, *, committed_version: 
 
 def service_checkpoint_request(request_path, *, store: IndependentCheckpointStore,
                                binding: RecoveryEpochBinding, expected_binding_sha256: str,
-                               manifest: RecoveryEpochManifest, expected_store_identity_sha256: str) -> Path:
-    """Process once only, using an external faithful CAS adapter; no connector built in."""
+                               manifest: RecoveryEpochManifest, expected_store_identity_sha256: str,
+                               fixture_source: ApprovedSource) -> Path:
+    """Invented synthetic fixture harness only. Actual operation uses native operator.
+
+    The caller pins an invented source independently, not from this mailbox.
+    It must be a source that the app's actual source mode rejects. This is not
+    a boolean bypass for live score review, nor a connector integration.
+    """
+    _fixture_only_source(fixture_source)
     current_version, raw = store.read()
     claim = claim_checkpoint_request(request_path, binding=binding, expected_binding_sha256=expected_binding_sha256,
                                      manifest=manifest, expected_store_identity_sha256=expected_store_identity_sha256,
                                      current_version=current_version, current_journal_bytes=raw)
+    event=RecoveryCheckpointJournal.read(claim.next_journal_bytes).events[-1]
+    _need((event.family,event.source_binding_sha256)==(fixture_source.family,fixture_source.binding_sha256),
+          'Generic fixture CAS cannot service another source.')
     new_version = store.compare_and_swap(claim.expected_version, claim.next_journal_bytes)
     back_version, back = store.read()
     return confirm_checkpoint_readback(claim, committed_version=new_version, readback_version=back_version,

@@ -23,6 +23,8 @@ from harness.recovery_epoch_journal import RecoveryCheckpointJournal
 from harness.recovery_runtime_gate import (
     NativeLoopRecoveryConfig,install_new_registry_marker,reviewed_card_sha256,runtime_build_pins)
 from harness.recovery_checkpoint_mailbox import service_checkpoint_request
+from harness.recovery_library_operator import PrivateLibraryPin,service_library_checkpoint
+from harness.recovery_score_attestation import ScoreAttestation
 from test_studio_combined_fixture_e2e import ORIGIN,ROOT,_rows
 from test_studio_native_loop_e2e import _host,_client,_start
 import test_studio_bundle_native_e2e as multi
@@ -32,6 +34,10 @@ pytestmark=pytest.mark.local_contract
 
 
 class FakeIndependentCAS:
+    """Invented external store; also emulates native structured tool results for score review."""
+    library_id='lib-synthetic-studio'
+    basename='synthetic-studio.json'
+    directory_id='personal-root:v1'
     def __init__(self,path,journal):
         self.path=path
         self._lock=threading.Lock()
@@ -52,6 +58,34 @@ class FakeIndependentCAS:
             if self.fault=='uncertain':
                 raise OSError('invented-write-outcome-unknown')
             return self.version
+    def pin(self):
+        version,raw=self.read()
+        return PrivateLibraryPin(self.library_id,self.basename,self.directory_id,version,sha256(raw))
+    def native_read(self,args):
+        assert args==self.pin().read_args()
+        version,raw=self.read()
+        return {'structuredContent':{'results':[dict(version_id=str(version),name=self.basename,
+                    size_bytes=len(raw),library_file_id=self.library_id,file_id=f'synthetic-{version}',
+                    start_line=1,end_line=1,total_lines=1,has_more=False,warnings=[],content=[raw.decode()])]}}
+    def native_replace(self,args):
+        assert args['library_file_id']==self.library_id and Path(args['file']).name==self.basename
+        raw=Path(args['file']).read_bytes()
+        version=self.compare_and_swap(args['expected_current_version'],raw)
+        return {'structuredContent':dict(operation='replace_library_file',status='succeeded',
+                library_file_id=self.library_id,file_id=f'synthetic-{version}',file_name=self.basename,
+                directory_id=self.directory_id,external_connectors_accessed=False,file_size_bytes=len(raw),
+                current_version_number=version,xattrs=[])}
+    @property
+    def creation(self):
+        return {'structuredContent':dict(operation='create_library_file',status='succeeded',
+                library_file_id=self.library_id,file_name=self.basename,directory_id=self.directory_id,
+                current_version_number=0,external_connectors_accessed=False)}
+    @property
+    def metadata(self):
+        version,raw=self.read()
+        return dict(kind='file',surface='library',model_generated=True,mime_type='application/json',
+                    name=self.basename,path='/'+self.basename,library_file_id=self.library_id,
+                    file_id=f'synthetic-{version}',version_id=str(version),size_bytes=len(raw))
     @property
     def journal(self):
         return RecoveryCheckpointJournal.read(self.read()[1])
@@ -111,9 +145,68 @@ def _restore(rt,reg,cfg,fake):
     return NativeLoopAdmissionRuntime(rt.private_root,reg,recovery=fresh)
 
 
-def _service(reqfile,cfg,fake):
+def _service(reqfile,cfg,fake,*,source):
+    # Generic CAS emulation is explicitly restricted to the invented fixture card.
     return service_checkpoint_request(reqfile,store=fake,binding=cfg.binding,expected_binding_sha256=cfg.expected_binding_sha256,
-              manifest=cfg.manifest,expected_store_identity_sha256=cfg.expected_store_identity_sha256)
+              manifest=cfg.manifest,expected_store_identity_sha256=cfg.expected_store_identity_sha256,fixture_source=source)
+
+
+def _service_score(reqfile,cfg,fake,*,rt,reg,card,pid,bundle,phase,fault=None):
+    """Exercise real host operator's score witness review, without a connector.
+
+    Derive scope from this test's known app project, approved synthetic source,
+    and expected phase, *not* the content of the arriving checkpoint request.
+    The operator independently rereads app-owned artifacts and original roles.
+    """
+    from harness.recovery_library_operator import ScoreReviewContext
+    project_dir=rt.private_root/pid
+    directory=project_dir/'checkpoint'
+    assert reqfile.parent==directory
+    pin=fake.pin()
+    stage=fake.path.parent/'invented-operator-stage'
+    stage.mkdir(mode=0o700,exist_ok=True)
+    context=ScoreReviewContext(project_dir=project_dir,registry=reg,project_id=pid,
+                   bundle=bundle,source=card.base.source,phase=phase)
+    sidecars=list(directory.glob(f'score-{cfg.binding.epoch_id}-v{pin.version}-{phase}.attestation.json'))
+    assert len(sidecars)==1
+    sidecar=sidecars[0]
+    assert sidecar.is_file() and not sidecar.is_symlink()
+    # Check app publication shape and linkage, not a grant: the operator
+    # reconstructs expected evidence separately from app artifacts and roles.
+    att=ScoreAttestation.read(sidecar.read_bytes())
+    assert att.scope.epoch_id==cfg.binding.epoch_id and att.scope.expected_version==pin.version
+    assert att.scope.prior_checkpoint_sha256==pin.checkpoint_sha256
+    assert att.scope.source_binding_sha256==card.base.source.binding_sha256
+    assert att.grant.phase==phase and att.evidence_sha256==json.loads(reqfile.read_bytes())['evidence_sha256']
+    prefix=(('join',) if bundle else ())+('outer','inner','consultation','ontology','search','decision_1','decision_2')
+    assert tuple(k for k,_ in att.ordered_roles)==prefix+(('prefinal',) if phase=='final' else ())
+    if phase=='final':
+        assert att.grant.previous_receipt_sha256==fake.journal.events[-1].evidence_sha256
+    else:
+        assert att.grant.previous_receipt_sha256 is None
+    if fault=='withheld':
+        # An app's sidecar is not an independent operator review context.
+        context=None
+    elif fault=='mismatched_source':
+        context=replace(context,source=replace(card.base.source,edition='synthetic:unrelated:edition'))
+    elif fault=='missing_sidecar':
+        sidecar.unlink()  # only this disposable invented test file
+    elif fault=='mismatched_role':
+        # Keep the app attestation and checkpoint intact; modify the separate
+        # role evidence that must independently justify this exact score spend.
+        role='prefinal' if phase=='final' else 'decision_2'
+        responses=[f.with_name('response.json') for f in (project_dir/'mailbox').glob('*/request.json')
+                   if json.loads(f.read_bytes())['native_phase']==role]
+        response,=responses
+        doc=json.loads(response.read_bytes())
+        alternate={'action':'report'} if phase=='confirmation' else {'action':'report','candidate_id':None}
+        write_atomic_bytes(response,json_bytes(doc|{'raw_response':json.dumps(alternate)}))
+    else:
+        assert fault is None
+    return service_library_checkpoint(reqfile,read=fake.native_read,replace=fake.native_replace,staging_directory=stage,
+              pin=pin,binding=cfg.binding,expected_binding_sha256=cfg.expected_binding_sha256,manifest=cfg.manifest,
+              reviewed_transition=None,score_review=context,creation_result=fake.creation,native_metadata=fake.metadata,
+              current_private_scope=lambda p,f:p==pin and f==f'synthetic-{pin.version}')
 
 
 def _await_checkpoint(c,rt,pid,phase):
@@ -158,7 +251,7 @@ def test_no_raw_source_or_role_before_independent_source_confirmation(tmp_path,f
         elif fault!='timeout':
             fake.fault=fault
             with pytest.raises((ValueError,OSError)):
-                _service(f,cfg,fake)
+                _service(f,cfg,fake,source=card.base.source)
         for _ in range(260):
             state=c.get('/api/native-loop-admissions/'+pid).json()
             if state['stage'] in ('failed','cancelled'):break
@@ -178,7 +271,7 @@ def test_no_raw_source_or_role_before_independent_source_confirmation(tmp_path,f
     assert _counts(reg)==[0,0,0]
 
 
-def _drive(c,rt,reg,card,pid,cfg,fake,*,bundle,terminal,failure=None):
+def _drive(c,rt,reg,card,pid,cfg,fake,*,bundle,terminal,failure=None,score_failure=None):
     path='/api/native-loop-admissions/'+pid
     p='/api/projects/'+pid
     box=rt.private_root/pid/'mailbox'
@@ -202,13 +295,42 @@ def _drive(c,rt,reg,card,pid,cfg,fake,*,bundle,terminal,failure=None):
             if phase=='source': assert not phases
             if phase=='intake_committed':assert 'consultation' not in phases
             if phase=='confirmation_committed':assert 'prefinal' not in phases
+            if phase in ('confirmation','final'):
+                expected_score_phase={'intake_committed':'confirmation','confirmation_committed':'final'}[called[-1]]
+                assert phase==expected_score_phase
+                # Pre-score sidecar exists before the request, even when the
+                # user cancels without asking operator to read it.
+                score_path=checkpoint/f'score-{cfg.binding.epoch_id}-v{fake.version}-{phase}.attestation.json'
+                score_att=ScoreAttestation.read(score_path.read_bytes())
+                assert score_att.evidence_sha256==doc['evidence_sha256']
+                # Status/HTTP view exposes status only, not frozen grant or hashes.
+                assert score_att.evidence_sha256 not in json.dumps(status)
+                assert score_att.sha256 not in c.get(p).text
+                def service(*,fault=None):
+                    return _service_score(f,cfg,fake,rt=rt,reg=reg,card=card,pid=pid,bundle=bundle,
+                                          phase=expected_score_phase,fault=fault)
+            else:
+                def service():
+                    return _service(f,cfg,fake,source=card.base.source)
+            if score_failure is not None and phase==score_failure[0]:
+                # Refusal precedes independent CAS and C/F ledger reservation.
+                before=list(fake.calls)
+                if score_failure[1]=='cancel':
+                    assert c.post(path+'/cancel').is_success
+                else:
+                    with pytest.raises((ValueError,OSError)):
+                        service(fault=score_failure[1])
+                assert fake.calls==before and _counts(reg)==expected[phase]
+                assert not f.with_name(f.name.replace('.request.json','.response.json')).exists()
+                seen_checkpoint.add(f)
+                continue
             if failure is not None and phase==failure[0]:
                 fake.fault=failure[1]
                 with pytest.raises((OSError,ValueError)):
-                    _service(f,cfg,fake)
+                    service()
                 seen_checkpoint.add(f)
                 continue
-            _service(f,cfg,fake);called.append(phase);seen_checkpoint.add(f)
+            service();called.append(phase);seen_checkpoint.add(f)
         for f in sorted(box.glob('*/request.json')):
             if f in seen:continue
             req=json.loads(f.read_bytes());phase=req['native_phase']
@@ -239,6 +361,15 @@ def _drive(c,rt,reg,card,pid,cfg,fake,*,bundle,terminal,failure=None):
         value=status.json()
         if value['stage'] in ('completed','reported','failed','deferred','cancelled'):break
         sleep(.04)
+    if score_failure is not None:
+        assert value['stage']==('cancelled' if score_failure[1]=='cancel' else 'failed'),(value,called,phases)
+        assert value['checkpoint_blocked'] and value['checkpoint_phase']==called[-1]
+        assert called==(['source','intake_committed'] if score_failure[0]=='confirmation' else
+                        ['source','intake_committed','confirmation','confirmation_committed'])
+        assert [e.phase for e in fake.journal.events]==called and fake.calls==list(range(len(called)))
+        assert _counts(reg)==expected[score_failure[0]]
+        assert c.get(p+'/files/report').status_code==404
+        return chosen,called
     if failure is not None:
         assert value['stage']=='failed' and value['checkpoint_blocked'],(value,called,phases)
         assert _counts(reg)==expected[failure[0]]
@@ -359,6 +490,48 @@ def test_later_checkpoint_failure_never_advances_or_publishes_unverified_final(t
         assert c.get(p).json()['counts_toward_100'] is False
         assert c.post(p+'/predict',files={'file':('new.csv',b'height,width\n81,4\n')}).status_code==409
     assert _counts(reg)==counts
+
+
+@pytest.mark.parametrize('bundle,phase,fault',[
+    (False,'confirmation','withheld'),(True,'final','withheld'),
+    (False,'confirmation','mismatched_source'),(True,'final','mismatched_source'),
+    (True,'confirmation','missing_sidecar'),(False,'final','missing_sidecar'),
+    (True,'confirmation','mismatched_role'),(False,'final','mismatched_role'),
+    (False,'confirmation','cancel'),(True,'final','cancel'),
+])
+def test_prescore_attestation_refusal_or_cancel_survives_http_restart_without_score(tmp_path,bundle,phase,fault):
+    rt,reg,card,app,cfg,fake=_recovery_host(tmp_path,bundle,timeout=5)
+    expected=[1,int(phase=='final'),0]
+    with _client(app(rt)) as c:
+        pid,route,body=_start(c,card)
+        _,called=_drive(c,rt,reg,card,pid,cfg,fake,bundle=bundle,terminal='final',score_failure=(phase,fault))
+        p='/api/projects/'+pid
+        report=p+'/files/report'
+        predict=p+('/predict-bundle-fact' if bundle else '/predict')
+        raw=(multi.csv_bytes([multi.HEADER,['z','01',40]]) if bundle else
+             b'height,width\n81,4\n')
+        assert _counts(reg)==expected
+        assert c.post(route,json=body).status_code==409
+        assert c.get(report).status_code==404 and c.post(predict,files={'file':('new.csv',raw)}).status_code==409
+    # An independently read latest head still represents an unresolved run,
+    # not permission to replay the pre-score request on a restarted host.
+    # Restore with the same reviewed fixture to verify source admission remains unavailable.
+    version,prior=fake.read()
+    fresh=replace(cfg,initial_version=version,initial_journal_bytes=prior,
+                  expected_initial_checkpoint_sha256=sha256(prior))
+    restarted=NativeLoopAdmissionRuntime(rt.private_root,reg,sources=(card,),recovery=fresh)
+    with _client(app(restarted)) as c:
+        assert c.post('/api/session',headers={'X-Launch':'start'}).is_success
+        view=c.get(p).json()
+        assert view['recovery_guarded'] and not view['report'] and not view['official_evaluation']
+        assert view['counts_toward_100'] is False and view['can_predict'] is False
+        assert c.get(report).status_code==404 and c.post(predict,files={'file':('new.csv',raw)}).status_code==409
+        entry,=c.get('/api/native-loop-sources').json()['sources']
+        assert entry['available'] is False
+        assert c.post('/api/native-loop-sources/'+entry['handle']+'/start',json=body).status_code==409
+        assert _counts(reg)==expected
+    assert fake.calls==list(range(len(called))) and fake.read()==(version,prior)
+    assert 'completed' not in called and 'final_committed' not in called
 
 
 def test_live_enabled_recovery_card_without_checkpoint_ack_never_calls_source(tmp_path):

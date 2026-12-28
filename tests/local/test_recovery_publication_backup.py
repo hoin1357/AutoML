@@ -65,7 +65,7 @@ def test_invented_final_publication_backup_after_restarted_http_app(tmp_path,bun
             while not list(directory.glob('*.request.json')) and monotonic()<limit:sleep(.01)
             req,=directory.glob('*.request.json')
             assert json.loads(req.read_bytes())['evidence_sha256']==reviewed.evidence_sha256
-            service_checkpoint_request(req,store=fake,binding=cfg.binding,expected_binding_sha256=cfg.binding.sha256,
+            service_checkpoint_request(req,store=fake,fixture_source=card.base.source,binding=cfg.binding,expected_binding_sha256=cfg.binding.sha256,
                          manifest=cfg.manifest,expected_store_identity_sha256=cfg.binding.sha256)
             assert future.result().phase=='completed' and len(fake.journal.events)==7
         with pytest.raises(ValueError):request_archived_completion(gate,source=card.base.source,archived=saved,

@@ -15,10 +15,11 @@ import tempfile
 from threading import Lock
 
 from .recovery_checkpoint_mailbox import (
-    _directory, _publish, _version, claim_checkpoint_request, confirm_checkpoint_readback,
+    _directory, _publish, _read, _sibling, _version, claim_checkpoint_request, confirm_checkpoint_readback,
 )
-from .recovery_epoch_guard import _digest, _need
+from .recovery_epoch_guard import _digest, _id, _need
 from .recovery_epoch_journal import RecoveryCheckpointJournal, _hash
+from .source_intake_reservation import ApprovedSource
 
 
 @dataclass(frozen=True)
@@ -99,6 +100,67 @@ class ReviewedTransition:
               'Phase differs from independently reviewed operation; do not write.')
 
 
+@dataclass(frozen=True, repr=False)
+class ScoreReviewContext:
+    """Trusted host-selected original app paths/source, not mailbox-derived values.
+
+    The operator must know which live original app, private registry, reviewed
+    card and scoring phase it is servicing. The independently read app parent
+    metadata, role replay and score attestation are required even for fixtures.
+    This context alone is not evidence or a grant; no permissive verifier can
+    be supplied in place of the app's reconstruction.
+
+    The remote journal stores the native spend commitment, not the full role
+    attestation. The private parent and attestation records remain separate;
+    the operator must independently reconstruct and match them on this live
+    attempt. A journal digest alone cannot reconstruct or reissue that review.
+    """
+    project_dir: Path
+    registry: object
+    project_id: str
+    bundle: bool
+    source: ApprovedSource
+    phase: str
+
+    def __post_init__(self):
+        _id(self.project_id)
+        _need(type(self.source) is ApprovedSource and type(self.bundle) is bool
+              and type(self.phase) is str and self.phase in ('confirmation','final'),
+              'Expect independently selected score context.')
+        _need(isinstance(self.project_dir,Path) and self.project_dir.is_absolute()
+              and self.project_dir.name == self.project_id,
+              'Expect the independently selected absolute app project path.')
+
+    def verify(self, claim, *, binding, expected_binding_sha256, prior):
+        from .model_lab.app_native_loop_process import read_native_loop_score_review
+        from .recovery_score_attestation import verify_score_attestation
+
+        root = _directory(self.project_dir, create=False)
+        checkpoint = _directory(root/'checkpoint', create=False)
+        _need(root.resolve() == root and checkpoint.resolve() == checkpoint
+              and claim.request_path.absolute().parent == checkpoint,
+              'Claim does not belong to selected private app project.')
+        current = RecoveryCheckpointJournal.read(prior.content)
+        event = RecoveryCheckpointJournal.read(claim.next_journal_bytes).events[-1]
+        _need((event.family,event.source_binding_sha256,event.phase) ==
+              (self.source.family,self.source.binding_sha256,self.phase),
+              'Claim does not match independently selected source and phase.')
+        expected = read_native_loop_score_review(root,self.registry,project_id=self.project_id,
+                    bundle=self.bundle,source=self.source,phase=self.phase,binding=binding,
+                    expected_binding_sha256=expected_binding_sha256,
+                    expected_store_identity_sha256=binding.sha256,
+                    current_version=prior.version,current_journal=current)
+        verified = verify_score_attestation(checkpoint,expected=expected,
+                    current_version=prior.version,current_journal=current)
+        _need((verified.evidence_sha256,verified.grant.phase,verified.scope.source_binding_sha256,
+               verified.scope.binding_sha256) == (event.evidence_sha256,event.phase,event.source_binding_sha256,
+                                                   expected_binding_sha256)
+              and (verified.ordered_roles[0][0]=='join') is self.bundle
+              and not event.observed_content_sha256,
+              'Score phase evidence differs from independent original-app review; no write.')
+        return verified
+
+
 def verify_write_scope(pin, prior, *, creation_result, metadata, current_private_scope):
     """Native metadata proves location/version, NOT its ACL. The host needs both.
 
@@ -132,13 +194,25 @@ class LibraryCheckpointTransaction:
     cancellation, conflict or ambiguous delivery is terminal. The operation is
     burned even if the CAS committed before the connector failed to respond.
     """
-    def __init__(self, claim, pin, payload):
+    def __init__(self, claim, pin, payload, *, recheck=None):
         self._claim, self._pin, self._payload = claim, pin, payload
+        self._recheck = recheck
         self._state, self._guard = 'prepared', Lock()
 
     def replace_args(self):
         with self._guard:
             _need(self._state == 'prepared', 'Replacement already dispatched; do not retry.')
+            # Any stale, abandoned, or locally changed proposal is terminal,
+            # including a failed score review on dispatch after preparation.
+            self._state = 'blocked'
+            _need(not os.path.lexists(_sibling(self._claim.request_path,'.abandoned'))
+                  and not os.path.lexists(_sibling(self._claim.request_path,'.response.json'))
+                  and _read(self._claim.request_path) == self._claim.request_bytes
+                  and _read(_sibling(self._claim.request_path,'.claim')) == self._claim.request_sha256.encode('ascii')
+                  and _read(self._payload) == self._claim.next_journal_bytes,
+                  'Abandoned or changed prepared checkpoint; do not dispatch.')
+            if self._recheck is not None:
+                self._recheck()
             self._state = 'dispatched'
         return dict(library_file_id=self._pin.library_file_id, file=str(self._payload),
                     expected_current_version=self._pin.version)
@@ -184,35 +258,50 @@ class LibraryCheckpointTransaction:
 
 def prepare_library_checkpoint(request_path, *, staging_directory, pin, prior_current_read,
                                binding, expected_binding_sha256, manifest, reviewed_transition, creation_result,
-                               native_metadata, current_private_scope):
+                               native_metadata, current_private_scope, score_review=None):
     """Expose a canonical, validated CAS payload, never a caller-supplied raw body/path."""
     prior = checked_current_read(prior_current_read, pin)
     verify_write_scope(pin,prior,creation_result=creation_result,metadata=native_metadata,current_private_scope=current_private_scope)
-    _need(type(reviewed_transition) is ReviewedTransition)
     base = _directory(Path(staging_directory).absolute(),create=False)
     _need(base.resolve() == base and base != Path(request_path).parent.absolute(),
           'Use a separate controlled private staging directory.')
     claim = claim_checkpoint_request(request_path, binding=binding, expected_binding_sha256=expected_binding_sha256,
                                      manifest=manifest, expected_store_identity_sha256=binding.sha256,
                                      current_version=prior.version, current_journal_bytes=prior.content)
-    reviewed_transition.verify(RecoveryCheckpointJournal.read(claim.next_journal_bytes).events[-1])
+    event = RecoveryCheckpointJournal.read(claim.next_journal_bytes).events[-1]
+    recheck = None
+    if event.phase in ('confirmation','final'):
+        _need(type(score_review) is ScoreReviewContext and reviewed_transition is None,
+              'Score CAS requires independent app review, not a ReviewedTransition.')
+        verified = score_review.verify(claim,binding=binding,expected_binding_sha256=expected_binding_sha256,prior=prior)
+
+        def recheck():
+            verify_write_scope(pin,prior,creation_result=creation_result,metadata=native_metadata,
+                               current_private_scope=current_private_scope)
+            _need(score_review.verify(claim,binding=binding,expected_binding_sha256=expected_binding_sha256,
+                                      prior=prior) == verified,
+                  'Independent score evidence changed after preparation; do not dispatch.')
+    else:
+        _need(type(reviewed_transition) is ReviewedTransition and score_review is None)
+        reviewed_transition.verify(event)
     # Library names replacements from the uploaded local basename. Never invent
     # a differently named file, even for a concurrent/stale request.
     work = Path(tempfile.mkdtemp(prefix='one-replacement-',dir=base))
     payload = work / pin.basename
     _publish(payload,claim.next_journal_bytes)
-    return LibraryCheckpointTransaction(claim,pin,payload)
+    return LibraryCheckpointTransaction(claim,pin,payload,recheck=recheck)
 
 
 def service_library_checkpoint(request_path, *, read, replace, staging_directory, pin, binding,
                                expected_binding_sha256, manifest, reviewed_transition, creation_result,
-                               native_metadata, current_private_scope):
+                               native_metadata, current_private_scope, score_review=None):
     """Sync wrapper for a trusted action host; staged methods also accept async connector results."""
     op = prepare_library_checkpoint(request_path, staging_directory=staging_directory, pin=pin,
                                     prior_current_read=read(pin.read_args()),binding=binding,
                                     expected_binding_sha256=expected_binding_sha256,manifest=manifest,
                                     reviewed_transition=reviewed_transition,creation_result=creation_result,
-                                    native_metadata=native_metadata,current_private_scope=current_private_scope)
+                                    native_metadata=native_metadata,current_private_scope=current_private_scope,
+                                    score_review=score_review)
     receipt = replace(op.replace_args())
     read_args = op.readback_args(receipt)
     return op.finish(read(read_args))

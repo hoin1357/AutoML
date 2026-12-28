@@ -11,6 +11,7 @@ from dataclasses import asdict, dataclass
 from hashlib import sha256
 import json
 from typing import Protocol
+from urllib.parse import urlsplit
 from .recovery_epoch_guard import RecoveryEpochManifest, _id, _digest, _identifier, _source_identity_keys, _need
 
 _PHASES=('source','intake_committed','confirmation','confirmation_committed','final','final_committed','completed','closed')
@@ -166,6 +167,22 @@ class IndependentCheckpointStore(Protocol):
     def compare_and_swap(self,expected_version:int,data:bytes)->int:...
 
 
+def _fixture_only_source(source):
+    """Only the evaluator's invented-test namespace may use generic CAS.
+
+    This mirrors actual evaluator source-mode separation. A caller's True
+    flag, a real source renamed in the mailbox, or a public host are not a
+    fixture. The generic path is never a live score operator.
+    """
+    from .source_intake_reservation import ApprovedSource
+    _need(type(source) is ApprovedSource,"Generic checkpoint CAS is invented-fixture-only.")
+    source.__post_init__()
+    _need(all(s.startswith('synthetic:') for s in (source.family,source.edition,*source.aliases))
+          and urlsplit(source.locator).hostname.endswith('.invalid'),
+          "Generic checkpoint CAS is invented-fixture-only; use verified native operator.")
+    return source
+
+
 @dataclass(frozen=True)
 class DurablePhasePermit:
     """Opaque trusted adapter marker, not a role decision or evaluator grant."""
@@ -184,10 +201,11 @@ def checkpoint_new_phase(store:IndependentCheckpointStore,*,expected_version:int
     Host supplies the version and digest from the independent pinned location.
     A claimed save without exact readback never returns a permit. A duplicated
     source/phase burns the opportunity even when the original process was lost.
-    Caller must verify the app's actual grant separately, then consume the permit
-    once; this library cannot make two copied execution environments trustworthy.
+    Invented fixture only for score reservations. Use the native operator for
+    actual scoring; do not treat a generic store as app-attestation evidence.
     """
     _need(type(expected_version) is int and expected_version>=0)
+    if phase in ('confirmation','final'):_fixture_only_source(source)
     v,raw=store.read();_need(v==expected_version and _hash(raw)==_digest(expected_checkpoint_sha256),'Independent checkpoint changed or unavailable.')
     current=RecoveryCheckpointJournal.read(raw)
     _need(current.store_identity_sha256==_digest(expected_store_identity_sha256),'Independent checkpoint store pin differs.')

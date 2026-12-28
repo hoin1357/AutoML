@@ -5,8 +5,8 @@ from harness.recovery_epoch_guard import RecoveryEpochManifest,HistoricalExclusi
 from harness.recovery_epoch_journal import RecoveryCheckpointJournal,checkpoint_new_phase
 from harness.source_intake_reservation import ApprovedSource
 M=RecoveryEpochManifest('2'*32,('1'*32,),1,(HistoricalExclusion('old','completed_report',('old-alias',),(),'invented marker'),))
-A=ApprovedSource('new','fixture',('new-alias',),'https://fixture.invalid/new.csv','a'*64,'b'*64)
-B=ApprovedSource('other','fixture',('new-alias',),'https://fixture.invalid/other.csv','a'*64,'b'*64)
+A=ApprovedSource('synthetic:new','synthetic:fixture',('synthetic:new-alias',),'https://fixture.invalid/new.csv','a'*64,'b'*64)
+B=ApprovedSource('synthetic:other','synthetic:fixture',('synthetic:new-alias',),'https://fixture.invalid/other.csv','a'*64,'b'*64)
 J=RecoveryCheckpointJournal(M.epoch_id,M.sha256,'c'*64)
 class Store:
     def __init__(self):self.v=0;self.raw=J.bytes;self.fail=None
@@ -39,6 +39,25 @@ def test_explicit_phase_one_shot_and_reopen():
     assert RecoveryCheckpointJournal.read(s.raw).events[-1].phase=='completed'
     with pytest.raises(ValueError):check(s,'final')
     assert s.v==7
+
+def test_generic_journal_helper_cannot_authorize_actual_score():
+    # Merely exercise the generic metadata store in memory: no body fetch or
+    # ledger. Actual-style locator is a reserved invented example.
+    from dataclasses import replace
+    actual=replace(A,family='reviewed-new',edition='reviewed-edition',aliases=(),locator='https://example.test/no-body')
+    for phase in ('confirmation','final'):
+        s=Store()
+        check(s,'source',actual)
+        check(s,'intake_committed',actual,hashes=('7'*64,))
+        if phase=='final':
+            # Construct the prior metadata in memory (not a score or permit).
+            j=RecoveryCheckpointJournal.read(s.raw)
+            for p in ('confirmation','confirmation_committed'):
+                j=j.next(manifest=M,source=actual,phase=p,evidence_sha256='8'*64)
+            s.raw,s.v=j.bytes,4
+        old=(s.raw,s.v)
+        with pytest.raises(ValueError,match='invented-fixture-only'):check(s,phase,actual)
+        assert (s.raw,s.v)==old
 
 def test_uncertain_write_must_remain_spent():
     s=Store();s.fail='uncertain'

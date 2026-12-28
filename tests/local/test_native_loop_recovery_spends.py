@@ -166,10 +166,11 @@ def test_native_recovery_orders_every_external_spend(tmp_path,bundle,denied,monk
         ev.bind_claim(reg.claim_native_loop(registry,ticket['handle'],**ids,search_sha256=rel.search_view.search_sha256,
                                            approved_scope_sha256=binding.scope.approved_scope_sha256))
         C=ActualBundleLoopController if bundle else ActualEquivalenceLoopController
-        return C(relay=relay,evaluator=ev,binding=binding,release=rel).run()
+        return C(relay=relay,evaluator=ev,binding=binding,release=rel,
+                 on_stage=lambda value:runtime._stage(pid,value,relay.calls_consumed)).run()
     try:
         with probe:
-            with checkpoint_worker(boxdir,store,args,check,None if tamper else denied) as steps:
+            with checkpoint_worker(boxdir,store,args|{"fixture_source":card.source},check,None if tamper else denied) as steps:
                 if denied:
                     with pytest.raises((ValueError, TimeoutError)): run()
                     assert steps==list(states)[:list(states).index(stop_phase)+1]
