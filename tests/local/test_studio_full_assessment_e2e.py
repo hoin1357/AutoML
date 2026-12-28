@@ -23,7 +23,7 @@ ORIGIN='http://127.0.0.1:41891'
 TRAIN=('row_id,x,outcome\n'+''.join(f'{i+1},{i},{2*i+3}\n' for i in range(180))).encode()
 HELD=('row_id,x,outcome\n'+''.join(f'{i+1},{i},{2*i+3}\n' for i in range(1000,1060))).encode()
 
-def _script(request,history,multiclass=False,goal=GOAL):
+def _script(request,history,multiclass=False,goal=GOAL,row_grain=False):
     name=request['schema_name']; schema=json.loads(request['schema_json']); count=history.count(name)
     if name=='ConsultationStep':
         if count==0:
@@ -33,10 +33,14 @@ def _script(request,history,multiclass=False,goal=GOAL):
             if multiclass:
                 result['payload']['proposed_direction']='사전 입력 x로 결과 범주를 분류하고 가장 빈번한 범주와 비교합니다.'
                 result['payload']['decision_terms'].update(original_option=goal,action='결과 범주 분류',comparison='가장 빈번한 범주',prediction_target='결과 범주',prediction_kind='category',preserve_class_ratio=True,rule_policy={'comparison_rule_id':'majority_class','allowed_fallback_rule_ids':[]})
+            if row_grain:
+                result['payload']['decision_terms'].update(grain_columns=[],row_grain_table="input",signal_columns=[],input_scope="eligible_discretion",objective_spec={"metric_id":"accuracy"},rule_policy=None)
         else: pytest.fail('unexpected extra consultation')
-    elif name=='OntologyProposal': result=_ontology()
+    elif name=='OntologyProposal':
+        result=_ontology()
+        if row_grain: result['payload']['entities'][0].update(key_columns=[],source_status="documented")
     elif name=='FinalSplitPlanProposal':
-        result={**proposal(assessment_criterion=relative(metric_id='accuracy',comparison_rule_id='majority_class') if multiclass else relative(),split_mode='stratified_kfold' if multiclass else 'kfold'),'task':'multiclass' if multiclass else 'regression','target_col':'outcome','group_col':None,'row_id_col':'row_id'}
+        result={**proposal(assessment_criterion=relative(metric_id='accuracy',comparison_rule_id='majority_class') if multiclass else relative(),split_mode='stratified_kfold' if multiclass else 'kfold'),'task':'multiclass' if multiclass else 'regression','target_col':'outcome','group_col':None,'row_id_col':None if row_grain else 'row_id'}
     elif name=='DeclarativeAssessmentSearchTurn':
         specs=[('submit_candidate',{'estimator_id':'linear_regularized','objective':'mse','feature_cols':['x'],'params':{'alpha':1}}),('screen_candidate',{'estimator_id':'hist_gbdt','objective':'mse','feature_cols':['x'],'params':{'max_iter':20,'max_depth':3}}),('measure_baseline',{'rule_id':'constant_median'}),('finish_search_for_assessment',None)]
         if multiclass:
@@ -59,18 +63,21 @@ def _script(request,history,multiclass=False,goal=GOAL):
     assert not errors,[(str(e.json_path),e.message) for e in errors]
     return result
 
-@pytest.mark.parametrize('multiclass',[False,True],ids=['regression','ten_class'])
-def test_studio_full_assessment_e2e(tmp_path,multiclass):
+@pytest.mark.parametrize('multiclass,row_grain',[(False,False),(True,False),(True,True)],ids=['regression','ten_class','keyless_ten_class'])
+def test_studio_full_assessment_e2e(tmp_path,multiclass,row_grain):
     goal='측정 전에 확인 가능한 x 값으로 결과 범주를 예측해 가장 빈번한 범주와 비교하고 싶어요.' if multiclass else GOAL
     training=('row_id,x,outcome\n'+''.join(f'{i+1},{i%10},{i%10}\n' for i in range(500))).encode() if multiclass else TRAIN
     held=('row_id,x,outcome\n'+''.join(f'{i+1},{i%10},{i%10}\n' for i in range(1000,1060))).encode() if multiclass else HELD
+    if row_grain:
+        training=('x,outcome\n'+''.join(f'{(i%10)*10+(i//10)*.001:.4f},{i%10}\n' for i in range(500))).encode()
+        held=('x,outcome\n'+''.join(f'{(i%10)*10+.6+(i//10)*.001:.4f},{i%10}\n' for i in range(60))).encode()
     from harness.studio_assessment_publication import AssessmentPublication
     from harness.assessment_runtime import run_assessment
     private=tmp_path/'host';private.mkdir(mode=0o700);pred=private/'predictions';pred.mkdir(mode=0o700)
     intake=SourceIntakeLedger.initialize(private/'intake.sqlite')
     conf=CustodyLedger.initialize(private/'conf.sqlite');final=CustodyLedger.initialize(private/'final.sqlite')
     reg=AssessmentHostRegistry.initialize(private/'registry.sqlite',intake_ledger=intake,confirmation_ledger=conf,final_ledger=final)
-    plan=NormalizationPlan('csv_header',('row_id','x','outcome'),expected_rows=60)
+    plan=NormalizationPlan('csv_header',('x','outcome') if row_grain else ('row_id','x','outcome'),expected_rows=60)
     source=ApprovedSource('synthetic:full-assessment','synthetic:edition-one',('synthetic:alias-one',),'https://example.invalid/fixture.csv',sha256(b'invented publisher'),plan.digest)
     evaldir=private/'evaluator';pub=AssessmentPublication(reg,lambda _:evaldir,pred)
     with AppEvaluatorProcess(evaldir,reg,fixture_only=True) as evaluator:
@@ -94,7 +101,7 @@ def test_studio_full_assessment_e2e(tmp_path,multiclass):
             while monotonic()<deadline:
                 for req in sorted((project/'dot-assessment-mailbox').glob('*/request.json')):
                     if req in seen:continue
-                    request=json.loads(req.read_bytes());response=_script(request,history,multiclass,goal);seen.add(req);history.append(request['schema_name'])
+                    request=json.loads(req.read_bytes());response=_script(request,history,multiclass,goal,row_grain);seen.add(req);history.append(request['schema_name'])
                     write_atomic_bytes(req.parent/'response.json',json_bytes({'request_id':request['request_id'],'request_sha256':request['request_sha256'],'raw_response':json.dumps(response,ensure_ascii=False)}))
                 view=c.get(path).json();card=view.get('assessment_card')
                 if card and card['turn'] not in answered:

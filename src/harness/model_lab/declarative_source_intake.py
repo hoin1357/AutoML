@@ -29,17 +29,38 @@ _MAX_COLS = 256
 
 @dataclass(frozen=True)
 class NormalizationPlan:
-    format: str                 # "csv_header", "csv_headerless" or "whitespace_headerless"
+    format: str                 # "csv_header", "csv_headerless", "whitespace_headerless", "csv_preamble_header"
     columns: tuple[str, ...]   # mechanically documented publisher column names
     expected_rows: int | None = None
     expected_raw_sha256: str | None = None  # publisher-published checksum, never guessed
+    # Only the explicit preamble format accepts these fields. The source
+    # contract names every output column, including any documented leading
+    # label omitted from the physical header. No trained/data-derived guesses.
+    preamble_comment_prefix: str | None = None
+    preamble_max_lines: int | None = None
+    header_missing_leading: int | None = None
 
     def __post_init__(self):
-        if (self.format not in {"csv_header", "csv_headerless", "whitespace_headerless"} or type(self.columns) is not tuple
-                or not 0 < len(self.columns) <= _MAX_COLS or len(set(self.columns)) != len(self.columns)
+        if (type(self.format) is not str
+                or self.format not in {"csv_header", "csv_headerless", "whitespace_headerless", "csv_preamble_header"}
+                or type(self.columns) is not tuple or not 0 < len(self.columns) <= _MAX_COLS
                 or any(type(c) is not str or not c.strip() or len(c) > 1024 for c in self.columns)
+                or len(set(self.columns)) != len(self.columns)
                 or (self.expected_rows is not None and (type(self.expected_rows) is not int or not 1 <= self.expected_rows <= _MAX_ROWS))):
             raise ValueError("Invalid approved source normalization.")
+        preamble = (self.preamble_comment_prefix, self.preamble_max_lines, self.header_missing_leading)
+        if self.format == "csv_preamble_header":
+            prefix = self.preamble_comment_prefix
+            if (type(prefix) is not str or not 0 < len(prefix) <= 32 or not prefix.isascii()
+                    or any(not 33 <= ord(char) <= 126 for char in prefix)
+                    or type(self.preamble_max_lines) is not int or not 0 <= self.preamble_max_lines <= 32
+                    or type(self.header_missing_leading) is not int or self.header_missing_leading not in (0, 1)
+                    or self.header_missing_leading >= len(self.columns)
+                    or self.expected_rows is None
+                    or any("\r" in c or "\n" in c for c in self.columns)):
+                raise ValueError("Preamble normalization requires an exact approved comment, header and row-count contract.")
+        elif any(value is not None for value in preamble):
+            raise ValueError("Preamble options require the explicit CSV preamble header format.")
         if self.expected_raw_sha256 is not None:
             import re
             if type(self.expected_raw_sha256) is not str or not re.fullmatch(r"[0-9a-f]{64}", self.expected_raw_sha256):
@@ -47,7 +68,13 @@ class NormalizationPlan:
 
     @property
     def digest(self):
-        return canonical_sha256({"schema_version": "publisher-normalization.v1", **asdict(self)})
+        metadata = asdict(self)
+        if self.format != "csv_preamble_header":
+            # Preserve every existing approved normalization digest when no
+            # preamble capability is selected. Never restamp earlier receipts.
+            for key in ("preamble_comment_prefix", "preamble_max_lines", "header_missing_leading"):
+                metadata.pop(key)
+        return canonical_sha256({"schema_version": "publisher-normalization.v1", **metadata})
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -72,6 +99,32 @@ def _fetch_exact(locator):
         return raw, response.geturl()
 
 
+def _preamble_records(text, plan):
+    """Mechanical bounded preamble: only explicitly approved initial lines."""
+    stream = io.StringIO(text, newline="")
+    skipped = 0
+    while True:
+        line = stream.readline()
+        if not line:
+            raise ValueError("Source lacks the registered CSV header.")
+        if not line.strip() or line.startswith(plan.preamble_comment_prefix):
+            skipped += 1
+            if skipped > plan.preamble_max_lines or len(line) > 4096:
+                raise ValueError("Source preamble exceeds its approved bounds.")
+            continue
+        # The declared header is one physical CSV record at this position.
+        # Never skip a mismatched header or derive the missing field name
+        # from the following data. The output schema supplies it literally.
+        header = next(csv.reader([line], strict=True), [])
+        if header != list(plan.columns[plan.header_missing_leading:]):
+            raise ValueError("Source header differs from the approved declared subset.")
+        break
+    for row in csv.reader(stream, strict=True):
+        if row and row[0].startswith(plan.preamble_comment_prefix):
+            raise ValueError("Comment records are not permitted after the registered header.")
+        yield row
+
+
 def _normalize(raw, plan):
     if type(raw) is not bytes or not 0 < len(raw) <= _MAX_BYTES:
         raise ValueError("Invalid immutable source bytes.")
@@ -85,6 +138,8 @@ def _normalize(raw, plan):
         rows = reader
     elif plan.format == "csv_headerless":
         rows = csv.reader(io.StringIO(text, newline=""), strict=True)
+    elif plan.format == "csv_preamble_header":
+        rows = _preamble_records(text, plan)
     else:
         rows = (line.split() for line in text.splitlines())
     target = io.StringIO(newline="")

@@ -653,6 +653,9 @@ def _assessment_details(meta, state, *, folder=None, verified_publication=None):
     profile = meta.get("profile", {})
     public["profile"] = {name: profile[name] for name in ("id", "filename", "columns", "rows", "warnings", "dates", "ids")
                          if name in profile}
+    from .studio_worker import public_assessment_failure
+    failure = (public_assessment_failure(state.get("diagnostic"))
+               if worker_status in ("failed", "cancelled") else None)
     # The only model-authored browser message is the exact displayed question
     # reconstructed from the current verified consultation receipt. Never merge
     # arbitrary worker state or expose a private claim or source locator.
@@ -674,7 +677,7 @@ def _assessment_details(meta, state, *, folder=None, verified_publication=None):
             "provider_verified": False, "usage_available": False, "usage_missing": True,
             "usage_accounting": "unknown", "tokens": 0, "total_tokens": None, "known_provider_tokens": 0,
             "provider_cost": None, "cost": None, "max_tokens": None, "input_price": None, "output_price": None,
-            "status": status, "messages": messages, "assessment_card": card,
+            "status": status, "messages": messages, "assessment_card": card, "assessment_failure": failure,
             "turn": card["turn"] if card else 0, "offer": bool(card and card["kind"] == "scope_offer"),
             "error": ("실행은 끝났지만 검증된 평가 결과는 아직 없습니다." if worker_status == "completed" else
                       "평가 작업을 시작하거나 확인하지 못했습니다. 이미 사용한 실행 권한은 다시 쓰지 않아요." if status == "failed" else ""),

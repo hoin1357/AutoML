@@ -1,0 +1,99 @@
+"""Unexpected technical failures in the actual Studio child, synthetic input only."""
+import json
+import os
+import stat
+import time
+
+from harness import studio
+from harness.studio_worker import (
+    assessment_launcher, _assessment_failure_receipt, _record_assessment_failure,
+)
+from test_studio_assessment_admission import _stores, _start_client, _draft, _register, _body
+
+import pytest
+
+_PRIVATE = "FAKE_SECRET_VALUE_8243; /private/source/dataset.csv; target_class=EXAMPLE_LABEL"
+
+
+def _fixture_unexpected_failure(*, project, claim, session):
+    # Invented diagnostic payload, no model call and no evaluator/source access.
+    session.publish(assessment_stage="consultation_ontology", assessment_status="running")
+    raise ValueError(_PRIVATE)
+
+
+def test_actual_studio_child_records_private_bounded_failure(tmp_path,monkeypatch):
+    registry,receipt,custody=_stores(tmp_path)
+    with _start_client(tmp_path,monkeypatch,registry=registry,
+                       launcher=assessment_launcher(_fixture_unexpected_failure)) as client:
+        ident,draft,staged=_draft(client,tmp_path)
+        handle=_register(registry,receipt,custody,ident,staged)
+        started=client.post("/api/projects",json=_body(ident,handle))
+        assert started.status_code==200,started.text
+        path="/api/projects/"+ident
+        folder=tmp_path/"projects"/ident
+        end=time.monotonic()+15
+        while time.monotonic()<end:
+            state=json.loads((folder/"state.json").read_text())
+            if state.get("status")=="failed" and state.get("ended"):
+                break
+            time.sleep(.05)
+        else:
+            pytest.fail("Synthetic worker did not persist terminal failure.")
+        result=client.get(path).json()
+        failure={"stage":"consultation_ontology","kind":"ValueError"}
+        assert result["status"]=="failed" and result["assessment_failure"]==failure
+        assert result["evaluation_attempt"] is None and not result["can_resume"] and not result["report"]
+        assert result["usage_missing"] and result["total_tokens"] is None
+        private_path=folder/"assessment_failure.json"
+        raw=private_path.read_text()
+        diagnostic=json.loads(raw)
+        assert diagnostic["schema_version"]=="assessment-technical-failure.v1"
+        assert diagnostic["generation"]==state["generation"]
+        assert diagnostic["stage"]=="consultation_ontology" and diagnostic["stage_state"]=="running"
+        assert diagnostic["kind"]=="ValueError" and diagnostic["status"]=="failed"
+        assert 1<=len(diagnostic["frames"])<=12
+        assert diagnostic["frames"][-1]["module"]=="harness.studio_worker"
+        assert diagnostic["frames"][-1]["function"]=="run_assessment_studio_worker"
+        assert diagnostic["frames"][-1]["line"]>0
+        assert all(set(frame)=={"module","function","line"} for frame in diagnostic["frames"])
+        if os.name!="nt":
+            assert stat.S_IMODE(private_path.stat().st_mode)==0o600
+        assert state["diagnostic"]=={**failure,"receipt_recorded":True}
+        public=json.dumps(result)
+        for secret in ("FAKE_SECRET_VALUE_8243","/private/source/dataset.csv","EXAMPLE_LABEL",
+                       receipt.source.locator, str(folder), "fixture_unexpected_failure"):
+            assert secret not in raw and secret not in public and secret not in json.dumps(state)
+        assert "frames" not in result["assessment_failure"] and "receipt_recorded" not in result["assessment_failure"]
+        assert registry.public_status(handle)["status"]=="claimed"
+        assert client.post(path+"/retry").status_code==409 and client.post(path+"/resume").status_code==409
+        assert client.post("/api/projects",json=_body(ident,handle)).status_code in (404,409)
+        assert private_path.read_text()==raw
+
+
+def test_private_diagnostic_does_not_overwrite_or_leak_unknown_labels(tmp_path):
+    # Even deliberately crafted dynamic class names and stage strings are
+    # outside the fixed public diagnostic vocabulary.
+    try:
+        raise type("FAKE_SECRET_VALUE_8243",(Exception,),{})(_PRIVATE)
+    except Exception as exc:
+        receipt=_assessment_failure_receipt(exc,generation="a"*32,stage=_PRIVATE,
+                                            stage_state=_PRIVATE,terminal="failed")
+    assert receipt["stage"]==receipt["stage_state"]=="unknown"
+    assert receipt["kind"]=="UnexpectedException"
+    assert receipt["frames"]==[]  # test-code frames are not app source coordinates
+    assert "FAKE_SECRET_VALUE_8243" not in json.dumps(receipt)
+    _record_assessment_failure(tmp_path,receipt)
+    with pytest.raises(FileExistsError):
+        _record_assessment_failure(tmp_path,{**receipt,"kind":"ValueError"})
+    assert json.loads((tmp_path/"assessment_failure.json").read_text())==receipt
+
+
+def test_public_technical_failure_is_allowlisted_and_does_not_copy_extra_fields():
+    view=studio._assessment_details({"assessment_mode":True},{"status":"failed","diagnostic":{
+        "stage":"search","kind":"ValueError","raw":_PRIVATE,"frames":[_PRIVATE]}})
+    assert view["assessment_failure"]=={"stage":"search","kind":"ValueError"}
+    assert "FAKE_SECRET_VALUE_8243" not in json.dumps(view)
+    for diag in ({"stage":_PRIVATE,"kind":"ValueError"},{"stage":"search","kind":_PRIVATE},
+                 {"stage":[],"kind":"ValueError"}, {"stage":"search","kind":[]}):
+        view=studio._assessment_details({"assessment_mode":True},{"status":"failed","diagnostic":diag})
+        assert view["assessment_failure"] is None

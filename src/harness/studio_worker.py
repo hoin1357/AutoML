@@ -521,6 +521,101 @@ class _AssessmentSession(_Session):
         return received["text"]
 
 
+
+# These names identify app-owned execution phases only, not role content.
+_ASSESSMENT_FAILURE_STAGES = frozenset({
+    "bootstrap", "intake_preflight", "reserve_development", "consultation_ontology",
+    "consultation", "ontology", "design_package", "final_split_plan", "search", "freeze",
+    "confirmation", "prefinal", "holdout", "publication", "unknown",
+})
+# Class labels are fixed technical names. Unknown/custom exception names can
+# themselves contain data, so they do not become free-text diagnostics.
+_ASSESSMENT_FAILURE_KINDS = frozenset({
+    "_Stopped", "_BudgetExhausted", "ValueError", "TypeError", "KeyError", "IndexError",
+    "AttributeError", "RuntimeError", "AssertionError", "MemoryError", "OverflowError",
+    "ZeroDivisionError", "ArithmeticError", "ImportError", "ModuleNotFoundError", "NotImplementedError",
+    "OSError", "IOError", "PermissionError", "FileNotFoundError", "FileExistsError", "IsADirectoryError",
+    "NotADirectoryError", "TimeoutError", "ConnectionError", "BrokenPipeError", "EOFError",
+    "UnicodeError", "UnicodeDecodeError", "JSONDecodeError", "ValidationError", "BrokerError",
+    "TransportFailure", "TableResourceError", "ArtifactIntegrityError", "ParserError",
+    "EmptyDataError", "OperationalError", "IntegrityError", "ProgrammingError", "DatabaseError",
+    "UnexpectedException",
+})
+_ASSESSMENT_STAGE_STATES = frozenset({
+    "running", "completed", "search_completed_for_assessment", "confirmation_committed",
+    "assessment_completed", "failed", "unknown",
+})
+
+
+def public_assessment_failure(diagnostic):
+    """Safe UI projection: stage and exception type only, never traceback."""
+    if type(diagnostic) is not dict:
+        return None
+    stage, kind = diagnostic.get("stage"), diagnostic.get("kind")
+    if (type(stage) is not str or stage not in _ASSESSMENT_FAILURE_STAGES
+            or type(kind) is not str or kind not in _ASSESSMENT_FAILURE_KINDS):
+        return None
+    return {"stage": stage, "kind": kind}
+
+
+def _assessment_failure_receipt(error, *, generation, stage, stage_state, terminal):
+    """Capture app code coordinates without formatting exceptions or reading data.
+
+    Traverse the traceback directly: no source snippets, locals, absolute
+    paths, exception messages, arguments, causes, or provider payloads. Only
+    static harness module/function identifiers survive, at most 12 frames.
+    """
+    import re
+
+    root = Path(__file__).absolute().parent
+    identifier = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+    special = {"<module>", "<lambda>", "<listcomp>", "<dictcomp>", "<setcomp>", "<genexpr>"}
+    frames = []
+    current = error.__traceback__
+    while current is not None:
+        code = current.tb_frame.f_code
+        try:
+            source = Path(code.co_filename)
+            relative = source.absolute().relative_to(root)
+            components = (*relative.parts[:-1], relative.stem)
+            if relative.suffix != ".py" or not all(identifier.fullmatch(x) for x in components):
+                raise ValueError
+            module = ".".join(("harness", *components))
+            expected_module = module.removesuffix(".__init__")
+            if current.tb_frame.f_globals.get("__name__") not in (module, expected_module):
+                raise ValueError
+            function = code.co_name
+            if not identifier.fullmatch(function) and function not in special:
+                function = "<unknown>"
+            if type(current.tb_lineno) is int and 1 <= current.tb_lineno <= 10_000_000:
+                frames.append({"module": module, "function": function, "line": current.tb_lineno})
+                frames = frames[-12:]
+        except (OSError, ValueError, TypeError):
+            pass  # non-harness frame or malformed code path; do not export it
+        current = current.tb_next
+    kind = type(error).__name__
+    return {"schema_version": "assessment-technical-failure.v1", "generation": generation,
+            "stage": stage if type(stage) is str and stage in _ASSESSMENT_FAILURE_STAGES else "unknown",
+            "stage_state": stage_state if type(stage_state) is str and stage_state in _ASSESSMENT_STAGE_STATES else "unknown",
+            "kind": kind if kind in _ASSESSMENT_FAILURE_KINDS else "UnexpectedException",
+            "status": terminal, "frames": frames}
+
+
+def _record_assessment_failure(project, receipt):
+    """Persist one private diagnostic without replacing an earlier receipt."""
+    from ._artifact_io import json_bytes
+
+    path = project / "assessment_failure.json"
+    data = json_bytes(receipt)
+    # This worker is single-generation. Exclusive creation avoids clobbering
+    # a prior diagnostic even if the host filesystem is unexpectedly reused.
+    # State is separately persisted if storage or this write fails.
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+
 def run_assessment_studio_worker(project, claim, generation, *, run_assessment):
     """Host-only worker entrypoint for the actual assessment app pipeline.
 
@@ -539,6 +634,7 @@ def run_assessment_studio_worker(project, claim, generation, *, run_assessment):
     require_plain(project)
     state, meta = read_json(project / "state.json"), read_json(project / "meta.json")
     session = None
+    state.update(assessment_stage="bootstrap", assessment_status="running")
     try:
         if (type(claim) is not ClaimedAssessmentHost or not callable(run_assessment)
                 or state.get("generation") != generation or state.get("status") != "running"
@@ -561,6 +657,7 @@ def run_assessment_studio_worker(project, claim, generation, *, run_assessment):
         state.update(tokens=0, messages=[], waited_seconds=0, started=time(), ended=None, error="")
         session = _AssessmentSession(project, meta, transport, state)
         session.check_cancel()
+        session.publish(assessment_stage="intake_preflight", assessment_status="running")
         exitcode = run_assessment(project=project, claim=claim, session=session)
         if type(exitcode) is not int or exitcode != 0:
             raise _Stopped("앱 평가 단계가 완료되지 않았습니다.")
@@ -570,10 +667,20 @@ def run_assessment_studio_worker(project, claim, generation, *, run_assessment):
         # _assessment_details and the publication verifier distinguish it.
         state["status"] = "completed"
     except Exception as error:
-        # Exception strings/tracebacks may include private source paths or
-        # capabilities; no such details are exposed in state or stderr.
-        state.update(status="cancelled" if (project / "cancel").exists() else "failed",
-                     diagnostic={"kind": type(error).__name__})
+        # Retain actionable code coordinates, never raw exception strings,
+        # locals, source snippets or external/absolute paths. A technical
+        # receipt is diagnostic only: it grants no retry or evaluation right.
+        terminal = "cancelled" if (project / "cancel").exists() else "failed"
+        receipt = _assessment_failure_receipt(error, generation=generation,
+            stage=state.get("assessment_stage"), stage_state=state.get("assessment_status"), terminal=terminal)
+        recorded = False
+        try:
+            _record_assessment_failure(project, receipt)
+            recorded = True
+        except (OSError, ValueError, TypeError):
+            pass  # a diagnostic write cannot replace the original failure
+        state.update(status=terminal, diagnostic={"stage": receipt["stage"], "kind": receipt["kind"],
+                                                 "receipt_recorded": recorded})
     if session is not None:
         session.sync_usage()
     state.update(ended=time(), offer=False, assessment_card_sha256=None)

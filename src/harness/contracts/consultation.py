@@ -78,6 +78,11 @@ class DecisionTerms(Contract):
                      "일반적인 실험·검증은 합의한 범위에서 진행하고 이 항목을 위해 따로 질문하거나 승인을 받지 않습니다. 아니면 null."),
     )
     grain_columns: list[DecisionColumn]
+    row_grain_table: ID | None = Field(default=None, description=(
+        "실제 관측 한 건이 입력 표의 행 하나이고 물리 식별 열이 없을 때만 해당 표 ID. "
+        "명시적 행 단위 선택이며 grain_columns는 [], 단일 실제 입력 표만 사용합니다. "
+        "없는 ID를 만들지 않으며 연속 시계열 또는 조인 용도가 아닙니다. 나머지는 null."
+    ))
     signal_columns: list[DecisionColumn]
     input_scope: Literal["only_listed", "eligible_discretion"] | None = Field(
         default=None, description="합의한 열로 제한하면 only_listed, 다른 적격 입력을 검토할 수 있으면 eligible_discretion. 미정이면 null.",
@@ -117,12 +122,25 @@ class DecisionTerms(Contract):
     @model_serializer(mode="wrap")
     def serialize_terms(self, handler):
         document = handler(self)
+        if self.row_grain_table is None:
+            document.pop("row_grain_table", None)
         if self.rule_policy is None:
             document.pop("rule_policy", None)
         elif "rule_policy" in document:
             # Preserve explicit null for comparison-only semantics even in normalized offers.
             document["rule_policy"] = self.rule_policy.model_dump(mode="json")
         return document
+
+    @model_validator(mode="after")
+    def check_row_grain(self) -> Self:
+        if self.row_grain_table is not None and (self.grain_columns or len(self.outcome_columns) != 1
+                or self.accepted_external_tables or self.input_timing or self.alternative_outcomes
+                or self.approved_public_sources
+                or any(ref.table_id != self.row_grain_table for ref in (*self.signal_columns, *self.outcome_columns))
+                or {(ref.table_id, ref.column) for ref in self.signal_columns}
+                   & {(ref.table_id, ref.column) for ref in self.outcome_columns}):
+            raise ValueError("Row grain needs one local observation table, one outcome and no physical key or join.")
+        return self
 
     @model_validator(mode="after")
     def check_input_timing(self) -> Self:
@@ -385,6 +403,8 @@ def render_consultation_offer(payload: dict, *, legacy_label: bool = False) -> s
         lines.append("입력 범위 — 여기 명시한 입력만 사용")
     elif terms.get("input_scope") == "eligible_discretion":
         lines.append("입력 범위 — 제외 조건을 지키며 다른 사전 입력도 검토")
+    if terms.get("row_grain_table"):
+        lines.append(f"관측 단위 — {terms['row_grain_table']}의 행 하나 (물리 식별 열 없음)")
     for key, label in (("grain_columns", "단위를 구분할 열"), ("signal_columns", "입력"), ("outcome_columns", "결과")):
         if terms[key]:
             lines.append(f"{label} — " + ", ".join(f"{item['table_id']}.{item['column']}" for item in terms[key]))

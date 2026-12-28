@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 GOAL = "측정 전에 확인 가능한 x 값으로 결과 수치를 예측하고 중앙값과 비교하고 싶어요."
 
 
-def _launch(tmp_path):
+def _launch(tmp_path, *, row_grain=False):
     tmp_path.chmod(0o700)
     intake = SourceIntakeLedger.initialize(tmp_path/"intake.sqlite")
     conf = CustodyLedger.initialize(tmp_path/"confirmation.sqlite")
@@ -35,7 +35,12 @@ def _launch(tmp_path):
     receipt = intake.commit(source,spent,retrieved_locator=source.locator,raw_sha256=sha256(held),
                             normalized_sha256=sha256(held),custody_artifact_sha256=sha256(b"invented artifact"))
     custody = CustodyContext(final,source.family,source.edition,source.aliases,())
-    raw = ("row_id,x,outcome\n"+"".join(f"{i+1},{i},{2*i+3}\n" for i in range(150))).encode()
+    if row_grain:
+        names = ["x",*(f"measure_{j}" for j in range(63))]
+        raw = (",".join([*names,"outcome"])+"\n"+"".join(
+            ",".join(str(x) for x in [i,*[(i*j+5)%73 for j in range(63)],2*i+3])+"\n" for i in range(150))).encode()
+    else:
+        raw = ("row_id,x,outcome\n"+"".join(f"{i+1},{i},{2*i+3}\n" for i in range(150))).encode()
     ident="a"*32
     scope=assessment_scope_sha256(GOAL,"guided")
     ref=host.register(receipt=receipt,custody=custody,draft_id=ident,project_id=ident,
@@ -116,9 +121,9 @@ def _pad(payload, schema, defs=None):
     return payload
 
 
-@pytest.mark.parametrize("premature_finish", [False,True])
-def test_actual_worker_intake_plan_search_with_no_source_open(tmp_path,monkeypatch,premature_finish):
-    project,claim,session,mailbox,raw=_launch(tmp_path)
+@pytest.mark.parametrize("premature_finish,row_grain", [(False,False),(True,False),(False,True)])
+def test_actual_worker_intake_plan_search_with_no_source_open(tmp_path,monkeypatch,premature_finish,row_grain):
+    project,claim,session,mailbox,raw=_launch(tmp_path,row_grain=row_grain)
     from harness.model_lab import declarative_source_vault, declarative_judge
     def denied(*a,**k):pytest.fail("No evaluator source open or score in Search worker")
     monkeypatch.setattr(declarative_source_vault,"open_committed_source",denied)
@@ -139,10 +144,25 @@ def test_actual_worker_intake_plan_search_with_no_source_open(tmp_path,monkeypat
                 assert capabilities["execution_kind"]=="trusted_declarative_assessment"
                 assert capabilities["assessment_planning"]["actual_evaluator_authority"] is False
                 response=_offer() if name=="ConsultationStep" else _ontology()
+                if row_grain:
+                    if name=="ConsultationStep":
+                        # First response deliberately omits explicit grain authority:
+                        # app must reject before displaying/accepting the offer.
+                        if not actions:
+                            assert "previous_validation_error" not in json.loads(request["messages"][1][1])
+                        else:
+                            feedback=json.loads(request["messages"][1][1])["previous_validation_error"]
+                            assert feedback["reason"]=="missing_observation_unit"
+                        response["payload"]["decision_terms"].update(grain_columns=[],row_grain_table="input" if actions else None,
+                            signal_columns=[],input_scope="eligible_discretion",objective_spec={"metric_id":"mae"})
+                    else:
+                        response["payload"]["entities"][0].update(key_columns=[],source_status="documented",
+                            properties=[_property(c,availability="static") for c in ["x",*(f"measure_{j}" for j in range(63))]]
+                                + [_property("outcome",role="outcome",availability="after_outcome")])
             elif name=="FinalSplitPlanProposal":
                 assert "prospective-worker-final-plan" in request["messages"][1][1]
                 response={**proposal(assessment_criterion=relative()),"task":"regression","target_col":"outcome",
-                          "group_col":None,"row_id_col":"row_id"}
+                          "group_col":None,"row_id_col":None if row_grain else "row_id"}
             elif name=="DeclarativeAssessmentSearchTurn":
                 previous=actions.count("DeclarativeAssessmentSearchTurn")
                 finish={"action":"finish_search_for_assessment","experiment":None,
@@ -172,13 +192,17 @@ def test_actual_worker_intake_plan_search_with_no_source_open(tmp_path,monkeypat
     finished,=result
     assert finished.ready_for_freeze_choice(),(finished.status,finished.limitations)
     assert finished.compilation.recipe["task"]=="regression"
-    assert finished.compilation.recipe["row_id_col"]=="row_id"
+    assert finished.compilation.recipe.get("row_id_col")==(None if row_grain else "row_id")
+    if row_grain:
+        assert len(finished.package.approved_inputs)==64
+        assert finished.package.decision_terms["row_grain_table"]=="input"
+        assert finished.package.decision_terms["grain_columns"]==[]
     assert finished.compilation.recipe["gate"]=={"min_gain":.1}
     assert finished.compilation.baseline_decision["rule_id"]=="constant_median"
     assert finished.development_csv==raw
     assert finished.finish_evidence and finished.search_state["prospective_assessment_search"]
     assert finished.search_state["binding"]["assessment_host_authority"]==claim.authority_sha256
-    assert actions==["ConsultationStep","OntologyProposal","FinalSplitPlanProposal",
+    assert actions==[*["ConsultationStep"]*(1+int(row_grain)),"OntologyProposal","FinalSplitPlanProposal",
                     *(["DeclarativeAssessmentSearchTurn"]*(3+int(premature_finish)))]
     partition=json.loads((project/"run/05_splits/data_partition.json").read_bytes())
     assert partition["external_holdout_descriptor_only"] and partition["holdout_rows"] is None

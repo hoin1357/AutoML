@@ -243,7 +243,14 @@ def _entity_status(entity, source):
     return entity.source_status or (source.status if source is not None else "unavailable")
 
 
-def _check_property(prop, entity, source, timing):
+def _signed_row_entity(entity, source, row_table):
+    return (row_table is not None and source is not None and source.table_id == row_table
+            and source.status == "materialized" and not source.external
+            and entity.source_status in (None, "documented") and not entity.key_columns
+            and entity.available_at_column is None)
+
+
+def _check_property(prop, entity, source, timing, *, row_table=None):
     recorded = source.columns.get(prop.column, {}) if source is not None else {}
     approved = _columns(source.approved).get(prop.column, {}) if source is not None and source.approved else {}
     records = (recorded, approved)
@@ -265,8 +272,9 @@ def _check_property(prop, entity, source, timing):
                          "A proposed special value conflicts with source metadata.", reason=_SPECIAL_VALUES)
     if prop.role != "input":
         return
-    _require(_entity_status(entity, source) == "materialized" and source is not None
-             and source.status == "materialized", "Documentary or missing data cannot serve as a decision input.",
+    _require((_entity_status(entity, source) == "materialized" and source is not None
+             and source.status == "materialized") or _signed_row_entity(entity, source, row_table),
+             "Documentary or missing data cannot serve as a decision input.",
              reason=_INPUT_SOURCE)
     basis = prop.availability_basis
     metadata_columns = {*entity.key_columns, entity.available_at_column, *source.metadata_columns}
@@ -397,14 +405,14 @@ def _check_excluded(entities, excluded, rejected_sources=frozenset(), outcomes=f
 
 
 def _check_agreed_inputs(signals, entities, excluded, rejected_sources, outcomes, sources, accepted_external,
-                         joined_sources):
+                         joined_sources, *, row_table=None):
     signals_by_table = defaultdict(set)
     for ref in signals:
         signals_by_table[ref["table_id"]].add(ref["column"])
 
     inputs_by_source = defaultdict(set)
     for entity, source in entities.values():
-        if source is not None and _entity_status(entity, source) == "materialized":
+        if source is not None and (_entity_status(entity, source) == "materialized" or _signed_row_entity(entity,source,row_table)):
             key = (source.artifact_id, source.table_id)
             inputs_by_source[key].update(prop.column for prop in entity.properties or [] if prop.role == "input")
 
@@ -499,7 +507,7 @@ def _check_agreement(action, payload, agreements, entities, references, *, sourc
         if (signals and handoff.get("ready_for_ontology") is not False
                 and handoff.get("recommended_track") in {"predictive_modeling", "reframed_prediction"}):
             _check_agreed_inputs(signals, entities, excluded_columns, rejected, outcomes, sources, accepted or (),
-                                 joined_sources)
+                                 joined_sources, row_table=terms.get("row_grain_table"))
 
 
 def _reference_only(suggestion, aliases):
@@ -626,6 +634,13 @@ def validate_ontology(action, payload, inputs, *, extended=True):
                  "Only supplied literature can inform hypotheses or caveats.", reason=_OBSERVATION)
     sources = OntologySources(inputs)
     agreements = list(_handoffs(inputs))
+    row_table = (agreements[0].get("decision_terms") or {}).get("row_grain_table") if (
+        len(agreements) == 1 and agreements[0].get("ready_for_ontology") is True
+    ) else None
+    if row_table is not None and action == "propose_ontology":
+        _require(len(entities)==1 and not payload.relationships and not payload.external_references
+                 and len(sources.tables)==1,
+                 "Signed row grain is one keyless local observation entity, no joins or source expansion.", reason=_GRAIN)
     clocks = [approved_input_clocks(terms) for handoff in agreements
               if (terms := handoff.get("decision_terms")) and handoff.get("ready_for_ontology") is True]
     typed = [rows for rows in clocks if rows is not None]
@@ -650,8 +665,11 @@ def validate_ontology(action, payload, inputs, *, extended=True):
         if entity.source_status == "materialized":
             _require(source is not None and source.status == "materialized" and entity.key_columns,
                      "A materialized entity needs a real profiled source and keys.", reason=_COLUMNS)
+        if row_table is not None and action == "propose_ontology":
+            _require(_signed_row_entity(entity,source,row_table),
+                     "Preserve the accepted keyless observation table without manufacturing an identity.", reason=_GRAIN)
         for prop in properties:
-            _check_property(prop, entity, source, timing)
+            _check_property(prop, entity, source, timing, row_table=row_table)
 
     for edge in payload.relationships:
         left, right = bindings[edge.left_entity], bindings[edge.right_entity]

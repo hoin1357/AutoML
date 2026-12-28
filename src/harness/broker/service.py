@@ -310,10 +310,17 @@ class AutoMessageBroker:
                         "assessment_planning": {"final_fit_scope": ["development_excluding_confirmation"],
                             "criterion_modes": ["absolute", "named_baseline_gain"],
                             "criterion_and_scope_require_explicit_pre_search_choice": True,
-                            "actual_evaluator_authority": False}}
+                            "actual_evaluator_authority": False},
+                        "observation_unit": {"physical_key_or_explicit_row_grain": True,
+                            "row_grain_requires_single_local_profiled_table": True,
+                            "no_fabricated_identity": True}}
                     context = replace(context, messages=(("system", context.messages[0][1] + PRE_DESIGN_CAPABILITY_NOTE
                         + "\n이번 전달 경로는 별도 사전 평가 계획을 명시적으로 정하는 평가 연구용입니다. "
-                          "지금은 연구 선택만 가능하며 실제 평가 승인·점수·배포 권한은 없습니다."),
+                          "지금은 연구 선택만 가능하며 실제 평가 승인·점수·배포 권한은 없습니다. "
+                          "정적 표가 행 하나당 관측 한 건이고 별도 식별 열이 없다면 grain_columns=[]와 "
+                          "row_grain_table에 실제 표 ID를 명시하세요. 없는 식별 열을 만들지 마세요. "
+                          "온톨로지는 해당 합의에서만 key_columns=[] 및 source_status=documented인 실제 표의 직접 속성을 제시할 수 있습니다. "
+                          "물리 키가 있는 경우 row_grain_table=null. 행 단위나 물리 키를 모두 비워 두지 마세요."),
                         ("user", canonical_json(facts))))
             request = BrokerRequest(
                 request_id=request_id,
@@ -572,6 +579,14 @@ class AutoMessageBroker:
                         setattr(payload, field, None)
             elif proposal.action == "propose_scope_adjustment" and not semantic:
                 _defer_input_selection(payload, request.validation_context)
+        if actor == "consultation" and proposal.action == "propose_scope_adjustment":
+            terms = proposal.payload.decision_terms
+            facts = json.loads(request.context.messages[1][1]).get("app_tool_capabilities", {})
+            row_capability = facts.get("observation_unit", {}).get("physical_key_or_explicit_row_grain") is True
+            if terms is not None and proposal.payload.recommended_track in {"predictive_modeling", "reframed_prediction"}:
+                if (terms.row_grain_table is not None and not row_capability) or (
+                        row_capability and not terms.grain_columns and terms.row_grain_table is None):
+                    raise BrokerError("LLM_SEMANTIC_INVALID", reason="missing_observation_unit")
         _validate_meaning(
             proposal, request.validation_context, self._pending_directions.get(request.scope),
             require_terms=self._require_decision_terms and "decision_terms" in allowed_payload_fields,
@@ -707,7 +722,7 @@ def _defer_input_selection(payload, context):
     terms = payload.decision_terms
     if terms is None or payload.recommended_track not in {"predictive_modeling", "reframed_prediction"}:
         return
-    if not terms.grain_columns or not terms.outcome_columns:
+    if (not terms.grain_columns and terms.row_grain_table is None) or not terms.outcome_columns:
         raise BrokerError("LLM_SEMANTIC_INVALID", reason="missing_decision_columns")
     inputs = json.loads(context.messages[1][1])["artifacts"]
     turns = _consultation_turns(inputs)
@@ -847,6 +862,11 @@ def _check_scope_columns(terms, selected, *, check_input_eligibility):
                     c["availability"] in {"static", "known_in_advance"} and c["missing_rate"] != 1
                     for c in used_external)):
                 verified_tables.add(name)
+    if terms.row_grain_table is not None:
+        row_tables = [table for content in selected for table in content["tables"]]
+        if (len(row_tables) != 1 or row_tables[0]["table_id"] != terms.row_grain_table
+                or row_tables[0]["source_status"] != "profiled" or row_tables[0].get("external") is True):
+            raise BrokerError("LLM_SEMANTIC_INVALID", reason="missing_observation_unit")
     accept, reject = set(terms.accepted_external_tables), set(terms.rejected_external_tables)
     if (len(accept) != len(terms.accepted_external_tables) or len(reject) != len(terms.rejected_external_tables)
             or any(not value.strip() for value in accept | reject)
@@ -1667,7 +1687,7 @@ def _validate_scope_terms(payload, inputs, turns, pending, action, revision_vers
                 or payload.recommended_track in {"reframed_prediction", "blocked_needs_data"})
             or reason == "added_value" and (
                 not terms.keep_original or gaps or payload.recommended_track == "blocked_needs_data"
-                or not terms.grain_columns or not (terms.signal_columns or terms.outcome_columns))
+                or (not terms.grain_columns and terms.row_grain_table is None) or not (terms.signal_columns or terms.outcome_columns))
             or reason == "feasibility_limit" and (not gaps or not (missing or payload.required_additional_data))
             or (not semantic_proposals and
                 _claims_missing_observed_column([*gaps, *(payload.data_limitations or [])], visible))):

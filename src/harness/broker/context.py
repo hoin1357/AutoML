@@ -53,6 +53,7 @@ _VALIDATION_REASONS = {
         "invalid_pinned_contract": "이번 요청에 지정된 스키마의 필수 필드를 채우고 등록된 필드만 사용하세요.",
     },
     "LLM_SEMANTIC_INVALID": {
+        "missing_observation_unit": "실제 행 단위 관측이면 한 표의 row_grain_table을 명시하고, 아니면 실제 grain_columns를 선택하거나 데이터 한계를 질문하세요.",
         "invalid_scope_redisplay": "redisplay_offer는 변경하지 않은 앞 제안을 다시 표시할 수 있는 차례에서만 사용합니다. "
         "최신 고객 발언 ID 하나만 적고, 불확실하면 ask_questions로 확인하세요.",
         "unconfirmed_retired_outcome_input": (
@@ -409,7 +410,7 @@ class RoleContext:
                 if revision_scope.get("proposed_grain"):
                     inputs["previous_selection"]["proposed_grain"] = revision_scope["proposed_grain"]
                 previous_terms = revision_scope.get("decision_terms") or {}
-                for field in ("signal_columns", "input_scope", "input_timing", "grain_columns", "outcome_columns", "alternative_outcomes",
+                for field in ("signal_columns", "input_scope", "input_timing", "grain_columns", "row_grain_table", "outcome_columns", "alternative_outcomes",
                               "decision_time", "prediction_target", "prediction_horizon", "prediction_kind",
                               "objective_spec", "preserve_class_ratio", "capacity", "miss_cost", "false_alarm_cost",
                               "under_cost", "over_cost"):

@@ -331,12 +331,25 @@ def _compile_package_fields(catalog, agreement, *, include_verified_public=False
     for ref in catalog.external_references:
         if ref.status != "joined" or ref.reference_id in rejected_refs:
             blocked_tables.update(t.table_id for t in catalog.inventory if t.external_reference_id == ref.reference_id)
+    row_grain_table = terms.get("row_grain_table") if receipt_bound else None
     if receipt_bound:
         approved_refs = {(item["table_id"], item["column"]) for field in ("grain_columns", "signal_columns", "outcome_columns")
                          for item in terms[field]}
         physical_refs = {(table.table_id, col.name) for table in tables.values() for col in table.columns}
-        if not terms["grain_columns"] or not approved_refs <= physical_refs:
+        if (not terms["grain_columns"] and row_grain_table is None) or not approved_refs <= physical_refs:
             raise ValueError("Accepted grain, signals and outcomes require registered source columns.")
+        if row_grain_table is not None:
+            # A keyless observation is not an entity-level ID. Admit only the
+            # signed single physical source's direct properties, no joined or
+            # derived lineage, fabricated key, temporal or external relation.
+            if (set(tables) != {row_grain_table} or tables[row_grain_table].status != "profiled"
+                    or tables[row_grain_table].kind != "table" or tables[row_grain_table].external_reference_id
+                    or catalog.external_references or catalog.relationships or len(entities) != 1
+                    or any(entity.status != "defined" or entity.key or entity.available_at_column
+                           for entity in entities.values())
+                    or any(ancestors[key] != {key} or lineage[key] != {(row_grain_table,key[1])}
+                           for key in properties)):
+                raise ValueError("Row grain requires direct keyless observations from the one agreed physical table.")
         if accepted != recognized_external or any(t in blocked_tables for t, _ in approved_refs):
             raise ValueError("Accepted decision terms reference a rejected, unavailable or unapproved source.")
         for name in blocked_tables:
@@ -459,7 +472,8 @@ def _compile_package_fields(catalog, agreement, *, include_verified_public=False
             bool(first_party_tables) and prop.role in _INPUT_ROLES
             and all(t in first_party_tables for t, _ in refs)
             and not any((source.table_id, source.column) in grain_refs for source in prop.sources)
-            and all(entities[parent[0]].status == "materialized" for parent in chain)
+            and all(entities[parent[0]].status == "materialized" or
+                    (row_grain_table is not None and entities[parent[0]].status == "defined") for parent in chain)
         )
         if (not blocked and not late and not is_outcome and key not in history
                 and (refs <= allowed_refs or first_party_input)

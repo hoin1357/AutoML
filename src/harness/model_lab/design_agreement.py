@@ -484,8 +484,17 @@ def prepare_design_agreement(handoff, *, consultation_receipt, transcript, sourc
                  and all(_refs(refs) <= declared for refs in (*table.lineage.values(), *table.join_dependencies.values())),
                  "The registered view must map its columns and roles to known physical fields.")
     terms = decision.terms
+    row_table = terms.get("row_grain_table")
+    if row_table is not None:
+        _require(set(physical) == {row_table} == set(register.physical_sources)
+                 and not physical[row_table].external and not register.physical_sources[row_table].external
+                 and register.tables[row_table].kind == "physical"
+                 and not register.tables[row_table].roles.identity
+                 and not any(getattr(register.tables[row_table].roles,k) for k in ("origin","available_on","target_on"))
+                 and not register.tables[row_table].join_dependencies and not register.tables[row_table].historical_inputs,
+                 "Registered row-grain must be the single physical local observation table without a fabricated key.")
     _require(all(_refs(terms[k]) <= declared for k in ("grain_columns", "signal_columns", "outcome_columns"))
-             and terms["grain_columns"] and terms["outcome_columns"],
+             and (terms["grain_columns"] or row_table is not None) and terms["outcome_columns"],
              "An accepted outcome and grain must resolve to actual registered source columns.")
     accepted = set(terms["accepted_external_tables"])
     rejected = _registered_rejections(decision, register)
