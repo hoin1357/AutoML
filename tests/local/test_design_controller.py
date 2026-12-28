@@ -984,7 +984,18 @@ def test_controller_honors_near_tie_recommendation_and_syncs(inputs):
     assert json.loads((directory / "search_report.json").read_text())["stage"] == "search"
 
 
-def test_request_library_approval_and_dangerous_feedback(inputs):
+def test_request_library_approval_and_dangerous_feedback(inputs, monkeypatch):
+    # This controller test supplies a simulated evaluator, not a real
+    # candidate worker. Keep its library inventory equally deterministic;
+    # an unavailable real sandbox must not make an approval fixture fail.
+    from harness.model_lab.orchestration import controller as module
+    probes = []
+
+    def worker_inventory(modules):
+        probes.append(tuple(modules))
+        return tuple(name for name in modules if name == "numpy")
+
+    monkeypatch.setattr(module.sandbox, "installed_runtime_modules", worker_inventory)
     contract = inputs[1]
     def request(package):
         return turn(contract, "request_library", package_name=package, import_name=package,
@@ -997,7 +1008,37 @@ def test_request_library_approval_and_dangerous_feedback(inputs):
     assert transport.contexts[1]["libraries"]["extra_allowed_modules"] == ["numpy"]
     assert transport.contexts[3]["feedback"][-1]["status"] == "denied"
     assert transport.contexts[2]["feedback"][-1]["status"] == "denied"
+    assert ("numpy",) in probes
+    assert not any("os" in requested or "subprocess" in requested for requested in probes)
     assert all(call["extra_allowed_modules"] == ("numpy",) for call in evaluator.calls)
+
+
+@pytest.mark.parametrize("failure_kind", ["sandbox", "os"])
+def test_unavailable_worker_inventory_denies_library_approval(inputs, monkeypatch, failure_kind):
+    # Even when package installation is allowed, an unknown *isolated*
+    # inventory cannot authorize an import or trigger installation.
+    from harness.model_lab.orchestration import controller as module
+
+    def worker_inventory(modules):
+        if failure_kind == "sandbox":
+            raise module.sandbox.SandboxError("fixture isolated inventory failure")
+        raise OSError("fixture isolated inventory unavailable")
+
+    def installer(*args, **kwargs):
+        pytest.fail("Unavailable worker inventory must not trigger installation")
+
+    monkeypatch.setattr(module.sandbox, "installed_runtime_modules", worker_inventory)
+    contract = inputs[1]
+    request = turn(contract, "request_library", package_name="numpy", import_name="numpy",
+                   reason="Model support", expected_gain="Improved fit")
+    result, transport, evaluator = run(inputs, [request, turn(contract), *stop_and_confirm(contract)],
+                                       budget=DesignBudget(allow_library_install=True),
+                                       library_installer=installer)
+    denial = transport.contexts[1]["feedback"][-1]
+    assert denial["status"] == "denied"
+    assert denial["code"] == "worker_library_inventory_unavailable"
+    assert result["extra_allowed_modules"] == []
+    assert evaluator.calls and all(call["extra_allowed_modules"] == () for call in evaluator.calls)
 
 
 def test_compose_patch_promote_once_and_resume_terminal(inputs):

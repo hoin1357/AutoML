@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
+import sqlite3
 import tempfile
 from threading import Lock
 
@@ -160,6 +161,26 @@ class ScoreReviewContext:
               'Score phase evidence differs from independent original-app review; no write.')
         return verified
 
+    def verify_current_run(self, *, expected_binding_sha256):
+        """Last lightweight live-state check after the expensive evidence audit.
+
+        The authoritative audit already checked registry type, store IDs, source,
+        reviewed project, original roles and runtime build pins. Re-read only the
+        same pinned registry's metadata, not scores, model or population bytes.
+        Cancellation/terminal transition may precede the mailbox abandonment
+        marker; absence of that marker is not sufficient to authorize dispatch.
+        """
+        try:
+            with self.registry._transaction(False) as db:
+                identity=db.execute('SELECT recovery_binding_sha256 FROM identity').fetchall()
+                run=db.execute('SELECT kind,source,stage,cancelled FROM loop16_runs WHERE id=?',
+                               (self.project_id,)).fetchone()
+            _need(identity==[(_digest(expected_binding_sha256),)]
+                  and run==('bundle' if self.bundle else 'equivalence',self.source.binding_sha256,self.phase,0),
+                  'Original app score run no longer current; do not dispatch.')
+        except (OSError, sqlite3.Error, TypeError, AttributeError):
+            raise ValueError('Original app score run state could not be verified; do not dispatch.') from None
+
 
 def verify_write_scope(pin, prior, *, creation_result, metadata, current_private_scope):
     """Native metadata proves location/version, NOT its ACL. The host needs both.
@@ -199,20 +220,31 @@ class LibraryCheckpointTransaction:
         self._recheck = recheck
         self._state, self._guard = 'prepared', Lock()
 
+    def _verify_pending(self):
+        path=self._claim.request_path
+
+        def active():
+            return not os.path.lexists(_sibling(path,'.abandoned')) and not os.path.lexists(_sibling(path,'.response.json'))
+
+        _need(active()
+              and _read(path)==self._claim.request_bytes
+              and _read(_sibling(path,'.claim'))==self._claim.request_sha256.encode('ascii')
+              and _read(self._payload)==self._claim.next_journal_bytes
+              and active(),
+              'Abandoned or changed prepared checkpoint; do not dispatch.')
+
     def replace_args(self):
         with self._guard:
             _need(self._state == 'prepared', 'Replacement already dispatched; do not retry.')
             # Any stale, abandoned, or locally changed proposal is terminal,
             # including a failed score review on dispatch after preparation.
             self._state = 'blocked'
-            _need(not os.path.lexists(_sibling(self._claim.request_path,'.abandoned'))
-                  and not os.path.lexists(_sibling(self._claim.request_path,'.response.json'))
-                  and _read(self._claim.request_path) == self._claim.request_bytes
-                  and _read(_sibling(self._claim.request_path,'.claim')) == self._claim.request_sha256.encode('ascii')
-                  and _read(self._payload) == self._claim.next_journal_bytes,
-                  'Abandoned or changed prepared checkpoint; do not dispatch.')
+            self._verify_pending()
             if self._recheck is not None:
                 self._recheck()
+                # A timeout/cancellation, substituted claim/request or edited
+                # staged payload can appear while the role replay was running.
+                self._verify_pending()
             self._state = 'dispatched'
         return dict(library_file_id=self._pin.library_file_id, file=str(self._payload),
                     expected_current_version=self._pin.version)
@@ -281,6 +313,7 @@ def prepare_library_checkpoint(request_path, *, staging_directory, pin, prior_cu
             _need(score_review.verify(claim,binding=binding,expected_binding_sha256=expected_binding_sha256,
                                       prior=prior) == verified,
                   'Independent score evidence changed after preparation; do not dispatch.')
+            score_review.verify_current_run(expected_binding_sha256=expected_binding_sha256)
     else:
         _need(type(reviewed_transition) is ReviewedTransition and score_review is None)
         reviewed_transition.verify(event)

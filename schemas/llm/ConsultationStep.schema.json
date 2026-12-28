@@ -451,6 +451,20 @@
           },
           "type": "array"
         },
+        "row_grain_table": {
+          "anyOf": [
+            {
+              "maxLength": 200,
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "실제 관측 한 건이 입력 표의 행 하나이고 물리 식별 열이 없을 때만 해당 표 ID. 명시적 행 단위 선택이며 grain_columns는 [], 단일 실제 입력 표만 사용합니다. 없는 ID를 만들지 않으며 연속 시계열 또는 조인 용도가 아닙니다. 나머지는 null."
+        },
         "signal_columns": {
           "items": {
             "$ref": "#/$defs/DecisionColumn"
@@ -699,6 +713,7 @@
         "accepted_external_tables",
         "rejected_external_tables",
         "rule_policy",
+        "row_grain_table",
         "input_scope",
         "input_timing",
         "alternative_outcomes",

@@ -5,7 +5,10 @@ actual sidecar verifier or operator. Full original-app reconstruction is tested
 in the dedicated Studio integration harness.
 """
 from dataclasses import replace
+from contextlib import contextmanager
 from pathlib import Path
+import sqlite3
+from types import SimpleNamespace
 import pytest
 
 from harness.recovery_checkpoint_mailbox import _proposal,_pins,_path,_publish,_canonical,service_checkpoint_request
@@ -19,6 +22,29 @@ from test_recovery_library_operator import A,B,J,M,CREATE,META,P
 
 
 def _hashes(*names):return tuple((name,_hash(name.encode())) for name in names)
+
+
+class FixtureRegistry:
+    """Only invented run-state metadata; the app reader is substituted separately."""
+    def __init__(self,project_id,source,phase):
+        self.identity=[(B.sha256,)]
+        self.run=('equivalence',source.binding_sha256,phase,0)
+        self.project_id=project_id
+        self.error=False
+        self.reads=0
+
+    @contextmanager
+    def _transaction(self,write):
+        assert write is False
+        if self.error:raise sqlite3.OperationalError('invented read failure')
+        self.reads+=1
+        yield self
+
+    def execute(self,query,args=()):
+        if query=='SELECT recovery_binding_sha256 FROM identity' and args==():
+            return SimpleNamespace(fetchall=lambda:self.identity)
+        assert query=='SELECT kind,source,stage,cancelled FROM loop16_runs WHERE id=?' and args==(self.project_id,)
+        return SimpleNamespace(fetchone=lambda:self.run)
 
 
 def fixture(tmp,monkeypatch,phase='confirmation',*,request_digest=None,sidecar=True):
@@ -36,7 +62,7 @@ def fixture(tmp,monkeypatch,phase='confirmation',*,request_digest=None,sidecar=T
     att=ScoreAttestation(scope,grant,roles,'d'*64)
     project=tmp/('e'*32); checkpoint=project/'checkpoint';stage=tmp/'stage'
     checkpoint.mkdir(mode=0o700,parents=True);project.chmod(0o700);stage.mkdir(mode=0o700)
-    registry=object()  # authoritative app reader substituted here only
+    registry=FixtureRegistry(project.name,src,phase)  # authoritative app reader substituted here only
     context=ScoreReviewContext(project,registry,project.name,False,src,phase)
     expect=att; reviews=[]
     def read_app(project_dir,reg,**pins):
@@ -74,6 +100,7 @@ def test_exact_score_context_prepares_and_rereads_before_dispatch(tmp_path,monke
     assert reviews==[att] and not list(path.parent.glob('*.response.json'))
     args=op.replace_args()
     assert reviews==[att,att] and Path(args['file']).read_bytes()==nxt.bytes
+    assert kw['score_review'].registry.reads==1  # late read-only run-state check
     assert args['expected_current_version']==kw['pin'].version
     receipt={'structuredContent':dict(operation='replace_library_file',status='succeeded',
               library_file_id=P.library_file_id,file_name=P.basename,directory_id=P.directory_id,
@@ -130,6 +157,48 @@ def test_dispatch_denies_after_preparation_if_any_check_changes(tmp_path,monkeyp
     with pytest.raises((ValueError,OSError)):op.replace_args()
     with pytest.raises(ValueError,match='already dispatched'):op.replace_args()
     assert not list(path.parent.glob('*.response.json'))
+
+
+@pytest.mark.parametrize('phase',['confirmation','final'])
+@pytest.mark.parametrize('fault',['abandoned','claim_changed','claim_missing','request_changed','payload_changed',
+                                 'response','cancelled','terminal','wrong_source','wrong_kind','missing_run',
+                                 'wrong_binding','registry_read_failed'])
+def test_late_changes_during_second_review_never_yield_cas_arguments(tmp_path,monkeypatch,phase,fault):
+    path,kw,read,att,att_path,nxt,reviews,_=fixture(tmp_path,monkeypatch,phase)
+    op=prepare_library_checkpoint(path,prior_current_read=read,**kw)
+    assert reviews==[att]
+    registry=kw['score_review'].registry
+    original=proc.read_native_loop_score_review
+    marker=path.with_name(path.name.replace('.request.json','.response.json'))
+    claim=path.with_name(path.name.replace('.request.json','.claim'))
+
+    def change_after_app_review(*args,**pins):
+        # The costly second appraisal still returns the exact same attestation.
+        # Simulate a concurrent late update while it was in progress, before
+        # any dispatch arguments can be returned to the connector host.
+        result=original(*args,**pins)
+        if fault=='abandoned':path.with_name(path.name.replace('.request.json','.abandoned')).write_bytes(b'late-cancel')
+        elif fault=='claim_changed':claim.write_bytes(b'changed')
+        elif fault=='claim_missing':claim.unlink()
+        elif fault=='request_changed':path.write_bytes(b'changed')
+        elif fault=='payload_changed':op._payload.write_bytes(b'changed')
+        elif fault=='response':marker.write_bytes(b'not-a-valid-ack')
+        elif fault=='cancelled':registry.run=(*registry.run[:3],1)
+        elif fault=='terminal':registry.run=(*registry.run[:2],'cancelled',0)
+        elif fault=='wrong_source':registry.run=(registry.run[0],'0'*64,*registry.run[2:])
+        elif fault=='wrong_kind':registry.run=('bundle',*registry.run[1:])
+        elif fault=='missing_run':registry.run=None
+        elif fault=='wrong_binding':registry.identity=[('0'*64,)]
+        elif fault=='registry_read_failed':registry.error=True
+        return result
+
+    monkeypatch.setattr(proc,'read_native_loop_score_review',change_after_app_review)
+    with pytest.raises((ValueError,OSError)):op.replace_args()
+    assert reviews==[att,att]
+    with pytest.raises(ValueError,match='already dispatched'):op.replace_args()
+    # No new ACK was emitted; only our deliberately injected invalid marker,
+    # if any, remains. No fake CAS call or connector was made.
+    assert marker.read_bytes()==b'not-a-valid-ack' if fault=='response' else not marker.exists()
 
 
 @pytest.mark.parametrize('phase',['confirmation','final'])
