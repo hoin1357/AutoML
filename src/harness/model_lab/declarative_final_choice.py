@@ -76,7 +76,7 @@ def build_freeze_choice(state: dict, *, authority_sha256: str, recipe_sha256: st
     if (state.get("status") != "search_completed_for_assessment" or binding.get("decision_policy") != _POLICY
             or binding.get("assessment_authority") != authority_sha256 or binding.get("recipe") != recipe_sha256):
         raise ValueError("This is not a fresh explicitly authorized assessment Search run.")
-    rows = measured_dev_rows(state)
+    rows = measured_dev_rows(state, include_transform_spec=True)
     models = [row for row in rows if row["measurement_kind"] == "model"]
     baselines = [row for row in rows if row["measurement_kind"] == "baseline" and row["rule_id"] == comparison_rule_id]
     if comparison_rule_id is not None and comparison_rule_id not in {"majority_class", "class_prior", "constant_mean", "constant_median"}:

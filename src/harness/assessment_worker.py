@@ -32,7 +32,7 @@ from .broker.injection_guard import InjectionBlocked, validate_output
 from .broker.release import canonical_json
 from .broker.transport import observe_attempts, wire_schema_json
 from .contracts.common import Contract, canonical_sha256
-from .model_lab import referee
+from .model_lab import referee, static_feature_profile as feature_profile
 from .model_lab.declarative_dev import _SUPPORTED_METRICS, _search_layout, pre_design_capabilities
 from .model_lab.declarative_combined_scope import (
     COMBINED_SCOPE_CONTEXT_NOTE, CombinedRoleScopeProjection, CombinedScopeRejected,
@@ -47,7 +47,7 @@ from .model_lab.declarative_finish_evidence import verify_prospective_search_fin
 from .model_lab.design_package import ValidatedDesignPackage, build_design_package, save_design_package
 from .model_lab.orchestration import DesignBudget, IterativeDesignController
 from .model_lab.orchestration.declarative_controller import run_prospective_fixture_search, run_prospective_host_search
-from .model_lab.orchestration.schema import declarative_assessment_search_schema
+from .model_lab.orchestration.schema import assessment_search_schema_name, declarative_assessment_search_schema
 from .model_lab.split_designer import _consultation_summary, _decision_terms
 from .paths import project_root
 
@@ -97,6 +97,7 @@ def _checked_session(project, claim, session):
     host = claim.research_settings()
     if (spec.get("provider") != "dot-assessment-research-mailbox" or spec.get("research_only") is not True
             or spec.get("official_action_authorized") is not False
+            or spec.get("feature_transform_version") != getattr(a, "feature_transform_version", None)
             or any(spec.get(key) != value for key, value in host.items())):
         raise ValueError("Assessment relay differs from exact bounded host authority.")
     meta = read_artifact_bytes(project / "meta.json", limit=2_000_000)
@@ -249,6 +250,11 @@ def _worker_plan_context(package, primary, frame, authority, host, *, combined_s
                    "official_evaluation_authorized": False, "evaluation_body_open": False},
                "research_delegation": {"criterion_delegated": authority.allow_research_criterion,
                                        "final_fit_scope_delegated": authority.allow_fit_scope_choice}}
+    if authority.feature_transform_version is not None:
+        payload["capabilities"] = feature_profile.with_profile_capabilities(payload["capabilities"],
+                                                                           authority.feature_transform_version)
+        instruction = instruction.replace("Only static numeric predictors and the declared metrics are supported.",
+                                          feature_profile.NOTE.strip())
     if combined_scope is not None:
         payload["combined_outer_scope"] = projected
         instruction += COMBINED_SCOPE_CONTEXT_NOTE + (
@@ -402,15 +408,17 @@ def _record_plan_attempt(split_dir, ordinal, relay, *, failure=None):
 
 def _search_finish_evidence(transport, state):
     spec = transport.run_spec()
+    version = spec.get("feature_transform_version")
+    options = feature_profile.feature_kwargs(version)
     matches = []
     for path in transport._mailbox.glob("*/request.json"):
         req = read_artifact_bytes(path, limit=2_000_000)
         request = loads(req)
-        if request.get("schema_name") != "DeclarativeAssessmentSearchTurn":
+        if request.get("schema_name") != assessment_search_schema_name(version):
             continue
         pin = state["search_finish_receipt"]
         messages = tuple(tuple(m) for m in request["messages"])
-        if canonical_sha256({"messages":messages, "schema":canonical_json(declarative_assessment_search_schema())}) != pin["request_context_sha256"]:
+        if canonical_sha256({"messages":messages, "schema":canonical_json(declarative_assessment_search_schema(**options))}) != pin["request_context_sha256"]:
             continue
         # An earlier rejected finish choice is not the final state receipt.
         reply = read_artifact_bytes(path.parent / "response.json", limit=6*spec["max_response_bytes"] + 4096)
@@ -423,7 +431,7 @@ def _search_finish_evidence(transport, state):
                     "expected_model":spec["model"], "expected_effort":spec["reasoning_effort"]}
         digest = verify_prospective_search_finish(state=state, request_json=req, response_json=reply,
                 diagnostic_json=diag, expected_host_authority_sha256=spec["assessment_authority_sha256"],
-                expected_model=spec["model"], expected_effort=spec["reasoning_effort"])
+                expected_model=spec["model"], expected_effort=spec["reasoning_effort"], **options)
         matches.append((evidence, digest))
     if len(matches) != 1:
         raise ValueError("Require the exact prospective Search completion relay.")
@@ -441,6 +449,7 @@ def run_assessment_intake_and_search(project, claim, session, *, root=None):
     root = Path(root) if root is not None else project_root()
     transport, meta, fixture_only = _checked_session(project, claim, session)
     auth = claim.authority
+    profile_options = feature_profile.feature_kwargs(getattr(auth, "feature_transform_version", None))
     combined_scope = _combined_projection(auth)
     raw = read_artifact_bytes(project / "input.csv", limit=MAX_DATA_BYTES)
     if sha256(raw) != auth.development_sha256 or sha256(raw) != auth.upload_sha256:
@@ -537,7 +546,7 @@ def run_assessment_intake_and_search(project, claim, session, *, root=None):
             allow_research_criterion=True, allow_fit_scope_choice=True, confirmed_criterion=None,
             confirmed_fit_scope=None,
             fixture_evaluator_capability="synthetic_named_baseline_v1" if fixture_only else None,
-            app_evaluator_capability=None if fixture_only else "app_owned_named_baseline_v1")
+            app_evaluator_capability=None if fixture_only else "app_owned_named_baseline_v1", **profile_options)
         delegation = {"schema_version":"host-research-delegation.v1",
             "host_authority_sha256":claim.authority_sha256, "agreement_sha256":package.agreement_sha256,
             "authority":authority.model_dump(mode="json"), "authority_sha256":canonical_sha256(authority.model_dump(mode="json")),
@@ -648,7 +657,7 @@ def run_assessment_intake_and_search(project, claim, session, *, root=None):
         search_dir = output / "07_design_run"
         if fixture_only:
             result = run_prospective_fixture_search(controller, package, compilation, part.development_path, search_dir,
-                plan_receipt_sha256=receipt_sha, host_authority_sha256=claim.authority_sha256)
+                plan_receipt_sha256=receipt_sha, host_authority_sha256=claim.authority_sha256, **profile_options)
         else:
             result = run_prospective_host_search(controller, package, compilation, part.development_path, search_dir,
                 plan_receipt_sha256=receipt_sha, claim=claim)

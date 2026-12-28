@@ -155,7 +155,9 @@ class ClaimedAssessmentHost:
         # No source, ledger, key, path or approval metadata enters the research
         # relay. The authority hash is an audit commitment, not score authority.
         a = self.authority
-        return {"model": a.model, "reasoning_effort": a.effort, "max_calls": a.max_calls,
+        from .model_lab.static_feature_profile import feature_kwargs
+        return {**feature_kwargs(getattr(a, "feature_transform_version", None)),
+                "model": a.model, "reasoning_effort": a.effort, "max_calls": a.max_calls,
                 "max_seconds": a.max_seconds, "max_response_bytes": a.max_response_bytes,
                 "assessment_authority_sha256": self.authority_sha256}
 

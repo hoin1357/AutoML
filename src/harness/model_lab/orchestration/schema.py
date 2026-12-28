@@ -4,6 +4,7 @@ import re
 
 from harness import _llm_json
 
+from ..static_feature_profile import VERSION as STATIC_FEATURE_TRANSFORM, checked_version
 from ..candidates import CandidateDesignTurn
 from ..candidates.contracts import SCHEMA_VERSION, PipelineSpec, _PUBLIC_BRANCHES, _SUBMISSION_ACTIONS, _optional_fields
 
@@ -134,7 +135,14 @@ def declarative_dev_schema() -> dict:
     return {"type": "object", "additionalProperties": False, "required": list(fields), "properties": fields}
 
 
-def declarative_assessment_search_schema() -> dict:
+TRANSFORMED_SEARCH_SCHEMA = "DeclarativeTransformedAssessmentSearchTurn"
+
+
+def assessment_search_schema_name(feature_transform_version=None):
+    return "DeclarativeAssessmentSearchTurn" if checked_version(feature_transform_version) is None else TRANSFORMED_SEARCH_SCHEMA
+
+
+def declarative_assessment_search_schema(*, feature_transform_version=None) -> dict:
     """Prospective-only Search action; the normal DEV wire is unchanged."""
     schema = declarative_dev_schema()
     schema["properties"]["action"]["enum"].append(ASSESSMENT_SEARCH_FINISH_ACTION)
@@ -143,10 +151,19 @@ def declarative_assessment_search_schema() -> dict:
         + ASSESSMENT_SEARCH_FINISH_GUIDANCE
     )
     schema["properties"]["reason"]["description"] += " Required for finish_search_for_assessment."
+    if assessment_search_schema_name(feature_transform_version) == TRANSFORMED_SEARCH_SCHEMA:
+        field = schema["properties"]["experiment"]
+        field["description"] = field["description"].replace(
+            "No code, transformations, batches, parent candidates or unlisted parameters.",
+            "Model experiments also require preprocessing with version static-feature-transform.v1 and a features "
+            "map specifying an explicit policy for every selected feature. Use only the policy fields and choices "
+            "advertised in tool_capabilities. Baselines remain rule-only. No code or unlisted transformations.")
     return schema
 
 
-def decode_declarative_assessment_search_turn(raw: dict, *, execution_contract_id: str | None = None) -> dict:
+def decode_declarative_assessment_search_turn(raw: dict, *, execution_contract_id: str | None = None,
+                                              feature_transform_version=None, column_types=None) -> dict:
+    assessment_search_schema_name(feature_transform_version)
     if isinstance(raw, dict) and raw.get("action") == "finish_search_for_assessment":
         if (set(raw) != set(declarative_assessment_search_schema()["required"])
                 or raw.get("experiment") is not None or raw.get("recommended_bundle_id") is not None
@@ -154,11 +171,16 @@ def decode_declarative_assessment_search_turn(raw: dict, *, execution_contract_i
                 or not 0 < len(raw["reason"].strip()) <= 500 or len(raw["reason"]) > 500):
             raise ValueError("Finish Search only; no model selection or evaluation authority here.")
         return dict(raw)
-    return decode_declarative_dev_turn(raw, execution_contract_id=execution_contract_id)
+    return _decode_declarative_turn(raw, execution_contract_id=execution_contract_id,
+                                    feature_transform_version=feature_transform_version, column_types=column_types)
 
 
 def decode_declarative_dev_turn(raw: dict, *, execution_contract_id: str | None = None) -> dict:
     """Decode one narrow experiment or report request; no arbitrary candidate code."""
+    return _decode_declarative_turn(raw, execution_contract_id=execution_contract_id)
+
+
+def _decode_declarative_turn(raw, *, execution_contract_id, feature_transform_version=None, column_types=None):
     fields = declarative_dev_schema()["properties"]
     if type(raw) is not dict or set(raw) - (set(fields) | {"execution_contract_id"}):
         raise ValueError("Unsupported declarative DEV response fields.")
@@ -176,8 +198,9 @@ def decode_declarative_dev_turn(raw: dict, *, execution_contract_id: str | None 
             raise ValueError("A measurement requests exactly one experiment.")
         if isinstance(experiment, str):
             experiment = _llm_json.loads(experiment)
-        if (type(experiment) is not dict or set(experiment) - _DEV_EXPERIMENT_KEYS
-                or not _DEV_EXPERIMENT_REQUIRED <= set(experiment)
+        extra = {"preprocessing"} if feature_transform_version is not None else set()
+        if (type(experiment) is not dict or set(experiment) - (_DEV_EXPERIMENT_KEYS | extra)
+                or not (_DEV_EXPERIMENT_REQUIRED | extra) <= set(experiment)
                 or type(experiment["params"]) is not dict
                 or any(type(value) not in (int, float) for value in experiment["params"].values())):
             raise ValueError("Choose an explicit declarative experiment with numeric parameters.")
@@ -186,6 +209,9 @@ def decode_declarative_dev_turn(raw: dict, *, execution_contract_id: str | None 
                 or spec.objective not in {"mse", "logloss"} or not spec.feature_cols
                 or any(not name.strip() for name in spec.feature_cols)):
             raise ValueError("Unsupported declarative DEV experiment.")
+        if feature_transform_version is not None:
+            from ..declarative_feature_transform import validate_preprocessing
+            validate_preprocessing(experiment["preprocessing"], spec.feature_cols, column_types)
     elif action == "measure_baseline":
         if recommendation is not None or missing is not None:
             raise ValueError("A comparison measurement requests exactly one rule.")

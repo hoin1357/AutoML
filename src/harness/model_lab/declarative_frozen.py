@@ -24,7 +24,7 @@ from .components.estimators import make_standard_estimator
 from ._referee_metrics import objective_for
 from .declarative_dev import (
     MAX_ACTION_BYTES, MAX_CLASSES, MAX_FOLDS,
-    _SUPPORTED_METRICS, _numeric, _spec, parameter_limits,
+    _SUPPORTED_METRICS, _numeric, _raw_feature_rows, _spec, parameter_limits,
 )
 from .declarative_limits import MAX_DATA_BYTES, MAX_FEATURES, MAX_ROWS, validate_csv_bounds
 
@@ -36,6 +36,8 @@ MAX_DEPTH = 31
 _MAX_MAGNITUDE = 1e15
 _PARITY_TOLERANCE = 1e-9
 _SCHEMA = "trusted-numeric-model.v1"
+TRANSFORMED_MODEL_SCHEMA = "trusted-transformed-numeric-model.v2"
+_TRANSFORM_FIELDS = {"transform_state", "transform_sha256", "transform_version", "encoded_width"}
 _FIELDS = {"schema_version", "binding", "task", "estimator_id", "objective", "feature_cols",
            "classes", "experiment", "training_rows", "model", "parity_max_error"}
 
@@ -160,7 +162,11 @@ def _validate_model(payload, outputs, features):
 
 
 def _validate_payload(payload, binding):
-    if (type(payload) is not dict or set(payload) != _FIELDS or payload["schema_version"] != _SCHEMA
+    if type(payload) is not dict:
+        raise ValueError("Invalid frozen numeric model manifest.")
+    transformed = payload.get("schema_version") == TRANSFORMED_MODEL_SCHEMA
+    if (set(payload) != (_FIELDS | _TRANSFORM_FIELDS if transformed else _FIELDS)
+            or payload["schema_version"] not in (_SCHEMA, TRANSFORMED_MODEL_SCHEMA)
             or payload["binding"] != asdict(binding) or type(payload["task"]) is not str
             or payload["task"] not in _SUPPORTED_METRICS
             or type(payload["feature_cols"]) is not list or not 1 <= len(payload["feature_cols"]) <= MAX_FEATURES
@@ -188,14 +194,29 @@ def _validate_payload(payload, binding):
         raise ValueError("Frozen numeric model differs from the exact chosen experiment.")
     params = experiment.get("params", {})
     limits = parameter_limits(task, payload["estimator_id"])
-    if (set(experiment) - {"estimator_id", "objective", "feature_cols", "task", "target_col", "params"}
+    experiment_fields = {"estimator_id", "objective", "feature_cols", "task", "target_col", "params"}
+    width = len(payload["feature_cols"])
+    if transformed:
+        from .declarative_feature_transform import MAX_DENSE_CELLS, TRANSFORM_VERSION, validate_transform_state
+        experiment_fields.add("preprocessing")
+        if (type(experiment.get("preprocessing")) is not dict
+                or experiment["preprocessing"].get("version") != TRANSFORM_VERSION
+                or payload["transform_version"] != TRANSFORM_VERSION):
+            raise ValueError("Frozen transform lacks the exact chosen feature policy.")
+        width = validate_transform_state(payload["transform_state"], expected_spec=experiment["preprocessing"],
+                                         expected_feature_cols=payload["feature_cols"])
+        if (type(payload["encoded_width"]) is not int or width != payload["encoded_width"]
+                or width * payload["training_rows"] > MAX_DENSE_CELLS
+                or payload["transform_sha256"] != canonical_sha256(payload["transform_state"])):
+            raise ValueError("Frozen transform differs from its committed state or encoded width.")
+    if (set(experiment) - experiment_fields
             or experiment.get("task") not in (None, task)
             or type(params) is not dict or set(params) - limits.keys()
             or any(type(value) not in limits[key][0] or not limits[key][1] <= value <= limits[key][2]
                    for key, value in params.items())):
         raise ValueError("Frozen numeric model has invalid experiment parameters.")
     outputs = len(classes) if task == "multiclass" else 1
-    _validate_model(payload, outputs, len(payload["feature_cols"]))
+    _validate_model(payload, outputs, width)
 
 
 def _load(artifact, expected_sha256, binding):
@@ -257,7 +278,8 @@ def _export(model, spec, task):
     return {"base": model._baseline_prediction.reshape(-1).tolist(), "iterations": iterations}
 
 
-def fit_frozen(action_json: bytes, training_csv: bytes, recipe_json: bytes, binding: FrozenTrainingBinding) -> bytes:
+def fit_frozen(action_json: bytes, training_csv: bytes, recipe_json: bytes, binding: FrozenTrainingBinding, *,
+               feature_transform_version=None) -> bytes:
     """Fit and freeze a selected trusted estimator on admitted Search rows only.
 
     Caller supplies the exact pre-separated training CSV, never full
@@ -288,8 +310,11 @@ def fit_frozen(action_json: bytes, training_csv: bytes, recipe_json: bytes, bind
             or recipe.history_policy is not None or recipe.slice_specs or recipe.confirmation_fraction is None
             or recipe.final_fit_scope not in {"development_excluding_confirmation", "search_only"}):
         raise ValueError("This frozen numeric tool requires a static Search-only final fit contract.")
-    spec = _spec(action_json, recipe)
-    _read_csv(training_csv)
+    spec = _spec(action_json, recipe, feature_transform_version=feature_transform_version)
+    if spec.preprocessing is not None:
+        validate_csv_bounds(training_csv)
+    else:
+        _read_csv(training_csv)
     # The registered partition was prepared before the final fit. Do not
     # call search_only=True here: that would partition its Search rows again.
     try:
@@ -297,7 +322,17 @@ def fit_frozen(action_json: bytes, training_csv: bytes, recipe_json: bytes, bind
         resolved = resolve_classes(recipe, frame)
         if canonical_sha256(list(resolved.classes)) != binding.class_order_sha256:
             raise ValueError("Class order differs from approved Search resolution.")
-        X = _numeric(frame, spec.features)
+        transform_fields = {}
+        if spec.preprocessing is None:
+            X = _numeric(frame, spec.features)
+        else:
+            from .declarative_feature_transform import apply_transform_state, fit_transform_state
+            lexical = _raw_feature_rows(training_csv, spec.features, frame.index)
+            rows = [lexical[int(i)] for i in frame.index]
+            state = fit_transform_state(spec.preprocessing, list(spec.features), recipe.column_types, rows)
+            X = apply_transform_state(state, rows)
+            transform_fields = {"transform_state": state, "transform_sha256": canonical_sha256(state),
+                                "transform_version": feature_transform_version, "encoded_width": X.shape[1]}
         if recipe.task == "regression":
             y = _numeric(frame, (recipe.target_col,))[:, 0]
         else:
@@ -310,7 +345,8 @@ def fit_frozen(action_json: bytes, training_csv: bytes, recipe_json: bytes, bind
         model.fit(X, y)
         if recipe.task != "regression" and list(model.classes_) != list(range(len(resolved.classes))):
             raise ValueError("Unexpected fitted class order.")
-        payload = {"schema_version": _SCHEMA, "binding": asdict(binding), "task": recipe.task,
+        payload = {"schema_version": TRANSFORMED_MODEL_SCHEMA if transform_fields else _SCHEMA,
+                   **transform_fields, "binding": asdict(binding), "task": recipe.task,
                    "estimator_id": spec.estimator_id, "objective": spec.objective, "feature_cols": list(spec.features),
                    "classes": list(resolved.classes), "experiment": experiment,
                    "training_rows": len(frame), "model": _export(model, spec, recipe.task), "parity_max_error": 0.0}
@@ -338,8 +374,11 @@ def fit_frozen(action_json: bytes, training_csv: bytes, recipe_json: bytes, bind
 def read_frozen_manifest(artifact: bytes, expected_sha256: str, binding: FrozenTrainingBinding) -> dict:
     """Private verified metadata and class order; no coefficients, raw rows, or scoring authority."""
     payload = _load(artifact, expected_sha256, binding)
-    return {key: payload[key] for key in ("schema_version", "task", "estimator_id", "objective", "feature_cols",
-                                         "classes", "training_rows", "parity_max_error", "binding")}
+    fields = ("schema_version", "task", "estimator_id", "objective", "feature_cols", "classes",
+              "training_rows", "parity_max_error", "binding")
+    if payload["schema_version"] == TRANSFORMED_MODEL_SCHEMA:
+        fields += ("transform_version", "transform_sha256", "encoded_width")
+    return {key: payload[key] for key in fields}
 
 
 def predict_frozen(artifact: bytes, expected_sha256: str, binding: FrozenTrainingBinding, feature_csv: bytes) -> np.ndarray:
@@ -348,6 +387,9 @@ def predict_frozen(artifact: bytes, expected_sha256: str, binding: FrozenTrainin
     header, rows = _read_csv(feature_csv)
     if header != payload["feature_cols"]:
         raise ValueError("Prediction CSV must contain exactly the ordered frozen feature columns, without outcomes.")
+    if payload["schema_version"] == TRANSFORMED_MODEL_SCHEMA:
+        from .declarative_feature_transform import apply_transform_state
+        return _predict(payload, apply_transform_state(payload["transform_state"], rows))
     try:
         X = np.asarray(rows, dtype=float)
     except (ValueError, TypeError, OverflowError):

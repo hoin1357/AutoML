@@ -110,13 +110,16 @@ def _verified_compilation(value, *, app_owned=False):
 
 
 def _verified_search(state, state_sha256, *, compilation, contract, recipe, development_csv, plan_receipt_sha256,
-                     app_owned=False, expected_host_authority_sha256=None):
+                     app_owned=False, expected_host_authority_sha256=None, feature_transform_version=None):
     # The pin is a trusted host assertion of the actual durable Search journal,
     # not an authentication token that a research role may supply.
     if type(state) is not dict or canonical_sha256(state) != _digest(state_sha256):
         raise ValueError("Prospective Search state differs from its admitted journal digest.")
     state = json.loads(json_bytes(state))  # immutable caller-independent snapshot
     binding = state.get("binding") or {}
+    from .static_feature_profile import checked_version
+    if binding.get("feature_transform_version") != checked_version(feature_transform_version):
+        raise ValueError("Research preprocessing authority differs from the pinned host.")
     expected = {"assessment_authority": _digest(compilation.authority_sha256),
                 "assessment_plan": _digest(compilation.plan_sha256),
                 "assessment_plan_receipt": _digest(plan_receipt_sha256),
@@ -168,7 +171,7 @@ def _selected_entry(state, ident, *, is_baseline):
 
 
 def _verified_finish(state, *, request_json, response_json, diagnostic_json,
-                     expected_host_authority_sha256, expected_model, expected_effort):
+                     expected_host_authority_sha256, expected_model, expected_effort, feature_transform_version=None):
     """Actual prospective mailbox runs must carry their exact finish evidence.
 
     Hand-built unit fixtures have no prospective mailbox markers and must not
@@ -192,7 +195,8 @@ def _verified_finish(state, *, request_json, response_json, diagnostic_json,
     return verify_prospective_search_finish(state=state, request_json=request_json,
         response_json=response_json, diagnostic_json=diagnostic_json,
         expected_host_authority_sha256=expected_host_authority_sha256,
-        expected_model=expected_model, expected_effort=expected_effort)
+        expected_model=expected_model, expected_effort=expected_effort,
+        **({"feature_transform_version": feature_transform_version} if feature_transform_version is not None else {}))
 
 
 def _verified_custody(custody, confirmation_ledger, holdout_path):

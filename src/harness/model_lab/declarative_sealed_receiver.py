@@ -36,8 +36,9 @@ from harness._pipeline_partition import PartitionOverlapError, _validate_deferre
 from harness.evaluator_failure import FinalStageFailure, FinalEvaluationFailure, safe_overlap_kind
 from . import declarative_judge as judge, declarative_source_vault as vault
 from .declarative_dev import MAX_DATA_BYTES, _numeric
+from .declarative_feature_transform import TRANSFORM_VERSION
 from .declarative_final_choice import build_final_choice, decode_assessment_choice
-from .declarative_frozen import FrozenTrainingBinding, _read_csv, predict_frozen
+from .declarative_frozen import TRANSFORMED_MODEL_SCHEMA, FrozenTrainingBinding, _read_csv, predict_frozen
 from .declarative_partition import materialize_static_dev_partitions
 from .declarative_baseline import predict_target_baseline
 from ._referee_data import prepare_frame
@@ -286,6 +287,15 @@ def _app_confirmation_base(manifest, phase, frozen, ledger, objective):
     return record
 
 
+def _require_native_model_profile(info, authority):
+    """An authenticated artifact is still unusable under a different host profile."""
+    pinned = getattr(authority, "feature_transform_version", None)
+    transformed = info["schema_version"] == TRANSFORMED_MODEL_SCHEMA
+    if (pinned not in (None, TRANSFORM_VERSION) or transformed != (pinned is not None)
+            or info.get("transform_version") != pinned):
+        raise ValueError("Frozen model does not match the admitted feature transform profile.")
+
+
 def _evaluate_app_owned_confirmation(*, manifest, approved_manifest_sha256, authority, intake_receipt,
         custody, confirmation_ledger, development_csv, recipe_bytes, model_bytes, baseline_bytes,
         partition_receipt_sha256, result_path, intake_ledger=None):
@@ -297,8 +307,10 @@ def _evaluate_app_owned_confirmation(*, manifest, approved_manifest_sha256, auth
     recipe, info, objective, minimize = judge._validate_frozen_host(manifest, approved_manifest_sha256,
         custody, confirmation_ledger, recipe_bytes, model_bytes, baseline_bytes,
         manifest_type=CombinedAppOwnedJudgeManifest if combined else AppOwnedJudgeManifest)
+    _require_native_model_profile(info, authority)
     parts = materialize_static_dev_partitions(development_csv, recipe_bytes,
-        expected_development_sha256=manifest.binding.source_sha256, expected_recipe_sha256=manifest.binding.recipe_sha256)
+        expected_development_sha256=manifest.binding.source_sha256, expected_recipe_sha256=manifest.binding.recipe_sha256,
+        **({"feature_transform_version": info["transform_version"]} if info.get("transform_version") is not None else {}))
     part = parts.receipt
     if (canonical_sha256(part) != _digest(partition_receipt_sha256)
             or part["training_sha256"] != manifest.binding.training_sha256
@@ -463,7 +475,7 @@ def _checked_metric(function, *args, **kwargs):
 def _score(raw, *, development_csv, recipe, info, objective, model_bytes, manifest, baseline_bytes):
     if type(raw) is not bytes or sha256(raw) != manifest.holdout_sha256:
         raise FinalStageFailure("final_source_binding_mismatch")
-    _, records = _stage("final_source_schema_invalid", _read_csv, raw)
+    header, records = _stage("final_source_schema_invalid", _read_csv, raw)
     if type(manifest) is CombinedAppOwnedJudgeManifest and len(records) != manifest.combined_derivation.holdout_rows:
         raise FinalStageFailure("final_source_binding_mismatch")
     # Compare ALL admitted TRAIN rows (including Confirmation). Preserve the
@@ -479,9 +491,13 @@ def _score(raw, *, development_csv, recipe, info, objective, model_bytes, manife
     if len(frame) != len(records):
         raise FinalStageFailure("final_source_schema_invalid")
     labels = _stage("final_source_schema_invalid", lambda: frame[recipe.target_col])
-    numeric = _stage("final_feature_preparation_failed", _numeric, frame, info["feature_cols"])
-    feature_csv = _stage("final_feature_preparation_failed",
-        lambda: pd.DataFrame(numeric, columns=info["feature_cols"]).to_csv(index=False).encode())
+    if info["schema_version"] == TRANSFORMED_MODEL_SCHEMA:
+        feature_csv = _stage("final_feature_preparation_failed",
+            judge._lexical_feature_csv, header, records, info["feature_cols"])
+    else:
+        numeric = _stage("final_feature_preparation_failed", _numeric, frame, info["feature_cols"])
+        feature_csv = _stage("final_feature_preparation_failed",
+            lambda: pd.DataFrame(numeric, columns=info["feature_cols"]).to_csv(index=False).encode())
     prediction = _stage("final_candidate_inference_failed", predict_frozen,
         model_bytes, manifest.model_sha256, manifest.binding, feature_csv)
     score = _stage("final_metric_failed", _checked_metric, score_objective,
@@ -612,13 +628,16 @@ def _evaluate_sealed_final(*, manifest, binding, approved_final_binding_sha256,
         raise ValueError("Require approved sealed fixture final receiver binding and private evaluator key.")
     recipe, info, objective, minimize = judge._validate_frozen_host(manifest, binding.manifest_sha256,
         custody, confirmation_ledger, recipe_bytes, model_bytes, baseline_bytes, manifest_type=manifest_type)
+    if native:
+        _require_native_model_profile(info, app_authority)
     _verify_intake(manifest, binding, custody, confirmation_ledger, intake_ledger, intake_receipt)
     if (recipe.duplicate_unit_col or recipe.holdout_identity_sha256 not in (None, recipe.holdout_sha256)
             or (binding.baseline_id is None) != (manifest.baseline_rule_id is None)):
         raise ValueError("Transformed Holdout or unbound baseline is unsupported by the sealed fixture receiver.")
     parts = materialize_static_dev_partitions(development_csv, recipe_bytes,
         expected_development_sha256=manifest.binding.source_sha256,
-        expected_recipe_sha256=manifest.binding.recipe_sha256)
+        expected_recipe_sha256=manifest.binding.recipe_sha256,
+        **({"feature_transform_version": info["transform_version"]} if info.get("transform_version") is not None else {}))
     part = parts.receipt
     if (canonical_sha256(part) != binding.partition_receipt_sha256
             or part["training_sha256"] != manifest.binding.training_sha256

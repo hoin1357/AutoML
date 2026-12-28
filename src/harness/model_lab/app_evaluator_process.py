@@ -141,7 +141,8 @@ def _verify_combined_claim_context(authority, context, wires, *, live=False):
         descriptor=descriptor, accepted_goal=context["accepted_goal"], attempt_ordinal=authority.admission_calls,
         previous_validation_error=context["previous_validation_error"],
         expected_planning_authority_sha256=planning.planning_authority_sha256,
-        expected_model=planning.model, expected_effort=planning.effort, **wires)
+        expected_model=planning.model, expected_effort=planning.effort,
+        feature_transform_version=planning.feature_transform_version, **wires)
     proposal = evidence.proposal
     if (proposal.action != "propose" or proposal.plan is None
             or evidence.role_evidence_sha256 != authority.role_evidence_sha256
@@ -416,7 +417,9 @@ def _child(pipe, config, state_dir, fixture_only):
                 model = _decode(command["model"], _MAX_MODEL)
                 baseline = None if command["baseline"] is None else _decode(command["baseline"], _MAX_BASELINE)
                 training = FrozenTrainingBinding(**command["training_binding"])
+                from .static_feature_profile import feature_kwargs
                 parts = materialize_static_dev_partitions(development, recipe,
+                    **feature_kwargs(getattr(authority, "feature_transform_version", None)),
                     expected_development_sha256=authority.development_sha256,
                     expected_recipe_sha256=training.recipe_sha256)
                 part = parts.receipt

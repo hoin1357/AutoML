@@ -117,6 +117,12 @@ class DotAgentMailboxTransport:
                   archive_research_authority_sha256: str | None = None, on_archive_research_settlement=None,
                   archive_research_deadline_monotonic: float | None = None) -> TransportResult:
         try:
+            if context.schema_name == "DeclarativeTransformedAssessmentSearchTurn":
+                # A regular DEV relay cannot opt in by changing a role/schema label.
+                from .dot_assessment_transport import DotAssessmentResearchTransport
+                if (type(self) is not DotAssessmentResearchTransport or not dev_action
+                        or assessment_authority_sha256 != self._authority or not self.accepts(context)):
+                    return TransportResult("unsupported")
             # This new schema is never part of the ordinary DEV/assessment
             # protocol, even when a generic role name happens to be allowed.
             if ((context.schema_name == "CombinedSourceAdmissionProposal" and combined_planning_authority_sha256 is None)

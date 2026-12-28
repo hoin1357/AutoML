@@ -323,6 +323,12 @@ def _verified_app(inputs):
         raise ValueError("Native registered recipe differs from its exact frozen binding.")
     recipe = parse_recipe(document)
     info = read_frozen_manifest(loaded["model_bytes"], manifest.model_sha256, manifest.binding)
+    if info.get("transform_version") != getattr(authority, "feature_transform_version", None):
+        raise ValueError("Stored feature transform differs from the admitted tool profile.")
+    if info.get("transform_version") is not None:
+        # Report raw input names and declared kinds only. Never project
+        # learned categories, training medians, coefficients, or input rows.
+        info["raw_input_kinds"] = [(name, recipe.column_types[name]) for name in info["feature_cols"]]
     if (recipe.task != info["task"] or not set(info["feature_cols"]) <= set(recipe.feature_cols)
             or (recipe.classes and list(recipe.classes) != info["classes"])):
         raise ValueError("Native frozen features, task or class order differ from admitted recipe.")
@@ -401,10 +407,11 @@ def build_fixture_customer_report(inputs: FixtureReportInputs) -> CustomerFeedba
 
 
 def build_app_customer_report(inputs: AppAssessmentReportInputs) -> CustomerFeedbackReport:
-    return _customer_report(read_app_assessment(inputs))
+    facts, info, _ = _verified_app(inputs)
+    return _customer_report(facts, raw_input_kinds=info.get("raw_input_kinds"))
 
 
-def _customer_report(facts):
+def _customer_report(facts, *, raw_input_kinds=None):
     metric, _ = humanize_metric(facts.metric_id)
     model = {"linear_regularized": "정규화 선형 모델", "hist_gbdt": "히스토그램 그라디언트 부스팅"}[facts.estimator_id]
     baseline = {"constant_mean": "평균값", "constant_median": "중앙값", "majority_class": "최빈 클래스",
@@ -431,6 +438,12 @@ def _customer_report(facts):
                            else "동일한 고정 모델과 동일 입력 범위로 참고용 예측 가능. 실제 업무 적용 승인 없음.")
                     if facts.prediction_available else "최종 기준 미달로 예측 제공 안 함."),
     }
+    if raw_input_kinds is not None:
+        summary["예측 CSV 입력"] = "양식의 원래 열 순서를 유지하세요. 학습 때 정한 빈값 처리와 범주 변환을 새 입력에 그대로 적용합니다."
+        # One field per raw input avoids a long, truncated block for wide tables.
+        for name, kind in raw_input_kinds:
+            summary[f"입력 열 · {name}"] = "숫자" if kind in {
+                "number", "numeric", "integer", "int", "real", "float", "double", "decimal"} else "범주"
     title = "합성 최종 평가 결과 · 공식 평가 아님" if facts.fixture_only else "앱 자체 최종 평가 결과 · 배포 승인 아님"
     window = ("합성 평가 기록에 한함. 공식 독립 평가 기록으로 이용하지 않습니다." if facts.fixture_only
               else "등록한 자료와 평가 조건에 국한한 실제 앱 평가 기록입니다.")

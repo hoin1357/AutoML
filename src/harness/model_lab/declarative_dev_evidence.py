@@ -11,7 +11,7 @@ from .components.objectives import METRIC_REGISTRY
 from .declarative_limits import MAX_FEATURES, MAX_ROWS
 
 
-def measured_dev_rows(state: dict) -> list[dict]:
+def measured_dev_rows(state: dict, *, include_transform_spec=False) -> list[dict]:
     if state.get("execution_kind") != "trusted_declarative_dev":
         return []
     rows = []
@@ -20,6 +20,14 @@ def measured_dev_rows(state: dict) -> list[dict]:
     run_binding = state.get("binding")
     if not isinstance(entries, list) or not isinstance(run_binding, dict):
         return []
+    version = run_binding.get("feature_transform_version")
+    if version is not None:
+        from .orchestration.schema import STATIC_FEATURE_TRANSFORM
+        types = state.get("transform_column_types")
+        if (version != STATIC_FEATURE_TRANSFORM or type(types) is not dict
+                or any(type(k) is not str or type(v) is not str for k, v in types.items())
+                or canonical_sha256(types) != run_binding.get("transform_ontology")):
+            return []
     for entry in entries:
         if not isinstance(entry, dict) or entry.get("evaluation_status") != "completed":
             continue
@@ -65,6 +73,24 @@ def measured_dev_rows(state: dict) -> list[dict]:
                 continue
             descriptor = {"measurement_kind": "model", "estimator_id": value["estimator_id"],
                           "feature_count": len(experiment["feature_cols"]), "parameters": experiment["params"]}
+            if version is not None:
+                from .orchestration.schema import decode_declarative_assessment_search_turn
+                try:
+                    verified = decode_declarative_assessment_search_turn(
+                        {"action": entry.get("action"), "experiment": experiment, "reason": None,
+                         "recommended_bundle_id": None, "missing_signals": None},
+                        feature_transform_version=version, column_types=types)
+                except (ValueError, TypeError):
+                    continue
+                if (entry.get("action") not in {"submit_candidate", "screen_candidate"}
+                        or value.get("feature_transform_version") != version
+                        or value.get("preprocessing_sha256") != canonical_sha256(experiment["preprocessing"])
+                        or verified["experiment"] != experiment):
+                    continue
+                if include_transform_spec:
+                    descriptor["experiment"] = experiment
+            elif "preprocessing" in experiment:
+                continue
         else:
             continue
         # These optional receipts were introduced on later engine versions. A

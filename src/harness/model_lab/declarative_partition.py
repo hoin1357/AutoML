@@ -35,8 +35,11 @@ class StaticDevPartitions:
 
 
 def materialize_static_dev_partitions(development_csv: bytes, recipe_json: bytes, *,
-                                      expected_development_sha256: str, expected_recipe_sha256: str) -> StaticDevPartitions:
+                                      expected_development_sha256: str, expected_recipe_sha256: str,
+                                      feature_transform_version: str | None = None) -> StaticDevPartitions:
     """Make disjoint exact snapshots from one registered static development file."""
+    if feature_transform_version is not None and feature_transform_version != "static-feature-transform.v1":
+        raise ValueError("Unsupported static feature transform profile.")
     if (type(development_csv) is not bytes or not 0 < len(development_csv) <= MAX_DATA_BYTES
             or type(recipe_json) is not bytes or not 0 < len(recipe_json) <= 256 * 1024
             or any(not isinstance(x, str) or not re.fullmatch(r"[a-f0-9]{64}", x)
@@ -72,7 +75,10 @@ def materialize_static_dev_partitions(development_csv: bytes, recipe_json: bytes
               io.StringIO(newline="") as training_stream,
               io.StringIO(newline="") as confirmation_stream):
             reader = csv.reader(source, strict=True)
-            writers = [csv.writer(stream, lineterminator="\n") for stream in (training_stream, confirmation_stream)]
+            # The transform profile preserves quoted CR and LF as literal
+            # category lexemes. Legacy numeric snapshot bytes remain unchanged.
+            terminator = "\r\n" if feature_transform_version is not None else "\n"
+            writers = [csv.writer(stream, lineterminator=terminator) for stream in (training_stream, confirmation_stream)]
             header = next(reader)
             for writer in writers:
                 writer.writerow(header)

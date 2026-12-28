@@ -105,6 +105,7 @@ class FinalPlanningAuthority(Contract):
     fixture_evaluator_capability: Literal["synthetic_named_baseline_v1"] | None = None
 
     app_evaluator_capability: Literal["app_owned_named_baseline_v1"] | None = None
+    feature_transform_version: Literal["static-feature-transform.v1"] | None = None
 
     @model_validator(mode="after")
     def one_evaluation_capability(self):
@@ -115,6 +116,8 @@ class FinalPlanningAuthority(Contract):
     @model_serializer(mode="wrap")
     def preserve_absolute_only_authority(self, handler):
         document = handler(self)
+        if self.feature_transform_version is None:
+            document.pop("feature_transform_version", None)
         if self.fixture_evaluator_capability is None:
             document.pop("fixture_evaluator_capability", None)
         if self.app_evaluator_capability is None:
@@ -413,6 +416,12 @@ def build_final_split_role_context(*, package, base_config, authority, metadata)
                          "comparison_rule_ids": list(baseline_rule_ids(task)),
                          "primary_metrics": metrics},
     }
-    validate_output(payload, _FINAL_INSTRUCTION)
-    return RoleContext((("system", _FINAL_INSTRUCTION), ("user", canonical_json(payload))),
+    instruction = _FINAL_INSTRUCTION
+    if authority.feature_transform_version is not None:
+        from . import static_feature_profile
+        payload["capabilities"] = static_feature_profile.with_profile_capabilities(
+            payload["capabilities"], authority.feature_transform_version)
+        instruction += static_feature_profile.NOTE
+    validate_output(payload, instruction)
+    return RoleContext((("system", instruction), ("user", canonical_json(payload))),
                        "split_designer", "FinalSplitPlanProposal", canonical_json(final_split_plan_schema()))

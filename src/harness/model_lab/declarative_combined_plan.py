@@ -16,6 +16,7 @@ from pydantic import Field, field_validator, model_validator
 
 from harness import _llm_json
 from harness._artifact_io import json_bytes, sha256
+from . import static_feature_profile as feature_profile
 from harness.broker.capabilities import _column_name, reserved_identifier
 from harness.broker.column_eligibility import LABEL_COLUMN
 from harness.broker.context import RoleContext
@@ -331,7 +332,7 @@ def decode_combined_source_admission_proposal(raw, descriptor) -> CombinedSource
 
 
 def build_combined_admission_role_context(*, descriptor, accepted_goal, attempt_ordinal: int = 1,
-                                          previous_validation_error: str | None = None) -> RoleContext:
+                                          previous_validation_error: str | None = None, feature_transform_version=None) -> RoleContext:
     """App-authored metadata-only planning request; no IO, body or authority."""
     descriptor = _checked_descriptor(descriptor)
     goal = _checked_goal(accepted_goal)
@@ -364,6 +365,14 @@ def build_combined_admission_role_context(*, descriptor, accepted_goal, attempt_
         "plan_attempt_ordinal": attempt_ordinal,
         "max_plan_attempts": MAX_COMBINED_PLAN_ATTEMPTS,
     }
+    instruction = _COMBINED_INSTRUCTION
+    if feature_profile.checked_version(feature_transform_version) is not None:
+        payload["schema_version"] = "combined-source-admission-context.static-feature-transform.v1"
+        payload["capabilities"].update(feature_transform_version=feature_transform_version,
+                                       model_inputs=feature_profile.INPUTS)
+        instruction = instruction.replace(
+            "The current model tool accepts finite numeric or boolean predictors, within its declared limits; it does not supply categorical encoding, imputation, joins or temporal validation.",
+            feature_profile.NOTE.strip())
     if previous_validation_error is not None:
         # Only app-owned, known technical feedback may be relayed.
         payload["previous_validation_error"] = {
@@ -371,7 +380,7 @@ def build_combined_admission_role_context(*, descriptor, accepted_goal, attempt_
             "approved_scope_unchanged": True,
         }
     return RoleContext(
-        (("system", _COMBINED_INSTRUCTION), ("user", canonical_json(payload))),
+        (("system", instruction), ("user", canonical_json(payload))),
         "split_designer", "CombinedSourceAdmissionProposal",
         canonical_json(combined_source_admission_schema(descriptor)), is_recovery=attempt_ordinal > 1,
     )
@@ -404,12 +413,13 @@ class CombinedAdmissionEvidence:
 
 def _checked_relay(*, descriptor, accepted_goal, attempt_ordinal, previous_validation_error,
                    request_json, response_json, diagnostic_json, expected_planning_authority_sha256,
-                   expected_model, expected_effort, allow_schema_rejection):
+                   expected_model, expected_effort, allow_schema_rejection, feature_transform_version=None):
     """Reconstruct the exact app-authored role wire, never trust replayed prompts."""
     descriptor = _checked_descriptor(descriptor)
     goal = _checked_goal(accepted_goal)
     context = build_combined_admission_role_context(descriptor=descriptor, accepted_goal=goal,
-        attempt_ordinal=attempt_ordinal, previous_validation_error=previous_validation_error)
+        attempt_ordinal=attempt_ordinal, previous_validation_error=previous_validation_error,
+        **feature_profile.feature_kwargs(feature_transform_version))
     try:
         if (type(expected_planning_authority_sha256) is not str
                 or not re.fullmatch(r"[a-f0-9]{64}", expected_planning_authority_sha256)
@@ -474,7 +484,7 @@ def _checked_relay(*, descriptor, accepted_goal, attempt_ordinal, previous_valid
             content = _llm_json.loads(raw)
         except ValueError:
             content = {"rejected_response": raw}
-        validate_output(content, _COMBINED_INSTRUCTION)
+        validate_output(content, context.messages[0][1])
         if _URL.search(canonical_json(content)):
             raise ValueError("Unexpected network locator.")
     except (ValueError, TypeError, RecursionError):
@@ -487,7 +497,8 @@ def _checked_relay(*, descriptor, accepted_goal, attempt_ordinal, previous_valid
 def verify_combined_admission_relay(*, descriptor, accepted_goal, attempt_ordinal,
                                     previous_validation_error, request_json: bytes, response_json: bytes,
                                     diagnostic_json: bytes, expected_planning_authority_sha256: str,
-                                    expected_model: str, expected_effort: str, allow_schema_rejection: bool = False) -> str:
+                                    expected_model: str, expected_effort: str, allow_schema_rejection: bool = False,
+                                    feature_transform_version=None) -> str:
     """Verify settled relay files and return only a bounded schema status."""
     _, _, _, status, _ = _checked_relay(
         descriptor=descriptor, accepted_goal=accepted_goal, attempt_ordinal=attempt_ordinal,
@@ -496,6 +507,7 @@ def verify_combined_admission_relay(*, descriptor, accepted_goal, attempt_ordina
         expected_planning_authority_sha256=expected_planning_authority_sha256,
         expected_model=expected_model, expected_effort=expected_effort,
         allow_schema_rejection=allow_schema_rejection,
+        **feature_profile.feature_kwargs(feature_transform_version),
     )
     return status
 
@@ -503,7 +515,7 @@ def verify_combined_admission_relay(*, descriptor, accepted_goal, attempt_ordina
 def verify_combined_admission_evidence(*, descriptor, accepted_goal, attempt_ordinal,
                                        previous_validation_error, request_json: bytes, response_json: bytes,
                                        diagnostic_json: bytes, expected_planning_authority_sha256: str,
-                                       expected_model: str, expected_effort: str) -> CombinedAdmissionEvidence:
+                                       expected_model: str, expected_effort: str, feature_transform_version=None) -> CombinedAdmissionEvidence:
     """Bind a schema-valid role choice to exact context, attempt and relay bytes.
 
     The caller authenticates the source, approval scope, private planning
@@ -516,7 +528,7 @@ def verify_combined_admission_evidence(*, descriptor, accepted_goal, attempt_ord
         response_json=response_json, diagnostic_json=diagnostic_json,
         expected_planning_authority_sha256=expected_planning_authority_sha256,
         expected_model=expected_model, expected_effort=expected_effort,
-        allow_schema_rejection=False,
+        allow_schema_rejection=False, **feature_profile.feature_kwargs(feature_transform_version),
     )
     result = decode_combined_source_admission_proposal(raw, descriptor)
     proposal = result.model_dump(mode="json")

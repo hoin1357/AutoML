@@ -525,7 +525,8 @@ def verify_combined_prebody_admission(*, source, normalization, descriptor, plan
         attempt_ordinal=observed_admission_calls, previous_validation_error=previous_validation_error,
         request_json=request_json, response_json=response_json, diagnostic_json=diagnostic_json,
         expected_planning_authority_sha256=expected_planning_authority_sha256,
-        expected_model=planning.model, expected_effort=planning.effort)
+        expected_model=planning.model, expected_effort=planning.effort,
+        feature_transform_version=planning.feature_transform_version)
     if (type(evidence) is not CombinedAdmissionEvidence
             or evidence.role_evidence_sha256 != expected_role_evidence_sha256
             or len(_llm_json.loads(response_json)["raw_response"].encode("utf-8")) > planning.max_response_bytes):

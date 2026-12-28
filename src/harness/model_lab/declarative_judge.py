@@ -7,6 +7,8 @@ from a research-role response. Store identity pins do not prove durable custody
 or distinct source populations; those remain deployment prerequisites.
 """
 from dataclasses import asdict, dataclass, replace
+import csv
+import io
 import math
 import os
 from pathlib import Path
@@ -24,7 +26,7 @@ from ._referee_metrics import lower_is_better, objective_for, score_objective
 from .declarative_baseline import TARGET_ONLY_RULES, read_baseline_manifest, predict_target_baseline
 from .declarative_dev import MAX_DATA_BYTES, MAX_ROWS, MAX_FOLDS, _SUPPORTED_METRICS, _numeric
 from .declarative_frozen import (
-    MAX_RECIPE_BYTES, FrozenTrainingBinding, _read_csv, predict_frozen, read_frozen_manifest,
+    MAX_RECIPE_BYTES, TRANSFORMED_MODEL_SCHEMA, FrozenTrainingBinding, _read_csv, predict_frozen, read_frozen_manifest,
 )
 
 _SCHEMA = "synthetic-declarative-judge.v1"
@@ -284,17 +286,41 @@ def _score(path, expected_sha256, recipe, info, objective, model_bytes, manifest
                         model_bytes, manifest, baseline_bytes)
 
 
+def _lexical_feature_csv(header, records, feature_cols):
+    """Project validated raw CSV records in frozen feature order, never via pandas.
+
+    The caller already verified the artifact and excluded outcomes, identifiers
+    and grouping columns. Preserve lexical values (including empty, "001" and
+    "NA") for the very same frozen transformer used on target-free predictions.
+    No category vocabulary or other transform parameter is learned here.
+    """
+    indices = tuple(header.index(name) for name in feature_cols)
+    raw = io.BytesIO()
+    with io.TextIOWrapper(raw, encoding="utf-8", newline="", write_through=True) as out:
+        # CRLF makes the CSV writer quote a bare CR as well as a bare LF.
+        writer = csv.writer(out, lineterminator="\r\n")
+        writer.writerow(feature_cols)
+        for row in records:
+            writer.writerow(tuple(row[index] for index in indices))
+            if raw.tell() > MAX_DATA_BYTES:
+                raise ValueError("Frozen feature projection exceeds its byte limit.")
+        return raw.getvalue()
+
+
 def _score_bytes(raw, expected_sha256, recipe, info, objective, model_bytes, manifest, baseline_bytes):
     if sha256(raw) != expected_sha256:
         raise ValueError("Protected fixture content differs from the registered digest.")
-    _, records = _read_csv(raw)
+    header, records = _read_csv(raw)
     frame = prepare_frame(raw, recipe, holdout=True)
     if len(frame) != len(records):
         raise ValueError("Prepared evaluation rows differ from the registered fixture.")
     # A separate predictor API receives exactly the frozen input columns and
     # never the original file, target, auxiliary outcomes or index/row IDs.
-    values = _numeric(frame, info["feature_cols"])
-    feature_csv = pd.DataFrame(values, columns=info["feature_cols"]).to_csv(index=False).encode("utf-8")
+    if info["schema_version"] == TRANSFORMED_MODEL_SCHEMA:
+        feature_csv = _lexical_feature_csv(header, records, info["feature_cols"])
+    else:
+        values = _numeric(frame, info["feature_cols"])
+        feature_csv = pd.DataFrame(values, columns=info["feature_cols"]).to_csv(index=False).encode("utf-8")
     predictions = predict_frozen(model_bytes, manifest.model_sha256, manifest.binding, feature_csv)
     score = score_objective(recipe.task, objective, frame[recipe.target_col], predictions, classes=recipe.classes)
     if score is None or not math.isfinite(float(score)):

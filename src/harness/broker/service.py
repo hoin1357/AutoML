@@ -315,7 +315,10 @@ class AutoMessageBroker:
                 if type(candidate) is DotAssessmentResearchTransport:
                     from harness.model_lab.declarative_dev import PRE_DESIGN_CAPABILITY_NOTE, pre_design_capabilities
                     facts = json.loads(context.messages[1][1])
-                    facts["app_tool_capabilities"] = {**pre_design_capabilities(),
+                    from harness.model_lab.static_feature_profile import with_profile_capabilities
+                    capabilities = with_profile_capabilities(pre_design_capabilities(),
+                                                             candidate.run_spec().get("feature_transform_version"))
+                    facts["app_tool_capabilities"] = {**capabilities,
                         "execution_kind": "trusted_declarative_assessment",
                         "assessment_planning": {"final_fit_scope": ["development_excluding_confirmation"],
                             "criterion_modes": ["absolute", "named_baseline_gain"],

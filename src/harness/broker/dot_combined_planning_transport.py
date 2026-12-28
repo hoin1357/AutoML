@@ -86,6 +86,9 @@ class CombinedPlanningResult:
         return self.status == "plan_accepted" and self.evidence is not None
 
 
+from harness.model_lab.static_feature_profile import feature_kwargs
+
+
 class DotCombinedPlanningTransport:
     """One fresh execution of app-authored pre-admission role requests.
 
@@ -100,7 +103,7 @@ class DotCombinedPlanningTransport:
     def __init__(self, mailbox: Path, *, descriptor, accepted_goal: str,
                  combined_planning_authority_sha256: str, model: str, reasoning_effort: str,
                  max_calls: int, max_seconds: float, max_response_bytes: int,
-                 reserve_calls: int = MIN_POST_PLANNING_CALLS, cancelled=None):
+                 reserve_calls: int = MIN_POST_PLANNING_CALLS, cancelled=None, feature_transform_version=None):
         if (type(combined_planning_authority_sha256) is not str
                 or not re.fullmatch(r"[a-f0-9]{64}", combined_planning_authority_sha256)
                 or type(model) is not str or model.lower().startswith("sk-") or model == "codex-default"
@@ -115,7 +118,9 @@ class DotCombinedPlanningTransport:
         # Revalidate and snapshot only the metadata builder's accepted inputs;
         # mutation of the caller's descriptor after this point cannot change
         # the app-authored scope. No arbitrary RoleContext constructor input.
-        first = build_combined_admission_role_context(descriptor=descriptor, accepted_goal=accepted_goal)
+        self._feature_transform_version = feature_transform_version
+        first = build_combined_admission_role_context(descriptor=descriptor, accepted_goal=accepted_goal,
+            **feature_kwargs(feature_transform_version))
         if (first.role, first.schema_name) != _ROLE_PAIR:
             raise ValueError("Invalid app combined role context.")
         payload = _llm_json.loads(first.messages[1][1])
@@ -212,7 +217,7 @@ class DotCombinedPlanningTransport:
             descriptor = _llm_json.loads(self._descriptor_json)
             context = build_combined_admission_role_context(
                 descriptor=descriptor, accepted_goal=self._goal, attempt_ordinal=ordinal,
-                previous_validation_error=previous_error,
+                previous_validation_error=previous_error, **feature_kwargs(self._feature_transform_version),
             )
             if (context.role, context.schema_name) != _ROLE_PAIR:
                 return self._result("evidence_invalid", "combined_relay_evidence_invalid", attempts)
@@ -268,7 +273,7 @@ class DotCombinedPlanningTransport:
                         previous_validation_error=previous_error, request_json=request_raw,
                         response_json=response_raw, diagnostic_json=diagnostic_raw,
                         expected_planning_authority_sha256=self._authority, expected_model=self._model,
-                        expected_effort=self._effort)
+                        expected_effort=self._effort, **feature_kwargs(self._feature_transform_version))
             try:
                 if schema_status != "schema_valid":
                     verified_status = verify_combined_admission_relay(**args, allow_schema_rejection=True)

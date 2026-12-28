@@ -26,6 +26,7 @@ from uuid import uuid4
 from .admission_progress import public_admission_reason
 from ._artifact_io import json_bytes, read_artifact_bytes, require_plain, sha256, write_atomic_bytes
 from .assessment_host import AssessmentHostRegistry
+from .model_lab.static_feature_profile import feature_kwargs
 from .combined_assessment_authority import CombinedAssessmentHostAuthority, CombinedPlanningAuthority
 from .contracts.common import canonical_sha256
 from .broker.dot_combined_planning_transport import DotCombinedPlanningTransport, MIN_POST_PLANNING_CALLS
@@ -93,7 +94,8 @@ class CombinedApprovedSource:
             raise ValueError("Combined planning must preserve downstream role budget.")
         # Validate app-authored role construction before publishing a source
         # card, without sending a request or opening any source body.
-        build_combined_admission_role_context(descriptor=self.descriptor, accepted_goal=self.accepted_goal)
+        build_combined_admission_role_context(descriptor=self.descriptor, accepted_goal=self.accepted_goal,
+            **feature_kwargs(self.planning.feature_transform_version))
 
     @property
     def fixture_only(self):
@@ -383,6 +385,7 @@ class CombinedAdmissionRuntime:
                 combined_planning_authority_sha256=planning.planning_authority_sha256,
                 model=planning.model, reasoning_effort=planning.effort, max_calls=planning.max_calls,
                 max_seconds=planning.max_seconds, max_response_bytes=min(planning.max_response_bytes, 65_536),
+                **feature_kwargs(planning.feature_transform_version),
                 cancelled=cancelled)
             design = relay.run()
             calls = design.calls_consumed

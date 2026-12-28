@@ -52,7 +52,11 @@ class DotAssessmentResearchTransport:
 
     def __init__(self, mailbox: Path, *, model: str, reasoning_effort: str,
                  assessment_authority_sha256: str, max_calls: int, max_seconds: float,
-                 max_response_bytes: int, cancelled=None, deadline_monotonic: float | None = None):
+                 max_response_bytes: int, cancelled=None, deadline_monotonic: float | None = None,
+                 feature_transform_version=None):
+        from ..model_lab.orchestration.schema import assessment_search_schema_name
+        assessment_search_schema_name(feature_transform_version)
+        self._feature_transform_version = feature_transform_version
         if (type(model) is not str or model.lower().startswith("sk-") or model.lower() == "codex-default"
                 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", model)
                 or type(reasoning_effort) is not str or reasoning_effort not in CODEX_EFFORTS
@@ -92,12 +96,24 @@ class DotAssessmentResearchTransport:
                 "assessment_authority_sha256": self._authority, "official_action_authorized": False,
                 "source_access_authorized": False, "provider_verified": False, "usage_available": False,
                 "usage_accounting": "unknown", "cost": None, "max_calls": self._max_calls,
-                "max_seconds": self._max_seconds, "max_response_bytes": self._max_response_bytes}
+                "max_seconds": self._max_seconds, "max_response_bytes": self._max_response_bytes,
+                **({"feature_transform_version": self._feature_transform_version} if self._feature_transform_version else {})}
 
-    @staticmethod
-    def accepts(context):
+    def accepts(self, context):
+        from ..model_lab.orchestration.schema import (TRANSFORMED_SEARCH_SCHEMA, assessment_search_schema_name,
+                                                     declarative_assessment_search_schema)
+        from .release import canonical_json
+
+        allowed = _ALLOWED
+        if self._feature_transform_version is not None:
+            allowed = (_ALLOWED - {("model_design", "DeclarativeDevDesignTurn"), ("model_design", "DeclarativeAssessmentSearchTurn")}
+                       | {("model_design", assessment_search_schema_name(self._feature_transform_version))})
+            if (type(context) is RoleContext and context.schema_name == TRANSFORMED_SEARCH_SCHEMA
+                    and context.schema_json != canonical_json(declarative_assessment_search_schema(
+                        feature_transform_version=self._feature_transform_version))):
+                return False
         if (type(context) is not RoleContext or type(context.role) is not str or type(context.schema_name) is not str
-                or (context.role, context.schema_name) not in _ALLOWED or type(context.messages) is not tuple
+                or (context.role, context.schema_name) not in allowed or type(context.messages) is not tuple
                 or not context.messages or type(context.schema_json) is not str or not context.schema_json):
             return False
         if context.timeout_seconds is not None and (type(context.timeout_seconds) not in (int, float)

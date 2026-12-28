@@ -37,11 +37,12 @@ def _engine_digest():
 
 
 def run_prospective_fixture_search(controller, package, compilation, development_path, output_dir, *,
-                                   plan_receipt_sha256, host_authority_sha256, search_eda_dir=None):
+                                   plan_receipt_sha256, host_authority_sha256, search_eda_dir=None,
+                                   feature_transform_version=None):
     """Explicit fixture-capability relay only, never promote normal DEV or evaluate."""
     return _run_prospective_search(controller, package, compilation, development_path, output_dir,
         plan_receipt_sha256=plan_receipt_sha256, host_authority_sha256=host_authority_sha256,
-        search_eda_dir=search_eda_dir)
+        search_eda_dir=search_eda_dir, feature_transform_version=feature_transform_version)
 
 
 def run_prospective_host_search(controller, package, compilation, development_path, output_dir, *,
@@ -61,23 +62,27 @@ def run_prospective_host_search(controller, package, compilation, development_pa
         raise ValueError("Exact host source, relay and development bindings required.")
     return _run_prospective_search(controller, package, compilation, development_path, output_dir,
         plan_receipt_sha256=plan_receipt_sha256, host_authority_sha256=claim.authority_sha256,
-        search_eda_dir=search_eda_dir, app_binding={
+        search_eda_dir=search_eda_dir, feature_transform_version=getattr(authority, "feature_transform_version", None),
+        app_binding={
             "fixture_only":False, "assessment_source_kind":"app_owned",
             "source_intake_receipt_sha256":authority.receipt.receipt_sha256,
             "approved_scope_sha256":authority.approved_scope_sha256})
 
 
 def _run_prospective_search(controller, package, compilation, development_path, output_dir, *,
-                            plan_receipt_sha256, host_authority_sha256, search_eda_dir=None, app_binding=None):
+                            plan_receipt_sha256, host_authority_sha256, search_eda_dir=None, app_binding=None,
+                            feature_transform_version=None):
     import re
     from harness.broker.dot_assessment_transport import DotAssessmentResearchTransport
     from harness.model_lab.declarative_assessment import _verified_compilation
     from harness.model_lab.design_package import ValidatedDesignPackage, build_execution_contract
 
+    design_schema.assessment_search_schema_name(feature_transform_version)
     plan, contract, document, _, baseline = _verified_compilation(compilation, app_owned=app_binding is not None)
     transport, budget = controller.transport, controller.budget
     package = ValidatedDesignPackage.model_validate(package.model_dump(mode="json"))
     if (type(transport) is not DotAssessmentResearchTransport
+            or transport.run_spec().get("feature_transform_version") != feature_transform_version
             or transport.run_spec().get("assessment_authority_sha256") != host_authority_sha256
             or any(type(v) is not str or not re.fullmatch(r"[a-f0-9]{64}", v) for v in (plan_receipt_sha256, host_authority_sha256))
             or build_execution_contract(package, contract.model_dump(mode="json")) != contract
@@ -90,6 +95,8 @@ def _run_prospective_search(controller, package, compilation, development_path, 
                    "assessment_host_authority": host_authority_sha256,
                    "assessment_plan": compilation.plan_sha256, "assessment_plan_receipt": plan_receipt_sha256,
                    "comparison_rule_id": baseline["rule_id"] if baseline else None, **(app_binding or {})}
+    if feature_transform_version is not None:
+        prospective["feature_transform_version"] = feature_transform_version
     return run_trusted_declarative(controller, package, contract, Path(development_path), Path(output_dir),
                                    search_eda_dir=search_eda_dir, _prospective_fixture=prospective)
 
@@ -108,9 +115,10 @@ def _search_role_capability(prospective_binding):
              "comparison_rule_id": prospective_binding["comparison_rule_id"],
              "finish_action": design_schema.ASSESSMENT_SEARCH_FINISH_ACTION, "official_evaluation": False}
     mode = "fixture" if phase["fixture_only"] else "app-owned"
-    return (design_context.trusted_declarative_dev_instruction(assessment_mode=mode),
-            canonical_json(design_schema.declarative_assessment_search_schema()),
-            "DeclarativeAssessmentSearchTurn", phase)
+    version = prospective_binding.get("feature_transform_version")
+    return (design_context.trusted_declarative_dev_instruction(assessment_mode=mode, feature_transform_version=version),
+            canonical_json(design_schema.declarative_assessment_search_schema(feature_transform_version=version)),
+            design_schema.assessment_search_schema_name(version), phase)
 
 
 def run_trusted_declarative(controller, package, contract, development_path, output_dir, *, search_eda_dir=None,
@@ -118,9 +126,10 @@ def run_trusted_declarative(controller, package, contract, development_path, out
     """Called only by recognized DEV or explicit prospective assessment entrypoints."""
     transport, budget = controller.transport, controller.budget
     prospective = _prospective_fixture is not None
+    version = _prospective_fixture.get("feature_transform_version") if prospective else None
     if prospective:
         from harness.broker.dot_assessment_transport import DotAssessmentResearchTransport
-        if type(transport) is not DotAssessmentResearchTransport:
+        if type(transport) is not DotAssessmentResearchTransport or transport.run_spec().get("feature_transform_version") != version:
             raise ValueError("Prospective Search requires an explicitly authorized research relay.")
     instruction, wire, schema_name, assessment_phase = _search_role_capability(_prospective_fixture)
     raw = read_artifact_bytes(development_path, limit=MAX_DATA_BYTES)
@@ -136,6 +145,12 @@ def run_trusted_declarative(controller, package, contract, development_path, out
                "engine": engine, "budget": canonical_sha256(budget.model_dump(mode="json")),
                "instruction": hashlib.sha256(instruction.encode()).hexdigest(),
                "schema": hashlib.sha256(wire.encode()).hexdigest(), "decision_policy": EXECUTION_KIND}
+    if version:
+        # Bind only ontology-declared feature types, never any fitted values.
+        protected = {recipe.target_col, recipe.group_col, recipe.row_id_col, recipe.duplicate_unit_col, *recipe.auxiliary_target_cols}
+        transform_column_types = {name: recipe.column_types[name] for name in recipe.feature_cols or ()
+                                  if name in recipe.column_types and name not in protected}
+        binding["transform_ontology"] = canonical_sha256(transform_column_types)
     if prospective:
         binding.update({k:v for k,v in _prospective_fixture.items() if k not in {"comparison_rule_id", "fixture_only"}},
                        decision_policy="trusted_declarative_assessment")
@@ -183,6 +198,7 @@ def run_trusted_declarative(controller, package, contract, development_path, out
             "official_evaluation": False,
             **({"fixture_only": _prospective_fixture.get("fixture_only", True), "prospective_assessment_search": True} if prospective else {}),
             **({"class_resolution": class_resolution} if class_resolution is not None else {}),
+            **({"transform_column_types": transform_column_types} if version else {}),
         }
         started = time.monotonic()
         check_cancel = getattr(transport, "check_cancel", None)
@@ -261,7 +277,7 @@ def run_trusted_declarative(controller, package, contract, development_path, out
                     feedback=state["feedback"], search_data_profile=profile, search_ontology=ontology,
                     system_instruction=instruction, class_resolution=class_resolution,
                     class_resolution_failed=recipe.task in {"binary", "multiclass"} and class_resolution is None,
-                    search_layout_failed=layout is None,
+                    search_layout_failed=layout is None, feature_transform_version=version,
                 )
                 if assessment_phase is not None:
                     view["prospective_assessment"] = assessment_phase
@@ -290,7 +306,8 @@ def run_trusted_declarative(controller, package, contract, development_path, out
                     decoded = _llm_json.loads(response.output)
                     validate_output(decoded, instruction)
                     decoder = design_schema.decode_declarative_assessment_search_turn if prospective else design_schema.decode_declarative_dev_turn
-                    turn = decoder(decoded, execution_contract_id=contract.contract_id)
+                    kwargs = {"feature_transform_version": version, "column_types": transform_column_types} if version else {}
+                    turn = decoder(decoded, execution_contract_id=contract.contract_id, **kwargs)
                 except Exception:
                     feedback("invalid", "rejected", "invalid_declarative_turn", charge=True)
                     continue
@@ -378,11 +395,14 @@ def run_trusted_declarative(controller, package, contract, development_path, out
                     tool = measure_declarative_baseline if is_baseline else measure_declarative_dev
                     measurement = tool(canonical_json({
                         "action": action, "experiment": experiment,
-                    }).encode(), raw, recipe)
+                    }).encode(), raw, recipe, **({"feature_transform_version": version} if version and not is_baseline else {}))
                     check_engine()
                     if (measurement.get("official_evaluation") is not False
                             or measurement.get("execution_kind") != EXECUTION_KIND
                             or measurement.get("status") != "DEV_SEARCH_MEASURED"
+                            or (version is not None and not is_baseline and
+                                (measurement.get("feature_transform_version") != version
+                                 or measurement.get("preprocessing_sha256") != canonical_sha256(experiment["preprocessing"])))
                             or (is_baseline and (measurement.get("measurement_kind") != "baseline"
                                                 or measurement.get("rule_id") != experiment["rule_id"]))
                             or (not is_baseline and (measurement.get("measurement_kind") == "baseline"

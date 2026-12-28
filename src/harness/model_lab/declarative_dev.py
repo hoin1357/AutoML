@@ -9,6 +9,7 @@ than silently using this tool when the ordinary isolated worker fails.
 from dataclasses import dataclass
 import csv
 import hashlib
+import io
 import math
 
 import numpy as np
@@ -78,6 +79,7 @@ class _Spec:
     objective: str
     features: tuple[str, ...]
     params: dict
+    preprocessing: dict | None = None
 
 
 def _bounded(value, limits):
@@ -102,15 +104,23 @@ def parameter_limits(task, estimator_id):
     raise ValueError("Estimator not supported by this DEV tool.")
 
 
-def _spec(action_json, recipe):
+def _spec(action_json, recipe, *, feature_transform_version=None):
     if type(action_json) is not bytes or not 0 < len(action_json) <= MAX_ACTION_BYTES:
         raise ValueError("Provide a bounded JSON DesignAction.")
-    action = DesignAction.model_validate_json(action_json)
+    allowed_fields = {"estimator_id", "objective", "feature_cols", "task", "target_col", "params"}
+    if feature_transform_version is None:
+        action = DesignAction.model_validate_json(action_json)
+    else:
+        from .declarative_feature_transform import TRANSFORM_VERSION
+        if feature_transform_version != TRANSFORM_VERSION:
+            raise ValueError("Unknown static feature execution profile.")
+        allowed_fields.add("preprocessing")
+        action = DesignAction.model_validate(_llm_json.loads(action_json))
     # Deliberately accept the existing single-experiment syntax, NOT its other
     # code-bearing submission branches or automatic fallback.
     experiment = action.experiment
     if (action.action not in {"screen_candidate", "submit_candidate"} or experiment is None
-            or set(experiment) - {"estimator_id", "objective", "feature_cols", "task", "target_col", "params"}
+            or set(experiment) - allowed_fields
             or action.implementation_kind is not None):
         raise ValueError("This DEV tool accepts a single fixed estimator experiment, never candidate source.")
     spec = PipelineSpec.model_validate(experiment)
@@ -134,7 +144,16 @@ def _spec(action_json, recipe):
     params = {k: _bounded(v, limits[k]) for k, v in spec.params.items()}
     # Bound the trusted factory's ordinary defaults too. Its own defaults for
     # omitted trial parameters are unchanged (100 hist iterations / 31 leaves).
-    return _Spec(spec.estimator_id, spec.objective, tuple(spec.feature_cols), params)
+    preprocessing = None
+    if feature_transform_version is not None:
+        from .declarative_feature_transform import validate_preprocessing
+        if recipe.time_columns.intersection(spec.feature_cols):
+            raise ValueError("Clock columns cannot enter the static feature transform.")
+        # Host selects this profile; only the actual role chooses whether and
+        # how the selected raw fields can be used. No default preprocessing.
+        preprocessing = validate_preprocessing(experiment.get("preprocessing"), spec.feature_cols,
+                                               recipe.column_types)
+    return _Spec(spec.estimator_id, spec.objective, tuple(spec.feature_cols), params, preprocessing)
 
 
 def _development_search(data, recipe):
@@ -237,9 +256,42 @@ def _numeric(frame, features):
     return values
 
 
-def _fit_predict(spec, recipe, train, validation):
-    x_train = _numeric(train, spec.features)
-    x_valid = _numeric(validation, spec.features)  # no outcomes supplied to predict
+def _raw_feature_rows(csv_bytes, features, source_ids):
+    """Project exact requested CSV cells from *admitted* logical row ordinals.
+
+    The caller already preflighted the bounded byte snapshot. Use the same
+    logical record convention as the stock Search parser, not physical lines,
+    pandas inferred types or a reconstructed dataframe CSV. Never retain
+    Confirmation rows or unselected columns (including labels) in the result.
+    """
+    selected = set(map(int, source_ids))
+    result = {}
+    with io.TextIOWrapper(io.BytesIO(csv_bytes), encoding="utf-8-sig", newline="") as stream:
+        reader = csv.reader(stream, strict=True)
+        header = next(reader)
+        positions = [header.index(name) for name in features]
+        for ordinal, row in enumerate(row for row in reader if row):
+            if ordinal in selected:
+                result[ordinal] = tuple(row[index] for index in positions)
+    if len(result) != len(selected):
+        raise ValueError("Static feature rows differ from the admitted source ordinals.")
+    return result
+
+
+def _fit_predict(spec, recipe, train, validation, *, lexical_rows=None):
+    if spec.preprocessing is None:
+        x_train = _numeric(train, spec.features)
+        x_valid = _numeric(validation, spec.features)  # no outcomes supplied to predict
+    else:
+        from .declarative_feature_transform import (
+            MAX_DENSE_CELLS, apply_transform_state, fit_transform_state,
+        )
+        train_rows = [lexical_rows[int(i)] for i in train.index]
+        state = fit_transform_state(spec.preprocessing, list(spec.features), recipe.column_types, train_rows)
+        if (len(train) + len(validation)) * state["encoded_width"] > MAX_DENSE_CELLS:
+            raise ValueError("Static feature fold exceeds the dense cell bound.")
+        x_train = apply_transform_state(state, train_rows)
+        x_valid = apply_transform_state(state, [lexical_rows[int(i)] for i in validation.index])
     labels = train[recipe.target_col]
     if recipe.task == "regression":
         y = _numeric(train, (recipe.target_col,))[:, 0]
@@ -324,7 +376,8 @@ def measure_declarative_baseline(action_json: bytes, development_csv: bytes, rec
                                   {"measurement_kind": "baseline", "rule_id": rule_id})
 
 
-def measure_declarative_dev(action_json: bytes, development_csv: bytes, recipe: Recipe) -> dict:
+def measure_declarative_dev(action_json: bytes, development_csv: bytes, recipe: Recipe, *,
+                            feature_transform_version=None) -> dict:
     """Run app-owned Search folds with one exact model-role specification.
 
     Only aggregate validation metrics leave this function. No model bytes,
@@ -333,13 +386,16 @@ def measure_declarative_dev(action_json: bytes, development_csv: bytes, recipe: 
     does not provide general isolation or hard wall-clock enforcement.
     """
     objective = _dev_objective(recipe)
-    spec = _spec(action_json, recipe)
+    spec = _spec(action_json, recipe, feature_transform_version=feature_transform_version)
     # Identical frozen layout and metric used for constant rule comparisons.
     recipe, search, class_resolution, folds, fold_digest = _search_layout(development_csv, recipe)
+    lexical = (_raw_feature_rows(development_csv, spec.features, search.index)
+               if spec.preprocessing is not None else None)
     measured = []
     for fold in folds:
         try:
-            predictions = _fit_predict(spec, recipe, fold.train, fold.evaluation)
+            predictions = (_fit_predict(spec, recipe, fold.train, fold.evaluation, lexical_rows=lexical)
+                           if lexical is not None else _fit_predict(spec, recipe, fold.train, fold.evaluation))
             score = score_objective(recipe.task, objective, fold.evaluation[recipe.target_col],
                                     predictions, classes=recipe.classes)
         except Exception:
@@ -349,5 +405,8 @@ def measure_declarative_dev(action_json: bytes, development_csv: bytes, recipe: 
         if type(score) not in (int, float) or not math.isfinite(score):
             raise ValueError("The DEV metric could not be calculated.")
         measured.append(float(score))
-    return _aggregate_measurement(recipe, search, class_resolution, fold_digest, measured,
-                                  {"estimator_id": spec.estimator_id, "training_objective": spec.objective})
+    identity = {"estimator_id": spec.estimator_id, "training_objective": spec.objective}
+    if spec.preprocessing is not None:
+        identity.update(feature_transform_version=feature_transform_version,
+                        preprocessing_sha256=canonical_sha256(spec.preprocessing))
+    return _aggregate_measurement(recipe, search, class_resolution, fold_digest, measured, identity)

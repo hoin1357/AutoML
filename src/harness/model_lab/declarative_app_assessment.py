@@ -18,7 +18,7 @@ from harness.assessment_worker import AssessmentSearchResult, _relay_evidence, _
 from harness.broker.dot_assessment_transport import DotAssessmentResearchTransport, send_assessment_research_attempt
 from harness.contracts.common import canonical_sha256
 from harness.evaluator_reservation import LedgerState
-from . import referee
+from . import referee, static_feature_profile as feature_profile
 from .app_evaluator_process import AppEvaluatorProcess, AppEvaluatorWorkerClient
 from .declarative_assessment import _selected_entry, _verified_compilation, _verified_search, _verified_finish, _write_once
 from .declarative_baseline import freeze_target_baseline
@@ -42,6 +42,8 @@ def run_app_owned_assessment(search, claim, session, evaluator, *, output_dir):
             or sha256(search.development_csv) != claim.authority.development_sha256):
         raise ValueError("Require exact fresh prospective Search, claimed app authority and evaluator process endpoint.")
     state, authority = search.search_state, claim.authority
+    version = getattr(authority, "feature_transform_version", None)
+    profile_options = feature_profile.feature_kwargs(version)
     fixture = state.get("fixture_only")
     source_markers = [v.startswith("synthetic:") for v in (authority.receipt.source.family,
         authority.receipt.source.edition, *authority.receipt.source.aliases)]
@@ -55,6 +57,7 @@ def run_app_owned_assessment(search, claim, session, evaluator, *, output_dir):
         raise ValueError("Actual Search was not bound to this approved source and scope.")
     transport = getattr(session, "transport", None)
     if (type(transport) is not DotAssessmentResearchTransport
+            or transport.run_spec().get("feature_transform_version") != version
             or any(transport.run_spec().get(key) != value for key, value in claim.research_settings().items())
             or not callable(getattr(session, "check_cancel", None)) or not callable(getattr(session, "publish", None))):
         raise ValueError("Require the same bounded app research relay and live session.")
@@ -71,7 +74,7 @@ def run_app_owned_assessment(search, claim, session, evaluator, *, output_dir):
     state, _, layout = _verified_search(state, search.search_state_sha256, compilation=compilation,
         contract=contract, recipe=recipe, development_csv=search.development_csv,
         plan_receipt_sha256=search.plan_receipt_sha256, app_owned=not fixture,
-        expected_host_authority_sha256=claim.authority_sha256)
+        expected_host_authority_sha256=claim.authority_sha256, **profile_options)
     evidence = search.finish_evidence
     if (evidence.get("expected_host_authority_sha256") != claim.authority_sha256
             or evidence.get("expected_model") != authority.model or evidence.get("expected_effort") != authority.effort):
@@ -79,7 +82,7 @@ def run_app_owned_assessment(search, claim, session, evaluator, *, output_dir):
     finish_sha = _verified_finish(state, request_json=evidence["finish_request_json"],
         response_json=evidence["finish_response_json"], diagnostic_json=evidence["finish_diagnostic_json"],
         expected_host_authority_sha256=claim.authority_sha256, expected_model=authority.model,
-        expected_effort=authority.effort)
+        expected_effort=authority.effort, **profile_options)
     if not finish_sha:
         raise ValueError("Require actual recorded prospective Search completion relay.")
 
@@ -147,7 +150,8 @@ def run_app_owned_assessment(search, claim, session, evaluator, *, output_dir):
             or (base_entry is not None and base_entry["experiment"] != {"rule_id":baseline_plan["rule_id"]})):
         raise ValueError("App choice differs from the registered baseline comparison.")
     parts = materialize_static_dev_partitions(search.development_csv,json_bytes(recipe_doc),
-        expected_development_sha256=authority.development_sha256,expected_recipe_sha256=canonical_sha256(recipe_doc))
+        expected_development_sha256=authority.development_sha256,expected_recipe_sha256=canonical_sha256(recipe_doc),
+        **profile_options)
     part = parts.receipt
     for entry in (model_entry,base_entry):
         if entry is not None and entry["measurement"]["search_rows"] != part["training_rows"]:
@@ -166,7 +170,7 @@ def run_app_owned_assessment(search, claim, session, evaluator, *, output_dir):
     # parameter rewrite or hidden baseline is introduced by the app.
     session.check_cancel()
     model = fit_frozen(json_bytes({"action":model_entry["action"],"experiment":model_entry["experiment"]}),
-        parts.training_csv,recipe_bytes,fit_binding)
+        parts.training_csv,recipe_bytes,fit_binding, **profile_options)
     base_bytes = base_decision = None
     if base_entry is not None:
         base_selection = {"presearch_baseline_plan_sha256":canonical_sha256(baseline_plan),

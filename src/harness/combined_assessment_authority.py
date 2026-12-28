@@ -9,7 +9,7 @@ separate caller responsible for atomic registration and claim.
 """
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import InitVar, asdict, dataclass
 import math
 import re
 
@@ -20,6 +20,7 @@ from .assessment_host import (
 from .broker.codex_transport import CODEX_EFFORTS
 from .contracts.common import canonical_json, canonical_sha256
 from .model_lab.declarative_combined_plan import MAX_COMBINED_PLAN_ATTEMPTS
+from .model_lab import static_feature_profile as feature_profile
 from .source_intake_reservation import (
     ApprovedSource, CombinedDerivation, CombinedSourceIntakeReceipt, SourceIntakeLedger,
 )
@@ -62,10 +63,18 @@ class CombinedPlanningAuthority:
     max_seconds: int | float
     max_response_bytes: int
     schema_version: str = _PLANNING_SCHEMA
+    # InitVar is intentionally excluded from asdict: a distinct version tag
+    # commits the new capability while historical canonical documents stay exact.
+    feature_transform_version: InitVar[str | None] = None
 
-    def __post_init__(self):
-        if type(self.schema_version) is not str or self.schema_version != _PLANNING_SCHEMA:
+    def __post_init__(self, feature_transform_version):
+        version = feature_profile.checked_version(feature_transform_version)
+        if version is not None and self.schema_version == _PLANNING_SCHEMA:
+            object.__setattr__(self, "schema_version", feature_profile.PLANNING_SCHEMA)
+        if type(self.schema_version) is not str or self.schema_version not in (_PLANNING_SCHEMA, feature_profile.PLANNING_SCHEMA):
             raise ValueError("Require the exact combined planning authority schema.")
+        object.__setattr__(self, "feature_transform_version",
+                           feature_profile.VERSION if self.schema_version == feature_profile.PLANNING_SCHEMA else None)
         for digest in (self.source_binding_sha256, self.descriptor_sha256,
                        self.accepted_goal_sha256, self.approved_scope_sha256):
             _digest(digest)
@@ -213,6 +222,10 @@ class CombinedAssessmentHostAuthority:
         return self.receipt.derivation.holdout_sha256
 
     @property
+    def feature_transform_version(self):
+        return self.planning.feature_transform_version
+
+    @property
     def model(self):
         return self.planning.model
 
@@ -257,7 +270,7 @@ def combined_authority_from_json(encoded: str) -> CombinedAssessmentHostAuthorit
             raise ValueError
         planning, receipt = doc.pop("planning"), doc.pop("receipt")
         lock = doc.pop("scope_lock")
-        if type(planning) is not dict or planning.get("schema_version") != _PLANNING_SCHEMA:
+        if type(planning) is not dict or planning.get("schema_version") not in (_PLANNING_SCHEMA, feature_profile.PLANNING_SCHEMA):
             raise ValueError
         if type(receipt) is not dict:
             raise ValueError
@@ -401,6 +414,7 @@ def _verify_combined_admission(authority, *, expected_authority_sha256,
         response_json=response_json, diagnostic_json=diagnostic_json,
         expected_planning_authority_sha256=planning.planning_authority_sha256,
         expected_model=planning.model, expected_effort=planning.effort,
+        **feature_profile.feature_kwargs(planning.feature_transform_version),
     )
     if (type(admission_evidence) is not CombinedAdmissionEvidence
             or len(_llm_json.loads(response_json)["raw_response"].encode("utf-8")) > planning.max_response_bytes):
