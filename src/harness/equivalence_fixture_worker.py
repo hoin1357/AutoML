@@ -164,7 +164,18 @@ def _choice(raw, profile):
         raise EquivalenceFixtureSearchError(_INVALID) from None
 
 
-def _measure_view(view, projection_pin, scope, spec, objective, rule_id):
+class CandidateTrialFailure(ValueError):
+    """Only closed recipe-local failure categories may be sent to the v2 role."""
+    codes = ("candidate_fit_or_transform_failed", "candidate_metric_failed")
+
+    def __init__(self, code):
+        if code not in self.codes:
+            raise ValueError("equivalence_search_invalid_failure")
+        self.code = code
+        super().__init__(code)
+
+
+def _measure_view(view, projection_pin, scope, spec, objective, rule_id, *, candidate_failures=False):
     """Child only. No legacy DEV preparation, split generators or storage paths."""
     validate_equivalence_search_view(view, expected_projection_sha256=projection_pin)
     lexical, labels = {}, []
@@ -193,32 +204,48 @@ def _measure_view(view, projection_pin, scope, spec, objective, rule_id):
         truth = frame.iloc[list(locked.validation_indices)]
         unseen = truth.iloc[:, :0]  # indices only; no validation outcomes in either predict call
         pred_ref = dev._predict_baseline(rule_id, scope, Fold(locked.fold_id, train, unseen))
-        pred_model = dev._fit_predict(spec, scope, train, unseen, lexical_rows=lexical)
-        for result, pred in zip(scores, (pred_ref, pred_model), strict=True):
-            value = score_objective(scope.task, objective, truth[scope.target_col], pred, classes=scope.classes)
+        # Broken population, comparator or locked metric is a terminal
+        # failure, never a candidate the role can revise away.
+        bval = score_objective(scope.task, objective, truth[scope.target_col], pred_ref, classes=scope.classes)
+        _need(type(bval) in (int, float) and math.isfinite(bval), _FAILED)
+        try:
+            pred_model = dev._fit_predict(spec, scope, train, unseen, lexical_rows=lexical)
+        except (ValueError, ArithmeticError):
+            if candidate_failures:
+                raise CandidateTrialFailure("candidate_fit_or_transform_failed") from None
+            raise
+        try:
+            value = score_objective(scope.task, objective, truth[scope.target_col], pred_model, classes=scope.classes)
             _need(type(value) in (int, float) and math.isfinite(value), _FAILED)
-            result.append(float(value))
+        except (ValueError, ArithmeticError):
+            if candidate_failures:
+                raise CandidateTrialFailure("candidate_metric_failed") from None
+            raise
+        scores[0].append(float(bval))
+        scores[1].append(float(value))
     return {'baseline_mean_score':sum(scores[0])/len(scores[0]), 'candidate_mean_score':sum(scores[1])/len(scores[1]),
             'fold_count':len(view.folds),'search_rows':len(frame)}
 
 
-def _child(pipe, args):
+def _child(pipe, args, candidate_failures=False):
     try:
         from .model_lab.app_evaluator_process import _harden_child
         _harden_child()
         with threadpool_limits(limits=1):
-            result = _measure_view(*args)
+            result = _measure_view(*args, candidate_failures=candidate_failures)
         pipe.send_bytes(json_bytes(result))
+    except CandidateTrialFailure as exc:
+        pipe.send_bytes(json_bytes({"rejected": exc.code}) if candidate_failures else b'null')
     except Exception:
         pipe.send_bytes(b'null')  # no partial scores / training data-bearing errors
     finally:
         pipe.close()
 
 
-def _measure(planning, *args):
+def _measure(planning, *args, candidate_failures=False):
     ctx = multiprocessing.get_context('spawn')
     reader, writer = ctx.Pipe(duplex=False)
-    child = ctx.Process(target=_child, args=(writer,args), daemon=True)
+    child = ctx.Process(target=_child, args=(writer,args,candidate_failures), daemon=True)
     try:
         planning.check_live()
         child.start()
@@ -228,6 +255,8 @@ def _measure(planning, *args):
             _need(child.is_alive() or reader.poll(0), _FAILED)
         record = _llm_json.loads(reader.recv_bytes(2048))
         planning.check_live()
+        if candidate_failures and type(record) is dict and set(record) == {"rejected"}:
+            raise CandidateTrialFailure(record["rejected"])
         _need(type(record) is dict and set(record) == {'baseline_mean_score','candidate_mean_score','fold_count','search_rows'}
               and all(type(record[k]) is float and math.isfinite(record[k]) for k in ('baseline_mean_score','candidate_mean_score'))
               and all(type(record[k]) is int for k in ('fold_count','search_rows')), _FAILED)

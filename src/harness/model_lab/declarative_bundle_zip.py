@@ -108,8 +108,9 @@ def _directory(raw, allowed):
     end = raw.rfind(_END_TAG, max(0, len(raw) - _END.size - _MAX_COMMENT))
     _need(end >= 0 and end + _END.size <= len(raw))
     _, disk, directory_disk, local_count, count, length, at, comment = _END.unpack_from(raw, end)
-    _need(disk == directory_disk == 0 and local_count == count == len(allowed) and
+    _need(disk == directory_disk == 0 and local_count == count and
           at + length == end and end + _END.size + comment == len(raw) and comment <= _MAX_COMMENT)
+    _need(count == len(allowed), "zip_member_set")
     directory_start = at
     remaining = set(allowed)
     entries = []

@@ -35,6 +35,7 @@ from .declarative_equivalence_nested import (
 )
 from .declarative_equivalence_partition import derive_equivalence_partitions
 from .declarative_limits import MAX_DATA_BYTES, MAX_ROWS
+from .bundle_intake_diagnostics import BundleIntakeRejected, receive_intake_frame, public_intake_reason
 from .declarative_judge import _read_body
 from .declarative_source_intake import (
     NormalizationPlan, normalization_plan_document, normalization_plan_from_document,
@@ -393,6 +394,8 @@ def _search(r, raw_folds, data, *, release_type=ActualEquivalenceSearchRelease,c
 class _NativeNumericEvaluator:
     """Shared nonportable process owner. Concrete subtypes wire native-only
     codecs, relay/permit types, child entrypoint, source intake and claim."""
+    _bundle_intake_diagnostics = False
+
     def _init_state(self,registry,state_dir,authority,approved_publisher_host,enable_actual,test_transport):
         _need(not hasattr(self,"_owner"),"already_initialized")
         self._authority = authority
@@ -436,6 +439,8 @@ class _NativeNumericEvaluator:
             self._check()
             if self._pipe.poll(min(.05,max(0,self._deadline-monotonic()))):
                 raw = self._pipe.recv_bytes(limit)
+                if self._bundle_intake_diagnostics and self._state == "acquiring":
+                    receive_intake_frame(raw)
                 _need(raw != b"native-rejected", "child_rejected")
                 self._check()
                 return raw
@@ -496,8 +501,10 @@ class _NativeNumericEvaluator:
                 self._release_pin = receipt.receipt_sha256
                 self._state = "awaiting_claim"
                 return result
-            except Exception:
+            except Exception as exc:
                 self.close()
+                if self._bundle_intake_diagnostics:
+                    raise BundleIntakeRejected(public_intake_reason(exc)) from None
                 raise ActualEquivalenceRejected("equivalence_actual_acquisition_failed") from None
 
     def verify_returned_release(self, release):

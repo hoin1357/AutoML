@@ -19,6 +19,7 @@ import stat
 import psutil
 
 from ._artifact_io import require_plain
+from .native_admission_intent import native_intent_available, native_intent_keys
 from .assessment_host import AssessmentHostRegistry
 from .contracts.common import canonical_sha256
 from .source_intake_reservation import ApprovedSource
@@ -114,16 +115,12 @@ class EquivalenceAdmissionRuntime:
     def _check_location(self,db):
         _need(db.execute('SELECT private_root FROM eq13_location').fetchall()==[(str(_private(self.private_root)),)])
 
+    @staticmethod
+    def _keys(card):
+        return native_intent_keys(card.source)
+
     def _available(self, card, db):
-        keys = sorted(card.source._keys())
-        slots = ','.join('?' for _ in keys)
-        if db.execute('SELECT 1 FROM eq13_aliases WHERE key IN ('+slots+')',keys).fetchone():
-            return False
-        for ledger in self.registry._ledgers():
-            with ledger._transaction(False) as ld:
-                if ld.execute('SELECT 1 FROM aliases WHERE key IN ('+slots+')',keys).fetchone():
-                    return False
-        return True
+        return native_intent_available(self.registry,db,self._keys(card))
 
     def cards(self):
         with self.registry._transaction(False) as db:
@@ -185,7 +182,7 @@ class EquivalenceAdmissionRuntime:
             _need(not any(r[1] in ACTIVE for r in self._rows(db)) and self._available(card,db))
             db.execute('INSERT INTO eq13_runs VALUES (?,?,?,\'planning\',0,0,?,?)',
                 (ident,card.source.binding_sha256,card.expected_planning_sha256,os.getpid(),psutil.Process().create_time()))
-            db.executemany('INSERT INTO eq13_aliases VALUES (?,?)',((k,ident) for k in sorted(card.source._keys())))
+            db.executemany('INSERT INTO eq13_aliases VALUES (?,?)',((k,ident) for k in self._keys(card)))
         try:
             folder=Path(storage)/ident
             (self.private_root/ident).mkdir(mode=0o700)

@@ -6,13 +6,14 @@ import type {ResearchMode} from './api'
 
 export type CombinedSourceCard={
   handle:string,name:string,message:string,research_mode:ResearchMode,fixture_only:boolean,
-  model:string,effort:string,max_calls:number,max_seconds:number,available:boolean
+  model:string,effort:string,max_calls:number,max_seconds:number,available:boolean,source_kind?:'bundle'|'equivalence'
 }
 type AdmissionStatus={
   id:string,status:'planning'|'acquiring'|'staging'|'started'|'deferred'|'failed'|'cancelled'|'reported',
   reason:string|null,reason_message?:string,calls_consumed:number,cancel_requested:boolean,project_id:string|null
 }
-type SourceKind='combined'|'archive'|'equivalence'|'bundle'
+type SourceKind='combined'|'archive'|'equivalence'|'bundle'|'native-loop'
+const loopScope='각 실험은 연구 역할이 제안하고, 앱은 같은 개발 폴드에서 모델과 기준선을 측정합니다. 어떤 후보를 동결하거나 보고할지는 역할이 정합니다.'
 const bundleScope='사실표의 각 행에 같은 판본의 정적 참조표를 결합합니다. 보고서에서 동결 모델이 실제 선택한 참조표 특성을 확인하세요.'
 const tupleScope='전체 예측 입력 튜플이 겹치지 않는 분할입니다. 개체·시간·통계적 독립성을 입증하지 않습니다.'
 const archiveScope='기록된 같은 기간의 수치 관계를 회고적으로 검증합니다. 미래 예측이나 실시간 특성 이용 가능성을 확인하지 않습니다.'
@@ -33,10 +34,10 @@ export function combinedStartBody(source:CombinedSourceCard){
 }
 export function CombinedCardList({cards,disabled,select,kind='combined'}:{cards:CombinedSourceCard[],disabled:boolean,select:(c:CombinedSourceCard)=>void,kind?:SourceKind}){
   return <div className="combined-entry">
-    <h3><Table2 aria-hidden/>{kind==='bundle'?'승인된 정적 참조표 결합 연구':kind==='equivalence'?'승인된 예측 입력 튜플 연구':kind==='archive'?'승인된 회고적 시계열 원본':'승인된 공개 원본에서 시작'}</h3>
-    <p>{kind==='bundle'?bundleScope:kind==='equivalence'?tupleScope:kind==='archive'?archiveScope:'전체 원본은 평가자만 취득해 개발 자료와 독립평가 자료로 분리합니다.'}</p>
+    <h3><Table2 aria-hidden/>{kind==='native-loop'?'승인된 반복 탐색 연구':kind==='bundle'?'승인된 정적 참조표 결합 연구':kind==='equivalence'?'승인된 예측 입력 튜플 연구':kind==='archive'?'승인된 회고적 시계열 원본':'승인된 공개 원본에서 시작'}</h3>
+    <p>{kind==='native-loop'?loopScope:kind==='bundle'?bundleScope:kind==='equivalence'?tupleScope:kind==='archive'?archiveScope:'전체 원본은 평가자만 취득해 개발 자료와 독립평가 자료로 분리합니다.'}</p>
     {cards.map(card=><div className="combined-card" key={card.handle}>
-      <div><strong>{card.name}</strong><small>{card.fixture_only?'합성 검증용 · 실제 데이터 아님':'승인된 원본'}</small></div>
+      <div><strong>{card.name}</strong>{kind==='native-loop'&&<small>{card.source_kind==='bundle'?'정적 참조표 결합':'전체 입력 튜플 분리'} · 반복 탐색 v2</small>}<small>{card.fixture_only?'합성 검증용 · 실제 데이터 아님':'승인된 원본'}</small></div>
       <button type="button" className="soft" disabled={disabled||!card.available} onClick={()=>select(card)}>
         {card.available?'연구 범위 확인':'접수 권한 사용됨'}
       </button>
@@ -84,7 +85,7 @@ export function CombinedEntry({disabled,onProject,kind='combined'}:{disabled:boo
         const value=await api<AdmissionStatus>(admissionRoute+admissionId)
         if(stopped)return
         failures=0;setFailure('');setAdmission(value)
-        if((value.status==='started'||(kind==='bundle'&&value.status==='reported'))&&value.project_id&&/^[a-f0-9]{32}$/.test(value.project_id)){
+        if((value.status==='started'||((kind==='bundle'||kind==='native-loop')&&value.status==='reported'))&&value.project_id&&/^[a-f0-9]{32}$/.test(value.project_id)){
           sessionStorage.removeItem(storageKey);setAdmissionId('');onProjectRef.current(value.project_id);return
         }
         if(liveAdmission(value))timer=setTimeout(poll,700)
@@ -130,7 +131,7 @@ export function CombinedEntry({disabled,onProject,kind='combined'}:{disabled:boo
     {!!cards.length&&<CombinedCardList kind={kind} cards={cards} disabled={disabled||busy||!!admissionId}
       select={card=>{setSelected(card);setConsent(false);setFailure('')}}/>}
     {(admission||admissionId)&&<section className="well combined-progress" aria-live="polite">
-      <strong>{admission&&((kind==='bundle'||kind==='equivalence')&&admission.status==='deferred'?'연구 역할이 보류했습니다. 사용한 접수는 다시 열지 않습니다.':(kind==='bundle'||kind==='equivalence')&&admission.status==='staging'?'같은 동결 계획 안에서 상담·연구·검증을 진행하고 있어요.':statusText[admission.status])||'승인된 접수 상태를 확인하고 있어요.'}</strong>
+      <strong>{admission&&((kind==='bundle'||kind==='equivalence'||kind==='native-loop')&&admission.status==='deferred'?'연구 역할이 보류했습니다. 사용한 접수는 다시 열지 않습니다.':(kind==='bundle'||kind==='equivalence'||kind==='native-loop')&&admission.status==='staging'?'같은 동결 계획 안에서 상담·연구·검증을 진행하고 있어요.':statusText[admission.status])||'승인된 접수 상태를 확인하고 있어요.'}</strong>
       <AdmissionReason admission={admission}/>
       {!!admissionId&&<div className="row wrap"><LoaderCircle className="spin"/>
         <button type="button" className="soft" disabled={busy||!!admission?.cancel_requested} onClick={cancel}>
@@ -144,7 +145,8 @@ export function CombinedEntry({disabled,onProject,kind='combined'}:{disabled:boo
         <small>{selected.model} · {effortName(selected.effort)} · 최대 {selected.max_calls}회 / {Math.floor(selected.max_seconds/60)}분</small>
         {selected.fixture_only&&<p>이 카드는 합성 검증용입니다. 실제 데이터 평가로 집계되지 않아요.</p>}
       </div>
-      {kind!=='combined'&&<p className="well">{kind==='bundle'?bundleScope:kind==='equivalence'?tupleScope:archiveScope}</p>}
+      {kind!=='combined'&&<p className="well">{kind==='native-loop'?loopScope:kind==='bundle'?bundleScope:kind==='equivalence'?tupleScope:archiveScope}</p>}
+      {kind==='native-loop'&&<p>{selected.source_kind==='bundle'?bundleScope:tupleScope}</p>}
       <p>앱은 자료 설명으로 먼저 계획을 확정합니다. 전체 원본은 평가자만 취득하며 독립평가용 자료는 모델 설계 역할에 보내지 않아요.</p>
       <label className="row"><input type="checkbox" checked={consent} disabled={busy} onChange={e=>setConsent(e.target.checked)}/>
         표시된 연구 범위로 접수하는 데 동의합니다.</label>

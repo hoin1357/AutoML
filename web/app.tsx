@@ -1,3 +1,4 @@
+import {NativeTrials} from './native-trials'
 import {useState,useEffect,useRef,type ReactNode} from 'react'
 import {createRoot} from 'react-dom/client'
 import {Activity,ArrowDownToLine,ArrowUpRight,Check,ChevronRight,CircleHelp,FileCheck2,FileDown,
@@ -172,6 +173,7 @@ function Results({job,reload,desktop,recovery}:{job:Project,reload:()=>void,desk
     {score?.score!=null&&<div className="scores"><div>{fixture?'합성 평가':'최종 독립 평가'} · {metric(score.primary_metric)}<b>{nice(score.score)}</b></div>
       {score.baseline_score!=null&&<div>같은 조건의 비교 규칙<b>{nice(score.baseline_score)}</b></div>}
       {reduction!=null&&Math.abs(reduction)>=0.05&&<div>규칙 대비 {reduction>0?'감소':'증가'}<b className={reduction>0?'gain':''}>{Math.abs(reduction).toFixed(1)}%</b></div>}</div>}
+    {job.native_loop_version==='studio-native-research-loop.v2'&&<NativeTrials rows={job.native_experiments||[]}/>}
     {bundle&&job.assessment_verified&&<p className="well">{job.lookup_feature_selected?'동결 모델의 참조표 입력: '+job.selected_features?.filter(x=>x.source==='lookup').map(x=>x.feature+' ('+x.member+' / '+x.column+')').join(', '):'결합은 수행했지만 동결 모델은 사실표의 특성만 사용합니다.'}</p>}
     {job.assessment_source_kind==='full-predictor-equivalence'&&<p className="well">전체 입력 튜플이 겹치지 않는 평가입니다. 개체·시간·통계적 독립성을 입증하지 않습니다.</p>}
     {job.assessment_source_kind==='retrospective-archive-derived'&&
@@ -306,7 +308,7 @@ function Workspace({job,reload,apply,retry,desktop}:{job:Project,reload:()=>void
   <div className="working">
     <div className="mainpane">{tab==='report'?<Results job={job} reload={reload} desktop={desktop} recovery={recovery}/>:tab==='trials'?<Experiments job={job}/>:<>
       <div className="scroll"><div className="thread">
-        {(job.study_mode==='full_predictor_tuple_equivalence'||job.study_mode==='static_lookup_bundle')?<section className="well">
+        {(job.study_mode==='full_predictor_tuple_equivalence'||job.study_mode==='static_lookup_bundle'||job.study_mode==='native_research_loop')?<section className="well">
           <strong>{job.filename}</strong><p>원본 행은 평가자가 보관합니다. 앱의 승인된 입력 설명만 표시합니다.</p>
           {job.status==='research_stopped'&&<p>연구 역할이 {job.assessment_status==='reported'?'개발 결과 보고를 선택':'진행을 보류'}했습니다. 검증된 최종 보고서나 저장 모델 예측은 없습니다.</p>}
         </section>:<FileInfo profile={job.source_profile??{...job.profile,filename:job.filename}}/>}
@@ -548,7 +550,7 @@ function App(){
               <button disabled={busy||picker.busy} onClick={()=>choose()}><Table2/>예시 자료로 시작<ChevronRight/></button></div>
           </ProjectEntry>
           {!!conn&&<><CombinedEntry disabled={busy||picker.busy||!!profile} onProject={load}/>
-            <CombinedEntry kind="archive" disabled={busy||picker.busy||!!profile} onProject={load}/><CombinedEntry kind="equivalence" disabled={busy||picker.busy||!!profile} onProject={load}/><CombinedEntry kind="bundle" disabled={busy||picker.busy||!!profile} onProject={load}/></>}
+            <CombinedEntry kind="archive" disabled={busy||picker.busy||!!profile} onProject={load}/><CombinedEntry kind="equivalence" disabled={busy||picker.busy||!!profile} onProject={load}/><CombinedEntry kind="bundle" disabled={busy||picker.busy||!!profile} onProject={load}/><CombinedEntry kind="native-loop" disabled={busy||picker.busy||!!profile} onProject={load}/></>}
           {(drag||picker.drag)&&<div className="drop">파일이나 폴더를 여기에 놓으세요</div>}
         </div>
         {!inspectionOnly&&<div className="hintbottom">이 PC에 프로젝트가 저장되고, 상담과 연구에 연결한 AI 계정이 사용돼요.</div>}

@@ -15,6 +15,7 @@ import re
 
 from harness.contracts.common import canonical_sha256
 from . import declarative_bundle_join as mechanics
+from .bundle_intake_diagnostics import BundleExactRejected, BundleIntakeRejected, intake_step, materialization_reason
 from .declarative_bundle_custody import BundleMemberIdentity, _CanonicalHash
 from .declarative_bundle_plan import bind_bundle_members
 from .declarative_bundle_native_metadata import project_bundle_origins
@@ -23,10 +24,6 @@ from .declarative_equivalence_nested import EquivalenceNestedPartitions, build_n
 from .declarative_equivalence_partition import EquivalencePartitions, derive_equivalence_partitions
 from .declarative_equivalence_plan import describe_equivalence_feature_scope, validate_equivalence_plan
 from .declarative_limits import MAX_DATA_BYTES, MAX_EXPANDED_CELLS
-
-
-class BundleExactRejected(ValueError):
-    """Fixed category only. Never send source or parser details to a role."""
 
 
 def _need(value, code):
@@ -47,7 +44,8 @@ def _checked(binding, expected):
     # A digest is not authority. A native child separately replays the original
     # wires before invoking this kernel; a prediction host verifies publication.
     from harness.broker.dot_bundle_native_transport import BundleNativeBinding
-    _need(type(binding) is BundleNativeBinding and _pin(expected) and binding.binding_sha256 == expected,
+    from harness.broker.dot_native_loop_transport import BundleLoopBinding
+    _need(type(binding) in (BundleNativeBinding,BundleLoopBinding) and _pin(expected) and binding.binding_sha256 == expected,
           "bundle_native_binding")
     d, plan, flat, desc = (binding.bundle_descriptor, binding.join_plan,
                            binding.publisher_descriptor, binding.descriptor)
@@ -171,20 +169,25 @@ def materialize_bundle_exact(raw_archive, *, binding, expected_binding_sha256, i
     durably record identities as they become known. No old fixture outer
     split: the SAME pre-body lexical tuple set controls all three stages.
     """
+    stage = "bundle_metadata"
     try:
         d, plan, lock = _checked(binding, expected_binding_sha256)
         def record(hashes):
             if observe is not None:
-                observe(hashes)
+                with intake_step("bundle_ledger_observe"):
+                    observe(hashes)
         archive_pin = _bytes(raw_archive)
         record({archive_pin})
         names = lock.member_names
+        stage = "bundle_zip_envelope"
         z = extract_bundle_zip(raw_archive, fact_member=names[0], lookup_members=names[1:],
                                ignored_members=ignored_members)
         record(set(z.member_sha256.values()))
+        stage = "bundle_declared_members"
         admission, steps, raw_join_pin = bind_bundle_members(d, plan, z.member_sha256,
             expected_prebody_sha256=lock.prebody_sha256)
         compiled = mechanics._compile(admission, steps)
+        stage = "bundle_member_csv"
         identities = []
         budget = [MAX_EXPANDED_CELLS]
         for member in (compiled.fact, *(s.member for s in compiled.steps)):
@@ -193,6 +196,7 @@ def materialize_bundle_exact(raw_archive, *, binding, expected_binding_sha256, i
             record({ident.normalized_sha256, ident.normalized_lf_sha256})
         members = tuple(identities)
         _need(len({m.normalized_sha256 for m in members}) == len(members), "bundle_member_overlap")
+        stage = "bundle_join"
         joined = mechanics.apply_bundle_join(admission, steps, z.members, expected_join_sha256=raw_join_pin)
         record({joined.receipt.output_sha256})
         joined_lf = _observe_population_lf(joined.csv_bytes, joined.receipt.output_sha256, record)
@@ -200,6 +204,7 @@ def materialize_bundle_exact(raw_archive, *, binding, expected_binding_sha256, i
         _need(compiled.header == tuple(c.name for c in flat.columns) and
               z.archive_sha256 == archive_pin, "bundle_derived_schema")
         desc, outer_plan, inner_plan = binding.descriptor, binding.outer_plan, binding.inner_plan
+        stage = "bundle_partition"
         outer = derive_equivalence_partitions(joined.csv_bytes, outer_plan, publisher_descriptor=flat,
             descriptor=desc, expected_source_sha256=joined.receipt.output_sha256,
             expected_plan_sha256=outer_plan.plan_sha256, expected_descriptor_sha256=desc.descriptor_sha256,
@@ -217,11 +222,12 @@ def materialize_bundle_exact(raw_archive, *, binding, expected_binding_sha256, i
         confirm_lf = _observe_population_lf(nested.confirmation_csv, n.confirmation_sha256, record)
         _need(joined.receipt.fact_rows == o.full_rows == n.search_rows+n.confirmation_rows+o.holdout_rows,
               "bundle_population")
+        stage = "bundle_join"
         contract = _prediction_contract(binding, d, plan, lock, members, archive_pin)
         return _PrivateMaterialization(joined.csv_bytes, outer, nested, members, joined.receipt, archive_pin, contract,
                                        (joined_lf, dev_lf, search_lf, confirm_lf, final_lf))
-    except Exception:
-        raise BundleExactRejected("bundle_exact_materialization") from None
+    except Exception as exc:
+        raise BundleIntakeRejected(materialization_reason(exc, stage)) from None
 
 
 def predict_bundle_features(raw_archive, *, binding, expected_binding_sha256, prediction_contract,

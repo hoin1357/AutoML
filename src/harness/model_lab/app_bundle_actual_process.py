@@ -16,6 +16,7 @@ from harness.evaluator_reservation import LedgerState
 from harness.source_intake_reservation import ApprovedSource
 from . import app_equivalence_actual_process as common
 from . import declarative_bundle_actual_frozen as frozen
+from .bundle_intake_diagnostics import intake_rejection_frame, intake_step
 from .app_evaluator_process import _write_once, _harden_child, _open_registry
 from .declarative_bundle_plan import validate_bundle_feature_selection
 from .declarative_limits import MAX_DATA_BYTES
@@ -103,39 +104,44 @@ def _acquire(pipe,deadline,mode,source,relay_binding,low,ignored,reg,intake,root
     from .declarative_bundle_actual_registry import reserve_bundle_source
     from . import declarative_bundle_actual_custody as custody
     from .declarative_bundle_actual_materialize import materialize_bundle_exact
-    key=secrets.token_bytes(32)
-    verify_vault_available(key)
-    _preflight_destination(root)
+    with intake_step("bundle_vault"):
+        key=secrets.token_bytes(32)
+        verify_vault_available(key)
+        _preflight_destination(root)
     common._live(deadline)
-    attempt=reserve_bundle_source(reg,low)
+    with intake_step("bundle_ledger_reserve"):
+        attempt=reserve_bundle_source(reg,low)
     try:
         pipe.send_bytes(b"intake-reserved")
         _need(common._recv(pipe,32,deadline)==b"fetch")
-        if mode==common._TEST:
-            raw,locator=common._recv(pipe,MAX_DATA_BYTES,deadline),source.locator
-        else:
-            _need(mode==common._ACTUAL and source.locator.startswith("https://"))
-            raw,locator=_fetch_exact(source.locator,deadline_monotonic=deadline)
-        _need(locator==source.locator,"source")
+        with intake_step("bundle_fetch"):
+            if mode==common._TEST:
+                raw,locator=common._recv(pipe,MAX_DATA_BYTES,deadline),source.locator
+            else:
+                _need(mode==common._ACTUAL and source.locator.startswith("https://"))
+                raw,locator=_fetch_exact(source.locator,deadline_monotonic=deadline)
+            _need(locator==source.locator,"source")
         common._live(deadline)
         def observe(hashes):
             common._live(deadline)
             custody.observe_bundle_content(intake,low,attempt,hashes)
         result=materialize_bundle_exact(raw,binding=relay_binding,expected_binding_sha256=relay_binding.binding_sha256,
                                         ignored_members=ignored,observe=observe)
-        sealed=seal_source(raw_bytes=raw,normalized_bytes=result.joined_csv,key=key,
-                           source_binding_sha256=source.binding_sha256,intake_attempt_id=attempt)
-        _need(sealed.raw_sha256==result.archive_sha256 and sealed.normalized_sha256==result.join.output_sha256)
-        _store_sealed(root/"source.sealed",sealed.artifact)
-        del key
+        with intake_step("bundle_vault"):
+            sealed=seal_source(raw_bytes=raw,normalized_bytes=result.joined_csv,key=key,
+                               source_binding_sha256=source.binding_sha256,intake_attempt_id=attempt)
+            _need(sealed.raw_sha256==result.archive_sha256 and sealed.normalized_sha256==result.join.output_sha256)
+            _store_sealed(root/"source.sealed",sealed.artifact)
+            del key
         common._live(deadline)
-        r=custody.commit_bundle(intake,low,attempt,retrieved_locator=locator,raw_sha256=sealed.raw_sha256,
-            normalized_sha256=sealed.normalized_sha256,custody_artifact_sha256=sealed.custody_artifact_sha256,
-            outer=result.outer.derivation,nested=result.nested.receipt,members=result.members,join=result.join,
-            population_lf_sha256=result.population_lf_sha256,
-            prediction_contract_sha256=result.prediction_contract.contract_sha256)
-        _need(custody.verify_bundle_receipt(intake,r)==r.receipt_sha256,"intake")
-        _write_once(root/"source_receipt.json",custody.bundle_source_receipt_json(r))
+        with intake_step("bundle_ledger_commit"):
+            r=custody.commit_bundle(intake,low,attempt,retrieved_locator=locator,raw_sha256=sealed.raw_sha256,
+                normalized_sha256=sealed.normalized_sha256,custody_artifact_sha256=sealed.custody_artifact_sha256,
+                outer=result.outer.derivation,nested=result.nested.receipt,members=result.members,join=result.join,
+                population_lf_sha256=result.population_lf_sha256,
+                prediction_contract_sha256=result.prediction_contract.contract_sha256)
+            _need(custody.verify_bundle_receipt(intake,r)==r.receipt_sha256,"intake")
+            _write_once(root/"source_receipt.json",custody.bundle_source_receipt_json(r))
         base = (r,result.nested.search_view,(result.nested.confirmation_csv,result.outer.holdout_csv))
         if extract_refs:
             # Retain only exact approved static lookup bytes in the original
@@ -178,11 +184,12 @@ def _child(pipe):
                                                ignored_members=ignored)
         _write_once(root/"planning.json",b.to_bytes())
         r,view,held,lookup_snapshot=_acquire(pipe,deadline,mode,s,b,low,ignored,reg,intake,root,extract_refs=True)
-        pipe.send_bytes(bundle_source_receipt_json(r))
-        _need(common._recv(pipe,32,deadline)==b"search")
-        with bundle_search_release_guard(reg,r):
-            pipe.send_bytes(json_bytes([asdict(fold) for fold in view.folds]))
-            pipe.send_bytes(view.search_csv)
+        with intake_step("bundle_search_release"):
+            pipe.send_bytes(bundle_source_receipt_json(r))
+            _need(common._recv(pipe,32,deadline)==b"search")
+            with bundle_search_release_guard(reg,r):
+                pipe.send_bytes(json_bytes([asdict(fold) for fold in view.folds]))
+                pipe.send_bytes(view.search_csv)
         del view
         ref=_llm_json.loads(common._recv(pipe,2048,deadline))
         a=_claim(reg,ref,b,r,mode)
@@ -202,13 +209,14 @@ def _child(pipe):
             prev,artifact=common._run_numeric_phase(pipe,deadline,mode,phase,data,artifact,r,b,a,ledger,root,prev,
                           _check_manifest,_frozen,frozen.score_actual_frozen,ActualBundleMeasurement,_parse_measurement,
                           on_committed=retain_lookup_after_final if phase=="final" else None)
-    except BaseException:
-        try: pipe.send_bytes(b"native-rejected")
+    except BaseException as exc:
+        try: pipe.send_bytes(intake_rejection_frame(exc))
         except (EOFError,OSError): pass
     finally: pipe.close()
 
 
 class ActualBundleEvaluator(common._NativeNumericEvaluator):
+    _bundle_intake_diagnostics=True
     _planning_calls=3
     _commit_for=staticmethod(_commit_for)
     _child_entry=staticmethod(_child)

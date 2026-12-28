@@ -272,7 +272,9 @@ def _rows(raw, member, budget):
                          "invalid_csv")
                 yield row
             _require(count > 0, "empty_member")
-        except (csv.Error, UnicodeError):
+        except UnicodeError:
+            raise BundleJoinError("csv_encoding") from None
+        except csv.Error:
             raise BundleJoinError("invalid_csv") from None
 
 

@@ -25,7 +25,15 @@ export type Summary = {id:string, name:string, created:number, status:string}
 type Result = {status?:string, primary_metric?:string, score?:number, baseline_score?:number}
 type Stage = {status:string, evaluation_status?:string, turns?:number, screen_attempts?:number, candidate_attempts?:number}
 export type AssessmentCard = {generation:string,turn:number,card_sha256:string,kind:'scope_offer'|'question',text:string}
+export type NativeTrial = {
+  number:number,candidate_id:string|null,status:'measured'|'failed'|'duplicate',technical_error:string|null,
+  metric_id:string,rule_id:string,model_score:number|null,baseline_score:number|null,role_selected:boolean,
+  feature_origins?:{feature:string,source:'fact'|'lookup',member:string,column:string}[],
+  seed:number,recipe:{estimator_id:string|null,objective:string|null,feature_cols:string[],params:Record<string,unknown>,preprocessing:unknown}
+}
 export type Project = Summary & {
+  native_loop_version?:string,native_experiments?:NativeTrial[],
+
   study_mode?:string, assessment_status?:string, development_report_verified?:boolean, development_action?:DevelopmentAction,
   assessment_source_kind?:'combined-source-derived'|'separate-publisher-holdout'|'temporal-publisher-separated'|'retrospective-archive-derived'|'full-predictor-equivalence'|'static-lookup-bundle', retained_reference_available?:boolean,lookup_feature_selected?:boolean,selected_features?:{feature:string,source:'fact'|'lookup',member:string,column:string}[], claim_scope?:'retrospective_same_period_archive'|'unseen_full_predictor_tuples_only'|'static_bundle_unseen_full_predictor_tuples_only', assessment_source_rows?:{full:number,development:number,outer_holdout:number},
   assessment_mode?:boolean, assessment_card?:AssessmentCard|null, assessment_verified?:boolean, fixture_only?:boolean, synthetic?:boolean, official_evaluation?:boolean, fixture_prediction_available?:boolean, assessment_prediction_available?:boolean, assessment_result?:{metric_id:string,rows:number,score:number,baseline_score?:number|null,passed:boolean|null}, report_formats?:string[],

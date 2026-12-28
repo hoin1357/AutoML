@@ -93,7 +93,8 @@ class BundleIntakeBinding:
     @classmethod
     def from_planning(cls, source, proof, *, member_aliases, ignored_members=()):
         from harness.broker.dot_bundle_native_transport import BundleNativeBinding
-        _need(type(source) is ApprovedSource and type(proof) is BundleNativeBinding and type(member_aliases) is dict)
+        from harness.broker.dot_native_loop_transport import BundleLoopBinding
+        _need(type(source) is ApprovedSource and type(proof) in (BundleNativeBinding,BundleLoopBinding) and type(member_aliases) is dict)
         d, p = proof.bundle_descriptor, proof.join_plan
         lock = prepare_bundle_join(d,p)
         members = (d.fact,*(next(m for m in d.lookups if m.member == j.lookup_member) for j in p.joins))
