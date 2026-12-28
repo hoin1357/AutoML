@@ -317,12 +317,30 @@ def prepare_library_checkpoint(request_path, *, staging_directory, pin, prior_cu
                   'Independent score evidence changed after preparation; do not dispatch.')
             score_review.verify_current_run(expected_binding_sha256=expected_binding_sha256)
     elif native_host_review is not None:
-        from .recovery_host_review import NativeHostReviewContext
-        _need(type(native_host_review) is NativeHostReviewContext and reviewed_transition is None
+        if event.phase=='closed':
+            from .recovery_host_closed_review import NativeHostClosedReviewContext
+            expected_review=NativeHostClosedReviewContext
+        elif event.phase=='completed':
+            from .recovery_host_completion_review import NativeHostCompletionReviewContext
+            expected_review=NativeHostCompletionReviewContext
+        else:
+            from .recovery_host_review import NativeHostReviewContext
+            expected_review=NativeHostReviewContext
+        _need(type(native_host_review) is expected_review and reviewed_transition is None
               and score_review is None and fixture_source is None,
-              'Native non-score CAS requires original app review.')
+              'Native non-score CAS requires the exact phase-specific original app review.')
+        if event.phase=='completed':
+            # Original app currently cannot authenticate a real serving-process
+            # restart and original submitted prediction evidence independently.
+            # Typed archive review is therefore fixture-only until native
+            # evidence is available. Never infer a real completion from a zip.
+            fixture=_fixture_only_source(native_host_review.source)
+            _need((event.family,event.source_binding_sha256)==(fixture.family,fixture.binding_sha256),
+                  'Native completion proof is currently invented-fixture-only.')
         verified = native_host_review.verify(claim,binding=binding,expected_binding_sha256=expected_binding_sha256,
                                             manifest=manifest,prior=prior)
+        _need(type(verified) is ReviewedTransition)
+        verified.verify(event)
 
         def recheck():
             verify_write_scope(pin,prior,creation_result=creation_result,metadata=native_metadata,
@@ -330,12 +348,16 @@ def prepare_library_checkpoint(request_path, *, staging_directory, pin, prior_cu
             _need(native_host_review.verify(claim,binding=binding,expected_binding_sha256=expected_binding_sha256,
                                             manifest=manifest,prior=prior)==verified,
                   'Independent native evidence changed after preparation; do not dispatch.')
-            native_host_review.verify_current_run(expected_binding_sha256=expected_binding_sha256)
+            if event.phase!='completed':
+                # Closed proof is based on the original still-current terminal
+                # role, not a generic final state or an uncertain failure.
+                native_host_review.verify_current_run(expected_binding_sha256=expected_binding_sha256)
     else:
         # The historical ReviewedTransition shortcut is not live evidence.
         # Allow it only for the explicitly pinned synthetic namespace that
-        # the actual evaluator itself rejects. No live closed/completed path
-        # until an independent terminal/archive proof can be enforced here.
+        # the actual evaluator itself rejects. A live closed transition needs
+        # the independent original terminal-role context, never this shortcut;
+        # live completed remains unsupported without authenticated proof.
         _need(type(reviewed_transition) is ReviewedTransition and score_review is None)
         _fixture_only_source(fixture_source)
         _need((event.family,event.source_binding_sha256)==(fixture_source.family,fixture_source.binding_sha256),

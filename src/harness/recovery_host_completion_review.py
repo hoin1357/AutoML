@@ -1,0 +1,302 @@
+"""Read-only terminal completion review for the original marked native app.
+
+No request-supplied digest, new prediction, score, source access, archive
+creation, connector write or journal append is performed here. Completion
+requires exact app-owned published evidence, independent new-input and serving
+restart evidence, and independently verified private archive residency.
+
+The existing application does not persist a verifiable binding of a submitted
+flat prediction input to its stored output (bundle stores derived ZIP and
+projection digests, not the original new-fact request). Nor does it expose a
+trusted serving-process exit/start and request/response witness API. Merely
+changing boot IDs or re-creating a Python runtime is not a genuine restart.
+Consequently this implementation deliberately admits only the explicitly
+invented fixture observation port. Actual completion remains unsupported
+until independent, authenticated host evidence of those events is available.
+"""
+from __future__ import annotations
+
+from dataclasses import asdict,dataclass
+import io
+import os
+from pathlib import Path
+import sqlite3
+import stat
+from zipfile import ZipFile,BadZipFile,ZIP_DEFLATED,ZipInfo
+
+from .native_loop_admission_runtime import NativeLoopAdmissionRuntime,_frozen_card,_kind
+from .recovery_archive_connector_review import PrivateArchivePin,PrivateArchiveScopeEvidence,verify_archive_connector_readback
+from .recovery_checkpoint_mailbox import ClaimedCheckpoint,_directory
+from .recovery_epoch_guard import RecoveryEpochBinding,RecoveryEpochManifest,_need,_id,_digest
+from .recovery_epoch_journal import RecoveryCheckpointJournal,_canonical,_hash,_fixture_only_source
+from .recovery_library_operator import ReviewedTransition,LibraryReadback
+from .recovery_publication_backup import ArchivedPublication,PreRestartObservation,_csv
+from .recovery_runtime_gate import NativeLoopRecoveryConfig,reviewed_card_sha256,reviewed_source_intent_sha256
+from .studio_native_loop_publication import NativeLoopPublication
+
+
+class CompletionEvidenceUnsupported(ValueError):
+    """No authenticated native process/request witness currently available."""
+
+
+@dataclass(frozen=True,slots=True,repr=False)
+class InventedHostCompletionObservation:
+    """Explicit synthetic-test host transcript, not a real process attestation.
+
+    Supplied by the fixture host which observed exactly one fresh label-free
+    input and recorded the original returned prediction before re-opening the
+    app. Neither a caller-supplied boot ID nor this type can prove production
+    process restart or genuine freshness. Actual-source callers are refused.
+    """
+    before:PreRestartObservation
+    before_sha256:str
+    new_input:bytes
+    prediction_ids_before:tuple[str,...]
+    returned_prediction_id:str
+    returned_rows:int
+    new_boot_id:str
+    restart_proof_sha256:str
+
+    def __post_init__(self):
+        b=self.before
+        _need(type(b) is PreRestartObservation and b.synthetic is True
+              and b.sha256==_digest(self.before_sha256) and type(self.new_input) is bytes
+              and 0<len(self.new_input)<=70_000_000 and _hash(self.new_input)==b.prediction_input_sha256)
+        _need(type(self.prediction_ids_before) is tuple and len(self.prediction_ids_before)<=50000
+              and all(_id(p) for p in self.prediction_ids_before)
+              and len(set(self.prediction_ids_before))==len(self.prediction_ids_before)
+              and _id(self.returned_prediction_id)==b.prediction_id and b.prediction_id not in self.prediction_ids_before
+              and type(self.returned_rows) is int and 0<self.returned_rows<=50000)
+        _need(_id(self.new_boot_id)!=b.boot_id)
+        _digest(self.restart_proof_sha256)
+
+
+@dataclass(frozen=True,slots=True,repr=False)
+class NativeCompletionArchiveEvidence:
+    """Trusted host's original native backup transfer and current scope reader.
+
+    `read_current_metadata` returns an intact fresh native current-head item
+    for this exact pin at each review. `current_private_scope` independently
+    authenticates the separate authorized/current owner-private scope, never
+    derives that from a path. The verifier only reads evidence and rechecks
+    bytes, not re-uploads or repeats connector materialization. Synthetic test
+    hosts use native-shaped invented evidence; no actual activation here.
+    """
+    pin:PrivateArchivePin
+    creation_result:dict
+    materialize_args:dict
+    materialize_result:dict
+    materialized_bytes:bytes
+    installed_xattrs:list
+    installed_path:str
+    scope_evidence:PrivateArchiveScopeEvidence
+    read_current_metadata:object
+    current_private_scope:object
+
+    def __post_init__(self):
+        _need(type(self.pin) is PrivateArchivePin and type(self.scope_evidence) is PrivateArchiveScopeEvidence
+              and callable(self.read_current_metadata) and callable(self.current_private_scope))
+
+    def verify(self,original_bytes):
+        return verify_archive_connector_readback(self.pin,creation_result=self.creation_result,
+                    current_metadata=self.read_current_metadata(self.pin),materialize_args=self.materialize_args,
+                    materialize_result=self.materialize_result,materialized_bytes=self.materialized_bytes,
+                    original_bytes=original_bytes,installed_xattrs=self.installed_xattrs,installed_path=self.installed_path,
+                    scope_evidence=self.scope_evidence,current_private_scope=self.current_private_scope)
+
+
+def _private_archive_bytes(path,expected_size):
+    from .recovery_metadata_snapshot import _plain
+    p=_plain(path)
+    _need(type(expected_size) is int and 0<expected_size<=150_000_000)
+    with os.fdopen(os.open(p,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),'rb') as stream:
+        before=os.fstat(stream.fileno())
+        _need(stat.S_ISREG(before.st_mode) and before.st_uid==os.geteuid() and before.st_nlink==1
+              and not before.st_mode&0o077 and before.st_size==expected_size)
+        raw=stream.read(expected_size+1)
+        after=os.fstat(stream.fileno())
+        _need(len(raw)==after.st_size==expected_size and before.st_ino==after.st_ino and before.st_dev==after.st_dev
+              and before.st_mtime_ns==after.st_mtime_ns and before.st_ctime_ns==after.st_ctime_ns)
+        return raw
+
+
+def _exact_members(raw,expected):
+    # Fixed archive allowlist; never extract a file, open a nested member or
+    # parse a model/receipt supplied by an archive. Match trusted app bytes.
+    with ZipFile(io.BytesIO(raw)) as z:
+        names=z.namelist()
+        _need(len(names)==len(expected) and set(names)==set(expected))
+        for member in z.infolist():
+            want=expected[member.filename]
+            _need(not member.is_dir() and not member.flag_bits&1 and member.file_size==len(want)
+                  and stat.S_IFMT(member.external_attr>>16) in (0,stat.S_IFREG))
+            with z.open(member,'r') as entry:
+                _need(entry.read(len(want)+1)==want)
+    # The existing app writes a fixed, deterministic sorted ZIP of those
+    # app-authenticated bytes. Reject prepended/appended material, arbitrary
+    # ZIP comments, gaps and alternate envelopes that a member-only check
+    # would miss. This is an in-memory verification reference for fixtures,
+    # not another archive file or a new upload.
+    with io.BytesIO() as canonical:
+        with ZipFile(canonical,'w') as z:
+            for name,body in sorted(expected.items()):
+                inf=ZipInfo(name);inf.compress_type=ZIP_DEFLATED;z.writestr(inf,body)
+        _need(canonical.getvalue()==raw,'Archive envelope differs from original allowlisted app serialization.')
+
+
+@dataclass(frozen=True,slots=True,repr=False)
+class NativeHostCompletionReviewContext:
+    """Trusted host-selected project, independent mailbox and terminal review.
+
+    `review` reconstructs the exact terminal digest from original native state
+    and independently verified archive evidence. `verify` additionally binds
+    it to the claimed checkpoint and its previously externally read journal.
+    Both are read-only and can be repeated before dispatch without consuming a
+    one-shot connector operation. The operator still owns durable CAS.
+    """
+    runtime:NativeLoopAdmissionRuntime
+    project_id:str
+    wrapper:object
+    completion_directory:Path
+    archived:ArchivedPublication
+    observation:InventedHostCompletionObservation
+    archive_evidence:NativeCompletionArchiveEvidence
+
+    def __post_init__(self):
+        _need(type(self.runtime) is NativeLoopAdmissionRuntime)
+        _id(self.project_id)
+        object.__setattr__(self,'wrapper',_frozen_card(self.wrapper))
+        if self.wrapper.base.fixture_only is not True:
+            raise CompletionEvidenceUnsupported('Actual completion requires an authenticated original prediction-input and genuine serving-process restart witness; unavailable in the current app.')
+        _fixture_only_source(self.source)
+        _need(type(self.observation) is InventedHostCompletionObservation and type(self.archived) is ArchivedPublication
+              and type(self.archive_evidence) is NativeCompletionArchiveEvidence
+              and self.observation.before.project_id==self.project_id
+              and self.observation.before.source_binding_sha256==self.source.binding_sha256
+              and self.archived.source_binding_sha256==self.source.binding_sha256 and self.archived.synthetic is True)
+        pin=self.archive_evidence.pin
+        _need((pin.source_binding_sha256,pin.archive_sha256,pin.witness_sha256)==
+              (self.source.binding_sha256,self.archived.archive_sha256,self.archived.witness_sha256)
+              and Path(self.archived.path).name==pin.basename)
+        p=Path(self.completion_directory).absolute()
+        _directory(p,create=False)
+        _need(p==p.resolve())
+        object.__setattr__(self,'completion_directory',p)
+
+    @property
+    def source(self): return self.wrapper.base.source
+
+    @property
+    def bundle(self): return _kind(self.wrapper)=='bundle'
+
+    def _verified_prior(self,*,current_version,current_journal,binding,expected_binding_sha256,manifest):
+        rt=self.runtime; c=rt._recovery;j=current_journal
+        _need(type(c) is NativeLoopRecoveryConfig and type(binding) is RecoveryEpochBinding and type(manifest) is RecoveryEpochManifest
+              and type(j) is RecoveryCheckpointJournal and j.schema_version=='recovery-checkpoint-journal.v2'
+              and j==RecoveryCheckpointJournal.read(j.bytes) and c.binding==binding and c.manifest==manifest
+              and c.expected_binding_sha256==_digest(expected_binding_sha256)==binding.sha256==c.expected_store_identity_sha256
+              and type(current_version) is int and current_version>=len(j.events) and current_version==c.initial_version
+              and c.journal==j and rt._journal_for(self.project_id)==j
+              and not rt._cards and not rt._gates and not c.reviewed_cards,
+              'Require exact current independently pinned read-only app snapshot; old launch-enabled runtime is not sufficient.')
+        c.verify_local(rt.registry)
+        prior=j.events[-6:]
+        _need(tuple(e.phase for e in prior)==('source','intake_committed','confirmation','confirmation_committed','final','final_committed')
+              and all((e.family,e.source_binding_sha256)==(self.source.family,self.source.binding_sha256) for e in prior)
+              and prior[0].evidence_sha256==reviewed_source_intent_sha256(self.project_id,self.wrapper)
+              and prior[-1].evidence_sha256==self.observation.before.final_receipt_sha256,
+              'Source already closed/completed, not the current Final, or prior scope differs.')
+        with rt.registry._transaction(False) as db:
+            rt._check_location(db)
+            _need(db.execute('SELECT recovery_binding_sha256 FROM identity').fetchall()==[(binding.sha256,)]
+                  and db.execute('SELECT kind,source,authority,stage,cancelled FROM loop16_runs WHERE id=?',(self.project_id,)).fetchone()==
+                      (_kind(self.wrapper),self.source.binding_sha256,self.wrapper.expected_planning_sha256,'completed',0)
+                  and db.execute('SELECT card_sha256 FROM loop17_reviewed WHERE project_id=?',(self.project_id,)).fetchone()==
+                      (reviewed_card_sha256(self.wrapper),)
+                  and {r[0] for r in db.execute('SELECT key FROM loop16_aliases WHERE id=?',(self.project_id,))}==set(rt._keys(self.wrapper)),
+                  'Original native app run/card is missing, cancelled or differs.')
+        return prior
+
+    def _app_members(self,binding,prior,journal):
+        from .model_lab import app_native_loop_process as proc
+        p=NativeLoopPublication(self.runtime);pid=self.project_id;o=self.observation;b=o.before
+        v=p.read(pid) # original native app validator verifies C/F/ledger and ordered roles
+        r=v['source_receipt']; c,f,m=v['confirmation'],v['final'],v['manifest']
+        _need(v['bundle'] is self.bundle and r.source==self.source and v['binding'].scope==self.wrapper.planning
+              and v['receipt_sha256']==f.receipt_sha256==b.final_receipt_sha256
+              and c.transport_kind==f.transport_kind=='invented_test_transport' and b.synthetic is True
+              and f.artifact_sha256==c.artifact_sha256==_hash(v['model_bytes'])==b.frozen_sha256
+              and m['engine_sha256']==binding.engine_sha256 and prior[1].evidence_sha256==r.receipt_sha256
+              and prior[1].observed_content_sha256==tuple(sorted(r.content_digests))
+              and prior[3].evidence_sha256==c.receipt_sha256)
+        root,plan,receipt,authority,mode=proc._claim_context(p._directory(pid)/'evaluator',self.runtime.registry,pid,bundle=self.bundle)
+        _need(receipt==r and plan==v['binding'] and authority.fixture_only is True)
+        for phase,measurement,index in (('confirmation',c,2),('final',f,4)):
+            grant={k:getattr(measurement,k) for k in proc.flat._GRANT_KEYS}
+            _need(proc._read_review(root,phase,bundle=self.bundle)==(proc._review_manifest(m,bundle=self.bundle),grant)
+                  and prior[index].evidence_sha256==proc.recovery_score_evidence(phase,r,m,grant,authority,bundle=self.bundle))
+        report=p.report(pid,'markdown')[0]; template=p.report(pid,'template')[0]
+        prediction=p.report(pid,b.prediction_id)[0]
+        _need(_hash(report)==b.report_sha256 and _hash(template)==b.input_template_sha256 and _hash(prediction)==b.prediction_sha256)
+        headers=list(_csv(template)); rows=_csv(o.new_input)
+        _need(len(headers)==1 and headers[0] and next(rows,None)==headers[0] and m['target_col'] not in headers[0]
+              and b.prediction_input_sha256==_hash(o.new_input)
+              and b.prediction_input_sha256 not in {h for e in journal.events for h in e.observed_content_sha256})
+        n=0
+        for row in rows:
+            _need(len(row)==len(headers[0]) and n<50000); n+=1
+        _need(n==o.returned_rows)
+        snap=p._snapshot(pid,v)
+        record=snap._record(snap._pred_dir(pid)/(b.prediction_id+'.json'),v)
+        history={rec['id'] for rec in snap._history(pid,v)}
+        _need(record['id']==o.returned_prediction_id and record['final']==f.receipt_sha256
+              and record['model']==f.artifact_sha256 and len(record['predictions'])==n
+              and history==set(o.prediction_ids_before)|{b.prediction_id})
+        files={'artifact.json':v['model_bytes'],'report.md':report}
+        for phase,measurement in (('confirmation',c),('final',f)):
+            raw=_canonical(asdict(measurement)); _need(_hash(raw)==measurement.receipt_sha256)
+            files[phase+'.json']=raw
+        return files
+
+    def review(self,*,current_version,current_journal,binding,expected_binding_sha256,manifest):
+        try:
+            prior=self._verified_prior(current_version=current_version,current_journal=current_journal,binding=binding,
+                                      expected_binding_sha256=expected_binding_sha256,manifest=manifest)
+            files=self._app_members(binding,prior,current_journal)
+            o=self.observation; pin=self.archive_evidence.pin; archived=self.archived
+            witness=dict(schema='publication-restart-witness.v1',prior=asdict(o.before),epoch_binding_sha256=binding.sha256,
+                         history_manifest_sha256=manifest.sha256,checkpoint_sha256=current_journal.sha256,
+                         new_boot_id=o.new_boot_id,restart_proof_sha256=o.restart_proof_sha256,
+                         engine_sha256=binding.engine_sha256,dependency_sha256=binding.dependency_sha256,
+                         members={k:_hash(v) for k,v in files.items()},archival_only=True)
+            files['witness.json']=_canonical(witness)
+            _need(_hash(files['witness.json'])==pin.witness_sha256==archived.witness_sha256)
+            raw=_private_archive_bytes(archived.path,pin.archive_size_bytes)
+            _need(_hash(raw)==pin.archive_sha256==archived.archive_sha256)
+            _exact_members(raw,files)
+            receipt=self.archive_evidence.verify(raw)
+            evidence=_hash(_canonical(dict(schema='reviewed-publication-residency.v1',archive_sha256=pin.archive_sha256,
+                                witness_sha256=pin.witness_sha256,archive_receipt_sha256=receipt.sha256,synthetic=True)))
+            reviewed=ReviewedTransition(self.source.binding_sha256,'completed',evidence)
+            nxt=current_journal.next(manifest=manifest,source=self.source,phase='completed',evidence_sha256=evidence)
+            reviewed.verify(nxt.events[-1])
+            self._verified_prior(current_version=current_version,current_journal=current_journal,binding=binding,
+                                 expected_binding_sha256=expected_binding_sha256,manifest=manifest)
+            return reviewed
+        except CompletionEvidenceUnsupported: raise
+        except (ValueError,OSError,sqlite3.Error,TypeError,AttributeError,IndexError,KeyError,OverflowError,RecursionError,BadZipFile,RuntimeError):
+            raise ValueError('native_host_completion_unverified') from None
+
+    def verify(self,claim,*,binding,expected_binding_sha256,manifest,prior):
+        _need(type(claim) is ClaimedCheckpoint and type(prior) is LibraryReadback
+              and claim.request_path.absolute().parent==self.completion_directory and claim.expected_version==prior.version,
+              'Checkpoint request differs from independently selected completion mailbox.')
+        current=RecoveryCheckpointJournal.read(prior.content)
+        event=RecoveryCheckpointJournal.read(claim.next_journal_bytes).events[-1]
+        _need((event.family,event.source_binding_sha256,event.phase)==(self.source.family,self.source.binding_sha256,'completed'))
+        reviewed=self.review(current_version=prior.version,current_journal=current,binding=binding,
+                             expected_binding_sha256=expected_binding_sha256,manifest=manifest)
+        reviewed.verify(event)
+        _need(claim.next_journal_bytes==current.next(manifest=manifest,source=self.source,phase='completed',
+                                                    evidence_sha256=reviewed.evidence_sha256).bytes)
+        return reviewed

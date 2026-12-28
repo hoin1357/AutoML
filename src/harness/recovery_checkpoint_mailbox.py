@@ -33,6 +33,7 @@ from .source_intake_reservation import ApprovedSource
 
 _REQ = "recovery-checkpoint-request.v1"
 _SCORE_REQ = "recovery-score-checkpoint-request.v2"
+_NATIVE_REQ = "recovery-native-checkpoint-request.v3"
 _ACK = "recovery-checkpoint-readback.v1"
 _MAX_JOURNAL = 4 * 1024 * 1024
 _MAX_MESSAGE = 6 * 1024 * 1024
@@ -82,6 +83,33 @@ def _source(value):
     return value
 
 
+def _request_schema(source, phase):
+    """No v1 request for a native non-score operation, including safe closure.
+
+    The earlier operator implementations only accepted v1 for non-score
+    requests. They must refuse these native operations before creating a
+    claim. Preserve v1 only for the exact invented-source fixture namespace
+    (not a caller Boolean or a mailbox assertion of fixture status), and keep
+    the distinct existing v2 score authorization protocol. Source identity
+    classification alone does not establish live native admission.
+    """
+    _source(source)
+    _need(type(phase) is str and phase in (
+        "source", "intake_committed", "confirmation", "confirmation_committed",
+        "final", "final_committed", "completed", "closed",
+    ), "Invalid checkpoint request phase.")
+    if phase in ("confirmation", "final"):
+        return _SCORE_REQ
+    try:
+        _fixture_only_source(source)
+    except ValueError:
+        # Mixed or invalid fixture identities never select the generic v1
+        # schema. The native app still enforces its existing source-mode and
+        # independently reviewed source/epoch boundaries.
+        return _NATIVE_REQ
+    return _REQ
+
+
 def _read(path):
     # Directory ownership/access is a deployment trust boundary, not a
     # substitute for isolating the real evaluator and the independent store.
@@ -101,6 +129,18 @@ def _decode_message(raw):
         return obj
     except (ValueError, TypeError, RecursionError, UnicodeError):
         raise ValueError("Invalid canonical checkpoint message.") from None
+
+
+def _decode_request(raw):
+    req = _decode_message(raw)
+    _need(set(req) == _REQ_FIELDS
+          and type(req["source"]) is dict and set(req["source"]) == _SOURCE_FIELDS
+          and type(req["source"]["aliases"]) is list and type(req["observed_content_sha256"]) is list,
+          "Unexpected checkpoint request fields.")
+    source = ApprovedSource(**(req["source"] | {"aliases": tuple(req["source"]["aliases"])}))
+    _need(req["schema_version"] == _request_schema(source, req["phase"]),
+          "Checkpoint request schema differs from source and phase; no legacy native replay.")
+    return req, source
 
 
 def _encode(raw):
@@ -160,9 +200,10 @@ def _proposal(*, pins, expected_version, current, manifest, source, phase,
 def _request_payload(pins, expected_version, current, source, updated, request_id):
     nxt, event = updated.bytes, updated.events[-1]
     _need(len(nxt) <= _MAX_JOURNAL, "Independent checkpoint too large.")
-    # Intentionally incompatible with older operators for score reservations.
-    # Both producer and readback checker derive this from the actual event.
-    schema = _SCORE_REQ if event.phase in ('confirmation','final') else _REQ
+    # The schema is derived, never selected by the caller; both producer and
+    # independent operator/evaluator recompute it from the same exact source
+    # identity and event. Older non-score native operators cannot consume v3.
+    schema = _request_schema(source, event.phase)
     return dict(schema_version=schema, **pins, request_id=_id(request_id),
                          expected_version=_version(expected_version), prior_checkpoint_sha256=current.sha256,
                          source=asdict(source), phase=event.phase, evidence_sha256=event.evidence_sha256,
@@ -327,13 +368,7 @@ def claim_checkpoint_request(request_path, *, binding: RecoveryEpochBinding, exp
     pins = _pins(binding, expected_binding_sha256, manifest, expected_store_identity_sha256)
     _need(path == _path(path.parent, binding.epoch_id, current_version), "Checkpoint version path differs.")
     raw = _read(path)
-    req = _decode_message(raw)
-    _need(set(req) == _REQ_FIELDS
-          and req["schema_version"] == (_SCORE_REQ if req['phase'] in ('confirmation','final') else _REQ)
-          and type(req["source"]) is dict and set(req["source"]) == _SOURCE_FIELDS
-          and type(req["source"]["aliases"]) is list and type(req["observed_content_sha256"]) is list,
-          "Unexpected checkpoint request fields.")
-    source = ApprovedSource(**(req["source"] | {"aliases": tuple(req["source"]["aliases"])}))
+    req, source = _decode_request(raw)
     prior = _journal(current_journal_bytes, pins)
     _need(current_version >= len(prior.events), "Independent version precedes journal sequence.")
     nxt, expected = _proposal(pins=pins, expected_version=current_version, current=prior,
@@ -359,7 +394,8 @@ def confirm_checkpoint_readback(claim: ClaimedCheckpoint, *, committed_version: 
           and _read(path) == claim.request_bytes
           and _read(_sibling(path, ".claim")) == claim.request_sha256.encode("ascii"),
           "Abandoned or substituted checkpoint request; no permit.")
-    ack = _ack(_decode_message(claim.request_bytes), claim.request_sha256, committed_version, readback_journal_bytes)
+    req, _source_value = _decode_request(claim.request_bytes)
+    ack = _ack(req, claim.request_sha256, committed_version, readback_journal_bytes)
     response = _sibling(path, ".response.json")
     _publish(response, _canonical(ack))
     return response
@@ -430,8 +466,8 @@ class RecoveryCheckpointReader:
             _need(not os.path.lexists(_sibling(path, ".abandoned"))
                   and _read(_sibling(path, ".claim")) == _hash(raw).encode("ascii"),
                   "Checkpoint proof abandoned or claim differs.")
-            req = _decode_message(raw)
-            _need(set(req) == _REQ_FIELDS and type(req["next_journal_b64"]) is str)
+            req, request_source = _decode_request(raw)
+            _need(request_source == source and type(req["next_journal_b64"]) is str)
             try:
                 data = base64.b64decode(req["next_journal_b64"], validate=True)
             except (ValueError, UnicodeError):

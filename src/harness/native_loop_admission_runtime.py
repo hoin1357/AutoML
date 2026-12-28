@@ -18,7 +18,6 @@ from .assessment_host import AssessmentHostRegistry
 from .equivalence_admission_runtime import EquivalenceApprovedSource, _ID, _private
 from .bundle_admission_runtime import BundleApprovedSource
 from .native_admission_intent import native_intent_available, native_intent_keys
-from ._artifact_io import json_bytes, sha256
 from .recovery_runtime_gate import (NativeLoopRecoveryConfig, recovery_marked, require_gate_context,
                                     _source_keys, _declared_content, arm_reviewed_source, close_prebody_defer, reviewed_card_sha256, _intent_pin)
 
@@ -323,7 +322,8 @@ class NativeLoopAdmissionRuntime:
                                  search_sha256=release.search_view.search_sha256,approved_scope_sha256=p.approved_scope_sha256))
             controller=ActualBundleLoopController if bundle else ActualEquivalenceLoopController
             result=controller(relay=relay,evaluator=evaluator,binding=binding,release=release,on_stage=stage).run()
-            status=result.public_summary()['status']
+            summary=result.public_summary()
+            status=summary['status']
             if status=='completed':
                 stage('publication')
                 pub=NativeLoopPublication(self)
@@ -339,14 +339,18 @@ class NativeLoopAdmissionRuntime:
                 if status=='reported':
                     NativeLoopPublication(self).read_development(ident)
             if gate is not None and status in ('deferred','reported'):
-                latest=next((e for e in reversed(gate.journal.events)
-                             if e.source_binding_sha256==card.source.binding_sha256),None)
-                if latest is not None:
-                    # An explicit role terminal after committed intake, not a
-                    # lost/uncertain source. Unexpected failures stay unresolved.
-                    _need(latest.phase in ('intake_committed','confirmation_committed'))
-                    gate.checkpoint(source=card.source,phase='closed',evidence_sha256=sha256(json_bytes(
-                        dict(kind='native-loop-role-terminal.v1',project_id=ident,outcome=status,previous=latest.sha256))))
+                # A threshold/technical terminal is not an explicit role
+                # closure. Preserve the controller's status, but leave its
+                # independent checkpoint unresolved. Never turn a failure
+                # or an evaluate_final choice into a close.
+                if relay._terminal:
+                    from .recovery_host_closed_review import produce_native_closed_review
+                    change=produce_native_closed_review(self.registry,gate,wrapper=wrapper,authority=relay,
+                                project_id=ident,outcome=status,terminal_stage=summary['stage'])
+                    gate.checkpoint(source=card.source,phase='closed',evidence_sha256=change.evidence_sha256,
+                                    observed_content_sha256=change.observed_content_sha256)
+                else:
+                    _need(status=='deferred' and summary.get('reason')=='confirmation_threshold_not_met')
             last=status
         except Exception as exc:
             with suppress(Exception):

@@ -352,8 +352,11 @@ def close_prebody_defer(registry,gate,*,authority,project_id):
     turn=authority.stage_evidence(stage)
     _need(turn.answer.get('action')=='defer' and turn.answer.get('plan') is None,
           'No verified explicit prebody role defer.')
-    gate.checkpoint(source=authority.source,phase='closed',evidence_sha256=sha256(json_bytes(dict(
-        kind='native-loop-prebody-defer.v1',project_id=project_id,previous=run.event,role_evidence=turn.evidence_sha256))))
+    from .recovery_host_closed_review import produce_native_closed_review
+    change=produce_native_closed_review(registry,gate,wrapper=run.card,authority=authority,project_id=project_id,
+                                       outcome='deferred',terminal_stage=stage)
+    gate.checkpoint(source=authority.source,phase='closed',evidence_sha256=change.evidence_sha256,
+                    observed_content_sha256=change.observed_content_sha256)
 
 
 def preplanned_source_evidence(registry,gate,*,authority):

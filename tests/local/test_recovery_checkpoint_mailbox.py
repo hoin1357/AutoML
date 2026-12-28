@@ -8,7 +8,9 @@ import time
 import pytest
 
 from harness.recovery_checkpoint_mailbox import (
-    RecoveryCheckpointMailbox, claim_checkpoint_request, confirm_checkpoint_readback, service_checkpoint_request,
+    ClaimedCheckpoint, RecoveryCheckpointMailbox, _ack, _canonical, _hash, _request_schema,
+    _decode_message, _REQ_FIELDS, _SOURCE_FIELDS, _need,
+    claim_checkpoint_request, confirm_checkpoint_readback, service_checkpoint_request,
 )
 from harness.recovery_epoch_guard import HistoricalExclusion, RecoveryEpochBinding, RecoveryEpochManifest
 from harness.recovery_epoch_journal import RecoveryCheckpointJournal
@@ -84,7 +86,10 @@ def test_lifecycle_and_nonempty_pinned_restart(tmp_path):
     assert g.binding == B and g.manifest == M and g.expected_binding_sha256 == B.sha256
     assert g.expected_store_identity_sha256 == J.store_identity_sha256 and g.checkpoint_sha256 == J.sha256
     for p in ("source", "intake_committed", "confirmation", "confirmation_committed", "final", "final_committed", "completed"):
-        finish(g, d, s, p, ("0"*64, "8"*64) if p == "intake_committed" else ())
+        path = finish(g, d, s, p, ("0"*64, "8"*64) if p == "intake_committed" else ())
+        assert json.loads(path.read_bytes())["schema_version"] == (
+            "recovery-score-checkpoint-request.v2" if p in ("confirmation", "final")
+            else "recovery-checkpoint-request.v1")
     assert s.cas == 7
     j = RecoveryCheckpointJournal.read(s.raw)
     g2 = gate(tmp_path/"new", initial_version=s.v, initial_journal_bytes=s.raw, expected_initial_checkpoint_sha256=j.sha256)
@@ -314,3 +319,131 @@ def test_evaluator_proof_rejects_wrong_event_cursor_or_operator_bytes(tmp_path, 
                   evidence_sha256=("d" if alter=="evidence" else "7")*64,
                   observed_content_sha256=("3"*64,) if alter=="hashes" else ())
     with pytest.raises(ValueError, match="already failed"): rd.verify(source=A, phase="source", evidence_sha256="7"*64)
+
+
+# Metadata-only invented publisher description outside the fixture namespace.
+# No source body is obtained or score computed by these protocol tests.
+NATIVE = ApprovedSource("invented-publisher", "invented-edition", ("invented-alias",),
+                        "https://publisher.example.test/meta", "d"*64, "e"*64)
+_ORDER = ("source", "intake_committed", "confirmation", "confirmation_committed",
+          "final", "final_committed", "completed")
+
+
+def _invented_prior(phase):
+    prior = J
+    predecessors = ("source", "intake_committed") if phase == "closed" else _ORDER[:_ORDER.index(phase)]
+    for p in predecessors:
+        prior = prior.next(manifest=M, source=NATIVE, phase=p, evidence_sha256="7"*64,
+                           observed_content_sha256=("8"*64,) if p == "intake_committed" else ())
+    return prior
+
+
+def _previous_operator_schema_guard(raw):
+    # Exact previous Stage19/20 claim decoder's pre-claim wire predicate.
+    # It ran before source construction, journal replacement and .claim write.
+    # Keep this compatibility check independent of the new schema selector.
+    req = _decode_message(raw)
+    _need(set(req) == _REQ_FIELDS
+          and req["schema_version"] == ("recovery-score-checkpoint-request.v2"
+              if req["phase"] in ("confirmation", "final") else "recovery-checkpoint-request.v1")
+          and type(req["source"]) is dict and set(req["source"]) == _SOURCE_FIELDS
+          and type(req["source"]["aliases"]) is list and type(req["observed_content_sha256"]) is list,
+          "Unexpected checkpoint request fields.")
+
+
+@pytest.mark.parametrize("phase", _ORDER + ("closed",))
+def test_native_request_version_breaks_old_nonscore_and_preserves_score(tmp_path, phase):
+    d = tmp_path/"new"
+    prior = _invented_prior(phase)
+    version = 13 + 2*len(prior.events)
+    cancel = Event()
+    g = gate(d, initial_version=version, initial_journal_bytes=prior.bytes,
+             expected_initial_checkpoint_sha256=prior.sha256,
+             expected_source_binding_sha256=NATIVE.binding_sha256,
+             timeout_seconds=3, cancelled=cancel.is_set)
+    rd = reader(d, expected_source_binding_sha256=NATIVE.binding_sha256,
+                initial_version=version, expected_initial_checkpoint_sha256=prior.sha256)
+    hashes = ("8"*64,) if phase == "intake_committed" else ()
+    t, ok, bad = begin(g, phase, source=NATIVE, hashes=hashes)
+    try:
+        path = waitfile(request(d, version))
+        raw = path.read_bytes()
+        req = json.loads(raw)
+        score = phase in ("confirmation", "final")
+        if score:
+            assert req["schema_version"] == "recovery-score-checkpoint-request.v2"
+            _previous_operator_schema_guard(raw)  # byte-level continuity of distinct score marker
+        else:
+            assert req["schema_version"] == "recovery-native-checkpoint-request.v3"
+            with pytest.raises(ValueError, match="Unexpected checkpoint request fields"):
+                _previous_operator_schema_guard(raw)
+            assert not list(d.glob("*.claim"))  # no pre-v3 compatibility fallback
+
+            # Construct an old *metadata-only* wire request at the exact same
+            # prior. This catches a downgrade even if all other digests, next
+            # journal bytes and source fields are correct.
+            old_dir = tmp_path/"old"
+            old_dir.mkdir(mode=0o700)
+            old = old_dir/path.name
+            old_req = req | {"schema_version": "recovery-checkpoint-request.v1"}
+            old_raw = _canonical(old_req)
+            old.write_bytes(old_raw)
+            _previous_operator_schema_guard(old_raw)
+            with pytest.raises(ValueError, match="schema differs"):
+                claim_checkpoint_request(old, **PINS, current_version=version,
+                                         current_journal_bytes=prior.bytes)
+            assert not list(old_dir.glob("*.claim")) and not list(old_dir.glob("*.response.json"))
+
+            # Even an obsolete typed in-memory claim with matching old claim
+            # bytes cannot obtain a new acknowledgment from the current code.
+            fake_next = prior.next(manifest=M, source=NATIVE, phase=phase, evidence_sha256="7"*64,
+                                    observed_content_sha256=hashes)
+            old_claim = ClaimedCheckpoint(old, old_raw, fake_next.bytes, version)
+            old.with_name(old.name.removesuffix(".request.json")+".claim").write_text(_hash(old_raw))
+            with pytest.raises(ValueError, match="schema differs"):
+                confirm_checkpoint_readback(old_claim, committed_version=version+2,
+                                            readback_version=version+2,
+                                            readback_journal_bytes=fake_next.bytes)
+            assert not list(old_dir.glob("*.response.json"))
+
+            # An already-present, internally coherent *old* ack is likewise
+            # not evidence for this new evaluator cursor.
+            old.with_name(old.name.removesuffix(".request.json")+".response.json").write_bytes(
+                _canonical(_ack(old_req, _hash(old_raw), version+2, fake_next.bytes)))
+            stale_reader = reader(old_dir, expected_source_binding_sha256=NATIVE.binding_sha256,
+                                  initial_version=version, expected_initial_checkpoint_sha256=prior.sha256)
+            with pytest.raises(ValueError, match="schema differs"):
+                stale_reader.verify(source=NATIVE, phase=phase, evidence_sha256="7"*64,
+                                    observed_content_sha256=hashes)
+            assert stale_reader.current_version == version
+
+        # Only invented, metadata-only local claim/readback here, never the
+        # generic fixture store on a native request or a real connector.
+        c = claim_checkpoint_request(path, **PINS, current_version=version,
+                                     current_journal_bytes=prior.bytes)
+        confirm_checkpoint_readback(c, committed_version=version+2, readback_version=version+2,
+                                    readback_journal_bytes=c.next_journal_bytes)
+        t.join(2)
+        assert not bad and len(ok) == 1
+        proof = rd.verify(source=NATIVE, phase=phase, evidence_sha256="7"*64, observed_content_sha256=hashes)
+        assert proof.store_version == version+2 == g.current_version
+        assert proof.checkpoint_sha256 == g.checkpoint_sha256
+    finally:
+        cancel.set()
+        t.join(2)
+        assert not t.is_alive()
+
+
+@pytest.mark.parametrize("source", [
+    replace(A, aliases=("unmarked",)),
+    replace(A, locator="https://publisher.example.test/meta"),
+    replace(NATIVE, locator="https://invented.invalid/meta"),
+])
+def test_partial_fixture_identity_never_selects_v1(source):
+    # Existing actual-mode admission has its own strict marker/host rule.
+    # Here we only check that an identity outside the exact fixture grammar
+    # cannot downgrade a checkpoint message to the old generic protocol.
+    for phase in ("source", "intake_committed", "confirmation_committed", "final_committed", "completed", "closed"):
+        assert _request_schema(source, phase) == "recovery-native-checkpoint-request.v3"
+    for phase in ("confirmation", "final"):
+        assert _request_schema(source, phase) == "recovery-score-checkpoint-request.v2"
