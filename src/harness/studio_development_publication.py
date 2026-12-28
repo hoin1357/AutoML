@@ -29,6 +29,7 @@ from .model_lab.declarative_finish_evidence import verify_prospective_search_fin
 from .model_lab.declarative_sealed_receiver import PrefinalRelayEvidence
 
 _SCHEMA = "static-search-development-report.v1"
+_DIRECT = "static-search-turn-report.v1"
 _ID = re.compile(r"[a-f0-9]{32}\Z")
 _RECEIPT = "development_receipt.json"
 _MAX_RECEIPT = 64 * 1024
@@ -118,9 +119,15 @@ def _anchor(ledger, project, claim_id, *, create=False):
 def _role(packet, relay, authority):
     _require(type(packet) is AssessmentChoicePacket and packet.phase == "freeze"
              and type(relay) is PrefinalRelayEvidence)
-    q, a, diag = map(loads, (relay.request_json, relay.response_json, relay.diagnostic_json))
     ctx = packet.role_context
     _require((ctx.role, ctx.schema_name) == ("model_design", "DeclarativeFreezeChoice"))
+    raw = _verified_response(ctx, (relay.request_json, relay.response_json, relay.diagnostic_json), authority)
+    return decode_assessment_choice(packet, raw)
+
+
+def _verified_response(ctx, envelopes, authority):
+    """Binding and unknown-usage checks shared by both distinct stop wires."""
+    q, a, diag = map(loads, envelopes)
     prompt = "\n\n".join(_prompt_message(role, msg, ctx.schema_name) for role, msg in ctx.messages)
     wire = wire_schema_json(ctx, prompt)
     body = {"request_id": _id(q["request_id"]), "role": ctx.role, "schema_name": ctx.schema_name,
@@ -139,7 +146,7 @@ def _role(packet, relay, authority):
         "official_action_authorized": False, "source_access_authorized": False, "research_action_authorized": False,
         "provider_authenticated_authority": False, "research_response_eligible": True, "schema_status": "schema_valid"}
     _require(json_bytes(expected) == json_bytes(diag))
-    return decode_assessment_choice(packet, raw)
+    return raw
 
 
 def _rows(state, max_calls):
@@ -163,16 +170,21 @@ _RETRY = {"rejection": (_STOP + "freeze_rejection_01.json", 4096),
 _FILES["attempt"] = (_STOP + "freeze_attempt.json", 4096)
 
 
-def _evidence(project, retry):
-    return {k: _read(project, name, limit) for k, (name, limit) in
-            (_FILES | (_RETRY if retry else {})).items()}
+_COMMON = {k: _FILES[k] for k in ("meta", "plan", "worker_plan", "recipe", "contract", "state")}
+_DIRECT_FILES = {**_COMMON, "request": (_STOP + "search_report_request_json", 2_000_000),
+                 "response": (_STOP + "search_report_response_json", 6 * 1024**2 + 4096),
+                 "diagnostic": (_STOP + "search_report_diagnostic_json", 16_384)}
 
 
-def _only_stop(project, retry):
+def _evidence(project, files):
+    return {k: _read(project, name, limit) for k, (name, limit) in files.items()}
+
+
+def _only_stop(project, files):
     # Refuse a mixed or ambiguous study rather than inferring a stage from a
     # mutable status flag. Directory metadata only; never open a model or an
     # evaluator result. This does not assert the global state of other stores.
-    names = {Path(file).name for file, _ in (_FILES | (_RETRY if retry else {})).values()
+    names = {Path(file).name for file, _ in files.values()
              if file.startswith(_STOP)}
     with _directory_fd(project, ["run", "08_assessment"]) as fd:
         _require(not os.fstat(fd).st_mode & 0o077)
@@ -190,21 +202,10 @@ def _host_fields(authority, claim_id, project):
             "approved_scope_sha256": authority.approved_scope_sha256, "fixture_only": all(markers)}
 
 
-def _verify_new(output, claim, search, choice, relay, packet):
+def _verify_bindings(claim, search, project, docs, host):
     from .studio import assessment_scope_sha256
-    _require(type(claim) is ClaimedAssessmentHost and type(search) is AssessmentSearchResult
-             and search.ready_for_freeze_choice() and search.assessment_host_authority_sha256 == claim.authority_sha256
-             and claim.verify_source() == claim.authority.receipt.receipt_sha256)
-    project = output.parent.parent
-    _require(output == project / _STOP.rstrip("/") and _plain_dir(output, private=True))
     auth = claim.authority
-    host = _host_fields(auth, claim.claim_id, project)
-    retry = packet.role_context.is_recovery
-    _require(type(retry) is bool)
-    _only_stop(project, retry)
-    raw = _evidence(project, retry)
-    docs = {k: loads(v) for k, v in raw.items() if k not in ("request", "response", "diagnostic")}
-    meta, plan, admission, state = (docs[k] for k in ("meta", "plan", "admission", "state"))
+    meta, plan, state = (docs[k] for k in ("meta", "plan", "state"))
     comp = search.compilation
     recipe_sha = canonical_sha256(docs["recipe"])
     state_sha = canonical_sha256(state)
@@ -226,6 +227,25 @@ def _verify_new(output, claim, search, choice, relay, packet):
              and binding["development"] == auth.development_sha256
              and (host["fixture_only"] or (binding.get("source_intake_receipt_sha256") == host["source_receipt_sha256"]
                   and binding.get("approved_scope_sha256") == host["approved_scope_sha256"])))
+    return recipe_sha, state_sha, plan_receipt_sha
+
+
+def _verify_new(output, claim, search, choice, relay, packet):
+    _require(type(claim) is ClaimedAssessmentHost and type(search) is AssessmentSearchResult
+             and search.ready_for_freeze_choice() and search.assessment_host_authority_sha256 == claim.authority_sha256
+             and claim.verify_source() == claim.authority.receipt.receipt_sha256)
+    project = output.parent.parent
+    _require(output == project / _STOP.rstrip("/") and _plain_dir(output, private=True))
+    auth = claim.authority
+    host = _host_fields(auth, claim.claim_id, project)
+    retry = packet.role_context.is_recovery
+    _require(type(retry) is bool)
+    files = _FILES | (_RETRY if retry else {})
+    _only_stop(project, files)
+    raw = _evidence(project, files)
+    docs = {k: loads(v) for k, v in raw.items() if k not in ("request", "response", "diagnostic")}
+    admission, state, comp = docs["admission"], docs["state"], search.compilation
+    recipe_sha, state_sha, plan_receipt_sha = _verify_bindings(claim, search, project, docs, host)
     evidence = search.finish_evidence
     finish = verify_prospective_search_finish(state=state, request_json=evidence["finish_request_json"],
         response_json=evidence["finish_response_json"], diagnostic_json=evidence["finish_diagnostic_json"],
@@ -264,17 +284,85 @@ def _verify_new(output, claim, search, choice, relay, packet):
             "evidence_sha256": {k: sha256(v) for k, v in raw.items()}}
 
 
-def write_development_receipt(output, claim, search, choice, relay, packet):
-    """Write once after a valid freeze-phase stop. No historical reconstruction."""
-    from .model_lab.declarative_assessment import _write_once
+def write_search_report_receipt(output, claim, search, live, relay):
+    """Only the fresh worker can commit a direct Search-stage role stop.
+
+    The terminal control path supplies both in-memory app state identity and
+    exact role wire. Do not reinterpret an old status or request a freeze,
+    fit, source, confirmation, or evaluator. An incomplete write stays spent.
+    """
+    from .broker.release import canonical_json
+    from .model_lab.declarative_assessment import _verified_compilation, _write_once
+    from .model_lab.orchestration.context import trusted_declarative_dev_instruction
+    from .model_lab.orchestration.declarative_controller import LiveSearchReport
+    from .model_lab.orchestration.schema import (assessment_search_schema_name, declarative_assessment_search_schema,
+                                                  decode_declarative_assessment_search_turn)
     output = Path(output).absolute()
     project = output.parent.parent
-    record = _verify_new(output, claim, search, choice, relay, packet)
+    _require(type(claim) is ClaimedAssessmentHost and type(search) is AssessmentSearchResult
+             and output == project / _STOP.rstrip("/") and type(live) is LiveSearchReport
+             and search.status == "search_only" and search.finish_evidence is None
+             and search.development_csv is None and search.search_state_sha256 == live.state_sha256
+             and search.assessment_host_authority_sha256 == claim.authority_sha256
+             and claim.verify_source() == claim.authority.receipt.receipt_sha256)
+    auth = claim.authority
+    host = _host_fields(auth, claim.claim_id, project)
+    _verified_compilation(search.compilation, app_owned=not host["fixture_only"])
+    raw = _evidence(project, _COMMON)
+    docs = {k: loads(v) for k, v in raw.items()}
+    _verify_bindings(claim, search, project, docs, host)
+    state, ctx = docs["state"], live.context
+    version = getattr(auth, "feature_transform_version", None)
+    schema = canonical_json(declarative_assessment_search_schema(feature_transform_version=version))
+    instruction = trusted_declarative_dev_instruction(assessment_mode="fixture" if host["fixture_only"] else "app-owned",
+                                                       feature_transform_version=version)
+    _require(ctx.role == "model_design" and ctx.schema_name == assessment_search_schema_name(version)
+             and ctx.schema_json == schema and len(ctx.messages) == 2
+             and ctx.messages[0] == ("system", instruction) and ctx.messages[1][0] == "user"
+             and state["binding"].get("feature_transform_version") == version
+             and state["binding"]["schema"] == sha256(schema.encode())
+             and state["binding"]["instruction"] == sha256(instruction.encode())
+             and state["binding"]["decision_policy"] == "trusted_declarative_assessment"
+             and state.get("prospective_assessment_search") is True
+             and state["status"] == "search_only" and state["phase"] == "DONE"
+             and state["stop_reason"] == "report_dev_results" and "search_finish_receipt" not in state)
+    reply = _verified_response(ctx, relay, auth)
+    _require(reply == live.raw_response)
+    choice = decode_declarative_assessment_search_turn(loads(reply), feature_transform_version=version)
+    cited = choice["recommended_bundle_id"]
+    measured = _rows(state, auth.max_calls)
+    _require(choice["action"] == "report_dev_results" and choice["reason"] == state["stop_rationale"]
+             and state["research"]["decision"] == {"action": "report_dev_results", "source": "researcher",
+                 **({"experiment_id": cited} if cited is not None else {})}
+             and measured and (cited is None or cited in {r["experiment_id"] for r in measured
+                                                        if r["measurement_kind"] == "model"}))
+    output.mkdir(mode=0o700, exist_ok=False)
+    for key, body in zip(("request", "response", "diagnostic"), relay, strict=True):
+        name, limit = _DIRECT_FILES[key]
+        _require(type(body) is bytes and 0 < len(body) <= limit)
+        _write_once(output / Path(name).name, body)
+        raw[key] = body
+    _only_stop(project, _DIRECT_FILES)
+    _require(raw == _evidence(project, _DIRECT_FILES))
+    return _commit_development(output, claim, {"schema": _DIRECT, **host, "action": "report_dev_results",
+        "recommended_experiment_id": cited, "measured": measured,
+        "evidence_sha256": {k: sha256(v) for k, v in raw.items()}})
+
+
+def write_development_receipt(output, claim, search, choice, relay, packet):
+    """Write once after a valid freeze-phase stop. No historical reconstruction."""
+    output = Path(output).absolute()
+    return _commit_development(output, claim, _verify_new(output, claim, search, choice, relay, packet))
+
+
+def _commit_development(output, claim, record):
+    from .model_lab.declarative_assessment import _write_once
+    project = output.parent.parent
     body = json_bytes(record)
     _require(len(body) <= _MAX_RECEIPT)
     anchor, key = _anchor(claim.intake_ledger, project, claim.claim_id, create=True)
     _write_once(output / _RECEIPT, body)
-    commit = {"schema": _SCHEMA, "project_id": project.name, "claim_id": claim.claim_id,
+    commit = {"schema": record["schema"], "project_id": project.name, "claim_id": claim.claim_id,
               "authority_sha256": claim.authority_sha256, "receipt_sha256": sha256(body)}
     _write_once(anchor / key, json_bytes(commit))
     _require(_read_verified(project, claim.authority, claim.claim_id, claim.intake_ledger) == record)
@@ -286,16 +374,33 @@ def _read_verified(project, authority, claim_id, intake):
     anchor, key = _anchor(intake, project, claim_id)
     commit = loads(_read(anchor, key, 4096))
     raw = _read(project, _STOP + _RECEIPT, _MAX_RECEIPT)
-    _require(commit == {"schema": _SCHEMA, "project_id": project.name, "claim_id": claim_id,
-             "authority_sha256": authority.authority_sha256, "receipt_sha256": sha256(raw)})
+    schema = commit["schema"]
+    _require(schema in (_SCHEMA, _DIRECT) and commit == {"schema": schema, "project_id": project.name,
+             "claim_id": claim_id, "authority_sha256": authority.authority_sha256, "receipt_sha256": sha256(raw)})
     record = loads(raw)
-    _require(type(record["retry"]) is bool)
-    _only_stop(project, record["retry"])
-    _require(record.keys() == {"schema", *host, "action", "retry", "cited_baseline_id", "measured", "evidence_sha256"}
-             and record["schema"] == _SCHEMA and record["action"] in _ACTIONS
-             and json_bytes({k: record[k] for k in host}) == json_bytes(host)
-             and record["evidence_sha256"] == {k: sha256(v) for k, v in _evidence(project, record["retry"]).items()})
+    common = {"schema", *host, "action", "measured", "evidence_sha256"}
+    if schema == _DIRECT:
+        _require(record.keys() == common | {"recommended_experiment_id"} and record["action"] == "report_dev_results")
+        files = _DIRECT_FILES
+    else:
+        _require(type(record["retry"]) is bool and record.keys() == common | {"retry", "cited_baseline_id"}
+                 and record["action"] in _ACTIONS)
+        files = _FILES | (_RETRY if record["retry"] else {})
+    _only_stop(project, files)
+    _require(record["schema"] == schema and json_bytes({k: record[k] for k in host}) == json_bytes(host)
+             and record["evidence_sha256"] == {k: sha256(v) for k, v in _evidence(project, files).items()})
     return record
+
+
+def verified_search_report_terminal(project, claim, search):
+    """Do not turn an uncommitted worker assertion into a successful exit."""
+    try:
+        _require(type(claim) is ClaimedAssessmentHost and type(search) is AssessmentSearchResult
+                 and search.status == "search_only" and search.assessment_host_authority_sha256 == claim.authority_sha256)
+        rec = _read_verified(Path(project).absolute(), claim.authority, claim.claim_id, claim.intake_ledger)
+        return rec["schema"] == _DIRECT and sha256(json_bytes(rec)) == search.development_receipt_sha256
+    except _UNAVAILABLE:
+        return False
 
 
 class DevelopmentPublication:
@@ -330,8 +435,13 @@ class DevelopmentPublication:
 def _render(rec, *, markdown):
     title = "개발 탐색 보고서"
     label = "합성 자료 · 기능 검증" if rec["fixture_only"] else "실자료 · 개발 탐색"
-    decision = _ACTIONS[rec["action"]]
-    if rec["cited_baseline_id"]:
+    if rec["action"] == "report_dev_results":
+        decision = "탐색 단계에서 측정값만 보고하고 종료"
+        if rec.get("recommended_experiment_id"):
+            decision += " · 연구 역할이 개발 단계에서만 추천한 실험: " + rec["recommended_experiment_id"]
+    else:
+        decision = _ACTIONS[rec["action"]]
+    if rec.get("cited_baseline_id"):
         decision += " · 참고한 기준선: " + rec["cited_baseline_id"]
     scope = ("등록된 개발 데이터의 교차검증 결과입니다. 이 결정은 모델 동결을 요청하지 않았습니다. "
              "Confirmation 및 독립 최종평가 점수, 배포 적합성, 새 입력 예측을 입증하지 않습니다.")

@@ -166,11 +166,12 @@ function Results({job,reload,desktop,recovery}:{job:Project,reload:()=>void,desk
     {(job.status==='failed'||job.status==='cancelled'||job.can_resume)&&<section className="retry">{recovery}</section>}
     {isAssistedProject(job)&&<p className="well">{providerLabel(job.provider)}</p>}
     {fixture&&<p className="well">합성 자료로 확인한 연결 검증입니다. 실데이터 공식 평가 또는 배포 결과가 아닙니다.</p>}
-    {actualAssessment&&!fixture&&<p className="well">평가 자료 {nice(actualAssessment.rows)}행 · {actualAssessment.passed?'합의 기준 통과':'합의 기준 미통과'} · 실제 제공자 사용량 미확인</p>}
+    {actualAssessment&&!fixture&&<p className="well">평가 자료 {nice(actualAssessment.rows)}행 · {actualAssessment.passed===null?'최종 점수 기록 · 배포 판정 아님':actualAssessment.passed?'합의 기준 통과':'합의 기준 미통과'} · 실제 제공자 사용량 미확인</p>}
     {gateNote&&<p className="well" role="status">{gateNote}</p>}
     {score?.score!=null&&<div className="scores"><div>{fixture?'합성 평가':'최종 독립 평가'} · {metric(score.primary_metric)}<b>{nice(score.score)}</b></div>
       {score.baseline_score!=null&&<div>같은 조건의 비교 규칙<b>{nice(score.baseline_score)}</b></div>}
       {reduction!=null&&Math.abs(reduction)>=0.05&&<div>규칙 대비 {reduction>0?'감소':'증가'}<b className={reduction>0?'gain':''}>{Math.abs(reduction).toFixed(1)}%</b></div>}</div>}
+    {job.assessment_source_kind==='full-predictor-equivalence'&&<p className="well">전체 입력 튜플이 겹치지 않는 평가입니다. 개체·시간·통계적 독립성을 입증하지 않습니다.</p>}
     {job.assessment_source_kind==='retrospective-archive-derived'&&
       <p className="well">회고적 같은 기간의 자료 관계 검증입니다. 미래 예측 또는 실시간 특성 이용 가능성을 증명하지 않아요.</p>}
     {job.assessment_verified&&job.assessment_source_kind==='combined-source-derived'&&job.assessment_source_rows&&
@@ -301,7 +302,10 @@ function Workspace({job,reload,apply,retry,desktop}:{job:Project,reload:()=>void
   <div className="working">
     <div className="mainpane">{tab==='report'?<Results job={job} reload={reload} desktop={desktop} recovery={recovery}/>:tab==='trials'?<Experiments job={job}/>:<>
       <div className="scroll"><div className="thread">
-        <FileInfo profile={job.source_profile??{...job.profile,filename:job.filename}}/>
+        {job.study_mode==='full_predictor_tuple_equivalence'?<section className="well">
+          <strong>{job.filename}</strong><p>원본 행은 평가자가 보관합니다. 앱의 승인된 입력 설명만 표시합니다.</p>
+          {job.status==='research_stopped'&&<p>연구 역할이 {job.assessment_status==='reported'?'개발 결과 보고를 선택':'진행을 보류'}했습니다. 검증된 최종 보고서나 저장 모델 예측은 없습니다.</p>}
+        </section>:<FileInfo profile={job.source_profile??{...job.profile,filename:job.filename}}/>}
         {job.messages.map((m,i)=><div key={i} className={m.role} ref={i===job.messages.length-1?last:null}>
           {m.role==='user'?m.text:<><div className="author"><Mark/>AutoML</div>
             <Turn text={m.text} coverage={job.coverage}/>
@@ -540,7 +544,7 @@ function App(){
               <button disabled={busy||picker.busy} onClick={()=>choose()}><Table2/>예시 자료로 시작<ChevronRight/></button></div>
           </ProjectEntry>
           {!!conn&&<><CombinedEntry disabled={busy||picker.busy||!!profile} onProject={load}/>
-            <CombinedEntry kind="archive" disabled={busy||picker.busy||!!profile} onProject={load}/></>}
+            <CombinedEntry kind="archive" disabled={busy||picker.busy||!!profile} onProject={load}/><CombinedEntry kind="equivalence" disabled={busy||picker.busy||!!profile} onProject={load}/></>}
           {(drag||picker.drag)&&<div className="drop">파일이나 폴더를 여기에 놓으세요</div>}
         </div>
         {!inspectionOnly&&<div className="hintbottom">이 PC에 프로젝트가 저장되고, 상담과 연구에 연결한 AI 계정이 사용돼요.</div>}

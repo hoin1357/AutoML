@@ -118,6 +118,12 @@ def _is_temporal_assessment(meta):
             and meta.get("provider") == "dot-temporal-research-mailbox")
 
 
+def _is_equivalence_assessment(meta):
+    return (meta.get("equivalence_assessment") is True and meta.get("assessment_mode") is True
+            and meta.get("execution_kind") == "trusted_equivalence_assessment"
+            and meta.get("provider") == "dot-equivalence-research-mailbox")
+
+
 def _is_archive_assessment(meta):
     return (meta.get("archive_assessment") is True and meta.get("assessment_mode") is True
             and meta.get("execution_kind") == "trusted_archive_assessment"
@@ -762,13 +768,14 @@ def _assessment_details(meta, state, *, folder=None, verified_publication=None, 
         # Restore after a child exit from the private receipt, never state.
         if (worker_status in ("completed", "failed", "cancelled", _DEV_TERMINAL)
                 and dev.get("development_report_verified") is True
-                and dev.get("development_action") in ("report", "hold", "separate_study")
+                and dev.get("development_action") in ("report", "hold", "separate_study", "report_dev_results")
                 and dev.get("official_evaluation") is False and dev.get("provider_verified") is False
                 and type(dev.get("fixture_only")) is bool
                 and dev.get("development_report_formats") == list(_DEV_FORMATS)
                 and not _is_temporal_assessment(meta) and not _is_archive_assessment(meta)):
             view.update(status=_DEV_TERMINAL, assessment_status=_DEV_TERMINAL,
-                        progress={"status": _DEV_TERMINAL, "stages": {}}, assessment_stage="freeze",
+                        progress={"status": _DEV_TERMINAL, "stages": {}},
+                        assessment_stage="search" if dev["development_action"] == "report_dev_results" else "freeze",
                         assessment_reason=dev["development_action"], development_action=dev["development_action"],
                         development_report_verified=True, report=True, report_formats=list(_DEV_FORMATS),
                         fixture_only=dev["fixture_only"], synthetic=dev["fixture_only"],
@@ -854,8 +861,32 @@ def _assessment_details(meta, state, *, folder=None, verified_publication=None, 
     return view
 
 
-def _details(folder, assessment_publication=None, temporal_publication=None, archive_publication=None, development_publication=None):
+def _details(folder, assessment_publication=None, temporal_publication=None, archive_publication=None, development_publication=None, equivalence_publication=None):
     meta, state = _status(folder)
+    if _is_equivalence_assessment(meta):
+        from .studio_equivalence_publication import EquivalencePublication
+        # Never trust flags, model bytes or scores in the user project.
+        view=_assessment_details(meta,state,folder=folder)
+        view.update(provider="dot-equivalence-research-mailbox",execution_kind="trusted_equivalence_assessment",
+                    study_mode="full_predictor_tuple_equivalence",counts_toward_100=False)
+        if type(equivalence_publication) is EquivalencePublication and meta.get("id")==folder.name:
+            with suppress(OSError,ValueError,KeyError,TypeError,ArtifactIntegrityError):
+                observed=equivalence_publication.runtime.status(folder.name)
+                phase=observed["stage"]
+                view.update(assessment_stage=phase,assessment_reason=None)
+                saved=equivalence_publication.details(folder.name)
+                if saved is not None:
+                    view.update(saved,status="completed",error="",assessment_failure=None,
+                                progress={"status":"completed","stages":{}})
+                elif phase in ("deferred","reported"):
+                    view.update(status="research_stopped",assessment_status=phase,error="",assessment_failure=None,
+                                progress={"status":"research_stopped","stages":{}})
+                elif phase in ("failed","cancelled","completed"):
+                    view.update(status="cancelled" if phase=="cancelled" else "failed",
+                                assessment_status=phase if phase!="completed" else "completion_unverified")
+                else:
+                    view.update(status="running",error="",progress={"status":"running","stages":{}})
+        return view
     if _is_assessment(meta):
         from .studio_assessment_publication import AssessmentPublication
         publication = None
@@ -998,13 +1029,14 @@ def _finish_interrupted_report(folder):
 class RunSupervisor:
     """Keep one watcher per live generation, including workers surviving an app restart."""
 
-    def __init__(self, lock, in_use, settings, projects, assessment_publication=None, temporal_publication=None, archive_publication=None, development_publication=None):
+    def __init__(self, lock, in_use, settings, projects, assessment_publication=None, temporal_publication=None, archive_publication=None, development_publication=None, equivalence_publication=None):
         self.lock, self.in_use = lock, in_use
         self.settings, self.projects = settings, projects
         self.assessment_publication = assessment_publication
         self.temporal_publication = temporal_publication
         self.archive_publication = archive_publication
         self.development_publication = development_publication
+        self.equivalence_publication = equivalence_publication
         self.watching = {}
 
     def watch(self, folder, process):
@@ -1093,20 +1125,32 @@ class RunSupervisor:
 
     def details(self, folder):
         if (self.assessment_publication is None and self.temporal_publication is None
-                and self.archive_publication is None and self.development_publication is None):
+                and self.archive_publication is None and self.development_publication is None and self.equivalence_publication is None):
             return self.visible(folder, _details)
-        return self.visible(folder, lambda project: _details(project, self.assessment_publication, self.temporal_publication, self.archive_publication, self.development_publication))
+        return self.visible(folder, lambda project: _details(project, self.assessment_publication, self.temporal_publication, self.archive_publication, self.development_publication, self.equivalence_publication))
 
 
 def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
                assessment_registry=None, assessment_launcher=None, assessment_publication=None, combined_admission=None,
-               temporal_admission=None, temporal_publication=None, archive_admission=None, archive_publication=None):
+               temporal_admission=None, temporal_publication=None, archive_admission=None, archive_publication=None, equivalence_admission=None):
     # No default host or evaluator: CLI, native and ordinary DEV launch have
     # no assessment authority. Only a trusted host explicitly injecting both
     # dependencies can claim a handle. The callback owns registration of the
     # worker generation before releasing its private launch capability.
     root = root or project_root()
     web = root / "web" / "public"
+    equivalence_publication=None
+    if equivalence_admission is not None:
+        from .equivalence_admission_runtime import EquivalenceAdmissionRuntime
+        from .studio_equivalence_publication import EquivalencePublication
+        if (type(equivalence_admission) is not EquivalenceAdmissionRuntime
+                or equivalence_admission.registry is not assessment_registry
+                or equivalence_admission.private_root.resolve().is_relative_to(storage.resolve())
+                or storage.resolve().is_relative_to(equivalence_admission.private_root.resolve())
+                or assessment_registry.path.resolve().is_relative_to(storage.resolve())
+                or any(ld.path.resolve().is_relative_to(storage.resolve()) for ld in assessment_registry._ledgers())):
+            raise ValueError("Require explicitly approved, private equivalence custody outside Studio storage.")
+        equivalence_publication=EquivalencePublication(equivalence_admission)
     storage.mkdir(parents=True, exist_ok=True)
     if combined_admission is not None:
         from .combined_admission_runtime import CombinedAdmissionRuntime
@@ -1359,7 +1403,7 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
         if type(assessment_registry) is AssessmentHostRegistry:
             from .studio_development_publication import DevelopmentPublication
             development_publication = DevelopmentPublication(assessment_registry, storage)
-    supervisor = RunSupervisor(lock, in_use, conn.settings, projects, assessment_publication, temporal_publication, archive_publication, development_publication)
+    supervisor = RunSupervisor(lock, in_use, conn.settings, projects, assessment_publication, temporal_publication, archive_publication, development_publication, equivalence_publication)
     supervisor.reattach(storage)
 
     def start_assessment(body: Start, draft, profile, *, combined_launcher=None):
@@ -1474,7 +1518,8 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
             raise HTTPException(409, "승인된 단일 원본 평가 연결이 준비되지 않았습니다.")
         try:
             with lock:
-                if (any(p["status"] in ("running","recovering") for p in projects())
+                if ((equivalence_admission is not None and equivalence_admission.active())
+                        or any(p["status"] in ("running","recovering") for p in projects())
                         or (temporal_admission is not None and temporal_admission.active())
                         or (archive_admission is not None and archive_admission.active())):
                     raise ValueError("Another project is processing.")
@@ -1519,7 +1564,8 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
             raise HTTPException(409,"승인된 시계열 합성 시험 연결이 준비되지 않았습니다.")
         try:
             with lock:
-                if (any(p["status"] in ("running","recovering") for p in projects())
+                if ((equivalence_admission is not None and equivalence_admission.active())
+                        or any(p["status"] in ("running","recovering") for p in projects())
                         or (combined_admission is not None and combined_admission.active())
                         or (archive_admission is not None and archive_admission.active())):
                     raise ValueError("Another project is processing.")
@@ -1558,7 +1604,8 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
             raise HTTPException(409,"승인된 회고적 시계열 연결이 준비되지 않았습니다.")
         try:
             with lock:
-                if (any(p["status"] in ("running","recovering") for p in projects())
+                if ((equivalence_admission is not None and equivalence_admission.active())
+                        or any(p["status"] in ("running","recovering") for p in projects())
                         or (combined_admission is not None and combined_admission.active())
                         or (temporal_admission is not None and temporal_admission.active())):
                     raise ValueError("Another project is processing.")
@@ -1579,11 +1626,50 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
         try:return archive_admission.cancel(ident)
         except Exception:raise HTTPException(409,"회고적 시계열 접수 상태를 확인하세요.") from None
 
+    @app.get("/api/equivalence-sources")
+    def equivalence_sources():
+        if equivalence_admission is None:
+            return {"enabled":False,"sources":[]}
+        try:
+            return {"enabled":True,"sources":equivalence_admission.cards()}
+        except Exception:
+            return {"enabled":False,"sources":[]}
+
+    @app.post("/api/equivalence-sources/{handle}/start")
+    def equivalence_start(handle:str,body:CombinedStart):
+        if equivalence_admission is None:
+            raise HTTPException(409,"승인된 튜플 분리 연구 연결이 없습니다.")
+        try:
+            with lock:
+                if any(rt is not None and rt.active() for rt in (combined_admission,temporal_admission,archive_admission)) or any(
+                        p["status"] in ("running","recovering") for p in projects()):
+                    raise ValueError("another_run_active")
+                return equivalence_admission.begin(handle,name=body.name,message=body.message,
+                    research_mode=body.research_mode,consent=body.consent,storage=storage)
+        except Exception:
+            raise HTTPException(409,"승인 범위와 접수 상태를 확인하세요. 사용된 권한은 재발급되지 않습니다.") from None
+
+    @app.get("/api/equivalence-admissions/{ident}")
+    def equivalence_status(ident:str):
+        try:
+            return equivalence_admission.status(ident)
+        except Exception:
+            raise HTTPException(404,"해당 튜플 연구 접수 기록이 없습니다.") from None
+
+    @app.post("/api/equivalence-admissions/{ident}/cancel")
+    def equivalence_cancel(ident:str):
+        try:
+            return equivalence_admission.cancel(ident)
+        except Exception:
+            raise HTTPException(409,"해당 튜플 연구 접수 상태를 확인하세요.") from None
+
     @app.post("/api/projects")
     def start(body: Start):
         if not body.consent or not body.message.strip() or not body.name.strip():
             raise HTTPException(400, "분석 목표와 프로젝트 이름을 입력하고 전송 범위를 확인하세요.")
         with lock:
+            if equivalence_admission is not None and equivalence_admission.active():
+                raise HTTPException(409,"승인된 튜플 분리 연구를 처리 중이에요.")
             if combined_admission is not None and combined_admission.active():
                 raise HTTPException(409, "승인된 단일 원본 접수를 처리 중이에요.")
             if temporal_admission is not None and temporal_admission.active():
@@ -1707,6 +1793,9 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
     @app.post("/api/projects/{ident}/cancel")
     def cancel(ident: str):
         folder = _checked(storage, ident)
+        if _is_equivalence_assessment(read_json(folder / "meta.json")):
+            equivalence_cancel(ident)
+            return supervisor.details(folder)
         with lock:
             if supervisor.visible(folder, lambda project: _status(project)[1])["status"] in ("running", "waiting", "recovering"):
                 (folder / "cancel").touch()
@@ -1819,7 +1908,8 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
             from urllib.parse import quote
             from fastapi.responses import Response
 
-            publication_service=(archive_publication if _is_archive_assessment(meta) else
+            publication_service=(equivalence_publication if _is_equivalence_assessment(meta) else
+                archive_publication if _is_archive_assessment(meta) else
                 temporal_publication if _is_temporal_assessment(meta) else assessment_publication)
             with use_project(ident) as folder:
                 if kind in _DEV_FORMATS:
@@ -1900,7 +1990,8 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
     def run_prediction(folder, *, file=None, selection=None):
         meta=read_json(folder/"meta.json")
         if _is_assessment(meta):
-            publication_service=(archive_publication if _is_archive_assessment(meta) else
+            publication_service=(equivalence_publication if _is_equivalence_assessment(meta) else
+                archive_publication if _is_archive_assessment(meta) else
                 temporal_publication if _is_temporal_assessment(meta) else assessment_publication)
             if selection is not None or file is None:
                 raise HTTPException(409, "검증된 평가의 입력 양식에 맞는 CSV 파일을 첨부하세요.")

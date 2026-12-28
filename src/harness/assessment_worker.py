@@ -68,6 +68,8 @@ class AssessmentSearchResult:
     finish_evidence: dict | None = None
     assessment_host_authority_sha256: str | None = None
 
+    development_receipt_sha256: str | None = None
+
     def ready_for_freeze_choice(self):
         return (self.status == "search_completed_for_assessment" and self.compilation is not None
                 and self.search_state is not None and self.finish_evidence is not None)
@@ -664,6 +666,21 @@ def run_assessment_intake_and_search(project, claim, session, *, root=None):
         session.check_cancel()
         state = loads(read_artifact_bytes(search_dir/"orchestration_state.json", limit=16*1024*1024))
         state_sha = canonical_sha256(state)
+        if result["status"] == "search_only" and result.get("stop_reason") == "report_dev_results":
+            # This exact live turn is not a Search-finish or freeze request.
+            # Commit aggregate facts only; never pass DEV or a ticket onward.
+            from .model_lab.orchestration.declarative_controller import LiveSearchReport
+            from .studio_development_publication import write_search_report_receipt
+            live = result.get("_live_report_stop")
+            if type(live) is not LiveSearchReport or live.state_sha256 != state_sha:
+                raise ValueError("No exact live Search report terminal.")
+            relay = _relay_evidence(transport, live.context, live.raw_response)
+            search = AssessmentSearchResult(status="search_only", compilation=compilation,
+                plan_receipt_sha256=receipt_sha, search_state=state, search_state_sha256=state_sha,
+                assessment_host_authority_sha256=claim.authority_sha256)
+            digest = write_search_report_receipt(output / "08_assessment", claim, search, live, relay)
+            progress("search", "development_report_completed")
+            return replace(search, development_receipt_sha256=digest)
         if result["status"] != "search_completed_for_assessment":
             return stopped(result["status"], "search", handoff=handoff, package=package, compilation=compilation,
                 plan_receipt_sha256=receipt_sha, search_state=state, search_state_sha256=state_sha)

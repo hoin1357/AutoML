@@ -15,7 +15,7 @@ DEV = {"development_report_verified": True, "development_action": "report",
 TERMINAL = "development_report_completed"
 
 
-@pytest.mark.parametrize("action", ["report", "hold", "separate_study"])
+@pytest.mark.parametrize("action", ["report", "hold", "separate_study", "report_dev_results"])
 @pytest.mark.parametrize("status", [TERMINAL, "failed"])
 def test_verified_development_publication_does_not_enable_official_or_model_surfaces(action, status):
     card = {**DEV, "development_action": action}
@@ -76,3 +76,14 @@ def test_runtime_distinguishes_development_receipt_from_legacy_stops(tmp_path, m
     monkeypatch.setattr(assessment_worker, "run_assessment_intake_and_search", lambda *args, **kw: search)
     monkeypatch.setattr(declarative_app_assessment, "run_app_owned_assessment", lambda *args, **kw: outcome)
     assert assessment_runtime.run_assessment(project=tmp_path, claim=None, session=None, evaluator=None) == expected
+
+
+def test_direct_search_flag_cannot_create_a_receipt_or_advance(tmp_path, monkeypatch):
+    from harness import assessment_worker
+    from harness.model_lab import declarative_app_assessment
+    public_flag = assessment_worker.AssessmentSearchResult(status="search_only", development_receipt_sha256="a"*64)
+    monkeypatch.setattr(assessment_worker, "run_assessment_intake_and_search", lambda *args, **kw: public_flag)
+    monkeypatch.setattr(declarative_app_assessment, "run_app_owned_assessment",
+                        lambda *args, **kw: pytest.fail("A direct report cannot call the evaluator"))
+    assert assessment_runtime.run_assessment(project=tmp_path, claim=None, session=None, evaluator=None) == 1
+    assert not list(tmp_path.iterdir())

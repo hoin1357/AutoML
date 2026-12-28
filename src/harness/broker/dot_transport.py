@@ -99,7 +99,7 @@ class DotAgentMailboxTransport:
     def send(self, context: RoleContext) -> TransportResult:
         if (self._used or context.role not in _DEV_ROLES
                 or context.schema_name in {"CombinedSourceAdmissionProposal", "TemporalFinalPlanProposal"}
-                or context.schema_name in _TEMPORAL_RESEARCH_SCHEMAS
+                or (isinstance(context.schema_name,str) and context.schema_name.startswith("EquivalenceNative")) or context.schema_name in _TEMPORAL_RESEARCH_SCHEMAS
                 or context.schema_name == "ArchiveAdmissionProposal" or context.schema_name in _ARCHIVE_RESEARCH_SCHEMAS):
             return TransportResult("unsupported")
         self._used = True
@@ -115,8 +115,20 @@ class DotAgentMailboxTransport:
                   archive_planning_authority_sha256: str | None = None, on_archive_plan_settlement=None,
                   archive_planning_deadline_monotonic: float | None = None,
                   archive_research_authority_sha256: str | None = None, on_archive_research_settlement=None,
-                  archive_research_deadline_monotonic: float | None = None) -> TransportResult:
+                  archive_research_deadline_monotonic: float | None = None, on_equivalence_settlement=None) -> TransportResult:
         try:
+            # Native equivalence is a distinct, chained seven-role session. Generic
+            # DEV and older research transports cannot dispatch even its first role.
+            eq_native = (isinstance(context.schema_name,str) and context.schema_name.startswith("EquivalenceNative")) or on_equivalence_settlement is not None
+            if eq_native:
+                from .dot_equivalence_transport import DotEquivalenceTransport
+                if (type(self) is not DotEquivalenceTransport or not dev_action
+                        or any(v is not None for v in (assessment_authority_sha256, combined_planning_authority_sha256,
+                            temporal_planning_authority_sha256, temporal_research_authority_sha256,
+                            archive_planning_authority_sha256, archive_research_authority_sha256))
+                        or not self._is_native_dispatch(context, on_equivalence_settlement)):
+                    return TransportResult("unsupported")
+                self.check_live()
             if context.schema_name == "DeclarativeTransformedAssessmentSearchTurn":
                 # A regular DEV relay cannot opt in by changing a role/schema label.
                 from .dot_assessment_transport import DotAssessmentResearchTransport
@@ -254,6 +266,9 @@ class DotAgentMailboxTransport:
                 body.update(relay_scope="archive_research_only",
                             archive_research_authority_sha256=archive_research_authority_sha256)
                 response_eligibility_key = "research_response_eligible"
+            if eq_native:
+                body.update(self._native_fields)
+                response_eligibility_key = "research_response_eligible"
             request_hash = sha256(json_bytes(body))
             request_bytes = json_bytes({**body, "request_sha256": request_hash})
             if ((combined_planning_authority_sha256 is not None or temporal_planning_authority_sha256 is not None
@@ -268,6 +283,10 @@ class DotAgentMailboxTransport:
                 return TransportResult("timeout")
             if archive_research_authority_sha256 is not None and archive_research_deadline_monotonic<=monotonic():
                 return TransportResult("timeout")
+            if eq_native:
+                if len(request_bytes) > 2_000_000:
+                    return TransportResult("rejected")
+                self.check_live()
             write_atomic_bytes(folder / "request.json", request_bytes)
             timeout = min(timeout, context.timeout_seconds or timeout)
             deadline = monotonic() + timeout
@@ -279,6 +298,8 @@ class DotAgentMailboxTransport:
                 deadline = min(deadline, archive_planning_deadline_monotonic)
             if archive_research_authority_sha256 is not None:
                 deadline = min(deadline, archive_research_deadline_monotonic)
+            if eq_native:
+                deadline = min(deadline, self.deadline_monotonic)
             response_path = folder / "response.json"
             while monotonic() < deadline:
                 if cancelled is not None and cancelled():
@@ -335,6 +356,8 @@ class DotAgentMailboxTransport:
                 # No provider token counts or attestations are available. The
                 # raw response remains in the dedicated DEV mailbox for audit;
                 # it cannot be used as an accepted research/design response.
+                if eq_native:
+                    on_equivalence_settlement(request_id,status,sha256(request_bytes),sha256(encoded),diagnostic_file_sha256)
                 if dev_action:
                     # Only this explicitly bounded, isolated DEV transport
                     # publishes schema-conforming raw answers. Usages remain
@@ -407,7 +430,7 @@ class DotDevMailboxTransport(DotAgentMailboxTransport):
     def send(self, context: RoleContext) -> TransportResult:
         with self._lock:
             if (context.role not in _DEV_ACTION_ROLES or context.schema_name in {"CombinedSourceAdmissionProposal","TemporalFinalPlanProposal"}
-                    or context.schema_name in _TEMPORAL_RESEARCH_SCHEMAS
+                    or (isinstance(context.schema_name,str) and context.schema_name.startswith("EquivalenceNative")) or context.schema_name in _TEMPORAL_RESEARCH_SCHEMAS
                     or context.schema_name=="ArchiveAdmissionProposal" or context.schema_name in _ARCHIVE_RESEARCH_SCHEMAS
                     or not self.remaining_calls or (self._cancelled and self._cancelled())):
                 return TransportResult("unsupported")

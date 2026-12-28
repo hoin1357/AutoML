@@ -53,3 +53,10 @@ test('terminal admission displays only the app-projected diagnostic, never the r
   assert.equal(renderToStaticMarkup(createElement(AdmissionReason,{admission:{status:'acquiring',reason_message:'not terminal'}})),'')
   assert.equal(renderToStaticMarkup(createElement(AdmissionReason,{admission:{status:'failed',reason:'INVENTED_PRIVATE_RAW_REASON'}})),'')
 })
+
+test('equivalence card states tuple-only scope and separates invented results',()=>{
+  const html=renderToStaticMarkup(createElement(CombinedCardList,{cards:[sample],kind:'equivalence',disabled:false,select:noop}))
+  assert.match(html,/예측 입력 튜플/)
+  assert.match(html,/개체·시간·통계적 독립성을 입증하지 않습니다/)
+  assert.match(html,/합성 검증용 · 실제 데이터 아님/)
+})

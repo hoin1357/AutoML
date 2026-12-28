@@ -308,6 +308,9 @@ def _known_source_keys(authority):
         from .model_lab.declarative_temporal_receipt import temporal_known_source_keys
         from .model_lab.declarative_archive_contracts import ArchiveHostAuthority
         from .model_lab.declarative_archive_receipt import archive_known_source_keys
+        from .model_lab.declarative_equivalence_registry import EquivalenceHostAuthority, equivalence_known_source_keys
+        if type(authority) is EquivalenceHostAuthority:
+            return equivalence_known_source_keys(authority)
         if type(authority) is TemporalHostAuthority:
             return temporal_known_source_keys(authority.final_binding,dev_receipt=authority.dev_receipt)
         if type(authority) is ArchiveHostAuthority:
@@ -336,6 +339,9 @@ def _read_stored_authority(row):
         elif doc.get("schema_version") == "prospective-temporal-assessment-host.v3":
             from .model_lab.declarative_temporal_contracts import _stored_temporal
             return _stored_temporal(row)[0]
+        elif doc.get("schema_version") == "prospective-equivalence-assessment-host.v1":
+            from .model_lab.declarative_equivalence_registry import _stored_equivalence
+            return _stored_equivalence(row)[0]
         elif doc.get("schema_version") == "prospective-archive-assessment-host.v4":
             from .model_lab.declarative_archive_contracts import _stored_archive
             return _stored_archive(row)[0]

@@ -26,9 +26,9 @@ type Result = {status?:string, primary_metric?:string, score?:number, baseline_s
 type Stage = {status:string, evaluation_status?:string, turns?:number, screen_attempts?:number, candidate_attempts?:number}
 export type AssessmentCard = {generation:string,turn:number,card_sha256:string,kind:'scope_offer'|'question',text:string}
 export type Project = Summary & {
-  development_report_verified?:boolean, development_action?:DevelopmentAction,
-  assessment_source_kind?:'combined-source-derived'|'separate-publisher-holdout'|'temporal-publisher-separated'|'retrospective-archive-derived', claim_scope?:'retrospective_same_period_archive', assessment_source_rows?:{full:number,development:number,outer_holdout:number},
-  assessment_mode?:boolean, assessment_card?:AssessmentCard|null, assessment_verified?:boolean, fixture_only?:boolean, synthetic?:boolean, official_evaluation?:boolean, fixture_prediction_available?:boolean, assessment_prediction_available?:boolean, assessment_result?:{metric_id:string,rows:number,score:number,baseline_score?:number|null,passed:boolean}, report_formats?:string[],
+  study_mode?:string, assessment_status?:string, development_report_verified?:boolean, development_action?:DevelopmentAction,
+  assessment_source_kind?:'combined-source-derived'|'separate-publisher-holdout'|'temporal-publisher-separated'|'retrospective-archive-derived'|'full-predictor-equivalence', claim_scope?:'retrospective_same_period_archive'|'unseen_full_predictor_tuples_only', assessment_source_rows?:{full:number,development:number,outer_holdout:number},
+  assessment_mode?:boolean, assessment_card?:AssessmentCard|null, assessment_verified?:boolean, fixture_only?:boolean, synthetic?:boolean, official_evaluation?:boolean, fixture_prediction_available?:boolean, assessment_prediction_available?:boolean, assessment_result?:{metric_id:string,rows:number,score:number,baseline_score?:number|null,passed:boolean|null}, report_formats?:string[],
   // Only projects created by the previous local XGBoost workflow use these fields.
   large?:boolean, stage_message?:string, advice?:string,
   large_result?:{score:number,baseline_score:number,metric:string,device:string,train_rows:number,holdout_rows:number,model:string,target:string},
@@ -189,9 +189,10 @@ export function watchProject(id:string,show:(data:Project)=>void,offline:(lost:b
   connect()
   return close
 }
-export type DevelopmentAction = 'report'|'hold'|'separate_study'
+export type DevelopmentAction = 'report'|'hold'|'separate_study'|'report_dev_results'
 export const developmentDecision:Record<DevelopmentAction,string> = {
   report:'연구 역할이 개발 자료에서 측정한 결과만 보고하기로 했어요.',
   hold:'연구 역할이 모델 동결과 다음 평가를 보류했어요.',
+  report_dev_results:'연구 역할이 후보를 동결하지 않고 개발 자료에서 측정한 결과만 보고했어요.',
   separate_study:'연구 역할이 이번 후보를 동결하지 않고 별도 연구를 권했어요.'
 }

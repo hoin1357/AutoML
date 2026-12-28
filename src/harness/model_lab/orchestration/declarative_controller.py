@@ -5,6 +5,7 @@ No user-authored Python execution, kitchen replacement or final evaluation.
 The ordinary orchestration path is untouched; these measurements can never
 be promoted as stock candidate bundles.
 """
+from dataclasses import dataclass
 import hashlib
 from pathlib import Path
 import time
@@ -27,6 +28,19 @@ from .research import research_state
 
 
 EXECUTION_KIND = "trusted_declarative_dev"
+
+
+@dataclass(frozen=True, repr=False)
+class LiveSearchReport:
+    """Private, transient handoff from an accepted prospective Search turn.
+
+    Never serialized into the journal or a client response; no assessment,
+    evaluator, or restart authority. Bind the live app measurements as well
+    as the exact prompt and raw choice, not a mutable status on disk.
+    """
+    state_sha256: str
+    context: RoleContext
+    raw_response: str
 
 
 def _engine_digest():
@@ -345,7 +359,10 @@ def run_trusted_declarative(controller, package, contract, development_path, out
                     state["research"]["decision"] = decision
                     state.update(status="search_only", stop_reason=action, stop_rationale=turn["reason"])
                     checkpoint("DONE", "researcher_reported_dev_results")
-                    return result()
+                    out = result()
+                    if prospective:
+                        out["_live_report_stop"] = LiveSearchReport(canonical_sha256(state), request, response.output)
+                    return out
                 if action == "needs_enrichment":
                     state["enrichment"] = {"missing_signals": turn["missing_signals"], "reason": turn["reason"]}
                     state["research"]["decision"] = {"action": action, "source": "researcher"}

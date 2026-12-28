@@ -517,3 +517,28 @@ class SourceIntakeLedger:
         if state != CombinedIntakeState("committed", receipt):
             raise ValueError("No matching committed combined source intake receipt.")
         return receipt.receipt_sha256
+
+    # Separate typed record sharing the exact same aliases, content index and
+    # source attempt. Avoid importing the optional equivalence engine for v1/v2.
+    def state_equivalence(self, binding):
+        from .model_lab.declarative_equivalence_custody import equivalence_state
+        return equivalence_state(self, binding)
+
+    def reserve_equivalence(self, binding):
+        from .model_lab.declarative_equivalence_custody import equivalence_reserve
+        return equivalence_reserve(self, binding)
+
+    def commit_equivalence(self, binding, attempt, *, retrieved_locator, raw_sha256, normalized_sha256,
+                           custody_artifact_sha256, outer, nested):
+        from .model_lab.declarative_equivalence_custody import equivalence_commit
+        return equivalence_commit(self, binding, attempt, retrieved_locator=retrieved_locator,
+            raw_sha256=raw_sha256, normalized_sha256=normalized_sha256, custody_artifact_sha256=custody_artifact_sha256,
+            outer=outer, nested=nested)
+
+    def close_equivalence_without_receipt(self, binding, attempt):
+        from .model_lab.declarative_equivalence_custody import equivalence_close
+        return equivalence_close(self, binding, attempt)
+
+    def verify_equivalence_receipt(self, receipt):
+        from .model_lab.declarative_equivalence_custody import verify_equivalence_receipt
+        return verify_equivalence_receipt(self, receipt)

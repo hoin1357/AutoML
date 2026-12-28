@@ -1,5 +1,8 @@
 """Invented combined source & scripted research replies; no provider or real data."""
 import json
+from dataclasses import replace
+
+import pytest
 from time import monotonic, sleep
 
 from fastapi.testclient import TestClient
@@ -9,7 +12,19 @@ from harness._artifact_io import json_bytes, write_atomic_bytes
 from test_studio_combined_fixture_e2e import ORIGIN, ROOT, _host, _prebody, _rows, _start, _worker_script
 
 
-def test_http_repaired_research_stop_publishes_only_development_report(tmp_path):
+@pytest.mark.parametrize("direct", [False, True], ids=["repaired-freeze-stop", "search-role-report"])
+def test_http_research_stop_publishes_only_development_report(tmp_path, monkeypatch, direct):
+    if direct:
+        # A skewed invented target with no useful input: the median beats all
+        # fitted squared-loss candidates on Search. The app must not choose
+        # the baseline, silently freeze the best model, or call another role.
+        import test_studio_combined_fixture_e2e as fixture
+        original = fixture._invented_card
+        def skewed(group=False):
+            card, proposal = original(group)
+            rows = [f"{fixture._UNIQUE_ID+i},{i},{100 if i % 7 == 0 else 7}\n" for i in range(240)]
+            return replace(card, fixture_bytes="".join(rows).encode()), proposal
+        monkeypatch.setattr(fixture, "_invented_card", skewed)
     app, runtime, reg, intake, conf, final, source, proposed, root, predictions = _host(tmp_path)
     with TestClient(app, base_url=ORIGIN, headers={"X-Studio":"1"}) as c:
         admission, route, body = _start(c, source)
@@ -26,7 +41,19 @@ def test_http_repaired_research_stop_publishes_only_development_report(tmp_path)
                     continue
                 request = json.loads(req.read_bytes())
                 name = request["schema_name"]
-                if name == "DeclarativeFreezeChoice":
+                if direct and name == "DeclarativeAssessmentSearchTurn":
+                    turn = history.count(name)
+                    assert turn <= 6
+                    experiment = ({"rule_id":"constant_median"} if turn == 0 else
+                                  {"estimator_id":"linear_regularized","objective":"mse",
+                                   "feature_cols":["x"],"params":{"alpha":float(turn)}})
+                    reply = {"action":"measure_baseline" if turn == 0 else
+                             "submit_candidate" if turn < 6 else "report_dev_results",
+                             "experiment":json.dumps(experiment) if turn < 6 else None,
+                             "reason":None if turn < 6 else "Search only. No candidate surpassed the comparator.",
+                             "recommended_bundle_id":None,"missing_signals":None}
+                elif name == "DeclarativeFreezeChoice":
+                    assert not direct, "A direct report must not be changed into a freeze choice."
                     packet = json.loads(request["messages"][1][1])
                     schema = json.loads(request["schema_json"])["properties"]
                     cited = next(v for v in schema["baseline_id"]["enum"] if v)
@@ -59,8 +86,9 @@ def test_http_repaired_research_stop_publishes_only_development_report(tmp_path)
                 break
             sleep(.02)
         assert view["status"] == view["assessment_status"] == "development_report_completed", view
-        assert history.count("DeclarativeFreezeChoice") == 2 and turns == {1,2}
-        assert view["development_report_verified"] and view["development_action"] == "report"
+        assert history.count("DeclarativeFreezeChoice") == (0 if direct else 2) and turns == {1,2}
+        assert view["development_report_verified"] and view["development_action"] == ("report_dev_results" if direct else "report")
+        assert view["assessment_stage"] == ("search" if direct else "freeze")
         assert view["report_formats"] == ["development_report", "development_markdown"]
         assert not view["assessment_verified"] and not view["official_evaluation"] and view["evaluation_attempt"] is None
         assert not view["can_predict"] and not view["can_resume"] and not view["assessment_failure"]
@@ -71,6 +99,21 @@ def test_http_repaired_research_stop_publishes_only_development_report(tmp_path)
         md = c.get(path+"/files/development_markdown")
         assert html.status_code == md.status_code == 200 and html.headers["content-type"].startswith("text/html")
         assert "content-disposition" not in html.headers and "attachment" in md.headers["content-disposition"]
+        if direct:
+            assert history.count("DeclarativeAssessmentSearchTurn") == 7
+            receipt = json.loads((project/"run/08_assessment/development_receipt.json").read_bytes())
+            assert receipt["recommended_experiment_id"] is None
+            rows = receipt["measured"]
+            assert len(rows) == 6 and rows[0]["tool_id"] == "constant_median"
+            for model in rows[1:]:
+                assert model["measurement_kind"] == "model" and model["mean_score"] > rows[0]["mean_score"]
+            # Preserve the measured order, not a selected model/ranking.
+            for r in rows:
+                assert r["experiment_id"] in html.text and str(r["mean_score"]) in html.text and str(r["mean_score"]) in md.text
+            assert "Search only. No candidate" not in html.text + md.text
+            assert not (project/"run/05_splits/prospective_search_finish.json").exists()
+            assert not (project/"run/08_assessment/freeze_choice.json").exists()
+            cited = "탐색 단계에서 측정값만 보고하고 종료"
         for value in ("앱 측정 결과","연구 역할의 결정",cited):
             assert value in html.text and value in md.text
         assert c.post(path+"/retry").status_code == c.post(path+"/resume").status_code == 409
@@ -84,13 +127,20 @@ def test_http_repaired_research_stop_publishes_only_development_report(tmp_path)
             assert not (project/"run/08_assessment"/name).exists()
     # Restart with no evaluator, launch callback or mailbox consumer. Only
     # the committed receipt and its exact fixed-path bindings are needed.
+    if direct:
+        # Remove even the invented development bodies from their expected
+        # positions: a report-only restart must not reread, refit, or replay.
+        for data in (project/"input.csv", project/"run/05_splits/development.csv"):
+            data.rename(data.with_suffix(".offline"))
     restarted = studio.create_app(tmp_path/"projects", ORIGIN, "fresh", root=ROOT, assessment_registry=reg)
     with TestClient(restarted, base_url=ORIGIN, headers={"X-Studio":"1"}) as c:
         assert c.post("/api/session", headers={"X-Launch":"fresh"}).is_success
         assert c.get(path).json()["status"] == "development_report_completed"
         assert c.get(path+"/files/development_report").content == html.content
         assert c.get(path+"/files/development_markdown").content == md.content
-        outcome = project/"run/08_assessment/outcome.json"
+        # Even a forged final worker status or a local report copy cannot
+        # promote, reissue a ticket, or reconstruct altered role evidence.
+        outcome = project/"run/08_assessment"/("search_report_response_json" if direct else "outcome.json")
         write_atomic_bytes(outcome, json_bytes({"status":"report","development_report_verified":True}))
         damaged = c.get(path).json()
         assert damaged["status"] == "failed" and not damaged["report"] and not damaged["assessment_verified"]
