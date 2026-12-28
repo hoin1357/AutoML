@@ -1,6 +1,7 @@
 import hashlib
 import io
 import json
+from pathlib import Path
 import pickle
 
 import joblib
@@ -209,17 +210,72 @@ def test_report_only_recovery_never_reopens_or_rescores_the_holdout(frozen_runs,
         referee.freeze_and_evaluate_holdout(run, held)
 
 
-def test_preflight_mismatch_is_rejected_without_consuming_any_ticket(frozen_runs, monkeypatch, tmp_path):
-    malformed = _data().iloc[20:25].assign(unregistered="unexpected")
-    data = malformed.to_csv(index=False, lineterminator="\n").encode()
-    run, held, _ = frozen_runs("extra", 20, bias=1, recipe_overrides={
-        "holdout_sha256": hashlib.sha256(data).hexdigest(), "holdout_identity_sha256": "e" * 64,
+@pytest.mark.parametrize(("failure", "error", "message"), [
+    ("schema", ValueError, "development columns"), ("digest", ValueError, "SHA-256"),
+    ("read", OSError, "simulated read failure"),
+])
+def test_first_open_consumes_the_ticket_even_if_no_score_is_produced(frozen_runs, monkeypatch, failure, error, message):
+    rows = _data().iloc[20:25]
+    if failure == "schema":
+        rows = rows.assign(unregistered="unexpected")
+    content = rows.to_csv(index=False, lineterminator="\n").encode()
+    digest, identity = hashlib.sha256(content).hexdigest(), "e" * 64
+    run, held, _ = frozen_runs("first-open", 20, bias=1, recipe_overrides={
+        "holdout_sha256": digest, "holdout_identity_sha256": identity,
     })
-    held.write_bytes(data)
+    held.write_bytes(content if failure != "digest" else b"different synthetic input")
     monkeypatch.setattr(kitchen, "predict_frozen_batches", _frozen_predictions)
-    with pytest.raises(ValueError, match="development columns"):
+    monkeypatch.setattr(referee, "_score_holdout", lambda *a, **k: pytest.fail("must not score"))
+    ledger = referee._ledger() / "holdouts"
+    read = Path.read_bytes
+    opened = []
+
+    def observe(path):
+        if path == held:
+            opened.append(True)
+            claim = json.loads(read(ledger / f"{digest}.json"))
+            assert claim["status"] == "pending" and claim["seal"]["holdout_identity_sha256"] == identity
+            assert json.loads(read(ledger / f"{identity}.json")) == {"status": "alias", "holdout_sha256": digest}
+            if failure == "read":
+                raise OSError(message)
+        return read(path)
+
+    monkeypatch.setattr(Path, "read_bytes", observe)
+    with pytest.raises(error, match=message):
         referee.freeze_and_evaluate_holdout(run, held)
-    assert not list((referee._ledger() / "holdouts").glob("*.json"))
+    with pytest.raises(ValueError, match="outcome is unknown"):
+        referee.freeze_and_evaluate_holdout(run, held)
+    assert len(opened) == 1 and not (run / "holdout.json").exists()
+
+
+@pytest.mark.parametrize("failure", ["write_error", "missing", "missing_alias", "wrong_alias"])
+def test_unverified_reservation_never_opens_holdout(frozen_runs, monkeypatch, failure):
+    identity = "e" * 64
+    run, held, _ = frozen_runs("claim-failure", 20, bias=1, recipe_overrides={"holdout_identity_sha256": identity})
+    ledger = referee._ledger() / "holdouts"
+    write, read = referee.write_atomic_bytes, Path.read_bytes
+
+    def faulty_write(path, content):
+        if path.parent == ledger:
+            if failure == "write_error":
+                raise OSError("simulated claim failure")
+            if failure == "missing" or (failure == "missing_alias" and path.stem == identity):
+                return
+            if failure == "wrong_alias" and path.stem == identity:
+                content = b'{"status":"alias","holdout_sha256":"unrelated"}'
+        return write(path, content)
+
+    def no_open(path):
+        if path == held:
+            pytest.fail("opened Holdout without a verified reservation")
+        return read(path)
+
+    monkeypatch.setattr(Path, "read_bytes", no_open)
+    monkeypatch.setattr(referee, "write_atomic_bytes", faulty_write)
+    monkeypatch.setattr(kitchen, "predict_frozen_batches", _frozen_predictions)
+    with pytest.raises((ValueError, OSError), match="claim|reservation"):
+        referee.freeze_and_evaluate_holdout(run, held)
+    assert not (run / "holdout.json").exists()
 
 
 def test_pending_checkpoint_cannot_change_an_official_score(frozen_runs, monkeypatch):

@@ -1914,11 +1914,17 @@ def freeze_and_evaluate_holdout(run_dir, holdout_path, *, approve_rule=False, _f
                     source, model_bytes, batches, recipe.target_col, timeout=recipe.timeout, **_module_kwargs(),
                 )
                 _restore_order(parts, positions, recipe)
+        # Opening the sealed input consumes this first attempt, even if reading,
+        # digest verification or parsing fails. Verify every claim alias under
+        # the existing lock before the first read, not just before scoring.
+        ticket.reserve(_forward_binding)
+        if ticket.state(_forward_binding) != {"status": "pending", "seal": ticket.seal,
+                                             "forward_binding": _forward_binding}:
+            raise ValueError("The one-time holdout reservation could not be verified.")
         held = Path(holdout_path).read_bytes()
         if _digest(held) != recipe.holdout_sha256:
             raise ValueError("Holdout SHA-256 does not match the preregistered digest.")
         prepared = _preflight_holdout(held, recipe, development, policy)
-        ticket.reserve(_forward_binding)
         result, rows = _score_holdout(recipe, development, policy, report, decision, source, model_bytes,
                                       held, ticket.seal, _forward_evidence, prepared)
         state = ticket.bind_result(_forward_binding, _digest(_json_bytes(result)))
