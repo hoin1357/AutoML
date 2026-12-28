@@ -167,3 +167,39 @@ def test_disallow_resume_and_non_search_budget_and_keep_ordinary_mode(tmp_path):
     other.mkdir(mode=0o700)
     standard, _ = _case(other, mode="kitchen")
     assert not standard.trusted_declarative_dev
+
+
+def test_model_sees_search_class_order_resolution_without_private_class_names(tmp_path):
+    controller, (package, _, development, output) = _case(tmp_path, turns=2)
+    raw = ("x,outcome,excluded\n" + "".join(
+        f"{i%3},synthetic-private-label-{i%3},never-release-private-row-{i}\n" for i in range(120)
+    )).encode()
+    development.write_bytes(raw)
+    contract = build_execution_contract(package, {
+        **config("multiclass"), "classes": None, "feature_cols": ["x"], "gate": {},
+        "objective_spec": {"metric_id": "balanced_accuracy"},
+    })
+    assert contract.classes is None
+    args = package, contract, development, output
+    def answer(index, view):
+        assert view["tool_capabilities"]["available_for_contract"]
+        assert view["class_order_resolution"] == {"source": "search_only", "class_count": 3}
+        assert view["execution_contract"].get("classes") is None
+        assert "synthetic-private-label-" not in json.dumps(view)
+        if index == 1:
+            return {"action": "submit_candidate", "experiment": json.dumps({
+                "estimator_id": "linear_regularized", "feature_cols": ["x"], "objective": "logloss", "params": {"C": 10},
+            }), "reason": None, "recommended_bundle_id": None, "missing_signals": None}
+        assert len(view["declarative_measurements"]) == 1
+        return _report(view["declarative_measurements"][0]["experiment_id"])
+    result, _ = _run_relay(controller, args, answer)
+    assert result["status"] == "search_only" and len(result["declarative_measurements"]) == 1
+    entry, = result["declarative_measurements"]
+    state = DesignJournal(output).restore()
+    order = state["class_resolution"]
+    assert order["classes"] == ["synthetic-private-label-0", "synthetic-private-label-1", "synthetic-private-label-2"]
+    assert order["development_sha256"] == entry["binding"]["development_sha256"] == sha256(raw).hexdigest()
+    assert entry["binding"]["class_resolution_sha256"] == state["binding"]["class_resolution"] == canonical_sha256(order)
+    assert entry["measurement"]["class_resolution_sha256"] == canonical_sha256(order)
+    assert entry["measurement"]["class_count"] == 3
+    assert "synthetic-private-label-" not in json.dumps(result)

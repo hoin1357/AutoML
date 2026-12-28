@@ -18,7 +18,7 @@ from harness.broker.transport import send_attempt
 from harness.contracts.common import canonical_sha256
 
 from .. import referee
-from ..declarative_dev import MAX_DATA_BYTES, measure_declarative_dev
+from ..declarative_dev import MAX_DATA_BYTES, measure_declarative_dev, resolve_declarative_class_order
 from ..design_package import execution_contract_to_referee_recipe
 from . import context as design_context, schema as design_schema
 from .journal import DesignJournal, atomic_json
@@ -66,6 +66,16 @@ def run_trusted_declarative(controller, package, contract, development_path, out
         if ontology is not None:
             binding["search_eda"] = ontology.digest()
         profile = design_context.build_search_data_profile(raw, contract)
+        class_resolution = None
+        if recipe.task in {"binary", "multiclass"}:
+            try:
+                class_resolution = resolve_declarative_class_order(raw, recipe)
+            except ValueError:
+                # The role can hold when no compatible order is available;
+                # never widen the registered split or invent missing labels.
+                pass
+            if class_resolution is not None:
+                binding["class_resolution"] = canonical_sha256(class_resolution)
         state = {
             "version": 1, "execution_kind": EXECUTION_KIND, "binding": binding,
             "budget": budget.model_dump(mode="json"), "phase": "VALIDATE_DESIGN", "status": "running",
@@ -77,6 +87,7 @@ def run_trusted_declarative(controller, package, contract, development_path, out
             "declarative_measurements": [], "dev_only_unmetered": True, "provider_verified": False,
             "unknown_usage_calls": 0, "total_provider_tokens": None, "provider_cost": None,
             "official_evaluation": False,
+            **({"class_resolution": class_resolution} if class_resolution is not None else {}),
         }
         started = time.monotonic()
         check_cancel = getattr(transport, "check_cancel", None)
@@ -150,7 +161,8 @@ def run_trusted_declarative(controller, package, contract, development_path, out
                 view = design_context.build_declarative_dev_context(
                     package, contract, declarative_measurements=measurements, remaining_budget=available,
                     feedback=state["feedback"], search_data_profile=profile, search_ontology=ontology,
-                    system_instruction=instruction,
+                    system_instruction=instruction, class_resolution=class_resolution,
+                    class_resolution_failed=recipe.task in {"binary", "multiclass"} and class_resolution is None,
                 )
                 validate_output(view, instruction)
                 request = RoleContext(messages=(("system", instruction), ("user", canonical_json(view))),
@@ -206,7 +218,9 @@ def run_trusted_declarative(controller, package, contract, development_path, out
                 experiment = turn["experiment"]
                 entry_binding = {"development_sha256": development_sha,
                                  "contract_sha256": binding["contract"], "recipe_sha256": binding["recipe"],
-                                 "engine_sha256": engine, "spec_sha256": canonical_sha256(experiment)}
+                                 "engine_sha256": engine, "spec_sha256": canonical_sha256(experiment),
+                                 **({"class_resolution_sha256": binding["class_resolution"]}
+                                    if class_resolution is not None else {})}
                 experiment_id = "decl-" + canonical_sha256(entry_binding)[:24]
                 if any(item["experiment_id"] == experiment_id for item in measurements):
                     feedback(action, "skipped", "declarative_experiment_already_reserved",
@@ -238,7 +252,10 @@ def run_trusted_declarative(controller, package, contract, development_path, out
                             or measurement.get("execution_kind") != EXECUTION_KIND
                             or measurement.get("status") != "DEV_SEARCH_MEASURED"
                             or measurement.get("estimator_id") != experiment["estimator_id"]
-                            or measurement.get("metric_id") != referee._primary_metric(recipe)):
+                            or measurement.get("metric_id") != referee._primary_metric(recipe)
+                            or measurement.get("class_resolution_sha256") != binding.get("class_resolution")
+                            or (class_resolution is not None
+                                and measurement.get("class_count") != len(class_resolution["classes"]))):
                         raise ArtifactIntegrityError("Unexpected declarative measurement receipt.")
                     validate_output(measurement, instruction)
                     entry.update(evaluation_status="completed", measurement=measurement,

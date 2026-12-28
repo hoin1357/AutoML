@@ -14,7 +14,9 @@ import math
 
 import numpy as np
 
-from ._referee_data import Recipe, make_folds, prepare_frame
+from harness.contracts.common import canonical_sha256
+
+from ._referee_data import Recipe, make_folds, prepare_frame, resolve_classes
 from ._referee_metrics import lower_is_better, objective_for, score_objective
 from .candidates.contracts import DesignAction, PipelineSpec
 from .components.estimators import make_standard_estimator
@@ -145,6 +147,41 @@ def _development_search(data, recipe):
         raise ValueError("App DEV input validation failed.") from None
 
 
+def _resolved_dev_search(development_csv, recipe):
+    """Derive only the mechanical probability-column order from stock Search.
+
+    Prepare the original recipe's Search *before* resolving labels. Never
+    reparse or resplit development with inferred classes: registered classes
+    influence CSV typing and a changed split could expose Confirmation.
+    """
+    try:
+        search = _development_search(development_csv, recipe)
+    except (UnicodeError, csv.Error):
+        raise ValueError("App DEV CSV decoding failed.") from None
+    if recipe.task not in {"binary", "multiclass"}:
+        return recipe, search, None
+    try:
+        resolved = resolve_classes(recipe, search)
+        count = len(resolved.classes)
+        if (not (count == 2 if recipe.task == "binary" else 3 <= count <= MAX_CLASSES)
+                or set(search[recipe.target_col].tolist()) != set(resolved.classes)):
+            raise ValueError("Unsupported Search class population.")
+    except Exception:
+        raise ValueError("App DEV Search class order could not be resolved.") from None
+    receipt = {"source": "registered" if recipe.classes else "search_only",
+               "classes": list(resolved.classes), "search_rows": len(search),
+               "development_sha256": hashlib.sha256(development_csv).hexdigest()}
+    return resolved, search, receipt
+
+
+def resolve_declarative_class_order(development_csv, recipe):
+    """Private host metadata receipt; raw inferred labels are not a role payload."""
+    if (recipe.task not in {"binary", "multiclass"} or recipe.chronological
+            or recipe.split_mode not in {"kfold", "stratified_kfold", "group_kfold"}):
+        raise ValueError("Class order is available for static classification Search only.")
+    return _resolved_dev_search(development_csv, recipe)[2]
+
+
 def _numeric(frame, features):
     # The trusted CSV parser may use object/categorical dtypes. Do not impute,
     # encode, invoke object methods supplied by a caller or alter features.
@@ -194,16 +231,11 @@ def measure_declarative_dev(action_json: bytes, development_csv: bytes, recipe: 
             or recipe.history_policy is not None or recipe.feature_available_on
             or recipe.slice_specs):
         raise ValueError("This DEV tool supports only plain static registered Search folds.")
-    if recipe.task != "regression" and not 2 <= len(recipe.classes) <= MAX_CLASSES:
-        raise ValueError("Register the supported class order before the DEV experiment.")
     objective = objective_for(recipe)
     if objective.metric_id not in _SUPPORTED_METRICS[recipe.task] or objective.params:
         raise ValueError("The registered objective is not supported by this DEV tool.")
     spec = _spec(action_json, recipe)
-    try:
-        search = _development_search(development_csv, recipe)
-    except (UnicodeError, csv.Error):
-        raise ValueError("App DEV CSV decoding failed.") from None
+    recipe, search, class_resolution = _resolved_dev_search(development_csv, recipe)
     try:
         folds = make_folds(search, recipe)
     except Exception:
@@ -232,4 +264,6 @@ def measure_declarative_dev(action_json: bytes, development_csv: bytes, recipe: 
         "mean_score": sum(measured) / len(measured),
         "worst_score": (max if minimize else min)(measured),
         "fold_scores": measured,
+        **({"class_resolution_sha256": canonical_sha256(class_resolution),
+            "class_count": len(recipe.classes)} if class_resolution is not None else {}),
     }

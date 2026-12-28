@@ -51,7 +51,7 @@ def test_existing_app_role_syntax_real_models_and_metric(monkeypatch):
         assert result["execution_kind"] == "trusted_declarative_dev"
         assert set(result) == {"status", "official_evaluation", "execution_kind", "estimator_id",
                                "training_objective", "metric_id", "minimize", "fold_count", "search_rows",
-                               "mean_score", "worst_score", "fold_scores"}
+                               "mean_score", "worst_score", "fold_scores", "class_resolution_sha256", "class_count"}
     assert left["estimator_id"] != right["estimator_id"]
 
 
@@ -133,3 +133,58 @@ def test_estimator_errors_never_return_raw_observation_values(monkeypatch):
         port.measure_declarative_dev(_action(), raw, recipe)
     assert "synthetic private observation" not in str(caught.value)
     assert caught.value.__suppress_context__
+
+
+def test_mechanical_class_order_from_original_search_does_not_include_confirmation():
+    from harness.contracts.common import canonical_sha256
+    from harness.model_lab._referee_data import static_confirmation_indices
+
+    v = np.arange(150)
+    frame = pd.DataFrame({"id": [f"sample-{i}" for i in v], "x": v % 3, "z": v % 17,
+                          "target": v % 3})
+    document = dict(task="multiclass", target_col="target", feature_cols=["x", "z"],
+                    row_id_col="id", split_mode="kfold", confirmation_fraction=.2, seed=42,
+                    n_splits=3, holdout_sha256="b" * 64, objective_spec={"metric_id": "balanced_accuracy"})
+    original = parse_recipe(document)
+    train, confirmation = static_confirmation_indices(frame, original)
+    # These values exist only in the app's locked Confirmation rows.
+    frame.loc[confirmation, "target"] = 99
+    raw = frame.to_csv(index=False).encode()
+    resolution = port.resolve_declarative_class_order(raw, original)
+    assert resolution == {"source": "search_only", "classes": [0, 1, 2],
+                          "search_rows": len(train), "development_sha256": sha256(raw).hexdigest()}
+    assert original.classes == ()
+    measured = port.measure_declarative_dev(_action(), raw, original)
+    assert measured["class_count"] == 3
+    assert measured["class_resolution_sha256"] == canonical_sha256(resolution)
+    assert "classes" not in measured
+    assert measured["search_rows"] == len(train)
+    # A different approved explicit order is preserved, never sorted again.
+    registered = parse_recipe({**document, "classes": [2, 0, 1]})
+    explicit = port.resolve_declarative_class_order(raw, registered)
+    assert explicit["source"] == "registered"
+    assert explicit["classes"] == [2, 0, 1]
+    assert canonical_sha256(explicit) != canonical_sha256(resolution)
+    # Changing source bytes changes the mapping commitment even when labels stay the same.
+    frame.loc[train[0], "z"] += 1
+    assert canonical_sha256(port.resolve_declarative_class_order(frame.to_csv(index=False).encode(), original)) != canonical_sha256(resolution)
+
+
+@pytest.mark.parametrize("task, labels, explicit", [
+    ("binary", [0, 1, 2], []),
+    ("multiclass", [0, 1], []),
+    ("multiclass", list(range(17)), []),
+    ("multiclass", [0, 1, 2], [0, 1, 2, 3]),
+])
+def test_invalid_class_population_rejected_before_fit(task, labels, explicit, monkeypatch):
+    v = np.arange(200)
+    frame = pd.DataFrame({"x": v, "z": v % 7, "target": [labels[i % len(labels)] for i in v]})
+    raw = frame.to_csv(index=False).encode()
+    recipe = parse_recipe(dict(task=task, target_col="target", feature_cols=["x", "z"],
+                               split_mode="kfold", n_splits=3, confirmation_fraction=.2,
+                               classes=explicit, holdout_sha256="b" * 64))
+    monkeypatch.setattr(port, "make_standard_estimator", lambda *args, **kwargs: pytest.fail("Must reject invalid classes before fitting"))
+    with pytest.raises(ValueError, match="Search class order"):
+        port.resolve_declarative_class_order(raw, recipe)
+    with pytest.raises(ValueError, match="Search class order"):
+        port.measure_declarative_dev(_action(task=task), raw, recipe)
