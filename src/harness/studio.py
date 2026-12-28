@@ -828,8 +828,10 @@ def _assessment_details(meta, state, *, folder=None, verified_publication=None, 
     elif source_kind == "temporal-publisher-separated" and source_rows is None and _is_temporal_assessment(meta) and fixture:
         view["assessment_source_kind"] = source_kind
     elif (source_kind == "retrospective-archive-derived" and source_rows is None and _is_archive_assessment(meta)
-            and publication.get("claim_scope")=="retrospective_same_period_archive"
-            and publication.get("archive_clock_format") in ("iso-day","dmy-slash-day","local-timestamp-calendar-day")):
+            and publication.get("claim_scope")=="retrospective_same_period_archive"):
+        from .model_lab.declarative_archive_plan import ARCHIVE_OBSERVATION_DAY_FORMATS
+        if publication.get("archive_clock_format") not in ARCHIVE_OBSERVATION_DAY_FORMATS:
+            return view
         view.update(assessment_source_kind=source_kind,study_mode="retrospective_same_period_archive",
                     claim_scope="retrospective_same_period_archive",
                     archive_clock_format=publication["archive_clock_format"])

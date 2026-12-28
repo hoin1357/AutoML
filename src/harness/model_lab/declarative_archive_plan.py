@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date, datetime
 import re
-from typing import Literal
+from typing import Literal, get_args
 
 from pydantic import Field, model_validator
 
@@ -40,12 +40,14 @@ MAX_ARCHIVE_FOLDS = 5
 _MAX_RESPONSE_BYTES = 64 * 1024
 _URL = re.compile(r"(?i)\b(?:https?://|ftp://|file:|www\.)")
 ARCHIVE_CLAIM_SCOPE = "retrospective_same_period_archive"
-ARCHIVE_OBSERVATION_DAY_FORMATS = ("iso-day", "dmy-slash-day", "local-timestamp-calendar-day")
-_ArchiveObservationDayFormat = Literal["iso-day", "dmy-slash-day", "local-timestamp-calendar-day"]
+_ArchiveObservationDayFormat = Literal["iso-day", "dmy-slash-day", "local-timestamp-calendar-day", "dmy-slash-minute-calendar-day"]
+ARCHIVE_OBSERVATION_DAY_FORMATS = get_args(_ArchiveObservationDayFormat)
+_EXTENDED_FORMATS = frozenset(ARCHIVE_OBSERVATION_DAY_FORMATS) - {"iso-day"}
 # Keep legacy unsupported UTC metadata representable for defer/replay. It
 # is not a supported archive partition plan and is never converted to a day.
-_ArchiveDocumentedFormat = Literal["iso-day", "rfc3339-utc", "dmy-slash-day", "local-timestamp-calendar-day"]
+_ArchiveDocumentedFormat = Literal["iso-day", "rfc3339-utc", "dmy-slash-day", "local-timestamp-calendar-day", "dmy-slash-minute-calendar-day"]
 _DMY_DAY = re.compile(r"([0-9]{2})/([0-9]{2})/([0-9]{4})\Z")
+_DMY_MINUTE = re.compile(r"([0-9]{2})/([0-9]{2})/([0-9]{4}) ([0-9]{2}):([0-9]{2})\Z")
 _LOCAL_TIMESTAMP = re.compile(r"([0-9]{4})-([0-9]{2})-([0-9]{2}) ([0-9]{2}):([0-9]{2}):([0-9]{2})\Z")
 
 
@@ -70,6 +72,11 @@ def parse_archive_observation_day(value: str, clock_format: str) -> date:
         if match is not None:
             day, month, year = map(int, match.groups())
             return date(year, month, day)
+    if clock_format == "dmy-slash-minute-calendar-day":
+        match = _DMY_MINUTE.fullmatch(value)
+        if match is not None:
+            day, month, year, hour, minute = map(int, match.groups())
+            return datetime(year, month, day, hour, minute).date()
     if clock_format == "local-timestamp-calendar-day":
         match = _LOCAL_TIMESTAMP.fullmatch(value)
         if match is not None:
@@ -172,7 +179,7 @@ class ArchivePublisherDescriptor(Contract):
             if (name in seen or name not in columns or columns[name].role != "clock"
                     or columns[name].data_type not in {"date","timestamp"}
                     or (self.clock_format in {"iso-day", "dmy-slash-day"} and columns[name].data_type != "date")
-                    or (self.clock_format in {"rfc3339-utc", "local-timestamp-calendar-day"} and columns[name].data_type != "timestamp")):
+                    or (self.clock_format in {"rfc3339-utc", "local-timestamp-calendar-day", "dmy-slash-minute-calendar-day"} and columns[name].data_type != "timestamp")):
                 raise ValueError("Documented observation dates must refer to declared physical date fields.")
             seen.add(name)
             _metadata_text(entry.description, multiline=True)
@@ -269,12 +276,17 @@ Before seeing any score, choose the explicit method: MAE or RMSE, seed, and immu
 
 _LEGACY_DAY_GUIDANCE = "This route supports documented ISO-day YYYY-MM-DD observation date groups only; every cutoff is a date. Timestamp grouping requires a distinct documented supported contract; do not convert or truncate timestamps, guess a timezone, or claim support for a timestamp archive. Defer if the only period field is a timestamp."
 _EXTENDED_DAY_GUIDANCE = "This route uses only the exact documented physical observation format in publisher_descriptor.clock_format: iso-day YYYY-MM-DD; dmy-slash-day DD/MM/YYYY; or local-timestamp-calendar-day YYYY-MM-DD HH:MM:SS. For a local timestamp, mechanically group by its printed calendar date, not an inferred timezone or availability clock; preserve the full physical timestamp if it is a documented observation key. Internal comparison uses the printed calendar day for each admitted format. Every coverage, train cutoff, validation, freeze, Confirmation and Final boundary must be an exact ISO YYYY-MM-DD day regardless of physical representation. Do not auto-detect formats, convert timezones, infer availability or split observations from the same printed day."
+# The two older extended formats have byte-bound role evidence. A new
+# physical grammar gets its own instructions only for the selected descriptor.
+_DMY_MINUTE_GUIDANCE = """The approved physical observation format is dmy-slash-minute-calendar-day: exactly DD/MM/YYYY HH:MM on the 24-hour clock, with day first, one space and no seconds or offset. Group by the printed calendar date; preserve the full physical timestamp when it is a documented observation key. Every coverage, train cutoff, validation, freeze, Confirmation and Final boundary must be an exact ISO YYYY-MM-DD day. Do not auto-detect formats, convert timezones, infer availability or split observations from the same printed day."""
 
 
 def _archive_instruction(descriptor):
     # Old ISO and unsupported legacy descriptor role requests must be
     # reconstructible byte-for-byte with existing role evidence receipts.
-    if descriptor.clock_format in {"dmy-slash-day", "local-timestamp-calendar-day"}:
+    if descriptor.clock_format == "dmy-slash-minute-calendar-day":
+        return _ARCHIVE_INSTRUCTION.replace(_LEGACY_DAY_GUIDANCE, _DMY_MINUTE_GUIDANCE, 1)
+    if descriptor.clock_format in _EXTENDED_FORMATS:
         return _ARCHIVE_INSTRUCTION.replace(_LEGACY_DAY_GUIDANCE, _EXTENDED_DAY_GUIDANCE, 1)
     return _ARCHIVE_INSTRUCTION
 
@@ -376,7 +388,7 @@ def archive_admission_schema(descriptor)->dict:
     # Match the old Literal["iso-day"] schema bytes for old contexts.
     # The actual documented new format is an exact explicit wire choice,
     # and new date boundary fields advertise ISO syntax (not physical syntax).
-    if descriptor.clock_format in {"dmy-slash-day", "local-timestamp-calendar-day"}:
+    if descriptor.clock_format in _EXTENDED_FORMATS:
         chosen = descriptor.clock_format
         plan["clock_format"] = {"const": chosen, "enum": [chosen], "title": "Clock Format", "type": "string"}
         pattern = r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
@@ -440,7 +452,7 @@ def build_archive_admission_role_context(*,descriptor,accepted_goal,attempt_ordi
                 "max_data_bytes":MAX_DATA_BYTES,"max_features":MAX_FEATURES,"legacy_max_rows":LEGACY_MAX_ROWS,
                 "legacy_max_data_bytes":LEGACY_MAX_DATA_BYTES,"max_expanded_cells":MAX_EXPANDED_CELLS}},
         "plan_attempt_ordinal":attempt_ordinal,"max_plan_attempts":MAX_ARCHIVE_PLAN_ATTEMPTS}
-    if descriptor.clock_format in {"dmy-slash-day", "local-timestamp-calendar-day"}:
+    if descriptor.clock_format in _EXTENDED_FORMATS:
         payload["capabilities"]["calendar_formats"] = [descriptor.clock_format]
         payload["capabilities"]["observation_day_contract"] = archive_observation_day_contract(descriptor.clock_format)
     if previous_validation_error is not None:

@@ -26,14 +26,15 @@ from test_studio_archive_fixture_e2e import (
 )
 
 pytestmark=pytest.mark.local_contract
-_FORMATS=('dmy-slash-day','local-timestamp-calendar-day')
+_MINUTE='dmy-slash-minute-calendar-day'
+_FORMATS=('dmy-slash-day','local-timestamp-calendar-day',_MINUTE)
 _PHRASE='Search is not independent evaluation.'
 _LONGER='Do not change method, feature subset, parameters, time boundaries or baseline here.'
 
 
 def _clock_descriptor(fmt):
     doc=_descriptor_doc();doc['clock_format']=fmt
-    if fmt=='local-timestamp-calendar-day':
+    if fmt in ('local-timestamp-calendar-day',_MINUTE):
         # Full printed timestamp, not a newly invented UTC clock/offset or a
         # date-truncated row identity. Repeated calendar days are expected.
         doc['columns'][0]['data_type']='timestamp'
@@ -50,7 +51,7 @@ def _clock_descriptor(fmt):
 
 def _clock_plan(fmt,**changes):
     fields={'clock_format':fmt}
-    if fmt=='local-timestamp-calendar-day':fields['grain_columns']=['observed_date']
+    if fmt in ('local-timestamp-calendar-day',_MINUTE):fields['grain_columns']=['observed_date']
     return _plan_doc(**{**fields,**changes})
 
 
@@ -63,6 +64,9 @@ def _clock_records(fmt,mode='valid'):
         hour=row['hour']
         if fmt=='dmy-slash-day':
             row['observed_date']=f'{day.day:02d}/{day.month:02d}/{day.year:04d}'
+        elif fmt==_MINUTE:
+            if hour=='12':row['hour']='23'
+            row['observed_date']=day.strftime('%d/%m/%Y') + (' 23:59' if hour=='12' else ' 00:00')
         else:
             # Late observation immediately before midnight; no UTC conversion.
             # The separate numeric hour is documentary recurring input only.
@@ -77,6 +81,8 @@ def _clock_records(fmt,mode='valid'):
             if mode=='offset-suffix':row['observed_date']=original+' 23:59:59+09:00'
             if mode=='duplicate-timestamp':row['observed_date']=original+' 00:00:01'
             if mode=='invalid-time':row['observed_date']=original+' 24:00:00'
+            if mode=='seconds-in-minute-clock':row['observed_date']+=':00'
+            if mode=='duplicate-minute':row['observed_date']=day.strftime('%d/%m/%Y')+' 00:00'
     return rows
 
 
@@ -152,7 +158,7 @@ def test_archive_declared_non_iso_format_actual_app_and_keyless_restart(tmp_path
         plan=authority.scope_lock.plan
         assert plan.model_dump(mode='json')==proposal['plan'] and plan.clock_format==fmt
         assert plan.freeze_cutoff==_day(75) and plan.final_start==_day(100)
-        assert plan.grain_columns==(['observed_date'] if fmt=='local-timestamp-calendar-day' else ['observed_date','hour'])
+        assert plan.grain_columns==(['observed_date'] if fmt in ('local-timestamp-calendar-day',_MINUTE) else ['observed_date','hour'])
         assert authority.max_calls==card.planning.max_calls-1 and 0<authority.max_seconds<card.planning.max_seconds
         source=authority.receipt;partition=source.partition_receipt
         assert partition.clock_format==fmt and partition.claim_scope==_SCOPE and source.claim_scope==_SCOPE
@@ -234,6 +240,7 @@ def test_archive_declared_non_iso_format_actual_app_and_keyless_restart(tmp_path
     ('local-timestamp-calendar-day','mixed-format'),('local-timestamp-calendar-day','utc-suffix'),
     ('local-timestamp-calendar-day','offset-suffix'),('local-timestamp-calendar-day','duplicate-timestamp'),
     ('local-timestamp-calendar-day','invalid-time'),
+    (_MINUTE,'seconds-in-minute-clock'),(_MINUTE,'duplicate-minute'),
 ])
 def test_archive_invalid_declared_body_consumed_before_worker_no_retry(tmp_path,fmt,mode):
     app,runtime,registry,intake,confirmation,final,card,proposal,runtime_root,_=_host(tmp_path,fmt,mode)
@@ -255,6 +262,7 @@ def test_archive_plan_cutoffs_always_iso_even_with_declared_raw_format(tmp_path,
     # Even for DMY or timestamp source fields, plan cut points are calendar
     # boundaries in exact ISO day form, not raw source timestamps or DMY.
     wrong='30/03/2031' if fmt=='dmy-slash-day' else '2031-03-30 00:00:00'
+    if fmt==_MINUTE:wrong='30/03/2031 00:00'
     invalid={**proposal,'plan':_clock_plan(fmt,freeze_cutoff=wrong)}
     defer={'action':'defer','plan':None,'reason':'Invented design cannot use an ambiguous cutoff.'}
     with TestClient(app,base_url=ORIGIN,headers={'X-Studio':'1'}) as c:
