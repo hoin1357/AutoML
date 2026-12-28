@@ -149,6 +149,14 @@ class ClaimedAssessmentHost:
                 "assessment_authority_sha256": self.authority_sha256}
 
 
+@dataclass(frozen=True, repr=False)
+class AssessmentPublicationIdentity:
+    """Read-only host metadata after a claim, never a fresh launch ticket."""
+
+    authority: AssessmentHostAuthority
+    claim_id: str
+
+
 def _authority_json(authority):
     return json.dumps(asdict(authority), sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
@@ -350,6 +358,40 @@ class AssessmentHostRegistry:
         with self._transaction(False) as db:
             authority, status, _ = self._lookup(db, handle)
         return self._project(handle, status, authority)
+
+    def _verify_claimed_source(self, authority):
+        # An existing confirmation/final attempt is expected during evaluation
+        # and publication. Do not use _current, which guards only fresh launch.
+        self._verify_store_identities()
+        if ((authority.intake_store_id, authority.confirmation_store_id, authority.final_store_id)
+                != tuple(ledger.store_id for ledger in self._ledgers())):
+            raise ValueError("Claimed authority differs from its pinned existing stores.")
+        self._intake.verify_receipt(authority.receipt)
+
+    def verify_claim(self, handle, claim_id, authority_sha256):
+        """Verify exact consumed authority, with no launch/retry permission."""
+        _hex(claim_id, 32)
+        _digest(authority_sha256)
+        with self._transaction(False) as db:
+            authority, status, actual_claim = self._lookup(db, handle)
+        if (status != "claimed" or actual_claim != claim_id
+                or authority.authority_sha256 != authority_sha256):
+            raise ValueError("No matching consumed prospective authority.")
+        self._verify_claimed_source(authority)
+        return authority
+
+    def claimed_for_publication(self, project_id):
+        """Resolve a project on the trusted host; no data path or launch ticket."""
+        _hex(project_id, 32)
+        with self._transaction(False) as db:
+            row = db.execute("SELECT handle FROM authorities WHERE project_id=?", (project_id,)).fetchone()
+            if row is None:
+                raise ValueError("No claimed prospective publication for the project.")
+            authority, status, claim_id = self._lookup(db, row[0])
+        if status != "claimed" or authority.project_id != project_id:
+            raise ValueError("No claimed prospective publication for the project.")
+        self._verify_claimed_source(authority)
+        return AssessmentPublicationIdentity(authority, claim_id)
 
     def claim(self, handle, *, draft_id, project_id, upload_bytes, development_bytes=None, approved_scope_sha256):
         """Trusted server only; commit consumption before returning launch metadata.

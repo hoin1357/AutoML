@@ -1967,6 +1967,23 @@ def _brief(report: CustomerFeedbackReport) -> _Brief:
         f"{report.service_name} · 지속 갱신 예측 검증 보고서",
     }:
         title = (_short(decision.target, 86) if decision else "") or _short(report.service_name, 48)
+    if code == "assessment_recorded":
+        # Dedicated sealed assessment adapter: a measured result is not a
+        # consultation, stock qualification, deployment authorization or
+        # permission to rerun the already consumed final evaluation.
+        stage = (report.comparison_stage if report.comparison_stage in
+                 {"합성 최종 평가", "앱 자체 최종 평가"} else "평가 기록")
+        primary = next((item for item in report.comparisons if item.is_primary), None)
+        values = [(_reference(report.strongest_rule_name), primary.baseline_value),
+                   ("고정 후보", primary.model_value)] if primary else []
+        scope = f"{report.evaluation_count:,}행 · " if report.evaluation_count else ""
+        scope += "낮을수록 좋음" if report.lower_is_better else "높을수록 좋음"
+        return _Brief(title=title or stage, status=stage + " 기록",
+            approved=False, facts=list(report.consultation_summary.items()),
+            headline=report.recommendation_headline, scope=scope, values=values,
+            unit=primary.unit if primary else "", metric=report.primary_metric_name,
+            errors=[], context=report.evaluation_window_summary, warning=" · ".join(report.limitations),
+            action=report.executive_points[-1] if report.executive_points else "", reuse=False)
     if consultation:
         # Preserve the actual proposal and outstanding questions when no model was requested.
         return _Brief(
@@ -2517,6 +2534,12 @@ def _comparison_html(brief: _Brief) -> str:
 def _guide(report: CustomerFeedbackReport, brief: _Brief) -> tuple[str, str, list[tuple[str, str]]]:
     """Compose the same interpretation and three steps for print, screen and text."""
     if not brief.approved:
+        if report.recommendation_code == "assessment_recorded":
+            return "", "평가 기록 확인 방법", [
+                ("측정한 범위를 확인하세요.", "등록한 평가 자료와 비교 기준에 해당하는 결과입니다."),
+                ("예측 가능 범위를 확인하세요.", "제공되는 예측은 평가 때 사용한 동일한 고정 모델과 입력 열에 한합니다."),
+                ("업무 적용 여부는 별도로 검토하세요.", "이미 수행한 최종 평가는 변경하거나 반복하지 않습니다. 실제 사용 조건은 따로 검토하세요."),
+            ]
         if report.recommendation_code == "pending_operations":
             if brief.reuse:
                 return "", "예측값을 참고하는 방법", [
@@ -2622,6 +2645,8 @@ def render_customer_report_html(report: CustomerFeedbackReport, *, template_avai
         caution = "업무에 적용하기 전 확인할 점"
     if report.recommendation_code in _CONSULTATION:
         caution = "상담에서 확인한 범위"
+    if report.recommendation_code == "assessment_recorded":
+        caution = "결과의 범위를 확인하세요"
     warning = brief.warning or ("현장에서의 효과는 따로 확인해야 합니다." if brief.approved else brief.headline)
     guide = "".join(
         f'<li class="step"><span class="num">{index}</span><div><h3>{escape(label)}</h3><p>{escape(text)}</p></div></li>'

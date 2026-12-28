@@ -416,6 +416,222 @@ class _DotDevSession(_Session, DotDevRuntimeSession):
         return read_json(reply)
 
 
+
+class _AssessmentSession(_Session):
+    """Studio's prospective assessment dialogue with an exact host claim.
+
+    Unlike DEV, final authority is never inferred from the relay or state.
+    The host-owned worker and later evaluator may use the role evidence only
+    under their separate verified bindings. Unknown provider usage stays null.
+    """
+    consultation_prefix = None
+
+    def __init__(self, project, meta, transport, state):
+        from .broker.dot_assessment_transport import DotAssessmentResearchTransport
+        if (type(transport) is not DotAssessmentResearchTransport
+                or meta.get("assessment_mode") is not True
+                or meta.get("execution_kind") != "trusted_declarative_assessment"
+                or meta.get("provider") != "dot-assessment-research-mailbox"
+                or meta.get("reasoning_effort_policy") != "as_selected"
+                or meta.get("max_tokens") is not None):
+            raise ValueError("Invalid assessment research session.")
+        # Inherit only common bounded wall-clock behavior; never mark an
+        # assessment as DEV-only or use the legacy unmetered model guard.
+        _Session.__init__(self, project, {**meta, "max_tokens": None}, transport, state, allow_brief_effort=False)
+        self.deadline = monotonic() + min(self.transport.remaining_seconds, meta["max_seconds"])
+        self.publish(provider_verified=False, usage_missing=True, usage_accounting="unknown",
+                     unknown_usage_calls=0, total_tokens=None, known_provider_tokens=0,
+                     provider_cost=None, assessment_calls_remaining=transport.remaining_calls)
+
+    def remaining(self):
+        self.check_cancel()
+        seconds = min(self.deadline - monotonic(), self.transport.remaining_seconds)
+        if seconds <= 0:
+            raise _BudgetExhausted("runtime_exhausted")
+        if self.state.get("llm_in_flight"):
+            raise _Stopped("미확정 평가 연구 호출이 남아 있습니다.")
+        return seconds, None
+
+    def design_budget(self):
+        seconds, _ = self.remaining()
+        return DesignBudget(research_mode=self.meta.get("research_mode", "guided"),
+            max_turns=self.transport.remaining_calls, max_tokens=None, max_runtime_seconds=seconds,
+            allow_library_install=False, reserve_finalization=False, search_only=True)
+
+    def send(self, context):
+        # Stock intake broker observes this call. Model design and final
+        # choice use the explicit prospective research-attempt path, not the
+        # stock model_design guard. Exactly the selected model/effort and
+        # rendered messages pass through the concrete transport.
+        seconds, _ = self.remaining()
+        if not self.transport.remaining_calls:
+            raise _Stopped("평가 연구 호출 수 한도에 도달했습니다.")
+        if context.is_recovery:
+            self.publish(recoveries=self.state.get("recoveries", 0) + 1)
+        request = replace(context, brief=False, timeout_seconds=min(seconds, context.timeout_seconds or seconds))
+        self.publish(llm_in_flight=True,
+            llm_receipt={"role": context.role, "schema": context.schema_name,
+                         "transport_status": "pending", "provider_verified": False,
+                         "input_tokens": None, "output_tokens": None, "cost": None})
+        result = normalize_transport_result(self.transport.send(request))
+        self.sync_usage(llm_in_flight=False,
+                        llm_receipt={**self.state["llm_receipt"], "transport_status": result.status})
+        self.check_cancel()
+        if result.status != "completed":
+            error = _Stopped("평가 연구 응답을 확인하지 못해 추가 호출을 중단했습니다.")
+            error.settled_result = result
+            raise error
+        return result
+
+    def sync_usage(self, **changes):
+        # Direct prospective split/Search/model-choice calls use the same
+        # mailbox and share its finite reservation count. remaining_calls can
+        # become zero on expiry/error, so never infer call count from it.
+        calls = self.transport._calls
+        self.publish(llm_calls=calls, unknown_usage_calls=calls, usage_missing=True,
+            usage_accounting="unknown", total_tokens=None, known_provider_tokens=0,
+            provider_cost=None, assessment_calls_remaining=self.transport.remaining_calls, **changes)
+
+    def answer(self, _prompt):
+        from . import studio_lifecycle as lifecycle
+        self.check_cancel()
+        if self.first_message is not None:
+            # The exact authorized initial goal, never synthetic acceptance.
+            text, self.first_message = self.first_message, None
+            return text
+        self.remaining()
+        turn = self.state["turn"] + 1
+        generation = self.state["generation"]
+        card = lifecycle.assessment_card(self.project, generation, turn)
+        self.publish(status="waiting", turn=turn, waiting_since=time(),
+                     offer=card["kind"] == "scope_offer", assessment_card_sha256=card["card_sha256"])
+        waiting = monotonic()
+        reply_path = lifecycle.assessment_reply_path(self.project, generation, turn)
+        while not reply_path.exists():
+            self.remaining()  # wall-clock bound includes customer deliberation
+            sleep(0.2)
+        self.remaining()
+        received = read_json(reply_path)
+        current = lifecycle.assessment_card(self.project, generation, turn)
+        if (current != card or type(received) is not dict
+                or received != lifecycle.assessment_reply_record(card, received.get("text"))):
+            raise _Stopped("상담 답변과 표시된 제안이 일치하지 않습니다.")
+        self.publish(status="running", offer=False, waiting_since=None, assessment_card_sha256=None,
+                     waited_seconds=self.state.get("waited_seconds", 0) + monotonic() - waiting)
+        return received["text"]
+
+
+def run_assessment_studio_worker(project, claim, generation, *, run_assessment):
+    """Host-only worker entrypoint for the actual assessment app pipeline.
+
+    The launcher must already have bound this child to the durable generation
+    and delivered the exact private ticket over a host channel. The injected
+    callable is trusted app code, not a browser control or research role.
+    No legacy fallback, resume, or holdout body access is performed here.
+    """
+    from . import studio_lifecycle as lifecycle, studio
+    from .assessment_host import ClaimedAssessmentHost
+    from ._artifact_io import read_artifact_bytes, sha256, require_plain
+    from .broker.dot_assessment_transport import DotAssessmentResearchTransport
+
+    project = Path(project)
+    lifecycle.check_worker(project, generation)
+    require_plain(project)
+    state, meta = read_json(project / "state.json"), read_json(project / "meta.json")
+    session = None
+    try:
+        if (type(claim) is not ClaimedAssessmentHost or not callable(run_assessment)
+                or state.get("generation") != generation or state.get("status") != "running"
+                or state.get("turn") != 0 or (project / "dot-assessment-mailbox").exists()
+                or (project / "run").exists() or (project / "cancel").exists()
+                or meta.get("id") != project.name
+                or claim.authority.project_id != project.name or claim.authority.draft_id != project.name
+                or meta.get("assessment_mode") is not True or meta.get("provider") != "dot-assessment-research-mailbox"
+                or studio.assessment_scope_sha256(meta["message"], meta["research_mode"]) != claim.authority.approved_scope_sha256
+                or sha256(read_artifact_bytes(project / "input.csv", limit=16 * 1024 * 1024)) != claim.authority.development_sha256
+                or claim.authority.upload_sha256 != claim.authority.development_sha256
+                or any(meta.get(field) != getattr(claim.authority, field)
+                       for field in ("model", "effort", "max_calls", "max_seconds", "max_response_bytes", "final_capable"))):
+            raise ValueError("Assessment launch differs from host claim.")
+        # Validate committed metadata only. The actual holdout body remains
+        # restricted to the evaluator, not read by this worker bootstrap.
+        claim.intake_ledger.verify_receipt(claim.authority.receipt)
+        transport = DotAssessmentResearchTransport(project / "dot-assessment-mailbox",
+            **claim.research_settings(), cancelled=lambda: (project / "cancel").exists())
+        state.update(tokens=0, messages=[], waited_seconds=0, started=time(), ended=None, error="")
+        session = _AssessmentSession(project, meta, transport, state)
+        session.check_cancel()
+        exitcode = run_assessment(project=project, claim=claim, session=session)
+        if type(exitcode) is not int or exitcode != 0:
+            raise _Stopped("앱 평가 단계가 완료되지 않았습니다.")
+        session.check_cancel()
+        session.sync_usage()
+        # This terminal worker fact alone is not verified scoring authority;
+        # _assessment_details and the publication verifier distinguish it.
+        state["status"] = "completed"
+    except Exception as error:
+        # Exception strings/tracebacks may include private source paths or
+        # capabilities; no such details are exposed in state or stderr.
+        state.update(status="cancelled" if (project / "cancel").exists() else "failed",
+                     diagnostic={"kind": type(error).__name__})
+    if session is not None:
+        session.sync_usage()
+    state.update(ended=time(), offer=False, assessment_card_sha256=None)
+    atomic_json(project / "state.json", state)
+    return 0 if state["status"] == "completed" else 1
+
+
+def _assessment_child(project, claim, generation, run_assessment, released):
+    # Multiprocessing's private parent pipe passes only trusted host objects.
+    # No arguments/environment/browser JSON carry a private claim or receipt.
+    if not released.wait(timeout=30):
+        raise SystemExit(1)
+    raise SystemExit(run_assessment_studio_worker(project, claim, generation,
+                                                  run_assessment=run_assessment))
+
+
+class _AssessmentProcess:
+    def __init__(self, process, released):
+        self._process = process
+        # Keep the spawn handoff primitive alive until child bootstrap ends.
+        self._released = released
+        self.pid = process.pid
+
+    def wait(self):
+        self._process.join()
+        return self._process.exitcode
+
+
+def assessment_launcher(run_assessment):
+    """Factory for Studio's trusted host launcher, using a fresh child.
+
+    run_assessment must be trusted, importable host app code (or a trusted
+    picklable partial). This is not a general evaluator isolation claim: no
+    keys or protected-body access should be passed to the research process.
+    """
+    if not callable(run_assessment):
+        raise ValueError("Require an app-owned assessment pipeline.")
+
+    def launch(project, claim, generation):
+        from multiprocessing import get_context
+        from . import studio_lifecycle as lifecycle
+        # Spawn, not a fork of a threaded HTTP server with inherited locks.
+        ctx = get_context("spawn")
+        released = ctx.Event()
+        process = ctx.Process(target=_assessment_child,
+            args=(project, claim, generation, run_assessment, released))
+        process.start()
+        try:
+            lifecycle.register(project, process.pid, generation, assessment=True)
+            released.set()
+        except BaseException:
+            process.terminate()
+            process.join()
+            raise
+        return _AssessmentProcess(process, released)
+
+    return launch
+
 def _error_message(error, project):
     if isinstance(error, (_Stopped, TableResourceError)):
         return str(error)

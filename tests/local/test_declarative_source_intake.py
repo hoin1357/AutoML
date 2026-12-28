@@ -60,3 +60,12 @@ def test_wrong_host_or_pin_rejected_before_reserve(tmp_path,monkeypatch):
     for changed in ({"approved_publisher_host":"other.invalid"},{"pinned_store_id":"c"*32}, {"pinned_source_binding_sha256":"c"*64}):
         with pytest.raises(ValueError): intake.acquire_approved_source(**(args|changed))
     assert ledger.state(source).status=="unattempted"
+
+
+def test_headerless_csv_normalizes_exact_bounded_rows():
+    from harness.model_lab.declarative_source_intake import NormalizationPlan, _normalize
+    plan = NormalizationPlan("csv_headerless", ("x", "label"), expected_rows=2)
+    assert _normalize(b'1,"two,word"\r\n3,other\r\n', plan) == b'x,label\n1,"two,word"\n3,other\n'
+    for raw in (b'1,2,3\n4,5\n', b'1,2\n', b'1,2\n3,4\n5,6\n'):
+        with pytest.raises(ValueError):
+            _normalize(raw, plan)

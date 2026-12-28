@@ -38,6 +38,7 @@ _Metric = Literal["mae", "rmse", "brier", "log_loss", "accuracy", "balanced_accu
 _Rule = Literal["constant_mean", "constant_median", "majority_class", "class_prior"]
 _MAX_PLAN_BYTES = 16 * 1024
 _BASELINE_FIXTURE_CAPABILITY = "synthetic_named_baseline_v1"
+_BASELINE_APP_CAPABILITY = "app_owned_named_baseline_v1"
 
 
 class AssessmentCriterion(Contract):
@@ -92,11 +93,21 @@ class FinalPlanningAuthority(Contract):
     # a grant to open evaluation files. Missing preserves absolute-only planning.
     fixture_evaluator_capability: Literal["synthetic_named_baseline_v1"] | None = None
 
+    app_evaluator_capability: Literal["app_owned_named_baseline_v1"] | None = None
+
+    @model_validator(mode="after")
+    def one_evaluation_capability(self):
+        if self.fixture_evaluator_capability and self.app_evaluator_capability:
+            raise ValueError("Fixture and app-owned evaluator capabilities are distinct.")
+        return self
+
     @model_serializer(mode="wrap")
     def preserve_absolute_only_authority(self, handler):
         document = handler(self)
         if self.fixture_evaluator_capability is None:
             document.pop("fixture_evaluator_capability", None)
+        if self.app_evaluator_capability is None:
+            document.pop("app_evaluator_capability", None)
         return document
 
 
@@ -211,6 +222,7 @@ class FinalPlanCompilation:
     fixture_evaluator_capability: str | None = None
     baseline_decision: dict | None = None
     baseline_decision_sha256: str | None = None
+    app_evaluator_capability: str | None = None
     # No execution/qualification authority: a future pipeline must validate
     # actual split membership, custody and role receipts separately.
 
@@ -267,7 +279,8 @@ def compile_final_split_plan(plan, package, base_config, authority):
 
     reasons = []
     if (criterion.mode != "absolute"
-            and authority.fixture_evaluator_capability != _BASELINE_FIXTURE_CAPABILITY):
+            and authority.fixture_evaluator_capability != _BASELINE_FIXTURE_CAPABILITY
+            and authority.app_evaluator_capability != _BASELINE_APP_CAPABILITY):
         reasons.append("named_baseline_gain_not_supported_by_current_judge")
     elif criterion.mode == "absolute" and reference is not None:
         # The optional baseline judge would impose a relative gain gate too.
@@ -313,8 +326,10 @@ def compile_final_split_plan(plan, package, base_config, authority):
         # trusted coordinator must verify the actual app role receipt before
         # admitting this decision into the model and baseline freeze.
         baseline_decision = {
-            "schema_version": "trusted-static-fixture-baseline-plan.v1",
-            "fixture_evaluator_capability": authority.fixture_evaluator_capability,
+            "schema_version": ("trusted-static-app-baseline-plan.v1" if authority.app_evaluator_capability
+                               else "trusted-static-fixture-baseline-plan.v1"),
+            **({"app_evaluator_capability": authority.app_evaluator_capability} if authority.app_evaluator_capability
+               else {"fixture_evaluator_capability": authority.fixture_evaluator_capability}),
             "plan_sha256": plan_sha256, "authority_sha256": authority_sha256,
             "agreement_sha256": package.agreement_sha256,
             "execution_contract_sha256": canonical_sha256(contract.model_dump(mode="json")),
@@ -324,12 +339,13 @@ def compile_final_split_plan(plan, package, base_config, authority):
         }
     return FinalPlanCompilation(document, plan_sha256, authority_sha256, not reasons, tuple(reasons), contract, recipe,
         fixture_evaluator_capability=authority.fixture_evaluator_capability, baseline_decision=baseline_decision,
+        app_evaluator_capability=authority.app_evaluator_capability,
         baseline_decision_sha256=canonical_sha256(baseline_decision) if baseline_decision is not None else None)
 
 
 _FINAL_INSTRUCTION = """You are the app's independent split planning role for a future static final evaluation.
 Choose explicit registered static splits, final training scope and pre-search assessment criterion within the accepted scope. Do not invent customer consent, overwrite agreed metrics, thresholds, comparison IDs, excluded predictors or validation boundaries. Where explicitly delegated, choose a reasoned research criterion and describe its limit; it does not become a customer business requirement. The app never chooses a criterion for you.
-For this request, capabilities.current_judge_criterion_modes lists the explicitly configured fixture-only planning capabilities. An absolute primary score criterion uses at_most for errors and at_least for higher-is-better metrics. Named baseline gain means a directed improvement strictly greater than zero and at least the explicit margin over the exact selected rule; no strongest-rule selection. It is available only with the explicitly configured synthetic named-baseline fixture capability. development_excluding_confirmation is the only supported final training scope; search_only is a typed future choice. Preserve unsupported requirements if agreed, never substitute a different choice to force a pass. No scoring, data retrieval, production or execution authority follows from this proposal.
+For this request, capabilities.current_judge_criterion_modes lists the explicitly configured planning capabilities. An absolute primary score criterion uses at_most for errors and at_least for higher-is-better metrics. Named baseline gain means a directed improvement strictly greater than zero and at least the explicit margin over the exact selected rule; no strongest-rule selection. It is available only with an explicitly configured named-baseline evaluator capability. Fixture and actual app-owned modes are distinct. development_excluding_confirmation is the only supported final training scope; search_only is a typed future choice. Preserve unsupported requirements if agreed, never substitute a different choice to force a pass. No scoring, data retrieval, production or execution authority follows from this proposal.
 Use aggregate structural metadata only. No row values, assessment labels, paths, code or model artifacts. Never choose thresholds from Confirmation or Holdout outcomes. Return one closed JSON proposal."""
 
 
@@ -351,7 +367,8 @@ def build_final_split_role_context(*, package, base_config, authority, metadata)
                       "score_range": list(METRIC_REGISTRY[name].score_range),
                       "unit": METRIC_REGISTRY[name].unit} for name in sorted(_SUPPORTED_METRICS[task])}
     consultation = _consultation_summary(package, terms)
-    fixture_baseline = authority.fixture_evaluator_capability == _BASELINE_FIXTURE_CAPABILITY
+    named_baseline = (authority.fixture_evaluator_capability == _BASELINE_FIXTURE_CAPABILITY
+                      or authority.app_evaluator_capability == _BASELINE_APP_CAPABILITY)
     payload = {
         "schema_version": "trusted-static-final-planning-context.v1",
         "consultation": consultation,
@@ -369,11 +386,12 @@ def build_final_split_role_context(*, package, base_config, authority, metadata)
         "research_criterion_delegated": authority.allow_research_criterion,
         "final_fit_scope_choice_delegated": authority.allow_fit_scope_choice,
         "capabilities": {**pre_design_capabilities(), "execution_kind": "future_trusted_declarative_final",
-                         "current_judge_has_execution_authority": False, "fixture_only": True,
+                         "current_judge_has_execution_authority": False, "fixture_only": authority.app_evaluator_capability is None,
+                         "app_evaluator_capability": authority.app_evaluator_capability,
                          "fixture_evaluator_capability": authority.fixture_evaluator_capability,
-                         "current_judge_criterion_modes": ["absolute", "named_baseline_gain"] if fixture_baseline else ["absolute"],
+                         "current_judge_criterion_modes": ["absolute", "named_baseline_gain"] if named_baseline else ["absolute"],
                          "current_judge_final_fit_scopes": ["development_excluding_confirmation"],
-                         "future_unimplemented_criterion_modes": [] if fixture_baseline else ["named_baseline_gain"],
+                         "future_unimplemented_criterion_modes": [] if named_baseline else ["named_baseline_gain"],
                          "future_unimplemented_final_fit_scopes": ["search_only"],
                          "comparison_rule_ids": list(baseline_rule_ids(task)),
                          "primary_metrics": metrics},

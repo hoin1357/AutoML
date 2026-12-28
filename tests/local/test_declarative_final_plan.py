@@ -279,3 +279,37 @@ def test_fixture_capability_context_only_from_trusted_authority():
         assert ("named_baseline_gain" in caps["current_judge_criterion_modes"]) == bool(name)
         assert caps["current_judge_has_execution_authority"] is False and caps["official_evaluation"] is False
         assert "fixture_evaluator_capability" not in json.loads(wire.schema_json)["properties"]
+
+
+def test_actual_app_plan_capability_distinct_never_implied_from_fixture():
+    from harness.model_lab.declarative_assessment import _verified_compilation
+    package, base, authority = case()
+    authority = authority.model_copy(update={"app_evaluator_capability":"app_owned_named_baseline_v1"})
+    result = compile_final_split_plan(proposal(assessment_criterion=relative()),package,base,authority)
+    assert result.prototype_compatible and result.fixture_evaluator_capability is None
+    assert result.app_evaluator_capability=="app_owned_named_baseline_v1"
+    assert result.baseline_decision["schema_version"]=="trusted-static-app-baseline-plan.v1"
+    assert result.baseline_decision["app_evaluator_capability"]=="app_owned_named_baseline_v1"
+    assert _verified_compilation(result, app_owned=True)[4] == result.baseline_decision
+    with pytest.raises(ValueError):
+        _verified_compilation(result)
+    both=authority.model_copy(update={"fixture_evaluator_capability":"synthetic_named_baseline_v1"})
+    with pytest.raises(ValueError):
+        compile_final_split_plan(proposal(assessment_criterion=relative()),package,base,both)
+
+
+def test_actual_plan_cannot_use_synthetic_source_claim(tmp_path):
+    from test_assessment_worker import _launch, ROOT
+    from harness.model_lab.orchestration import DesignBudget, IterativeDesignController
+    from harness.model_lab.orchestration.declarative_controller import run_prospective_host_search
+    project,claim,session,_,_=_launch(tmp_path)
+    package,base,authority=case()
+    authority=authority.model_copy(update={"app_evaluator_capability":"app_owned_named_baseline_v1"})
+    result=compile_final_split_plan(proposal(assessment_criterion=relative()),package,base,authority)
+    controller=IterativeDesignController(session.transport,prompts_dir=ROOT/"prompts",
+        budget=DesignBudget(search_only=True,max_turns=4,max_tokens=None,max_runtime_seconds=60,allow_library_install=False),
+        llm_owned_research=True)
+    with pytest.raises(ValueError,match="cannot relabel synthetic"):
+        run_prospective_host_search(controller,package,result,project/"input.csv",project/"run",
+              plan_receipt_sha256="a"*64,claim=claim)
+    assert not (project/"run").exists()

@@ -20,6 +20,7 @@ from tempfile import mkstemp
 import pandas as pd
 
 from harness import _llm_json
+from harness.assessment_host import AssessmentHostAuthority
 from harness._artifact_io import json_bytes, require_plain, sha256
 from harness.broker.codex_transport import CODEX_EFFORTS, _prompt_message
 from harness.broker.injection_guard import validate_output
@@ -32,7 +33,7 @@ from harness._pipeline_partition import _validate_deferred_external
 from . import declarative_judge as judge, declarative_source_vault as vault
 from .declarative_dev import MAX_DATA_BYTES, _numeric
 from .declarative_final_choice import build_final_choice, decode_assessment_choice
-from .declarative_frozen import _read_csv, predict_frozen
+from .declarative_frozen import FrozenTrainingBinding, _read_csv, predict_frozen
 from .declarative_partition import materialize_static_dev_partitions
 from .declarative_baseline import predict_target_baseline
 from ._referee_data import prepare_frame
@@ -107,6 +108,119 @@ class SealedFixtureFinalBinding:
         return FrozenEvaluation(manifest.family, manifest.edition, manifest.aliases, manifest.holdout_sha256,
             self.digest(), manifest.recipe_file_sha256, manifest.binding.experiment_sha256,
             manifest.model_sha256, manifest.holdout_alias_digests)
+
+
+@dataclass(frozen=True)
+class AppOwnedJudgeManifest(judge.SyntheticJudgeManifest):
+    """Exact app-process authority, distinct from the old fixture manifest."""
+    authority_sha256: str | None = None
+    source_intake_receipt_sha256: str | None = None
+    candidate_id: str | None = None
+    baseline_id: str | None = None
+    fixture_only: bool | None = None
+
+    def __post_init__(self):
+        if (type(self.binding) is not FrozenTrainingBinding or type(self.aliases) is not tuple
+                or type(self.holdout_alias_digests) is not tuple or type(self.fixture_only) is not bool
+                or any(type(value) is not str for value in (self.family, self.edition, *self.aliases))
+                or type(self.candidate_id) is not str or not re.fullmatch(r"decl-[0-9a-f]{24}", self.candidate_id)
+                or (self.baseline_id is not None and (type(self.baseline_id) is not str
+                    or not re.fullmatch(r"decl-[0-9a-f]{24}", self.baseline_id) or self.baseline_id == self.candidate_id))
+                or (self.baseline_id is None) != (self.baseline_rule_id is None)):
+            raise ValueError("Require an exact app-owned frozen manifest.")
+        markers = [value.startswith("synthetic:") for value in (self.family, self.edition, *self.aliases)]
+        if (self.fixture_only and not all(markers)) or (not self.fixture_only and any(markers)):
+            raise ValueError("Synthetic fixture source identities cannot become official.")
+        _digest(self.authority_sha256)
+        _digest(self.source_intake_receipt_sha256)
+        self._validate_fields()
+
+    def digest(self):
+        return canonical_sha256({"schema_version": "app-owned-frozen-manifest.v1", **asdict(self)})
+
+
+@dataclass(frozen=True)
+class AppOwnedFinalBinding(SealedFixtureFinalBinding):
+    def digest(self):
+        return canonical_sha256({"schema_version": "app-owned-sealed-final-binding.v1", **asdict(self)})
+
+    def frozen(self, manifest):
+        if type(manifest) is not AppOwnedJudgeManifest or manifest.digest() != self.manifest_sha256:
+            raise ValueError("Require exact app-owned frozen model manifest.")
+        return FrozenEvaluation(manifest.family, manifest.edition, manifest.aliases, manifest.holdout_sha256,
+            self.digest(), manifest.recipe_file_sha256, manifest.binding.experiment_sha256,
+            manifest.model_sha256, manifest.holdout_alias_digests)
+
+
+def _verify_app_authority(manifest, authority, intake_receipt, *, binding=None):
+    # The evaluator process must re-read the exact durable registry claim
+    # before supplying this private authority. Neither this record nor a
+    # researcher response grants the evaluator's cryptographic capability.
+    if (type(manifest) is not AppOwnedJudgeManifest or type(authority) is not AssessmentHostAuthority
+            or authority.final_capable is not True or authority.authority_sha256 != manifest.authority_sha256
+            or authority.receipt != intake_receipt or intake_receipt.receipt_sha256 != manifest.source_intake_receipt_sha256
+            or authority.development_sha256 != manifest.binding.source_sha256
+            or authority.confirmation_store_id != manifest.confirmation_store_id
+            or authority.final_store_id != manifest.final_store_id
+            or authority.holdout_alias_digests != manifest.holdout_alias_digests
+            or (manifest.family, manifest.edition, manifest.aliases, manifest.holdout_sha256) !=
+                (intake_receipt.source.family, intake_receipt.source.edition, intake_receipt.source.aliases,
+                 intake_receipt.normalized_sha256)):
+        raise ValueError("App evaluator authority differs from the exact admitted source and frozen model.")
+    if binding is not None and (binding.authority_sha256 != authority.authority_sha256
+            or binding.intake_store_id != authority.intake_store_id
+            or binding.requested_model != authority.model or binding.requested_effort != authority.effort
+            or binding.candidate_id != manifest.candidate_id or binding.baseline_id != manifest.baseline_id):
+        raise ValueError("Prefinal role choice differs from the app-owned confirmed assessment.")
+
+
+def _app_confirmation_base(manifest, phase, frozen, ledger, objective):
+    record = judge._base_receipt(manifest, phase, frozen, ledger, objective)
+    record.update(schema_version="app-owned-confirmation-receipt.v1", synthetic=manifest.fixture_only,
+        fixture_only=manifest.fixture_only, provider_verified=False,
+        authority_sha256=manifest.authority_sha256, custody_mode="app_owned_process")
+    return record
+
+
+def _evaluate_app_owned_confirmation(*, manifest, approved_manifest_sha256, authority, intake_receipt,
+        custody, confirmation_ledger, development_csv, recipe_bytes, model_bytes, baseline_bytes,
+        partition_receipt_sha256, result_path):
+    """Private evaluator-process call; no plaintext Confirmation file or role access."""
+    _verify_app_authority(manifest, authority, intake_receipt)
+    recipe, info, objective, minimize = judge._validate_frozen_host(manifest, approved_manifest_sha256,
+        custody, confirmation_ledger, recipe_bytes, model_bytes, baseline_bytes, manifest_type=AppOwnedJudgeManifest)
+    parts = materialize_static_dev_partitions(development_csv, recipe_bytes,
+        expected_development_sha256=manifest.binding.source_sha256, expected_recipe_sha256=manifest.binding.recipe_sha256)
+    part = parts.receipt
+    if (canonical_sha256(part) != _digest(partition_receipt_sha256)
+            or part["training_sha256"] != manifest.binding.training_sha256
+            or part["confirmation_sha256"] != manifest.confirmation_sha256
+            or part["class_order_sha256"] != manifest.binding.class_order_sha256
+            or part["training_rows"] != info["training_rows"]):
+        raise ValueError("Frozen model and Confirmation differ from admitted DEV membership.")
+    if custody.ledger.state(manifest._frozen("holdout", manifest.digest())).status != "unattempted":
+        raise ValueError("A previous final reservation prevents this Confirmation.")
+    path = judge._output_path(result_path)
+    _probe_result_storage(path)
+    frozen = manifest._frozen("confirmation", manifest.digest())
+    attempt = confirmation_ledger.reserve(frozen)
+    try:
+        rows, score, baseline_score = judge._score_bytes(parts.confirmation_csv, manifest.confirmation_sha256,
+            recipe, info, objective, model_bytes, manifest, baseline_bytes)
+        passed = judge._passes(recipe, score, minimize)
+        result = {**_app_confirmation_base(manifest, "confirmation", frozen, confirmation_ledger, objective),
+                  "rows": rows, "score": score, "confirmation_passed": passed}
+        if baseline_score is not None:
+            gain, gain_passed = judge._gain_and_gate(recipe, objective, score, baseline_score)
+            result.update(baseline_score=baseline_score, baseline_gain=gain, baseline_gain_passed=gain_passed,
+                          confirmation_passed=passed and gain_passed)
+    except Exception:
+        confirmation_ledger.finish(frozen, attempt)
+        raise ValueError("App-owned Confirmation could not be scored; reservation consumed.") from None
+    digest = judge._durable_result(path, result)
+    if confirmation_ledger.finish(frozen, attempt, result_sha256=digest) != LedgerState("committed", digest):
+        raise ValueError("App-owned Confirmation aggregate commit could not be verified.")
+    return result
 
 
 def build_sealed_fixture_final_packet(*, manifest, confirmation, confirmation_receipt_sha256,
@@ -240,17 +354,30 @@ def _probe_result_storage(result_path):
             os.close(directory)
 
 
-def evaluate_sealed_fixture_final(*, manifest, binding, approved_final_binding_sha256,
+def evaluate_sealed_fixture_final(**kwargs):
+    """Consume one sealed synthetic final attempt, return committed aggregates only."""
+    return _evaluate_sealed_final(**kwargs, app_authority=None)
+
+
+def _evaluate_app_owned_sealed_final(*, authority, **kwargs):
+    """Private evaluator-process call; reverified registry authority required."""
+    _verify_app_authority(kwargs["manifest"], authority, kwargs["intake_receipt"], binding=kwargs["binding"])
+    return _evaluate_sealed_final(**kwargs, app_authority=authority)
+
+
+def _evaluate_sealed_final(*, manifest, binding, approved_final_binding_sha256,
         custody, confirmation_ledger, intake_ledger, intake_receipt, sealed_path, evaluator_key,
         development_csv, recipe_bytes, model_bytes, baseline_bytes, confirmation_receipt_path,
-        prefinal_relay, result_path):
-    """Consume one sealed synthetic final attempt, return committed aggregates only."""
-    if (os.name != "posix" or type(binding) is not SealedFixtureFinalBinding
+        prefinal_relay, result_path, app_authority):
+    native = app_authority is not None
+    binding_type = AppOwnedFinalBinding if native else SealedFixtureFinalBinding
+    manifest_type = AppOwnedJudgeManifest if native else judge.SyntheticJudgeManifest
+    if (os.name != "posix" or type(binding) is not binding_type
             or binding.digest() != _digest(approved_final_binding_sha256)
             or type(evaluator_key) is not bytes or len(evaluator_key) != 32):
         raise ValueError("Require approved sealed fixture final receiver binding and private evaluator key.")
-    recipe, info, objective, minimize = judge._validate_host(manifest, binding.manifest_sha256,
-        custody, confirmation_ledger, recipe_bytes, model_bytes, baseline_bytes)
+    recipe, info, objective, minimize = judge._validate_frozen_host(manifest, binding.manifest_sha256,
+        custody, confirmation_ledger, recipe_bytes, model_bytes, baseline_bytes, manifest_type=manifest_type)
     _verify_intake(manifest, binding, custody, confirmation_ledger, intake_ledger, intake_receipt)
     if (recipe.duplicate_unit_col or recipe.holdout_identity_sha256 not in (None, recipe.holdout_sha256)
             or (binding.baseline_id is None) != (manifest.baseline_rule_id is None)):
@@ -277,7 +404,8 @@ def evaluate_sealed_fixture_final(*, manifest, binding, approved_final_binding_s
         raise ValueError("Confirmation receipt aliases the sealed artifact.")
     result_path = judge._output_path(result_path)
 
-    proof = judge._valid_confirmation(confirmation_path, manifest, recipe, objective, minimize, confirmation_ledger)
+    proof = judge._valid_confirmation_record(confirmation_path, manifest, recipe, objective, minimize,
+        confirmation_ledger, base_receipt=_app_confirmation_base if native else judge._base_receipt)
     if proof != binding.confirmation_receipt_sha256:
         raise ValueError("Committed Confirmation differs from approved prefinal proof.")
     confirmation_bytes = judge._read_body(confirmation_path, judge._MAX_RECEIPT)
@@ -313,14 +441,18 @@ def evaluate_sealed_fixture_final(*, manifest, binding, approved_final_binding_s
         custody.ledger.finish(frozen, attempt)  # no result; no second read, even on repair
         raise ValueError("Sealed fixture final evaluation failed; reservation consumed.") from None
 
-    result = {"schema_version": _RESULT_SCHEMA, "phase": "holdout", "fixture_only": True,
-        "synthetic": True, "official_evaluation": False, "provider_verified": False,
+    fixture_only = manifest.fixture_only if native else True
+    result = {"schema_version": "app-owned-sealed-final-receipt.v1" if native else _RESULT_SCHEMA,
+        "phase": "holdout", "fixture_only": fixture_only,
+        "synthetic": fixture_only, "official_evaluation": native and not fixture_only, "provider_verified": False,
         "final_binding_sha256": binding.digest(), "frozen_manifest_sha256": manifest.digest(),
         "model_sha256": manifest.model_sha256, "custody_binding_sha256": custody.binding_sha256(frozen),
         "source_intake_receipt_sha256": binding.intake_receipt_sha256,
         "confirmation_receipt_sha256": proof, "prefinal_choice_sha256": binding.prefinal_choice_sha256,
         "metric_id": objective.metric_id, "rows": rows, "score": score,
         "absolute_gate_passed": absolute_passed, "final_gate_passed": absolute_passed}
+    if native:
+        result.update(authority_sha256=manifest.authority_sha256, custody_mode="app_owned_process")
     if baseline_score is not None:
         result.update(baseline_rule_id=manifest.baseline_rule_id, baseline_sha256=manifest.baseline_sha256,
             baseline_decision_sha256=manifest.baseline_decision_sha256, baseline_score=baseline_score,

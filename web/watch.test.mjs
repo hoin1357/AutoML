@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {evaluationGateNote, isAssistedProject, live, outcomes, providerLabel, stageNames, usageNote, watchProject} from './api.ts'
+import {consultationReply, evaluationGateNote, isAssistedProject, live, outcomes, providerLabel, stageNames, usageNote, watchProject} from './api.ts'
 
 test('role-assisted proof is not labelled a live Codex provider', ()=>{
   assert.equal(isAssistedProject({provider:'agent-assisted-replay'}),true)
@@ -104,4 +104,21 @@ test('known tokens are not displayed as a complete total during a call or after 
   assert.match(usageNote({...job,status:'cancelled',llm_in_flight:true}),/미확정/)
   assert.match(usageNote({...job,usage_missing:true}),/미확정/)
   assert.match(usageNote({...job,progress:{llm_usage:{total:{unknown_usage_calls:1}}}}),/미확정/)
+})
+
+
+test('assessment consultation replies bind only the exact currently displayed card',()=>{
+  const normal={status:'waiting',turn:2,offer:false,messages:[{role:'assistant',text:'질문'}]}
+  assert.deepEqual(consultationReply(normal,'답'),{turn:2,text:'답'})
+  const card={generation:'a'.repeat(32),turn:2,card_sha256:'b'.repeat(64),kind:'question',text:'질문'}
+  const job={...normal,assessment_mode:true,assessment_card:card}
+  assert.deepEqual(consultationReply(job,'답'),{turn:2,text:'답',generation:card.generation,card_sha256:card.card_sha256})
+  assert.equal(consultationReply({...job,assessment_card:null},'답'),null)
+  assert.equal(consultationReply({...job,turn:3},'답'),null)
+  assert.equal(consultationReply({...job,messages:[{role:'assistant',text:'다른 질문'}]},'답'),null)
+  assert.equal(consultationReply({...job,status:'running'},'답'),null)
+  assert.equal(consultationReply({...job,offer:true},'답'),null)
+  assert.equal(consultationReply({...job,assessment_card:{...card,generation:'bad'}},'답'),null)
+  assert.match(usageNote(job),/미확정/)
+  assert.match(providerLabel('dot-assessment-research-mailbox'),/미확인/)
 })

@@ -128,6 +128,18 @@ class Reply(BaseModel):
     turn: int = Field(ge=1)
     text: str = Field(min_length=1)
 
+    generation: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$", strict=True)
+    card_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$", strict=True)
+
+    @model_validator(mode="before")
+    @classmethod
+    def explicit_assessment_reply(cls, value):
+        if isinstance(value, dict) and ("generation" in value or "card_sha256" in value):
+            if (type(value.get("generation")) is not str or type(value.get("card_sha256")) is not str
+                    or type(value.get("turn")) is not int or type(value.get("text")) is not str):
+                raise ValueError("Assessment reply requires both exact card identifiers and authored text.")
+        return value
+
 
 def _save(path, value):
     write_atomic_bytes(path, json.dumps(value, ensure_ascii=False, allow_nan=False).encode())
@@ -237,7 +249,15 @@ def _stop(folder):
     if not proc.is_running():
         return
     with suppress(psutil.Error):
-        if not any("harness.studio_worker" in p.cmdline() for p in [proc, *proc.children()]):
+        # The separately spawned assessment child is identified by its
+        # host-registered exact PID/birth/generation; ordinary workers retain
+        # the existing command-line validation.
+        ref = lifecycle.worker_ref(folder)
+        assessment_child = (_is_assessment(read_json(folder / "meta.json"))
+                            and ref.get("kind") == "assessment"
+                            and ref.get("pid") == proc.pid and ref.get("born") == proc.create_time()
+                            and ref.get("generation") == read_json(folder / "state.json").get("generation"))
+        if not assessment_child and not any("harness.studio_worker" in p.cmdline() for p in [proc, *proc.children()]):
             return
         tree = [*reversed(proc.children(recursive=True)), proc]
         for child in tree:
@@ -257,8 +277,14 @@ def _status(folder):
             state.update(status="cancelled", offer=False)
         elif (meta.get("resume_contract") or (folder / "worker.json").exists()) and not _process(folder):
             state.update(status="failed", offer=False, error="실행 프로세스가 종료됐습니다. 자료와 설정을 확인하고 다시 시작하세요.")
-        elif state["status"] == "waiting" and (folder / f"reply-{state['turn']}.json").exists():
-            state.update(status="running", offer=False)
+        elif state["status"] == "waiting":
+            if _is_assessment(meta):
+                with suppress(ValueError, KeyError, TypeError):
+                    path = lifecycle.assessment_reply_path(folder, state["generation"], state["turn"])
+                    if path.exists() or path.is_symlink():
+                        state.update(status="running", offer=False)
+            elif (folder / f"reply-{state['turn']}.json").exists():
+                state.update(status="running", offer=False)
     return meta, state
 
 
@@ -607,12 +633,12 @@ def _column_coverage(path, modified_ns):
     return {"rows": rows, "columns": len(columns), "missing": missing}
 
 
-def _assessment_details(meta, state):
-    """Admission-only view: never publish a claim, vault path, or alleged score.
+def _assessment_details(meta, state, *, folder=None, verified_publication=None):
+    """Public assessment dialogue and independently verified publication.
 
-    No verified assessment worker/report integration exists yet. A runner's
-    own assertion or file name is not a verified evaluator result. Do not
-    read unverified report/prediction artifacts or merge private worker state.
+    A worker assertion or filename is never an evaluator result. Only the
+    host-owned receipt-only publication service may project verified measured
+    aggregate evidence, with synthetic results explicitly distinct.
     """
     worker_status = state.get("status", "failed")
     if type(worker_status) is not str or worker_status not in {"running", "waiting", "completed", "failed", "cancelled"}:
@@ -627,29 +653,103 @@ def _assessment_details(meta, state):
     profile = meta.get("profile", {})
     public["profile"] = {name: profile[name] for name in ("id", "filename", "columns", "rows", "warnings", "dates", "ids")
                          if name in profile}
-    # All messages shown at this seam are browser-owned input, not unverified
-    # worker output. A future verified runner will project approved role turns.
+    # The only model-authored browser message is the exact displayed question
+    # reconstructed from the current verified consultation receipt. Never merge
+    # arbitrary worker state or expose a private claim or source locator.
     goal = public.get("message", "")
-    return {**public, "provider": "dot-assessment-research-mailbox", "execution_kind": "trusted_declarative_assessment",
+    messages = [{"role": "user", "text": goal}] if goal else []
+    card = None
+    if worker_status == "waiting" and folder is not None:
+        with suppress(OSError, ArtifactIntegrityError, ValueError, TypeError, KeyError, AttributeError):
+            card = lifecycle.current_assessment_card(folder, state)
+        if card is not None:
+            messages.append({"role": "assistant", "text": card["text"]})
+            assessment_status = "consultation_waiting"
+        else:
+            # Do not make a malformed or stale card actionable.
+            status, assessment_status = "running", "consultation_card_unverified"
+    view = {**public, "provider": "dot-assessment-research-mailbox", "execution_kind": "trusted_declarative_assessment",
             "assessment_mode": True, "assessment_status": assessment_status, "worker_status": worker_status,
             "assessment_verified": False, "official_evaluation_authorized": False,
             "provider_verified": False, "usage_available": False, "usage_missing": True,
             "usage_accounting": "unknown", "tokens": 0, "total_tokens": None, "known_provider_tokens": 0,
             "provider_cost": None, "cost": None, "max_tokens": None, "input_price": None, "output_price": None,
-            "status": status, "messages": [{"role": "user", "text": goal}] if goal else [], "turn": 0, "offer": False,
+            "status": status, "messages": messages, "assessment_card": card,
+            "turn": card["turn"] if card else 0, "offer": bool(card and card["kind"] == "scope_offer"),
             "error": ("실행은 끝났지만 검증된 평가 결과는 아직 없습니다." if worker_status == "completed" else
                       "평가 작업을 시작하거나 확인하지 못했습니다. 이미 사용한 실행 권한은 다시 쓰지 않아요." if status == "failed" else ""),
             "progress": {"status": status, "stages": {}}, "report": False, "can_predict": False,
             "evaluation_attempt": None, "can_review_prediction": False, "prediction_guidance": None,
             "reference_only": False, "can_forecast": False, "public_research_summary": None, "can_resume": False,
             "resume_research": False, "resume_design": False, "can_skip_comparisons": False,
-            "coverage": None, "experiments": [], "predictions": [], "reasoning_effort_policy": "as_selected"}
+            "coverage": None, "experiments": [], "predictions": [], "reasoning_effort_policy": "as_selected",
+            "official_evaluation": False, "assessment_prediction_available": False,
+            "fixture_prediction_available": False, "report_formats": []}
+    # Explicit host verifier only; never infer a measurement or authorization
+    # from worker state or files. Keep native and synthetic receipts distinct.
+    publication = verified_publication
+    if type(publication) is not dict:
+        return view
+    fixture = (publication.get("assessment_status") == "fixture_final_committed"
+               and publication.get("fixture_only") is True and publication.get("synthetic") is True
+               and publication.get("official_evaluation") is False)
+    native = (publication.get("assessment_status") == "app_owned_final_committed"
+              and publication.get("fixture_only") is False and publication.get("synthetic") is False
+              and publication.get("official_evaluation") is True)
+    result = publication.get("assessment_result")
+    available = publication.get("assessment_prediction_available")
+    fixture_available = publication.get("fixture_prediction_available")
+    formats = publication.get("report_formats")
+    predictions = publication.get("predictions")
+    # This is a public-shape check after the independently verified receipt
+    # reader, not a second score or approval computation. Contradictory flags
+    # or malformed aggregates fail closed (including a failed gate with a
+    # claimed prediction capability). A measured failing gate still publishes.
+    valid_aggregate = (type(result) is dict and set(result) == {
+        "metric_id", "lower_is_better", "rows", "score", "baseline_rule_id",
+        "baseline_score", "baseline_gain", "passed"}
+        and type(result["metric_id"]) is str and bool(result["metric_id"])
+        and type(result["lower_is_better"]) is bool and type(result["rows"]) is int and result["rows"] > 0
+        and type(result["score"]) in (int, float) and math.isfinite(result["score"])
+        and type(result["passed"]) is bool
+        and (result["baseline_rule_id"] is None and result["baseline_score"] is None and result["baseline_gain"] is None
+             or result["baseline_rule_id"] in ("constant_mean", "constant_median", "majority_class", "class_prior")
+             and all(type(result[k]) in (int, float) and math.isfinite(result[k])
+                     for k in ("baseline_score", "baseline_gain"))))
+    if not (publication.get("assessment_verified") is True and publication.get("report") is True
+            and publication.get("provider_verified") is False and (fixture or native)
+            and valid_aggregate and type(available) is bool and type(fixture_available) is bool
+            and available is result["passed"] and fixture_available is (fixture and available)
+            and formats == ["report", "markdown"] + (["template"] if available else [])
+            and type(predictions) is list and (available or not predictions)
+            and all(type(item) is dict and set(item) == {"id", "created"}
+                    and type(item["id"]) is str and re.fullmatch(r"[a-f0-9]{32}", item["id"])
+                    and type(item["created"]) in (int, float) and math.isfinite(item["created"]) for item in predictions)):
+        return view
+    for key in ("assessment_verified", "assessment_status", "fixture_only", "synthetic", "official_evaluation",
+                "report", "assessment_prediction_available", "fixture_prediction_available", "report_formats",
+                "predictions", "assessment_result"):
+        view[key] = publication[key]
+    if native:
+        view["evaluation_attempt"] = "score_recorded"
+    if worker_status in ("completed", "failed", "cancelled"):
+        # Recovery publishes the committed aggregate, never reruns. Assessment
+        # prediction is always routed to the verified frozen assessment model;
+        # only a native passing receipt may expose generic can_predict.
+        view.update(status="completed", error="", progress={"status": "completed", "stages": {}},
+                    can_predict=bool(native and available))
+    return view
 
 
-def _details(folder):
+def _details(folder, assessment_publication=None):
     meta, state = _status(folder)
     if _is_assessment(meta):
-        return _assessment_details(meta, state)
+        from .studio_assessment_publication import AssessmentPublication
+        publication = None
+        if type(assessment_publication) is AssessmentPublication:
+            with suppress(OSError, ArtifactIntegrityError, ValueError, KeyError, TypeError):
+                publication = assessment_publication.details(folder.name)
+        return _assessment_details(meta, state, folder=folder, verified_publication=publication)
     run = folder / "run"
     summary = _get(run / "pipeline_summary.json", None)
     interrupted = state["status"] == "failed" and (summary or {}).get("status") == "running"
@@ -763,9 +863,10 @@ def _finish_interrupted_report(folder):
 class RunSupervisor:
     """Keep one watcher per live generation, including workers surviving an app restart."""
 
-    def __init__(self, lock, in_use, settings, projects):
+    def __init__(self, lock, in_use, settings, projects, assessment_publication=None):
         self.lock, self.in_use = lock, in_use
         self.settings, self.projects = settings, projects
+        self.assessment_publication = assessment_publication
         self.watching = {}
 
     def watch(self, folder, process):
@@ -853,11 +954,13 @@ class RunSupervisor:
         return data
 
     def details(self, folder):
-        return self.visible(folder, _details)
+        if self.assessment_publication is None:
+            return self.visible(folder, _details)
+        return self.visible(folder, lambda project: _details(project, self.assessment_publication))
 
 
 def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
-               assessment_registry=None, assessment_launcher=None):
+               assessment_registry=None, assessment_launcher=None, assessment_publication=None):
     # No default host or evaluator: CLI, native and ordinary DEV launch have
     # no assessment authority. Only a trusted host explicitly injecting both
     # dependencies can claim a handle. The callback owns registration of the
@@ -1069,12 +1172,12 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
             with suppress(OSError, KeyError, ValueError):
                 meta = read_json(folder / "meta.json")
                 state = supervisor.visible(folder, lambda project: _status(project)[1])
-                public_status = _assessment_details(meta, state)["status"] if _is_assessment(meta) else state["status"]
+                public_status = supervisor.details(folder)["status"] if _is_assessment(meta) else state["status"]
                 items.append({"id": folder.name, "name": meta["name"], "created": meta["created"],
                               "status": public_status})
         return sorted(items, key=lambda r: r["created"], reverse=True)
 
-    supervisor = RunSupervisor(lock, in_use, conn.settings, projects)
+    supervisor = RunSupervisor(lock, in_use, conn.settings, projects, assessment_publication)
     supervisor.reattach(storage)
 
     def start_assessment(body: Start, draft, profile):
@@ -1241,7 +1344,26 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
         with lock:
             meta, state = _status(folder)
             if _is_assessment(meta):
-                raise HTTPException(409, "검증된 평가 상담 연결을 아직 사용할 수 없습니다.")
+                try:
+                    if not body.generation or not body.card_sha256:
+                        raise ValueError("Assessment reply missing exact card.")
+                    with ledger_lock(folder / "assessment-dialogue"):
+                        # Re-read under cross-process lock, never overwrite an
+                        # already authored answer, even during worker handoff.
+                        meta, state = _status(folder)
+                        card = lifecycle.current_assessment_card(folder, state)
+                        if (body.generation != card["generation"] or body.turn != card["turn"]
+                                or not secrets.compare_digest(body.card_sha256, card["card_sha256"])):
+                            raise ValueError("Assessment reply belongs to another card.")
+                        if any(p["id"] != ident and p["status"] in ("running", "recovering") for p in projects()):
+                            raise ValueError("Another project is running.")
+                        path = lifecycle.assessment_reply_path(folder, card["generation"], card["turn"])
+                        _save(path, lifecycle.assessment_reply_record(card, body.text))
+                except (OSError, ArtifactIntegrityError, KeyError, TypeError, ValueError, AttributeError):
+                    raise HTTPException(409, "이미 답했거나 상담 질문이 바뀌었습니다. 최신 평가 질문을 확인하세요.") from None
+                return {"ok": True}
+            if body.generation is not None or body.card_sha256 is not None:
+                raise HTTPException(422, "일반 상담에는 평가 전용 답변 식별자를 사용하지 않습니다.")
             answer = {"text": body.text.strip()}
             if state["status"] != "waiting" or body.turn != state["turn"] or not answer["text"]:
                 raise HTTPException(409, "이미 답한 질문이거나 빈 답변입니다. 최신 질문을 확인하세요.")
@@ -1343,6 +1465,8 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
         # Only a Studio action may launch a browser. Keep downloads same-origin for WebView2.
         from .reporting.customer_report import export_customer_report_pdf
 
+        if _is_assessment(read_json(_checked(storage, ident) / "meta.json")):
+            raise HTTPException(409, "평가 보고서는 검증된 HTML 또는 Markdown으로만 제공됩니다.")
         _, _, directory = report_files(ident)
         source = directory / "customer_report.html"
         target = directory / "customer_report.pdf"
@@ -1358,6 +1482,20 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
 
     @app.get("/api/projects/{ident}/files/{kind}")
     def download(ident: str, kind: str, inline: bool = False):
+        if _is_assessment(read_json(_checked(storage, ident) / "meta.json")):
+            from urllib.parse import quote
+            from fastapi.responses import Response
+
+            if assessment_publication is None:
+                raise HTTPException(404, "검증된 평가 결과가 아직 없습니다.")
+            with use_project(ident):
+                try:
+                    content, media, name = assessment_publication.report(ident, kind)
+                except (OSError, ValueError, ArtifactIntegrityError):
+                    raise HTTPException(404, "검증된 평가 파일이 아직 없습니다.") from None
+                headers = {} if inline and kind == "report" else {
+                    "Content-Disposition": "attachment; filename*=UTF-8''" + quote(name)}
+                return Response(content, media_type=media, headers=headers)
         folder, detail, directory = report_files(ident)
         if kind == "report":
             return FileResponse(directory / "customer_report.html", media_type="text/html",
@@ -1419,6 +1557,22 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
             return run_prediction(folder, selection=request)
 
     def run_prediction(folder, *, file=None, selection=None):
+        if _is_assessment(read_json(folder / "meta.json")):
+            from .model_lab.declarative_dev import MAX_DATA_BYTES
+
+            if selection is not None or file is None:
+                raise HTTPException(409, "검증된 평가의 입력 양식에 맞는 CSV 파일을 첨부하세요.")
+            if assessment_publication is None:
+                raise HTTPException(409, "검증된 평가 결과가 아직 없습니다.")
+            try:
+                # Read the bounded original feature-only CSV. Never run the
+                # stock ingestion/auto-column transform or joblib predictor.
+                data = file.file.read(MAX_DATA_BYTES + 1)
+                if len(data) > MAX_DATA_BYTES:
+                    raise ValueError("Assessment prediction exceeds its input limit.")
+                return assessment_publication.predict(folder.name, data)
+            except (OSError, ValueError, ArtifactIntegrityError):
+                raise HTTPException(409, "검증된 평가 결과와 입력 양식에 맞는 수치 CSV를 확인하세요.") from None
         if not _details(folder)["can_predict"]:
             raise HTTPException(409, "독립 평가에서 사용이 승인된 프로젝트가 필요합니다.")
         with tempfile.TemporaryDirectory(dir=folder) as tmp:

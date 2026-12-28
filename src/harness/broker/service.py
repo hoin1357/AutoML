@@ -294,6 +294,27 @@ class AutoMessageBroker:
                 facts["app_tool_capabilities"] = pre_design_capabilities()
                 context = replace(context, messages=(("system", context.messages[0][1] + PRE_DESIGN_CAPABILITY_NOTE),
                                                      ("user", canonical_json(facts))))
+            elif scope.actor in {"consultation", "ontology"}:
+                # Informational fact from the actual selected transport (including
+                # Studio's wrapper), never a role or caller's run_spec assertion.
+                # This is deliberately before rendered_context_hash; no scope
+                # or research choice changes, and no evaluation authority.
+                from .dot_assessment_transport import DotAssessmentResearchTransport
+
+                candidate = self.transport if type(self.transport) is DotAssessmentResearchTransport else getattr(self.transport, "transport", None)
+                if type(candidate) is DotAssessmentResearchTransport:
+                    from harness.model_lab.declarative_dev import PRE_DESIGN_CAPABILITY_NOTE, pre_design_capabilities
+                    facts = json.loads(context.messages[1][1])
+                    facts["app_tool_capabilities"] = {**pre_design_capabilities(),
+                        "execution_kind": "trusted_declarative_assessment",
+                        "assessment_planning": {"final_fit_scope": ["development_excluding_confirmation"],
+                            "criterion_modes": ["absolute", "named_baseline_gain"],
+                            "criterion_and_scope_require_explicit_pre_search_choice": True,
+                            "actual_evaluator_authority": False}}
+                    context = replace(context, messages=(("system", context.messages[0][1] + PRE_DESIGN_CAPABILITY_NOTE
+                        + "\n이번 전달 경로는 별도 사전 평가 계획을 명시적으로 정하는 평가 연구용입니다. "
+                          "지금은 연구 선택만 가능하며 실제 평가 승인·점수·배포 권한은 없습니다."),
+                        ("user", canonical_json(facts))))
             request = BrokerRequest(
                 request_id=request_id,
                 logical_request_id=logical_request_id or request_id,

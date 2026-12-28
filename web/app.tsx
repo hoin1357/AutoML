@@ -2,7 +2,7 @@ import {useState,useEffect,useRef,type ReactNode} from 'react'
 import {createRoot} from 'react-dom/client'
 import {Activity,ArrowDownToLine,ArrowUpRight,Check,ChevronRight,CircleHelp,FileCheck2,FileDown,
   Table2,KeyRound,LoaderCircle,MessageSquare,PanelLeft,Plus,Settings2,Square,Trash2,TriangleAlert,X,ChartNoAxesCombined,FolderOpen,Paperclip} from 'lucide-react'
-import {api,effortName,live,watchProject,usageNote,modelName,isAssistedProject,providerLabel,evaluationGateNote,modes,nice,outcomes,researchModes,sample,stageNames,upload,type Connection,type Profile,type Project,type ResearchMode,type Summary,type Desktop} from './api'
+import {api,consultationReply,effortName,live,watchProject,usageNote,modelName,isAssistedProject,providerLabel,evaluationGateNote,modes,nice,outcomes,researchModes,sample,stageNames,upload,type Connection,type Profile,type Project,type ResearchMode,type Summary,type Desktop} from './api'
 import {Budget,Composer,FileInfo,FilePicker,Help,Intake,Modal,ProjectEntry,Settings} from './controls'
 import {dropped,FolderPicker,importProfile,picked,tables,UploadProgress,useNativePicker,type TableFile,type NativeSelection} from './folder'
 import {Elapsed,Hardware,LegacyProgress} from './large'
@@ -49,7 +49,7 @@ function Tracker({job,stop}:{job:Project,stop:()=>void}){
       </div>
     })}
     <div className="budget">
-      {assisted?<p className="well" role="status">역할 응답을 연결한 시험이에요. 실제 모델 사용량을 측정하지 않았어요.</p>:<>
+      {job.assessment_mode?<p className="well" role="status">{usage}</p>:assisted?<p className="well" role="status">역할 응답을 연결한 시험이에요. 실제 모델 사용량을 측정하지 않았어요.</p>:<>
         <div>{usage?'확인된 사용량':'누적 사용량'} <strong>{nice(job.tokens||0)} 토큰</strong></div>
         {usage&&<small role="status">{usage}</small>}
         {!usage&&job.max_tokens!=null&&<progress aria-label="토큰 사용량" max={job.max_tokens} value={job.tokens||0}/>}
@@ -64,7 +64,7 @@ function Tracker({job,stop}:{job:Project,stop:()=>void}){
         {sources.blocked>0&&<div>보류한 자료 <span>{nice(sources.blocked)}건</span></div>}
       </>}
       {job.effort!=null&&<div>추론 강도 <span>{effortName(job.effort)}</span></div>}
-      <div>토큰 한도 <span>{job.max_tokens==null?'자동 · 상한 없음':nice(job.max_tokens)}</span></div>
+      {!job.assessment_mode&&<div>토큰 한도 <span>{job.max_tokens==null?'자동 · 상한 없음':nice(job.max_tokens)}</span></div>}
       <div>작업 시간 한도 <span>{job.max_seconds==null?'상한 없음':nice(job.max_seconds/60)+'분'}</span></div>
       <div>{job.waited_seconds==null?'경과 시간':job.waiting_since?'작업 시간 (대기 중)':'사용한 작업 시간'} <Elapsed job={job}/></div>
       {design?.turns!=null&&<div>모델 연구 <span>{design.turns}회</span></div>}
@@ -93,7 +93,14 @@ function Results({job,reload,desktop,recovery}:{job:Project,reload:()=>void,desk
   const base='projects/'+job.id
   const url='/api/'+base+'/files/'
   const result=job.large_result
-  const score=result?{...result,primary_metric:result.metric}:
+  const fixture=job.assessment_mode===true&&job.fixture_only===true
+  const predictionAvailable=job.assessment_mode===true
+    ?job.assessment_verified===true&&job.assessment_prediction_available===true&&(fixture?job.fixture_prediction_available===true:job.official_evaluation===true&&job.can_predict===true)
+    :job.can_predict
+  const nativePrediction=desktop&&!job.assessment_mode
+  const formats=job.assessment_mode?job.report_formats??[]:null
+  const actualAssessment=job.assessment_mode&&job.assessment_verified&&job.assessment_result&&(fixture||job.official_evaluation===true)?job.assessment_result:undefined
+  const score=actualAssessment?{score:actualAssessment.score,primary_metric:actualAssessment.metric_id,baseline_score:actualAssessment.baseline_score??undefined}:result?{...result,primary_metric:result.metric}:
     job.progress.holdout?.status==='OFFICIAL_HOLDOUT_SCORED'?job.progress.holdout:undefined
   const gateNote=evaluationGateNote(job)
   const reduction=score?.score!=null&&score.baseline_score&&score.baseline_score>0&&
@@ -131,7 +138,7 @@ function Results({job,reload,desktop,recovery}:{job:Project,reload:()=>void,desk
     notify(nice(r.rows)+'건을 예측했어요.'+(r.actions!=null?' 이 중 '+nice(r.actions)+'건이 검토 대상입니다.':''))
     reload()
   }
-  const picker=useNativePicker(desktop&&job.can_predict,fail,predict,true)
+  const picker=useNativePicker(nativePrediction&&predictionAvailable,fail,predict,true)
   async function browserPredict(files:File[]){
     if(busy)return
     if(files.length!==1){fail('예측할 파일 하나를 선택하세요.');return}
@@ -140,7 +147,7 @@ function Results({job,reload,desktop,recovery}:{job:Project,reload:()=>void,desk
   }
   return <div className="results">
     <small className="eyebrow"><FileCheck2/>{result?'학습 결과':'연구 결과'}</small>
-    {result?<><h1>{result.target} 예측 결과</h1>
+    {fixture?<h1>합성 자료 평가 · 연결 검증</h1>:actualAssessment?<h1>앱 독립 평가 결과</h1>:result?<><h1>{result.target} 예측 결과</h1>
       <p>{result.model} · {result.device==='cuda'?'GPU (CUDA)':result.device.toUpperCase()} · 학습 {nice(result.train_rows)}행 · 평가 {nice(result.holdout_rows)}행 · <Elapsed job={job}/></p>
       {!job.can_predict&&<p className="well">비교 기준을 넘지 못해 새 데이터 예측은 보류했어요.</p>}
       {job.advice&&<details className="terms"><summary>AI 조언 보기</summary><p className="prose">{job.advice}</p></details>}
@@ -150,36 +157,38 @@ function Results({job,reload,desktop,recovery}:{job:Project,reload:()=>void,desk
     {job.error&&<p role="alert">{job.error}</p>}
     {(job.status==='failed'||job.status==='cancelled'||job.can_resume)&&<section className="retry">{recovery}</section>}
     {isAssistedProject(job)&&<p className="well">{providerLabel(job.provider)}</p>}
+    {fixture&&<p className="well">합성 자료로 확인한 연결 검증입니다. 실데이터 공식 평가 또는 배포 결과가 아닙니다.</p>}
+    {actualAssessment&&!fixture&&<p className="well">평가 자료 {nice(actualAssessment.rows)}행 · {actualAssessment.passed?'합의 기준 통과':'합의 기준 미통과'} · 실제 제공자 사용량 미확인</p>}
     {gateNote&&<p className="well" role="status">{gateNote}</p>}
-    {score?.score!=null&&<div className="scores"><div>최종 독립 평가 · {metric(score.primary_metric)}<b>{nice(score.score)}</b></div>
+    {score?.score!=null&&<div className="scores"><div>{fixture?'합성 평가':'최종 독립 평가'} · {metric(score.primary_metric)}<b>{nice(score.score)}</b></div>
       {score.baseline_score!=null&&<div>같은 조건의 비교 규칙<b>{nice(score.baseline_score)}</b></div>}
       {reduction!=null&&Math.abs(reduction)>=0.05&&<div>규칙 대비 {reduction>0?'감소':'증가'}<b className={reduction>0?'gain':''}>{Math.abs(reduction).toFixed(1)}%</b></div>}</div>}
     <div className="row wrap">
-      <button className="primary" onClick={downloadPdf} disabled={printing}>
-        {printing?<><LoaderCircle className="spin"/>PDF 준비 중</>:<><ArrowDownToLine/>PDF 보고서 받기</>}</button>
+      {(!formats||formats.includes('pdf'))&&<button className="primary" onClick={downloadPdf} disabled={printing}>
+        {printing?<><LoaderCircle className="spin"/>PDF 준비 중</>:<><ArrowDownToLine/>PDF 보고서 받기</>}</button>}
       <a className="soft" href={url+'report'}><ArrowDownToLine/>HTML 받기</a>
       <a className="soft" href={url+'report?inline=true'} target="_blank" rel="noreferrer">새 창에서 보기<ArrowUpRight/></a>
-      {!result&&<a className="plain" href={url+'markdown'}>텍스트 파일</a>}</div>
+      {!result&&(!formats||formats.includes('markdown'))&&<a className="plain" href={url+'markdown'}>텍스트 파일</a>}</div>
     {pdfError&&<p role="alert">{pdfError}</p>}
-    {job.can_review_prediction&&<section className="predict">
+    {!job.assessment_mode&&job.can_review_prediction&&<section className="predict">
       <h3>현재 자료로 예측할 수 있는지 확인해 보세요</h3>
       <p>온톨로지 AI가 기존 조건과 입력 항목을 검토해요. 재학습이나 재평가는 하지 않으며 AI 사용료가 발생할 수 있어요.</p>
       <button className="primary" disabled={busy} onClick={()=>useCurrent(true)}>{busy?'검토 중…':'예측 가능 범위 확인'}</button>
       {error&&<p role="alert">{error}</p>}
     </section>}
-    {job.prediction_guidance&&!job.can_predict&&<p className="well">{job.prediction_guidance}</p>}
-    {job.can_predict&&<section className={'predict'+(picker.drag?' drag':'')}
-      onDragOver={e=>e.preventDefault()} onDrop={e=>{e.preventDefault();if(!desktop)browserPredict(Array.from(e.dataTransfer.files))}}>
+    {job.prediction_guidance&&!predictionAvailable&&<p className="well">{job.prediction_guidance}</p>}
+    {predictionAvailable&&<section className={'predict'+(picker.drag?' drag':'')}
+      onDragOver={e=>e.preventDefault()} onDrop={e=>{e.preventDefault();if(!nativePrediction)browserPredict(Array.from(e.dataTransfer.files))}}>
       {job.reference_only&&<><h3>참고용 예측</h3>
         <p>{job.prediction_guidance} 업무에 반영하기 전에는 보고서의 확인 사항을 점검하세요.</p></>}
-      {job.can_forecast&&<><button className="primary" disabled={busy||picker.busy} onClick={()=>useCurrent(false)}>
+      {!job.assessment_mode&&job.can_forecast&&<><button className="primary" disabled={busy||picker.busy} onClick={()=>useCurrent(false)}>
         {busy?'예측 중…':'합의한 기간으로 예측'}</button>
         <p>마지막 기록일에 자료가 있는 대상에 대해 검증한 관측 주기만큼 앞을 예측해요.</p></>}
       <h3>새 데이터로 예측</h3>
-      <p>{desktop?'입력 양식에 맞춘 파일이나 폴더를 끌어 놓거나 선택하세요.':'입력 양식에 맞춘 CSV나 XLSX를 이곳에 끌어 놓거나 선택하세요.'} 큰 자료도 이 PC에서 학습된 모델로 예측해요.</p>
-      <div className="row wrap">{busy||picker.busy?<LoaderCircle className="spin"/>:desktop?<><button className="primary" onClick={()=>picker.pick('files')}><Paperclip/>예측할 파일 선택</button>
+      <p>{job.assessment_mode?'입력 양식에 맞춘 타깃 없는 CSV 파일을 선택하세요. 고정된 동일 모델로 예측해요.':nativePrediction?'입력 양식에 맞춘 파일이나 폴더를 끌어 놓거나 선택하세요.':'입력 양식에 맞춘 CSV나 XLSX를 이곳에 끌어 놓거나 선택하세요.'}</p>
+      <div className="row wrap">{busy||picker.busy?<LoaderCircle className="spin"/>:nativePrediction?<><button className="primary" onClick={()=>picker.pick('files')}><Paperclip/>예측할 파일 선택</button>
         <button className="soft" onClick={()=>picker.pick('folder')}><FolderOpen/>폴더 선택</button></>:<FilePicker label="예측할 파일 선택" choose={browserPredict} filled/>}
-      <a className="plain" href={url+'template'}><FileDown/>입력 양식 받기</a></div>
+      {(!formats||formats.includes('template'))&&<a className="plain" href={url+'template'}><FileDown/>입력 양식 받기</a>}</div>
       {picker.dialog}
       {notice&&<p role="status">{notice}</p>}{error&&<p role="alert">{error}</p>}
       {job.predictions.map(p=><a className="history" href={url+p.id} key={p.id}><FileDown/>{job.reference_only?'참고용 ':''}예측 결과 CSV<span>{new Date(p.created*1000).toLocaleString('ko-KR')}</span></a>)}
@@ -218,10 +227,11 @@ function Workspace({job,reload,apply,retry,desktop}:{job:Project,reload:()=>void
   useEffect(()=>{if(job.report)select('report')},[job.report])
   useEffect(()=>{if(tab==='chat')last.current?.scrollIntoView({block:'start'})},[job.messages.length,tab,job.status])
   async function reply(text:string){
-    if(busy||!text.trim())return
+    const payload=consultationReply(job,text)
+    if(busy||!payload)return
     wait(true);fail('')
     try{
-      await api(base+'/reply',{text,turn:job.turn})
+      await api(base+'/reply',payload)
       write('');reload()
     }catch(e){fail((e as Error).message)}finally{wait(false)}
   }
@@ -233,9 +243,9 @@ function Workspace({job,reload,apply,retry,desktop}:{job:Project,reload:()=>void
       select('chat');apply(resumed)
     }catch(e){fail((e as Error).message)}finally{wait(false)}
   }
-  const recovery=<><Retry retry={retry} busy={busy} review={job.resume_research??(job.status==='completed'&&!!job.can_resume)}
+  const recovery=<>{!job.assessment_mode&&<Retry retry={retry} busy={busy} review={job.resume_research??(job.status==='completed'&&!!job.can_resume)}
     design={job.resume_design} resume={job.can_resume?()=>resume():undefined}
-    finish={job.can_skip_comparisons?()=>resume(true):undefined}/>
+    finish={job.can_skip_comparisons?()=>resume(true):undefined}/>}
     {tab==='report'&&error&&<p role="alert">{error}</p>}</>
   const confirm=cancel&&<Modal title="작업을 중단할까요?" close={()=>ask(false)}><p>{job.large?'현재 학습을 멈춥니다. 같은 자료로 다시 시작할 수 있어요.':'상담과 연구가 멈춥니다. 이미 처리한 AI 요청에는 비용이 발생할 수 있어요.'}</p>
     <div className="buttons"><button className="plain" onClick={()=>ask(false)}>계속 진행</button>
@@ -246,6 +256,7 @@ function Workspace({job,reload,apply,retry,desktop}:{job:Project,reload:()=>void
   const current=Object.keys(job.progress.stages||{}).pop()
   const studying=current!=='intake'||job.progress.researching
   const active=job.status==='waiting'
+  const replyReady=!!consultationReply(job,'검토')
   const firstReply=job.messages.findIndex(m=>m.role==='assistant')
   const working=job.status==='recovering'?'작업이 중단돼 저장된 단계부터 자동으로 복구하고 있어요.':
     job.reviewing?'AI가 자료의 용도와 함께 쓸 표를 살펴보고 있어요.':
@@ -253,12 +264,13 @@ function Workspace({job,reload,apply,retry,desktop}:{job:Project,reload:()=>void
     job.progress.rechecking?'자료를 직접 확인한 결과로 가능한 실험을 다시 검토하고 있어요.':
     studying?(job.progress.researching&&current==='intake'?'데이터 구조 분석':stageNames[current])+' 진행 중':'상담 내용을 검토하고 있어요.'
   const footer=<div className="workfooter">
-    {active&&job.offer&&<div className="decide row wrap"><button className="primary" disabled={busy} onClick={()=>reply('수락')}><Check/>계획 수락</button>
-      <button className="soft" disabled={busy} onClick={()=>reply('원안 유지')}>원안 유지</button>
-      <button className="plain" disabled={busy} onClick={()=>reply('거절')}>거절</button>
+    {active&&job.offer&&<div className="decide row wrap"><button className="primary" disabled={busy||!replyReady} onClick={()=>reply(job.assessment_mode?'수락합니다':'수락')}><Check/>계획 수락</button>
+      <button className="soft" disabled={busy||!replyReady} onClick={()=>reply('원안 유지')}>원안 유지</button>
+      <button className="plain" disabled={busy||!replyReady} onClick={()=>reply('거절')}>거절</button>
       <small>수락하면 추가 질문 없이 진행해요.</small></div>}
-    {active&&<Composer text={answer} change={write} submit={()=>reply(answer)} disabled={busy||!answer.trim()}
+    {active&&<Composer text={answer} change={write} submit={()=>reply(answer)} disabled={busy||!answer.trim()||!replyReady}
       placeholder={job.offer?'바꾸고 싶은 조건이 있으면 적어주세요.':'답변을 입력하세요.'}><small>Shift + Enter로 줄바꿈</small></Composer>}
+    {active&&!replyReady&&<small role="status">표시된 상담 내용을 확인하는 중이에요.</small>}
     {live(job)&&!active&&<div className="thinking" role="status"><LoaderCircle className="spin"/>{working}</div>}
     {!live(job)&&<div className="done">
       {job.error&&<p role="alert">{job.error}</p>}

@@ -39,12 +39,42 @@ def _engine_digest():
 def run_prospective_fixture_search(controller, package, compilation, development_path, output_dir, *,
                                    plan_receipt_sha256, host_authority_sha256, search_eda_dir=None):
     """Explicit fixture-capability relay only, never promote normal DEV or evaluate."""
+    return _run_prospective_search(controller, package, compilation, development_path, output_dir,
+        plan_receipt_sha256=plan_receipt_sha256, host_authority_sha256=host_authority_sha256,
+        search_eda_dir=search_eda_dir)
+
+
+def run_prospective_host_search(controller, package, compilation, development_path, output_dir, *,
+                                plan_receipt_sha256, claim, search_eda_dir=None):
+    """Actual source host claim, exact admitted development; no official access."""
+    from harness.assessment_host import ClaimedAssessmentHost
+    if type(claim) is not ClaimedAssessmentHost or claim.authority.final_capable is not True:
+        raise ValueError("Require a consumed actual host assessment claim.")
+    authority = claim.authority
+    source = authority.receipt.source
+    if any(v.startswith("synthetic:") for v in (source.family, source.edition, *source.aliases)):
+        raise ValueError("Actual host route cannot relabel synthetic sources.")
+    claim.intake_ledger.verify_receipt(authority.receipt)
+    spec = controller.transport.run_spec()
+    if (any(spec.get(k) != v for k,v in claim.research_settings().items())
+            or hashlib.sha256(read_artifact_bytes(development_path, limit=MAX_DATA_BYTES)).hexdigest() != authority.development_sha256):
+        raise ValueError("Exact host source, relay and development bindings required.")
+    return _run_prospective_search(controller, package, compilation, development_path, output_dir,
+        plan_receipt_sha256=plan_receipt_sha256, host_authority_sha256=claim.authority_sha256,
+        search_eda_dir=search_eda_dir, app_binding={
+            "fixture_only":False, "assessment_source_kind":"app_owned",
+            "source_intake_receipt_sha256":authority.receipt.receipt_sha256,
+            "approved_scope_sha256":authority.approved_scope_sha256})
+
+
+def _run_prospective_search(controller, package, compilation, development_path, output_dir, *,
+                            plan_receipt_sha256, host_authority_sha256, search_eda_dir=None, app_binding=None):
     import re
     from harness.broker.dot_assessment_transport import DotAssessmentResearchTransport
     from harness.model_lab.declarative_assessment import _verified_compilation
     from harness.model_lab.design_package import ValidatedDesignPackage, build_execution_contract
 
-    plan, contract, document, _, baseline = _verified_compilation(compilation)
+    plan, contract, document, _, baseline = _verified_compilation(compilation, app_owned=app_binding is not None)
     transport, budget = controller.transport, controller.budget
     package = ValidatedDesignPackage.model_validate(package.model_dump(mode="json"))
     if (type(transport) is not DotAssessmentResearchTransport
@@ -59,7 +89,7 @@ def run_prospective_fixture_search(controller, package, compilation, development
     prospective = {"assessment_authority": compilation.authority_sha256,
                    "assessment_host_authority": host_authority_sha256,
                    "assessment_plan": compilation.plan_sha256, "assessment_plan_receipt": plan_receipt_sha256,
-                   "comparison_rule_id": baseline["rule_id"] if baseline else None}
+                   "comparison_rule_id": baseline["rule_id"] if baseline else None, **(app_binding or {})}
     return run_trusted_declarative(controller, package, contract, Path(development_path), Path(output_dir),
                                    search_eda_dir=search_eda_dir, _prospective_fixture=prospective)
 
@@ -74,7 +104,8 @@ def run_trusted_declarative(controller, package, contract, development_path, out
         from harness.broker.dot_assessment_transport import DotAssessmentResearchTransport
         if type(transport) is not DotAssessmentResearchTransport:
             raise ValueError("Prospective Search requires an explicitly authorized research relay.")
-        instruction += ("\nThis is a prospective fixture Search stage. You may finish_search_for_assessment after measured evidence is sufficient. "
+        mode = "fixture" if _prospective_fixture.get("fixture_only", True) else "app-owned"
+        instruction += (f"\nThis is a prospective {mode} Search stage. You may finish_search_for_assessment after measured evidence is sufficient. "
                         "The model and baseline are NOT chosen by that action; a separate app freeze decision follows. "
                         "You may instead report_dev_results or needs_enrichment. No protected data or evaluation action here.")
     wire = canonical_json(design_schema.declarative_assessment_search_schema() if prospective else design_schema.declarative_dev_schema())
@@ -92,7 +123,7 @@ def run_trusted_declarative(controller, package, contract, development_path, out
                "instruction": hashlib.sha256(instruction.encode()).hexdigest(),
                "schema": hashlib.sha256(wire.encode()).hexdigest(), "decision_policy": EXECUTION_KIND}
     if prospective:
-        binding.update({k:v for k,v in _prospective_fixture.items() if k != "comparison_rule_id"},
+        binding.update({k:v for k,v in _prospective_fixture.items() if k not in {"comparison_rule_id", "fixture_only"}},
                        decision_policy="trusted_declarative_assessment")
     from harness.service_ontology.search_eda import load_search_eda
 
@@ -136,7 +167,7 @@ def run_trusted_declarative(controller, package, contract, development_path, out
             "declarative_measurements": [], "dev_only_unmetered": True, "provider_verified": False,
             "unknown_usage_calls": 0, "total_provider_tokens": None, "provider_cost": None,
             "official_evaluation": False,
-            **({"fixture_only": True, "prospective_assessment_search": True} if prospective else {}),
+            **({"fixture_only": _prospective_fixture.get("fixture_only", True), "prospective_assessment_search": True} if prospective else {}),
             **({"class_resolution": class_resolution} if class_resolution is not None else {}),
         }
         started = time.monotonic()
@@ -219,7 +250,7 @@ def run_trusted_declarative(controller, package, contract, development_path, out
                     search_layout_failed=layout is None,
                 )
                 if prospective:
-                    view["prospective_assessment"] = {"fixture_only": True,
+                    view["prospective_assessment"] = {"fixture_only": _prospective_fixture.get("fixture_only", True),
                         "comparison_rule_id": _prospective_fixture["comparison_rule_id"],
                         "finish_action": "finish_search_for_assessment", "official_evaluation": False}
                 validate_output(view, instruction)

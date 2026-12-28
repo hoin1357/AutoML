@@ -24,7 +24,9 @@ export type ResearchMode = keyof typeof researchModes
 export type Summary = {id:string, name:string, created:number, status:string}
 type Result = {status?:string, primary_metric?:string, score?:number, baseline_score?:number}
 type Stage = {status:string, evaluation_status?:string, turns?:number, screen_attempts?:number, candidate_attempts?:number}
+export type AssessmentCard = {generation:string,turn:number,card_sha256:string,kind:'scope_offer'|'question',text:string}
 export type Project = Summary & {
+  assessment_mode?:boolean, assessment_card?:AssessmentCard|null, assessment_verified?:boolean, fixture_only?:boolean, synthetic?:boolean, official_evaluation?:boolean, fixture_prediction_available?:boolean, assessment_prediction_available?:boolean, assessment_result?:{metric_id:string,rows:number,score:number,baseline_score?:number|null,passed:boolean}, report_formats?:string[],
   // Only projects created by the previous local XGBoost workflow use these fields.
   large?:boolean, stage_message?:string, advice?:string,
   large_result?:{score:number,baseline_score:number,metric:string,device:string,train_rows:number,holdout_rows:number,model:string,target:string},
@@ -41,6 +43,19 @@ export type Project = Summary & {
   report:boolean,can_predict:boolean,can_resume?:boolean,resume_research?:boolean,resume_design?:boolean,can_skip_comparisons?:boolean,
   can_review_prediction?:boolean,can_forecast?:boolean,reference_only?:boolean,prediction_guidance?:string|null,
   predictions:{id:string,created:number}[]
+}
+
+// Send back only the exact server-displayed assessment card identity. The
+// browser never generates assessment authority or infers assent.
+export function consultationReply(job:Pick<Project,'assessment_mode'|'assessment_card'|'status'|'turn'|'offer'|'messages'>,text:string){
+  if(job.status!=='waiting'||!text.trim())return null
+  if(!job.assessment_mode)return {text,turn:job.turn}
+  const card=job.assessment_card,last=job.messages[job.messages.length-1]
+  if(!card||card.turn!==job.turn||!Number.isSafeInteger(card.turn)
+      ||!(/^[a-f0-9]{32}$/).test(card.generation)||!(/^[a-f0-9]{64}$/).test(card.card_sha256)
+      ||!['scope_offer','question'].includes(card.kind)||job.offer!==(card.kind==='scope_offer')
+      ||last?.role!=='assistant'||last.text!==card.text)return null
+  return {text,turn:card.turn,generation:card.generation,card_sha256:card.card_sha256}
 }
 
 export async function api<T>(path:string, data?:unknown, launch?:string):Promise<T>{
@@ -62,6 +77,7 @@ export function upload(...files:File[]){
 export const nice=(value:number)=>value.toLocaleString('ko-KR',{maximumFractionDigits:Math.abs(value)<1?5:2})
 export const live=(j:Pick<Summary,'status'>)=>j.status==='running'||j.status==='recovering'||j.status==='waiting'
 export function usageNote(job:Project){
+  if(job.assessment_mode)return 'Dot 중계의 실제 제공자 사용량은 미확정이에요.'
   if(job.usage_missing||job.progress.llm_usage?.total?.unknown_usage_calls||(job.llm_in_flight&&!live(job)))
     return '사용량을 확인하지 못한 요청이 있어요. 최종 합계는 미확정이에요.'
   return job.llm_in_flight?'현재 요청은 응답 후에 반영돼요.':''
@@ -72,6 +88,7 @@ export const isAssistedProject=(job:Pick<Project,'provider'>)=>job.provider==='a
 export function providerLabel(provider:string){
   if(provider==='openai')return 'OpenAI API'
   if(provider==='codex-cli')return 'Codex CLI'
+  if(provider==='dot-assessment-research-mailbox')return 'Dot 연구 중계 · 제공자 및 사용량 미확인'
   if(provider==='dot-dev-mailbox')return 'Dot DEV 중계 · 제공자 및 사용량 미확인'
   if(provider==='agent-assisted-replay')return '보조 검증 · 실제 제공자 호출 없음'
   return '연결 방식 미확인'

@@ -38,6 +38,7 @@ from .orchestration.declarative_controller import _engine_digest as search_engin
 
 _POLICY = "trusted_declarative_assessment"
 _FIXTURE_CAPABILITY = "synthetic_named_baseline_v1"
+_APP_CAPABILITY = "app_owned_named_baseline_v1"
 
 
 def _digest(value):
@@ -60,10 +61,11 @@ def _write_once(path, payload):
         os.close(fd)
 
 
-def _verified_compilation(value):
+def _verified_compilation(value, *, app_owned=False):
     if (type(value) is not FinalPlanCompilation or value.prototype_compatible is not True
             or value.blocking_reasons or value.contract is None or value.recipe is None
-            or value.fixture_evaluator_capability not in (None, _FIXTURE_CAPABILITY)
+            or (app_owned and (value.app_evaluator_capability != _APP_CAPABILITY or value.fixture_evaluator_capability is not None))
+            or (not app_owned and (value.app_evaluator_capability is not None or value.fixture_evaluator_capability not in (None, _FIXTURE_CAPABILITY)))
             or canonical_sha256(value.plan) != _digest(value.plan_sha256)):
         raise ValueError("Require an explicit compatible prospective final plan.")
     plan = decode_final_split_plan(value.plan)
@@ -86,10 +88,12 @@ def _verified_compilation(value):
     recipe_digest = canonical_sha256(recipe_doc)
     baseline = None
     if criterion.mode == "named_baseline_gain":
-        if value.fixture_evaluator_capability != _FIXTURE_CAPABILITY or recipe.gate != {"min_gain": criterion.min_gain}:
-            raise ValueError("Named comparison requires the explicit fixture capability and margin.")
-        baseline = {"schema_version": "trusted-static-fixture-baseline-plan.v1",
-                    "fixture_evaluator_capability": _FIXTURE_CAPABILITY,
+        if ((not app_owned and value.fixture_evaluator_capability != _FIXTURE_CAPABILITY)
+                or recipe.gate != {"min_gain": criterion.min_gain}):
+            raise ValueError("Named comparison requires the explicit evaluator capability and margin.")
+        baseline = {"schema_version": "trusted-static-app-baseline-plan.v1" if app_owned else "trusted-static-fixture-baseline-plan.v1",
+                    **({"app_evaluator_capability": _APP_CAPABILITY} if app_owned
+                       else {"fixture_evaluator_capability": _FIXTURE_CAPABILITY}),
                     "plan_sha256": value.plan_sha256, "authority_sha256": authority,
                     "agreement_sha256": contract.agreement_sha256,
                     "execution_contract_sha256": contract_digest, "recipe_sha256": recipe_digest,
@@ -105,7 +109,8 @@ def _verified_compilation(value):
     return plan, contract, recipe_doc, recipe, baseline
 
 
-def _verified_search(state, state_sha256, *, compilation, contract, recipe, development_csv, plan_receipt_sha256):
+def _verified_search(state, state_sha256, *, compilation, contract, recipe, development_csv, plan_receipt_sha256,
+                     app_owned=False, expected_host_authority_sha256=None):
     # The pin is a trusted host assertion of the actual durable Search journal,
     # not an authentication token that a research role may supply.
     if type(state) is not dict or canonical_sha256(state) != _digest(state_sha256):
@@ -119,7 +124,14 @@ def _verified_search(state, state_sha256, *, compilation, contract, recipe, deve
                 "contract": canonical_sha256(contract.model_dump(mode="json")),
                 "package": contract.package_sha256, "engine": search_engine_digest(),
                 "development": sha256(development_csv)}
-    if (state.get("fixture_only") is not True or state.get("official_evaluation") is not False
+    if app_owned:
+        expected["assessment_host_authority"] = _digest(expected_host_authority_sha256)
+        if (state.get("prospective_assessment_search") is not True or binding.get("assessment_source_kind") != "app_owned"
+                or not binding.get("source_intake_receipt_sha256") or not binding.get("approved_scope_sha256")):
+            raise ValueError("Require actual prospective app source and scope bindings.")
+        _digest(binding["source_intake_receipt_sha256"])
+        _digest(binding["approved_scope_sha256"])
+    if (state.get("fixture_only") is not (not app_owned) or state.get("official_evaluation") is not False
             or state.get("status") != "search_completed_for_assessment"
             or state.get("execution_kind") != "trusted_declarative_dev"
             or state.get("confirmation") is not None or state.get("selected_bundle_id") is not None

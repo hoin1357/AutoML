@@ -29,13 +29,13 @@ _MAX_COLS = 256
 
 @dataclass(frozen=True)
 class NormalizationPlan:
-    format: str                 # "csv_header" or "whitespace_headerless"
+    format: str                 # "csv_header", "csv_headerless" or "whitespace_headerless"
     columns: tuple[str, ...]   # mechanically documented publisher column names
     expected_rows: int | None = None
     expected_raw_sha256: str | None = None  # publisher-published checksum, never guessed
 
     def __post_init__(self):
-        if (self.format not in {"csv_header", "whitespace_headerless"} or type(self.columns) is not tuple
+        if (self.format not in {"csv_header", "csv_headerless", "whitespace_headerless"} or type(self.columns) is not tuple
                 or not 0 < len(self.columns) <= _MAX_COLS or len(set(self.columns)) != len(self.columns)
                 or any(type(c) is not str or not c.strip() or len(c) > 1024 for c in self.columns)
                 or (self.expected_rows is not None and (type(self.expected_rows) is not int or not 1 <= self.expected_rows <= _MAX_ROWS))):
@@ -83,6 +83,8 @@ def _normalize(raw, plan):
         if next(reader, []) != list(plan.columns):
             raise ValueError("Source header differs from the approved schema.")
         rows = reader
+    elif plan.format == "csv_headerless":
+        rows = csv.reader(io.StringIO(text, newline=""), strict=True)
     else:
         rows = (line.split() for line in text.splitlines())
     target = io.StringIO(newline="")
@@ -126,10 +128,10 @@ def _preflight_destination(parent):
     finally: os.close(fd)
 
 
-def acquire_approved_source(*, source: ApprovedSource, pinned_source_binding_sha256: str,
+def _acquire(*, source: ApprovedSource, pinned_source_binding_sha256: str,
                             normalization: NormalizationPlan, intake_ledger: SourceIntakeLedger,
                             pinned_store_id: str, approved_publisher_host: str, evaluator_key: bytes,
-                            sealed_destination: Path):
+                            sealed_destination: Path, fetch):
     """Trusted evaluator host only. Return committed metadata, never plaintext.
 
     The approved hostname is independently supplied by the host, not an LLM.
@@ -156,7 +158,7 @@ def acquire_approved_source(*, source: ApprovedSource, pinned_source_binding_sha
     # No protected body access is possible above this verified commit.
     attempt = intake_ledger.reserve(source)
     try:
-        raw, actual_locator = _fetch_exact(source.locator)
+        raw, actual_locator = fetch(source.locator)
         if actual_locator != source.locator:
             raise ValueError("Unapproved publisher redirect.")
         normalized = _normalize(raw, normalization)
@@ -172,3 +174,27 @@ def acquire_approved_source(*, source: ApprovedSource, pinned_source_binding_sha
         if intake_ledger.state(source).status == "reserved":
             intake_ledger.close_without_receipt(source, attempt)
         raise ValueError("Approved source intake failed; no further body retrieval is permitted.") from None
+
+def acquire_approved_source(*, source: ApprovedSource, pinned_source_binding_sha256: str,
+                            normalization: NormalizationPlan, intake_ledger: SourceIntakeLedger,
+                            pinned_store_id: str, approved_publisher_host: str, evaluator_key: bytes,
+                            sealed_destination: Path):
+    """Verified publisher acquisition; fixed HTTPS retrieval, no caller callback."""
+    return _acquire(source=source, pinned_source_binding_sha256=pinned_source_binding_sha256,
+        normalization=normalization, intake_ledger=intake_ledger, pinned_store_id=pinned_store_id,
+        approved_publisher_host=approved_publisher_host, evaluator_key=evaluator_key,
+        sealed_destination=sealed_destination, fetch=_fetch_exact)
+
+
+def acquire_synthetic_source_fixture(*, fixture_bytes: bytes, source: ApprovedSource,
+        pinned_source_binding_sha256: str, normalization: NormalizationPlan, intake_ledger: SourceIntakeLedger,
+        pinned_store_id: str, approved_publisher_host: str, evaluator_key: bytes, sealed_destination: Path):
+    """Invented fixture exercises the exact custody path without network."""
+    if (type(source) is not ApprovedSource or type(fixture_bytes) is not bytes
+            or not all(value.startswith("synthetic:") for value in (source.family, source.edition, *source.aliases))
+            or not 0 < len(fixture_bytes) <= _MAX_BYTES):
+        raise ValueError("Explicit synthetic fixture source and invented bounded bytes required.")
+    return _acquire(source=source, pinned_source_binding_sha256=pinned_source_binding_sha256,
+        normalization=normalization, intake_ledger=intake_ledger, pinned_store_id=pinned_store_id,
+        approved_publisher_host=approved_publisher_host, evaluator_key=evaluator_key,
+        sealed_destination=sealed_destination, fetch=lambda locator: (fixture_bytes, locator))

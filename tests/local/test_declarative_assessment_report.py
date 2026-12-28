@@ -60,8 +60,11 @@ def test_sealed_receipt_report_and_prediction_reuse_without_source(tmp_path, mon
     assert customer.holdout_scored is False and customer.prediction_template is None
     assert customer.prediction_command is None and customer.deployment_recommendation is None
     assert customer.official_model_name.startswith("없음")
+    assert customer.recommendation_code == "assessment_recorded"
     for rendition in (report.render_fixture_assessment_html(inputs), report.render_fixture_assessment_markdown(inputs)):
         assert "공식 평가" in rendition and "합성 최종 기준을 통과했습니다" in rendition
+        assert "합성 최종 평가 기록" in rendition and "평가 기록 확인 방법" in rendition
+        assert "자료 부족으로 예측 보류" not in rendition and "상담 결과" not in rendition
         assert repr(evidence.final.score) in rendition
         assert repr(evidence.final.baseline_score) in rendition
         assert repr(evidence.final.baseline_gain) in rendition

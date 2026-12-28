@@ -68,6 +68,9 @@ class SyntheticJudgeManifest:
                        for s in (self.family, self.edition, *self.aliases))
                 or type(self.binding) is not FrozenTrainingBinding):
             raise ValueError("This prototype accepts only explicitly synthetic host manifests.")
+        self._validate_fields()
+
+    def _validate_fields(self):
         # Reuse the durable store's canonical identity and digest constraints.
         final = self._frozen("holdout", "0" * 64)
         object.__setattr__(self, "aliases", final.aliases)
@@ -100,7 +103,13 @@ class SyntheticJudgeManifest:
 
 def _validate_host(manifest, approved_manifest_sha256, custody, confirmation_ledger,
                    recipe_bytes, model_bytes, baseline_bytes):
-    if (type(manifest) is not SyntheticJudgeManifest or manifest.digest() != _digest(approved_manifest_sha256)
+    return _validate_frozen_host(manifest, approved_manifest_sha256, custody, confirmation_ledger,
+        recipe_bytes, model_bytes, baseline_bytes, manifest_type=SyntheticJudgeManifest)
+
+
+def _validate_frozen_host(manifest, approved_manifest_sha256, custody, confirmation_ledger,
+                          recipe_bytes, model_bytes, baseline_bytes, *, manifest_type):
+    if (type(manifest) is not manifest_type or manifest.digest() != _digest(approved_manifest_sha256)
             or type(custody) is not CustodyContext or type(custody.ledger) is not CustodyLedger
             or type(confirmation_ledger) is not CustodyLedger):
         raise ValueError("Exact approved synthetic manifest and pinned host stores required.")
@@ -237,6 +246,11 @@ def _base_receipt(manifest, phase, frozen, ledger, objective):
 
 
 def _valid_confirmation(path, manifest, recipe, objective, minimize, confirmation_ledger):
+    return _valid_confirmation_record(path, manifest, recipe, objective, minimize,
+        confirmation_ledger, base_receipt=_base_receipt)
+
+
+def _valid_confirmation_record(path, manifest, recipe, objective, minimize, confirmation_ledger, *, base_receipt):
     frozen = manifest._frozen("confirmation", manifest.digest())
     state = confirmation_ledger.state(frozen)
     if state.status != "committed" or not state.result_sha256:
@@ -245,7 +259,7 @@ def _valid_confirmation(path, manifest, recipe, objective, minimize, confirmatio
     if sha256(raw) != state.result_sha256:
         raise ValueError("Confirmation receipt digest differs from its committed custody record.")
     data = _llm_json.loads(raw)
-    fixed = _base_receipt(manifest, "confirmation", frozen, confirmation_ledger, objective)
+    fixed = base_receipt(manifest, "confirmation", frozen, confirmation_ledger, objective)
     extra = {"rows", "score", "confirmation_passed"}
     if manifest.baseline_rule_id is not None:
         extra.update({"baseline_score", "baseline_gain", "baseline_gain_passed"})
@@ -266,7 +280,11 @@ def _valid_confirmation(path, manifest, recipe, objective, minimize, confirmatio
 
 
 def _score(path, expected_sha256, recipe, info, objective, model_bytes, manifest, baseline_bytes):
-    raw = _read_body(path, MAX_DATA_BYTES)
+    return _score_bytes(_read_body(path, MAX_DATA_BYTES), expected_sha256, recipe, info, objective,
+                        model_bytes, manifest, baseline_bytes)
+
+
+def _score_bytes(raw, expected_sha256, recipe, info, objective, model_bytes, manifest, baseline_bytes):
     if sha256(raw) != expected_sha256:
         raise ValueError("Protected fixture content differs from the registered digest.")
     _, records = _read_csv(raw)
