@@ -343,6 +343,33 @@ def bind_customer_decision(handoff, *, consultation_receipt, transcript):
     ), "The latest customer turn must accept the displayed offer.")
     _require(all(isinstance(envelopes[i].get("payload"), dict) for i in offer_indices),
              "Supply the recorded consultation offers.")
+    previous_offer = None
+    for i in offer_indices:
+        current = envelopes[i]
+        if "redisplayed_offer_request_id" in current:
+            _require(interactive and previous_offer is not None
+                     and isinstance(current.get("redisplayed_offer_request_id"), str)
+                     and bool(current["redisplayed_offer_request_id"])
+                     and current.get("redisplayed_offer_request_id") == envelopes[previous_offer].get("request_id"),
+                     "A redisplayed offer must cite the preceding original offer.")
+            old = envelopes[previous_offer]["payload"]
+            before = indices.get(calls[previous_offer].get("consultation_turn_id"))
+            after = indices.get(calls[i].get("consultation_turn_id"))
+            _require(isinstance(before, int) and isinstance(after, int) and before + 2 <= after < len(turns)
+                     and turns[before]["role"] == turns[after]["role"] == "consultation"
+                     and turns[before + 1]["role"] == "customer"
+                     and turns[after - 1]["role"] == "customer"
+                     and isinstance(old.get("source_turn_ids"), list)
+                     and all(isinstance(ref, str) for ref in old["source_turn_ids"])
+                     and turns[before + 1].get("scope_response") == {
+                         "proposal_turn_id": turns[before]["turn_id"], "choice": "revise"
+                     }, "A redisplayed offer needs its recorded customer clarification.")
+            expected = {**old, "source_turn_ids": list(dict.fromkeys([
+                *old["source_turn_ids"], turns[after - 1]["turn_id"]
+            ]))}
+            _require(current["payload"] == expected and turns[after]["text"] == turns[before]["text"],
+                     "A redisplayed offer must preserve the complete original scope.")
+        previous_offer = i
     _check_rejected_scope(calls, offer_indices, _SCOPE_DETAIL_FIELDS, turns=turns, indices=indices,
                           verified_customers=interactive or customer_calls is not None, interactive=interactive)
     offer = envelopes[offer_indices[-1]]["payload"]

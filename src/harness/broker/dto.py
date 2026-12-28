@@ -550,6 +550,15 @@ def interactive_consultation_schema(schema: dict, *, revision: bool) -> dict:
         # The role may add a denial but cannot remove it. The host sets source permissions.
         fields = edit["properties"]["changes"]["items"]["properties"]["field"]["enum"]
         fields.remove("decision_terms.approved_public_sources")
+        edit["properties"]["changes"]["minItems"] = 1
+        definitions["ConsultationRedisplayOffer"] = {
+            "type": "object", "additionalProperties": False, "required": ["source_turn_ids"],
+            "description": "앞 제안을 그대로 다시 보여 달라는 요청입니다. 새로운 조건이나 수락은 기록하지 않습니다.",
+            "properties": {"source_turn_ids": {"type": "array", "items": {"type": "string"},
+                                               "minItems": 1, "maxItems": 1}},
+        }
+        options.append({"$ref": "#/$defs/ConsultationRedisplayOffer"})
+        properties["action"]["enum"].append("redisplay_offer")
     properties["action"]["enum"].append("end_consultation")
     properties["payload"] = {"anyOf": [*options, {"$ref": "#/$defs/ConsultationEndEvidence"}]}
     return schema

@@ -1,6 +1,7 @@
 """Exercise the interactive intake entry point with bounded test role responses."""
 
 from copy import deepcopy
+import json
 from pathlib import Path
 
 import pytest
@@ -54,14 +55,14 @@ def scenario(tmp_path):
 
     contexts = []
 
-    def run(name, replies, steps):
+    def run(name, replies, steps, *, attempts=1):
         directory = tmp_path / name
         directory.mkdir()
         iterator = iter(replies)
         return _run_consultation(
             card=None, profile_artifact=artifact, source_register=None, profile=profile, directory=directory,
             root=ROOT, service_client=Adviser(steps), customer_client=lambda _prompt: next(iterator),
-            case_id="synthetic", episode_id="interactive", max_consultation_turns=6, intake_max_attempts=1,
+            case_id="synthetic", episode_id="interactive", max_consultation_turns=6, intake_max_attempts=attempts,
             local_tables=[], public_research=False,
         )
 
@@ -179,6 +180,100 @@ def test_ambiguous_answer_to_question_does_not_accept_an_earlier_offer(tmp_path)
         as_question("customer-3", "현재 입력은 유지할까요, 새 입력을 확인할까요?"),
     ])
     assert isinstance(result, IntakeConclusion) and result.status == "declined"
+
+
+def _redisplay(turn):
+    return {"action": "redisplay_offer", "payload": {"source_turn_ids": [turn]}}
+
+
+@pytest.mark.parametrize("clarify", [False, True])
+def test_contradictory_acceptance_text_requires_new_display_and_explicit_choice(tmp_path, clarify):
+    run, first, contexts = scenario(tmp_path)
+    # Free-form assent is not the Studio's closed accept command. Do not
+    # reinterpret it as consent or make up a condition to revise.
+    replies = [OPEN, "내용을 확인했습니다. 이 계획에 다른 요구 조건은 없습니다."]
+    steps = [first]
+    if clarify:
+        steps.append({"action": "ask_questions", "payload": {
+            "source_turn_ids": ["customer-2"], "questions": ["새로운 수정 조건이 있나요?"], "open_questions": [],
+        }})
+        replies.append("수락")  # A reply to a question cannot accept the old offer.
+    last = len(replies)
+    steps.append(_redisplay(f"customer-{last}"))
+    replies.append("수락")  # Only this follows the newly displayed offer.
+    agreement = run("redisplayed", replies, steps)
+    receipt, turns = agreement["consultation_receipt"], agreement["transcript"]
+    assert turns[2]["scope_response"] == {"proposal_turn_id": "consultation-1", "choice": "revise"}
+    if clarify:
+        assert "scope_response" not in turns[4]
+    before, after, final = (receipt["calls"][i]["envelope"] for i in (0, -2, -1))
+    assert after["request_id"] != before["request_id"]
+    assert after["redisplayed_offer_request_id"] == before["request_id"]
+    assert after["action"] == "propose_scope_adjustment"
+    assert {k: v for k, v in after["payload"].items() if k != "source_turn_ids"} == {
+        k: v for k, v in before["payload"].items() if k != "source_turn_ids"}
+    assert turns[-2]["text"] == turns[1]["text"]
+    assert turns[-1]["scope_response"] == {"proposal_turn_id": turns[-2]["turn_id"], "choice": "accept"}
+    assert final["offer_request_id"] == after["request_id"]
+    assert bind(agreement).evidence["acceptance"]["customer_turn_id"] == f"customer-{last + 1}"
+    schema = json.loads(contexts[-1].schema_json)
+    assert "redisplay_offer" in schema["properties"]["action"]["enum"]
+    assert schema["properties"]["payload"]["anyOf"][0]["properties"]["changes"]["minItems"] == 1
+
+
+def test_empty_revision_gives_actionable_allowlisted_feedback_and_no_approval(tmp_path):
+    run, first, contexts = scenario(tmp_path)
+    reply = "이 범위면 충분할 것 같습니다."
+    empty = edit(reply)
+    empty["payload"]["proposed_direction"] = "UNTRUSTED_REVISION_PAYLOAD"
+    empty["payload"]["changes"] = []
+    result = run("empty-retry", [OPEN, reply, "중단"], [first, empty, _redisplay("customer-2")], attempts=2)
+    assert isinstance(result, IntakeConclusion) and result.status == "declined"
+    packet = json.loads(contexts[-1].messages[1][1])
+    feedback = packet["previous_validation_error"]
+    assert feedback["code"] == "LLM_SCHEMA_INVALID" and feedback["reason"] == "empty_scope_revision"
+    assert "ask_questions" in feedback["hint"] and "redisplay_offer" in feedback["hint"]
+    assert "UNTRUSTED_REVISION_PAYLOAD" not in contexts[-1].messages[1][1]
+    saved = json.loads((tmp_path / "empty-retry" / "consultation_receipt.json").read_text(encoding="utf-8"))
+    assert saved["handoff_accepted"] is False
+    assert saved["calls"][-1]["envelope"]["action"] == "propose_scope_adjustment"
+
+
+@pytest.mark.parametrize("reply,action", [
+    ("다른 조건은 없어요.", _redisplay("customer-1")),
+    ("원안 유지", _redisplay("customer-2")),
+    ("다른 조건은 없어요.", {"action": "redisplay_offer", "payload": {
+        "source_turn_ids": ["customer-2"], "changes": [{"field": "excluded_inputs", "value": []}],
+    }}),
+])
+def test_redisplay_cannot_change_scope_or_forge_customer_turn(tmp_path, reply, action):
+    run, first, _ = scenario(tmp_path)
+    with pytest.raises(BrokerError, match="LLM_SEMANTIC_INVALID") as error:
+        run("invalid-redisplay", [OPEN, reply], [first, action])
+    assert error.value.reason == "invalid_scope_redisplay"
+    saved = json.loads((tmp_path / "invalid-redisplay" / "consultation_receipt.json").read_text(encoding="utf-8"))
+    assert saved["handoff_accepted"] is False and len(saved["calls"]) == 1
+
+
+@pytest.mark.parametrize("tamper", ["previous-request", "scope", "source-turn"])
+def test_saved_redisplay_marker_requires_exact_prior_offer_even_with_rehashed_receipt(tmp_path, tamper):
+    run, first, _ = scenario(tmp_path)
+    agreement = run("verified-redisplay", [OPEN, "추가 변경 사항은 없습니다.", "수락"],
+                    [first, _redisplay("customer-2")])
+    altered = deepcopy(agreement)
+    call = altered["consultation_receipt"]["calls"][-2]
+    envelope = call["envelope"]
+    if tamper == "previous-request":
+        envelope["redisplayed_offer_request_id"] = "not-the-original-offer"
+    elif tamper == "scope":
+        envelope["payload"]["accepted_terms"] = ["새 조건을 임의로 추가"]
+    else:
+        envelope["payload"]["source_turn_ids"] = ["customer-1"]
+    call["envelope_sha256"] = canonical_sha256(envelope)
+    if "receipt_sha256" in call:
+        call["receipt_sha256"] = canonical_sha256({k: v for k, v in call.items() if k != "receipt_sha256"})
+    with pytest.raises(ValueError, match="redisplayed offer"):
+        bind(altered)
 
 
 def test_explicit_work_stop_cannot_be_overridden_and_quoted_stop_can_end_safely(tmp_path):

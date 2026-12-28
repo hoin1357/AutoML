@@ -413,6 +413,48 @@ class AutoMessageBroker:
         if self._requests.get(request.request_id) != request:
             raise BrokerError("LLM_UNKNOWN_REQUEST")
 
+    def _redisplay_offer(self, request, data, current_state, risks):
+        """A role may request a new display, never change or accept the signed offer."""
+        pending = self._pending_directions.get(request.scope)
+        turns = _consultation_turns(json.loads(request.validation_context.messages[1][1])["artifacts"])
+        actions = json.loads(request.context.schema_json)["properties"]["action"]["enum"]
+        latest = turns[-1]["turn_id"] if turns and turns[-1]["role"] == "customer" else None
+        tainted = {turn_id for risk in risks for turn_id in risk["customer_turn_ids"]}
+        if (not pending or not pending.request_id or not pending.scope_signature or not latest
+                or "redisplay_offer" not in actions
+                or set(data) != {"action", "payload"} or data["payload"] != {"source_turn_ids": [latest]}
+                or pending.latest_revision_reply(turns, semantic_proposals=True) != (latest, "revise")
+                or latest in tainted or consultation_intent.stop_command(turns[-1]["text"])):
+            raise BrokerError("LLM_SEMANTIC_INVALID", reason="invalid_scope_redisplay")
+
+        original_request = self._requests[pending.request_id]
+
+        def data_binding(item):
+            ids = {record["artifact_id"] for record in
+                   json.loads(item.validation_context.messages[1][1])["artifacts"] if record["kind"] in DATA_KINDS}
+            return {name: sha for name, sha in item.input_artifact_hashes if name in ids}
+
+        if data_binding(original_request) != data_binding(request):
+            raise BrokerError("LLM_SEMANTIC_INVALID", reason="invalid_scope_redisplay")
+        payload = json.loads(self._receipts[pending.request_id][1])["payload"]
+        if "public_research" in current_state:
+            _bind_public_permission(payload, current_state["public_research"])
+        if _scope_signature(payload) != pending.scope_signature:
+            raise BrokerError("LLM_SEMANTIC_INVALID", reason="invalid_scope_redisplay")
+
+        # Keep every previously validated field and question verbatim. The newly
+        # displayed offer gets its own receipt and must receive its own explicit acceptance.
+        payload["source_turn_ids"] = list(dict.fromkeys([*payload["source_turn_ids"], latest]))
+        return {
+            "consultation_policy": consultation_intent.POLICY,
+            "redisplayed_offer_request_id": pending.request_id,
+            "schema_version": "2.2", "artifact_scope": request.artifact_scope,
+            "request_id": request.request_id, "episode_id": request.scope.episode_id,
+            "role_session_id": request.role_session_id, "actor": request.scope.actor,
+            "parent_state_hash": request.parent_state_hash,
+            "action": "propose_scope_adjustment", "payload": payload,
+        }
+
     def _validate_result(self, request: BrokerRequest, result: TransportResult, current_state: dict) -> dict:
         if digest(current_state) != request.parent_state_hash:
             raise BrokerError("LLM_STALE_RESPONSE")
@@ -435,6 +477,8 @@ class AutoMessageBroker:
                 injection_guard.validate_output(data, request.context.messages[0][1], risk_present=bool(risks))
             if semantic and isinstance(data, dict) and data.get("action") == "end_consultation":
                 return _validated_end(request, data, risks)
+            if semantic and isinstance(data, dict) and data.get("action") == "redisplay_offer":
+                return self._redisplay_offer(request, data, current_state, risks)
             if (actor == "consultation" and isinstance(data, dict) and isinstance(data.get("payload"), dict)
                     and ("changes" in data["payload"] or (current_state.get("awaiting_offer")
                          and data.get("action") == "propose_scope_adjustment"
@@ -444,6 +488,8 @@ class AutoMessageBroker:
                     raise ValueError("A change requires a pending consultation offer.")
                 previous = json.loads(self._receipts[pending.request_id][1])["payload"]
                 if semantic:
+                    if data.get("action") == "propose_scope_adjustment" and data["payload"].get("changes") == []:
+                        raise BrokerError("LLM_SCHEMA_INVALID", reason="empty_scope_revision")
                     intent = data["payload"].get("intent")
                     consultation_intent.RevisionEvidence.model_validate(intent)
                 data = _merge_revision(data, previous, pending, request, semantic_proposals=semantic)

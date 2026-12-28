@@ -47,9 +47,14 @@ _VALIDATION_REASONS = {
         "invalid_preserve_class_ratio": "decision_terms.preserve_class_ratio는 true, false 또는 null입니다. "
         "분류 표본의 비율 유지에 합의했을 때만 true를 사용하세요.",
         "invalid_response_shape": "응답 스키마의 action과 payload를 확인하고 필수 필드, 자료형, 허용 값을 맞추세요.",
+        "empty_scope_revision": "아직 바뀐 조건이 없다면 빈 changes를 제안하지 마세요. 고객 발언과 선택이 다르거나 "
+        "뜻이 불명확하면 ask_questions로 확인하세요. 동일 조건을 다시 보여 줄 때는 redisplay_offer에 최신 고객 turn_id만 적습니다. "
+        "다시 표시해도 고객이 새로 수락하기 전에는 승인되지 않습니다.",
         "invalid_pinned_contract": "이번 요청에 지정된 스키마의 필수 필드를 채우고 등록된 필드만 사용하세요.",
     },
     "LLM_SEMANTIC_INVALID": {
+        "invalid_scope_redisplay": "redisplay_offer는 변경하지 않은 앞 제안을 다시 표시할 수 있는 차례에서만 사용합니다. "
+        "최신 고객 발언 ID 하나만 적고, 불확실하면 ask_questions로 확인하세요.",
         "unconfirmed_retired_outcome_input": (
             "예측 대상을 바꾸면 이전 결과 열을 입력에서 제외하세요. "
             "새 시점에도 사용한다면 그 열을 signal_columns에 명시하고, 고객이 새 시점 전에 알 수 있다고 "
@@ -495,6 +500,13 @@ class RoleContext:
                       "기존 제한을 넓힐 때는 입력 범위가 바뀐다는 사실도 보여 줍니다. "
                       "변경된 입력과 범위를 고객이 알아보도록 설명하고 새 제안에 별도로 동의를 받습니다. "
                       "승인은 앱에 맡기고 확인을 추정하지 않습니다.")
+            if revision and "redisplay_offer" in schema["properties"]["action"]["enum"]:
+                system = ("system", system[1] + "\n"
+                          "선택이 revise여도 고객의 말에 실제 변경 조건이 없을 수 있습니다. "
+                          "발언과 선택의 의미가 다르거나 불확실하면 ask_questions로 확인하세요. "
+                          "변경 없이 앞 제안을 그대로 보여 주려면 redisplay_offer에 최신 고객 turn_id만 source_turn_ids로 적으세요. "
+                          "앱이 앞 제안 전체를 다시 표시합니다. 수락은 고객의 새 명시적 선택으로만 기록됩니다. "
+                          "propose_scope_adjustment의 changes에는 실제로 바뀐 필드가 있어야 합니다.")
         if visuals:
             system = ("system", system[1] + "\nStudio 상담 화면에서는 설명을 짧고 쉽게 시각화한다. "
                       "ask_questions에서 자료를 설명하거나 선택지를 비교할 때 첫 질문 앞에 "
