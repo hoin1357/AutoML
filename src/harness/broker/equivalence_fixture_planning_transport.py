@@ -342,6 +342,8 @@ class EquivalenceFixturePlanningSession:
         self._cancelled = cancelled
         self._stopped, self._lock = Event(), Lock()
         self._started = self._host_bound = self._worker_charged = False
+        self._lifecycle_host = None
+        self._lifecycle_calls = 0
         self._calls = 0
         self._binding = None
         self._deadline = start + scope.max_seconds
@@ -385,7 +387,7 @@ class EquivalenceFixturePlanningSession:
     def calls_consumed(self):
         self._guard()
         with self._lock:
-            return self._calls + int(self._worker_charged)
+            return self._calls + int(self._worker_charged) + self._lifecycle_calls
 
     def _is_cancelled(self):
         self._guard()
@@ -408,6 +410,17 @@ class EquivalenceFixturePlanningSession:
         self.check_live()
         with self._lock:
             _need(not self._host_bound and not self._started, "host_spent")
+            self._host_bound = True
+
+    def bind_lifecycle_host_once(self, host_session):
+        """Distinct synthetic lifecycle. Cannot adopt or extend a Stage 11 session."""
+        from harness.equivalence_fixture_lifecycle_authority import LifecycleHostSession
+        self.check_live()
+        with self._lock:
+            _need(type(host_session) is LifecycleHostSession and self.scope.max_calls >= 5,
+                  "lifecycle_budget")
+            _need(not self._host_bound and not self._started, "host_spent")
+            self._lifecycle_host = ref(host_session)
             self._host_bound = True
 
     def _dispatch(self, exchange, request, ordinal):
@@ -472,5 +485,18 @@ class EquivalenceFixturePlanningSession:
             _need(self._calls == 2 and self.scope.max_calls > self._calls and not self._worker_charged,
                   "worker_call_spent")
             self._worker_charged = True
+        self.check_live()
+        return self.remaining_seconds
+
+    def charge_lifecycle_call(self, expected_binding_sha256, stage, *, host_session):
+        """Debit the next explicit fixture role BEFORE dispatch under the original clock."""
+        self.require_verified_binding(expected_binding_sha256)
+        with self._lock:
+            _need(self._lifecycle_host is not None and host_session is not None
+                  and self._lifecycle_host() is host_session and self._calls == 2 and self._worker_charged
+                  and self._lifecycle_calls < 2
+                  and stage == ("freeze", "prefinal")[self._lifecycle_calls]
+                  and 3 + self._lifecycle_calls < self.scope.max_calls, "lifecycle_call_spent")
+            self._lifecycle_calls += 1
         self.check_live()
         return self.remaining_seconds
