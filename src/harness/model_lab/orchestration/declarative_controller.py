@@ -18,7 +18,8 @@ from harness.broker.transport import send_attempt
 from harness.contracts.common import canonical_sha256
 
 from .. import referee
-from ..declarative_dev import MAX_DATA_BYTES, measure_declarative_dev, resolve_declarative_class_order
+from ..declarative_dev import (MAX_DATA_BYTES, measure_declarative_baseline, measure_declarative_dev,
+                              resolve_declarative_class_order, resolve_declarative_search_layout)
 from ..design_package import execution_contract_to_referee_recipe
 from . import context as design_context, schema as design_schema
 from .journal import DesignJournal, atomic_json
@@ -76,6 +77,14 @@ def run_trusted_declarative(controller, package, contract, development_path, out
                 pass
             if class_resolution is not None:
                 binding["class_resolution"] = canonical_sha256(class_resolution)
+        try:
+            layout = resolve_declarative_search_layout(raw, recipe)
+        except ValueError:
+            layout = None
+        if layout is not None:
+            if layout["class_resolution"] != class_resolution:
+                raise ArtifactIntegrityError("Declarative Search class resolution changed.")
+            binding["search_folds"] = layout["search_folds_sha256"]
         state = {
             "version": 1, "execution_kind": EXECUTION_KIND, "binding": binding,
             "budget": budget.model_dump(mode="json"), "phase": "VALIDATE_DESIGN", "status": "running",
@@ -104,7 +113,7 @@ def run_trusted_declarative(controller, package, contract, development_path, out
             def left(limit, used):
                 return None if limit is None else max(0, limit - used)
             full = sum(item["action"] == "submit_candidate" for item in measurements)
-            screen = sum(item["action"] == "screen_candidate" for item in measurements)
+            screen = sum(item["action"] in {"screen_candidate", "measure_baseline"} for item in measurements)
             return {"turns": left(budget.max_turns, state["turns"]), "tokens": None,
                     "runtime_seconds": left(budget.max_runtime_seconds, elapsed()),
                     "candidates": left(budget.max_candidates, full),
@@ -118,7 +127,10 @@ def run_trusted_declarative(controller, package, contract, development_path, out
             state["checkpoint_at"] = time.time()
             state["research"]["search_evidence"] = {
                 "primary_metric": referee._primary_metric(recipe),
-                "measured_candidates": sum(x["evaluation_status"] == "completed" for x in measurements),
+                "measured_candidates": sum(x["evaluation_status"] == "completed" and x["action"] != "measure_baseline"
+                                           for x in measurements),
+                "measured_baselines": sum(x["evaluation_status"] == "completed" and x["action"] == "measure_baseline"
+                                          for x in measurements),
                 "eligible_candidates": 0, "execution_kind": EXECUTION_KIND,
             }
             journal.record(state, event)
@@ -163,6 +175,7 @@ def run_trusted_declarative(controller, package, contract, development_path, out
                     feedback=state["feedback"], search_data_profile=profile, search_ontology=ontology,
                     system_instruction=instruction, class_resolution=class_resolution,
                     class_resolution_failed=recipe.task in {"binary", "multiclass"} and class_resolution is None,
+                    search_layout_failed=layout is None,
                 )
                 validate_output(view, instruction)
                 request = RoleContext(messages=(("system", instruction), ("user", canonical_json(view))),
@@ -190,11 +203,13 @@ def run_trusted_declarative(controller, package, contract, development_path, out
                 action = turn["action"]
                 if action == "report_dev_results":
                     completed = {m["experiment_id"] for m in measurements if m["evaluation_status"] == "completed"}
+                    completed_models = {m["experiment_id"] for m in measurements if m["evaluation_status"] == "completed"
+                                        and m["action"] != "measure_baseline"}
                     chosen = turn.get("recommended_bundle_id")
                     if not completed:
                         feedback(action, "rejected", "declarative_report_no_measurement", charge=True)
                         continue
-                    if chosen is not None and chosen not in completed:
+                    if chosen is not None and chosen not in completed_models:
                         feedback(action, "rejected", "declarative_report_unknown_experiment", charge=True)
                         continue
                     decision = {"action": action, "source": "researcher"}
@@ -210,15 +225,21 @@ def run_trusted_declarative(controller, package, contract, development_path, out
                     state.update(status="needs_enrichment", stop_reason=action, stop_rationale=turn["reason"])
                     checkpoint("STOPPED", "researcher_requested_enrichment")
                     return result()
-                if action not in {"screen_candidate", "submit_candidate"}:
+                if action not in {"screen_candidate", "submit_candidate", "measure_baseline"}:
                     feedback("invalid", "rejected", "invalid_declarative_turn", charge=True)
                     continue
                 # A completed tool call is not a stock bundle, and neither
                 # action may promote a model. Both measure all registered Search folds.
                 experiment = turn["experiment"]
+                if layout is None:
+                    feedback(action, "rejected", "declarative_search_layout_unavailable", charge=True)
+                    continue
+                is_baseline = action == "measure_baseline"
+                screen = action in {"screen_candidate", "measure_baseline"}
                 entry_binding = {"development_sha256": development_sha,
                                  "contract_sha256": binding["contract"], "recipe_sha256": binding["recipe"],
                                  "engine_sha256": engine, "spec_sha256": canonical_sha256(experiment),
+                                 "search_folds_sha256": binding["search_folds"],
                                  **({"class_resolution_sha256": binding["class_resolution"]}
                                     if class_resolution is not None else {})}
                 experiment_id = "decl-" + canonical_sha256(entry_binding)[:24]
@@ -226,7 +247,7 @@ def run_trusted_declarative(controller, package, contract, development_path, out
                     feedback(action, "skipped", "declarative_experiment_already_reserved",
                              experiment_id=experiment_id)
                     continue
-                if remaining()["screen_attempts" if action == "screen_candidate" else "candidates"] == 0:
+                if remaining()["screen_attempts" if screen else "candidates"] == 0:
                     feedback(action, "denied", "declarative_experiment_budget_exhausted", charge=True)
                     continue
                 if check_cancel:
@@ -244,15 +265,20 @@ def run_trusted_declarative(controller, package, contract, development_path, out
                 try:
                     # Only the validated, exact experiment is relayed to the
                     # app's trusted literal API. Nothing is compiled or loaded.
-                    measurement = measure_declarative_dev(canonical_json({
+                    tool = measure_declarative_baseline if is_baseline else measure_declarative_dev
+                    measurement = tool(canonical_json({
                         "action": action, "experiment": experiment,
                     }).encode(), raw, recipe)
                     check_engine()
                     if (measurement.get("official_evaluation") is not False
                             or measurement.get("execution_kind") != EXECUTION_KIND
                             or measurement.get("status") != "DEV_SEARCH_MEASURED"
-                            or measurement.get("estimator_id") != experiment["estimator_id"]
+                            or (is_baseline and (measurement.get("measurement_kind") != "baseline"
+                                                or measurement.get("rule_id") != experiment["rule_id"]))
+                            or (not is_baseline and (measurement.get("measurement_kind") == "baseline"
+                                                    or measurement.get("estimator_id") != experiment["estimator_id"]))
                             or measurement.get("metric_id") != referee._primary_metric(recipe)
+                            or measurement.get("search_folds_sha256") != binding["search_folds"]
                             or measurement.get("class_resolution_sha256") != binding.get("class_resolution")
                             or (class_resolution is not None
                                 and measurement.get("class_count") != len(class_resolution["classes"]))):
@@ -260,7 +286,7 @@ def run_trusted_declarative(controller, package, contract, development_path, out
                     validate_output(measurement, instruction)
                     entry.update(evaluation_status="completed", measurement=measurement,
                                  measurement_sha256=canonical_sha256(measurement))
-                    state["screen_attempts" if action == "screen_candidate" else "candidate_attempts"] += 1
+                    state["screen_attempts" if screen else "candidate_attempts"] += 1
                 except ArtifactIntegrityError:
                     raise
                 except Exception:

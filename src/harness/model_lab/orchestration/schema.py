@@ -95,7 +95,7 @@ def candidate_design_schema() -> dict:
     return schema
 
 
-_DEV_ACTIONS = ("screen_candidate", "submit_candidate", "report_dev_results", "needs_enrichment")
+_DEV_ACTIONS = ("screen_candidate", "submit_candidate", "measure_baseline", "report_dev_results", "needs_enrichment")
 _DEV_EXPERIMENT_KEYS = frozenset({"estimator_id", "objective", "feature_cols", "params", "task", "target_col"})
 _DEV_EXPERIMENT_REQUIRED = _DEV_EXPERIMENT_KEYS - {"task", "target_col"}
 _DEV_ID = re.compile(r"decl-[0-9a-f]{24}\Z")
@@ -110,6 +110,7 @@ def declarative_dev_schema() -> dict:
             "Only for screen_candidate or submit_candidate. A JSON object encoded as a string: "
             "estimator_id, objective, feature_cols (nonempty approved names), params (explicit numeric map, "
             "or {} to request the factory constants). Optional task and target_col assert the existing contract. "
+            "For measure_baseline, encode exactly {\"rule_id\": \"<advertised reference ID>\"} instead. "
             "No code, transformations, batches, parent candidates or unlisted parameters."
         )},
         "reason": {"type": ["string", "null"], "maxLength": 500,
@@ -152,6 +153,16 @@ def decode_declarative_dev_turn(raw: dict, *, execution_contract_id: str | None 
                 or spec.objective not in {"mse", "logloss"} or not spec.feature_cols
                 or any(not name.strip() for name in spec.feature_cols)):
             raise ValueError("Unsupported declarative DEV experiment.")
+    elif action == "measure_baseline":
+        if recommendation is not None or missing is not None:
+            raise ValueError("A comparison measurement requests exactly one rule.")
+        if isinstance(experiment, str):
+            experiment = _llm_json.loads(experiment)
+        from ..declarative_dev import baseline_rule_ids
+        if (type(experiment) is not dict or set(experiment) != {"rule_id"}
+                or type(experiment["rule_id"]) is not str
+                or experiment["rule_id"] not in {*baseline_rule_ids("regression"), *baseline_rule_ids("multiclass")}):
+            raise ValueError("Select one exact supported DEV comparison rule ID.")
     elif experiment is not None or reason is None:
         raise ValueError("A report or hold must not request a model experiment.")
     elif action == "report_dev_results":

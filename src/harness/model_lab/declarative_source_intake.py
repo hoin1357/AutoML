@@ -1,0 +1,157 @@
+"""Trusted host acquisition of one approved publisher source into sealed custody.
+
+Not an app route or a user/role tool. The host independently approves the
+source descriptor, locator, canonical family aliases, normalization, existing
+intake ledger and evaluator-owned destination/key. No data is released to a
+research role. A durable reservation precedes *any* retrieval. Tests patch the
+private HTTP function with invented bytes; no real held input is fetched.
+"""
+from dataclasses import asdict, dataclass
+import csv
+import hashlib
+import io
+import os
+from pathlib import Path
+import stat
+from urllib.parse import urlsplit
+from urllib.request import Request, HTTPRedirectHandler, build_opener
+
+from harness.contracts.common import canonical_sha256
+from harness.source_intake_reservation import ApprovedSource, SourceIntakeLedger
+from harness._artifact_io import require_plain
+from .declarative_source_vault import seal_source
+
+_MAX_BYTES = 16 * 1024 * 1024
+_MAX_ROWS = 20_000
+_MAX_COLS = 256
+
+
+@dataclass(frozen=True)
+class NormalizationPlan:
+    format: str                 # "csv_header" or "whitespace_headerless"
+    columns: tuple[str, ...]   # mechanically documented publisher column names
+    expected_rows: int | None = None
+    expected_raw_sha256: str | None = None  # publisher-published checksum, never guessed
+
+    def __post_init__(self):
+        if (self.format not in {"csv_header", "whitespace_headerless"} or type(self.columns) is not tuple
+                or not 0 < len(self.columns) <= _MAX_COLS or len(set(self.columns)) != len(self.columns)
+                or any(type(c) is not str or not c.strip() or len(c) > 1024 for c in self.columns)
+                or (self.expected_rows is not None and (type(self.expected_rows) is not int or not 1 <= self.expected_rows <= _MAX_ROWS))):
+            raise ValueError("Invalid approved source normalization.")
+        if self.expected_raw_sha256 is not None:
+            import re
+            if type(self.expected_raw_sha256) is not str or not re.fullmatch(r"[0-9a-f]{64}", self.expected_raw_sha256):
+                raise ValueError("Expected an actual publisher SHA-256 digest.")
+
+    @property
+    def digest(self):
+        return canonical_sha256({"schema_version": "publisher-normalization.v1", **asdict(self)})
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        raise ValueError("Redirects are not approved by this custody intake.")
+
+
+def _fetch_exact(locator):
+    """One body request; reject redirects and read at most the registered size bound."""
+    opener = build_opener(_NoRedirect())
+    request = Request(locator, headers={"Accept-Encoding": "identity", "User-Agent": "AutoML source custody"}, method="GET")
+    with opener.open(request, timeout=30) as response:
+        if response.geturl() != locator or response.status != 200:
+            raise ValueError("Publisher response does not match its exact approved locator.")
+        encoding = response.headers.get("Content-Encoding", "identity").lower()
+        length = response.headers.get("Content-Length")
+        if encoding != "identity" or (length is not None and (not length.isdigit() or not 0 < int(length) <= _MAX_BYTES)):
+            raise ValueError("Unexpected publisher response encoding or size.")
+        raw = response.read(_MAX_BYTES + 1)
+        if not 0 < len(raw) <= _MAX_BYTES or (length is not None and int(length) != len(raw)):
+            raise ValueError("Unexpected publisher body size.")
+        return raw, response.geturl()
+
+
+def _normalize(raw, plan):
+    if type(raw) is not bytes or not 0 < len(raw) <= _MAX_BYTES:
+        raise ValueError("Invalid immutable source bytes.")
+    if plan.expected_raw_sha256 and hashlib.sha256(raw).hexdigest() != plan.expected_raw_sha256:
+        raise ValueError("Publisher checksum differs from its registered identity.")
+    text = raw.decode("utf-8-sig")
+    if plan.format == "csv_header":
+        reader = csv.reader(io.StringIO(text, newline=""), strict=True)
+        if next(reader, []) != list(plan.columns):
+            raise ValueError("Source header differs from the approved schema.")
+        rows = reader
+    else:
+        rows = (line.split() for line in text.splitlines())
+    target = io.StringIO(newline="")
+    writer = csv.writer(target, lineterminator="\n")
+    writer.writerow(plan.columns)
+    count = 0
+    for row in rows:
+        if not row: continue
+        count += 1
+        if count > _MAX_ROWS or len(row) != len(plan.columns) or any(len(x) > 1024 for x in row):
+            raise ValueError("Source rows do not match the approved bounded schema.")
+        writer.writerow(row)
+    if not count or (plan.expected_rows is not None and count != plan.expected_rows):
+        raise ValueError("Source row count differs from registered publisher metadata.")
+    result = target.getvalue().encode()
+    if not 0 < len(result) <= _MAX_BYTES:
+        raise ValueError("Normalized source exceeds its limit.")
+    return result
+
+
+def _store_sealed(path, artifact):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(artifact); stream.flush(); os.fsync(stream.fileno())
+    fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try: os.fsync(fd)
+    finally: os.close(fd)
+    if path.read_bytes() != artifact:
+        raise ValueError("Sealed source readback does not match the produced artifact.")
+
+
+def acquire_approved_source(*, source: ApprovedSource, pinned_source_binding_sha256: str,
+                            normalization: NormalizationPlan, intake_ledger: SourceIntakeLedger,
+                            pinned_store_id: str, approved_publisher_host: str, evaluator_key: bytes,
+                            sealed_destination: Path):
+    """Trusted evaluator host only. Return committed metadata, never plaintext.
+
+    The approved hostname is independently supplied by the host, not an LLM.
+    The caller must ensure the actual account/storage and key are isolated from
+    model roles; this function cannot prove that deployment condition.
+    """
+    if (type(source) is not ApprovedSource or source.binding_sha256 != pinned_source_binding_sha256
+            or type(normalization) is not NormalizationPlan or normalization.digest != source.normalization_sha256
+            or type(intake_ledger) is not SourceIntakeLedger or intake_ledger.store_id != pinned_store_id
+            or urlsplit(source.locator).hostname != approved_publisher_host
+            or type(evaluator_key) is not bytes or len(evaluator_key) != 32 or os.name != "posix"):
+        raise ValueError("Explicit verified source, normalization, evaluator destination and existing store required.")
+    path = Path(sealed_destination).absolute()
+    parent = require_plain(path.parent)
+    if not stat.S_ISDIR(parent.st_mode) or parent.st_mode & 0o077:
+        raise ValueError("Sealed destination must be an evaluator-private existing directory.")
+    try: path.lstat()
+    except FileNotFoundError: pass
+    else: raise ValueError("Sealed destination already exists.")
+    # No protected body access is possible above this verified commit.
+    attempt = intake_ledger.reserve(source)
+    try:
+        raw, actual_locator = _fetch_exact(source.locator)
+        if actual_locator != source.locator:
+            raise ValueError("Unapproved publisher redirect.")
+        normalized = _normalize(raw, normalization)
+        sealed = seal_source(raw_bytes=raw, normalized_bytes=normalized, key=evaluator_key,
+            source_binding_sha256=source.binding_sha256, intake_attempt_id=attempt)
+        _store_sealed(path, sealed.artifact)
+        return intake_ledger.commit(source, attempt, retrieved_locator=actual_locator,
+            raw_sha256=sealed.raw_sha256, normalized_sha256=sealed.normalized_sha256,
+            custody_artifact_sha256=sealed.custody_artifact_sha256)
+    except Exception:
+        # If commit succeeded but response was lost, a re-read of its exact
+        # metadata is allowed later. Never grant another network read.
+        if intake_ledger.state(source).status == "reserved":
+            intake_ledger.close_without_receipt(source, attempt)
+        raise ValueError("Approved source intake failed; no further body retrieval is permitted.") from None

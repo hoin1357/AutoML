@@ -1032,3 +1032,27 @@ def test_declarative_dev_experiments_are_measured_not_qualified(tmp_path):
     trial, = studio._experiments(tmp_path, stage)
     assert trial["development_measured"] and trial["score"] == .75
     assert not trial["qualified"] and not trial["selected"] and "PRIVATE" not in str(trial)
+
+
+def test_declarative_baseline_receipt_distinct_and_fold_bound(tmp_path):
+    from harness.contracts.common import canonical_sha256
+    folder = tmp_path / "07_design_run"
+    folder.mkdir()
+    run_binding = {key: "b"*64 for key in ("development", "contract", "recipe", "engine", "search_folds")}
+    experiment = {"rule_id": "majority_class"}
+    binding = {key+"_sha256": value for key,value in run_binding.items()} | {"spec_sha256": canonical_sha256(experiment)}
+    value = {"status": "DEV_SEARCH_MEASURED", "official_evaluation": False, "measurement_kind": "baseline",
+        "execution_kind": "trusted_declarative_dev", "rule_id": "majority_class", "metric_id": "accuracy", "minimize": False,
+        "fold_count": 2, "search_rows": 100, "mean_score": .4, "worst_score": .3, "fold_scores": [.3,.5],
+        "search_folds_sha256": run_binding["search_folds"]}
+    item = {"action": "measure_baseline", "experiment_id": "decl-" + canonical_sha256(binding)[:24], "evaluation_status": "completed",
+            "measurement": value, "measurement_sha256": canonical_sha256(value), "binding": binding, "experiment": experiment}
+    state = {"execution_kind": "trusted_declarative_dev", "binding": run_binding, "declarative_measurements": [item]}
+    studio._save(folder / "orchestration_state.json", state)
+    stage = {"stages": {"design_run": {}}}
+    trial, = studio._experiments(tmp_path, stage)
+    assert trial["measurement_kind"] == "baseline" and trial["family"] == "majority_class" and trial["score"] == .4
+    assert not trial["qualified"] and not trial["selected"]
+    state["binding"]["search_folds"] = "c"*64
+    studio._save(folder / "orchestration_state.json", state)
+    assert not studio._experiments(tmp_path, stage)

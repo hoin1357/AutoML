@@ -15,9 +15,10 @@ import math
 import numpy as np
 
 from harness.contracts.common import canonical_sha256
+from harness import _llm_json
 
 from ._referee_data import Recipe, make_folds, prepare_frame, resolve_classes
-from ._referee_metrics import lower_is_better, objective_for, score_objective
+from ._referee_metrics import fit_baselines, lower_is_better, objective_for, predict_baselines, score_objective
 from .candidates.contracts import DesignAction, PipelineSpec
 from .components.estimators import make_standard_estimator
 
@@ -33,12 +34,23 @@ _SUPPORTED_METRICS = {
     "binary": {"brier", "log_loss"},
     "multiclass": {"accuracy", "balanced_accuracy", "macro_f1", "log_loss"},
 }
+_BASELINE_RULES = {
+    "regression": ("constant_mean", "constant_median"),
+    "binary": ("majority_class", "class_prior"),
+    "multiclass": ("majority_class", "class_prior"),
+}
+
+
+def baseline_rule_ids(task):
+    """Literal reference IDs the app can measure, never a ranked suggestion."""
+    return _BASELINE_RULES.get(task, ())
 
 # App-authored capability metadata. It does not change any confirmed research scope.
 PRE_DESIGN_CAPABILITY_NOTE = (
     "\napp_tool_capabilities는 이번 프로젝트에서 명시적으로 선택된 개발용 도구의 실제 지원 범위입니다. "
     "고객의 목표·대상·평가 기준·시간 조건·필수 검증 구간을 임의로 바꾸거나 생략하지 마세요. "
     "조건이 이 도구와 맞지 않으면 그 한계를 밝히고, 합의가 필요한 부분만 확인하세요. "
+    "비교 기준은 공개된 정확한 규칙 ID를 사용해야 개발 폴드별 실측이 가능하며, 전체 클래스 비율은 그 실측값이 아닙니다. "
     "지원되지 않는 조건을 지원한다고 주장하거나 다른 도구로 자동 전환하지 마세요."
 )
 
@@ -48,6 +60,7 @@ def pre_design_capabilities():
     return {
         "execution_kind": "trusted_declarative_dev",
         "supported_metrics_by_task": {task: sorted(metrics) for task, metrics in _SUPPORTED_METRICS.items()},
+        "baseline_rule_ids_by_task": {task: list(ids) for task, ids in _BASELINE_RULES.items()},
         "registered_search_folds": {"min": 2, "max": MAX_FOLDS},
         "data_limits": {"max_rows": MAX_ROWS, "max_columns": MAX_COLUMNS, "max_features": MAX_FEATURES,
                         "max_classes": MAX_CLASSES},
@@ -182,6 +195,42 @@ def resolve_declarative_class_order(development_csv, recipe):
     return _resolved_dev_search(development_csv, recipe)[2]
 
 
+def _dev_objective(recipe):
+    if (not isinstance(recipe, Recipe) or recipe.task not in _SUPPORTED_METRICS
+            or recipe.chronological or recipe.split_mode not in {"kfold", "stratified_kfold", "group_kfold"}
+            or not 2 <= recipe.n_splits <= MAX_FOLDS or recipe.history_policy is not None
+            or recipe.feature_available_on or recipe.slice_specs):
+        raise ValueError("This DEV tool supports only plain static registered Search folds.")
+    objective = objective_for(recipe)
+    if objective.metric_id not in _SUPPORTED_METRICS[recipe.task] or objective.params:
+        raise ValueError("The registered objective is not supported by this DEV tool.")
+    return objective
+
+
+def _search_layout(development_csv, recipe):
+    _dev_objective(recipe)
+    recipe, search, class_resolution = _resolved_dev_search(development_csv, recipe)
+    try:
+        folds = make_folds(search, recipe)
+    except Exception:
+        raise ValueError("App DEV fold construction failed.") from None
+    if not 2 <= len(folds) <= MAX_FOLDS:
+        raise ValueError("DEV fold budget exceeded.")
+    # Private commitment to the exact ordered source-row memberships. Never
+    # release these positions or label values to a role.
+    fold_digest = canonical_sha256([
+        {"fold_id": fold.fold_id, "train": [int(i) for i in fold.train.index],
+         "evaluation": [int(i) for i in fold.evaluation.index]} for fold in folds
+    ])
+    return recipe, search, class_resolution, folds, fold_digest
+
+
+def resolve_declarative_search_layout(development_csv, recipe):
+    """Trusted binding metadata for the exact Search population and folds."""
+    _, _, classes, _, folds_sha256 = _search_layout(development_csv, recipe)
+    return {"class_resolution": classes, "search_folds_sha256": folds_sha256}
+
+
 def _numeric(frame, features):
     # The trusted CSV parser may use object/categorical dtypes. Do not impute,
     # encode, invoke object methods supplied by a caller or alter features.
@@ -218,6 +267,69 @@ def _fit_predict(spec, recipe, train, validation):
     return result
 
 
+def _baseline_spec(action_json, recipe):
+    if type(action_json) is not bytes or not 0 < len(action_json) <= MAX_ACTION_BYTES:
+        raise ValueError("Provide a bounded JSON baseline action.")
+    try:
+        action = _llm_json.loads(action_json)
+    except (ValueError, UnicodeError):
+        raise ValueError("Invalid baseline action.") from None
+    if (type(action) is not dict or set(action) != {"action", "experiment"}
+            or action.get("action") != "measure_baseline" or type(action["experiment"]) is not dict
+            or set(action["experiment"]) != {"rule_id"} or type(action["experiment"]["rule_id"]) is not str
+            or action["experiment"]["rule_id"] not in baseline_rule_ids(recipe.task)):
+        raise ValueError("Select one exact supported DEV comparison rule ID.")
+    return action["experiment"]["rule_id"]
+
+
+def _predict_baseline(rule_id, recipe, fold):
+    # Use the established referee rule definitions; only the explicitly
+    # selected rule is applied/scored. No feature/group/temporal rule is
+    # registered by this action, no strongest-rule ranking is performed.
+    if recipe.task != "regression" and set(fold.train[recipe.target_col]) != set(recipe.classes):
+        raise ValueError("Every DEV training fold requires every registered class.")
+    states = fit_baselines(recipe.task, fold.train[[recipe.target_col]], recipe.target_col,
+                           classes=recipe.classes)
+    # Constant rules need only an evaluation row count; omit all outcomes
+    # and feature values from the prediction call.
+    return predict_baselines({rule_id: states[rule_id]}, fold.evaluation.iloc[:, :0])[rule_id]
+
+
+def _aggregate_measurement(recipe, search, class_resolution, fold_digest, scores, identity):
+    objective = objective_for(recipe)
+    minimize = lower_is_better(objective)
+    return {
+        "status": "DEV_SEARCH_MEASURED", "official_evaluation": False,
+        "execution_kind": "trusted_declarative_dev", **identity,
+        "metric_id": objective.metric_id, "minimize": minimize,
+        "fold_count": len(scores), "search_rows": len(search), "search_folds_sha256": fold_digest,
+        "mean_score": sum(scores) / len(scores),
+        "worst_score": (max if minimize else min)(scores), "fold_scores": scores,
+        **({"class_resolution_sha256": canonical_sha256(class_resolution),
+            "class_count": len(recipe.classes)} if class_resolution is not None else {}),
+    }
+
+
+def measure_declarative_baseline(action_json: bytes, development_csv: bytes, recipe: Recipe) -> dict:
+    """Measure only an explicit constant reference on the same locked Search folds."""
+    objective = _dev_objective(recipe)
+    rule_id = _baseline_spec(action_json, recipe)
+    recipe, search, classes, folds, fold_digest = _search_layout(development_csv, recipe)
+    measured = []
+    for fold in folds:
+        try:
+            predictions = _predict_baseline(rule_id, recipe, fold)
+            score = score_objective(recipe.task, objective, fold.evaluation[recipe.target_col],
+                                    predictions, classes=recipe.classes)
+        except Exception:
+            raise ValueError("App DEV comparison rule or metric operation failed.") from None
+        if type(score) not in (int, float) or not math.isfinite(score):
+            raise ValueError("The DEV metric could not be calculated.")
+        measured.append(float(score))
+    return _aggregate_measurement(recipe, search, classes, fold_digest, measured,
+                                  {"measurement_kind": "baseline", "rule_id": rule_id})
+
+
 def measure_declarative_dev(action_json: bytes, development_csv: bytes, recipe: Recipe) -> dict:
     """Run app-owned Search folds with one exact model-role specification.
 
@@ -226,22 +338,10 @@ def measure_declarative_dev(action_json: bytes, development_csv: bytes, recipe: 
     evaluation capability is produced. A bounded, host-trusted operation
     does not provide general isolation or hard wall-clock enforcement.
     """
-    if (not isinstance(recipe, Recipe) or recipe.task not in _SUPPORTED_METRICS
-            or recipe.chronological or not 2 <= recipe.n_splits <= MAX_FOLDS
-            or recipe.history_policy is not None or recipe.feature_available_on
-            or recipe.slice_specs):
-        raise ValueError("This DEV tool supports only plain static registered Search folds.")
-    objective = objective_for(recipe)
-    if objective.metric_id not in _SUPPORTED_METRICS[recipe.task] or objective.params:
-        raise ValueError("The registered objective is not supported by this DEV tool.")
+    objective = _dev_objective(recipe)
     spec = _spec(action_json, recipe)
-    recipe, search, class_resolution = _resolved_dev_search(development_csv, recipe)
-    try:
-        folds = make_folds(search, recipe)
-    except Exception:
-        raise ValueError("App DEV fold construction failed.") from None
-    if not 2 <= len(folds) <= MAX_FOLDS:
-        raise ValueError("DEV fold budget exceeded.")
+    # Identical frozen layout and metric used for constant rule comparisons.
+    recipe, search, class_resolution, folds, fold_digest = _search_layout(development_csv, recipe)
     measured = []
     for fold in folds:
         try:
@@ -255,15 +355,5 @@ def measure_declarative_dev(action_json: bytes, development_csv: bytes, recipe: 
         if type(score) not in (int, float) or not math.isfinite(score):
             raise ValueError("The DEV metric could not be calculated.")
         measured.append(float(score))
-    minimize = lower_is_better(objective)
-    return {
-        "status": "DEV_SEARCH_MEASURED", "official_evaluation": False,
-        "execution_kind": "trusted_declarative_dev", "estimator_id": spec.estimator_id,
-        "training_objective": spec.objective, "metric_id": objective.metric_id,
-        "minimize": minimize, "fold_count": len(measured), "search_rows": len(search),
-        "mean_score": sum(measured) / len(measured),
-        "worst_score": (max if minimize else min)(measured),
-        "fold_scores": measured,
-        **({"class_resolution_sha256": canonical_sha256(class_resolution),
-            "class_count": len(recipe.classes)} if class_resolution is not None else {}),
-    }
+    return _aggregate_measurement(recipe, search, class_resolution, fold_digest, measured,
+                                  {"estimator_id": spec.estimator_id, "training_objective": spec.objective})

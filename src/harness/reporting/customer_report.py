@@ -438,7 +438,9 @@ class DeclarativeDevMeasurement(Contract):
     experiment_id: Text
     feature_count: int = Field(default=0, ge=0, le=64)
     parameters: dict[str, float] = Field(default_factory=dict)
-    estimator_id: Literal["linear_regularized", "hist_gbdt"]
+    measurement_kind: Literal["model", "baseline"] = "model"
+    estimator_id: Literal["linear_regularized", "hist_gbdt"] | None = None
+    rule_id: Literal["majority_class", "class_prior", "constant_mean", "constant_median"] | None = None
     metric_id: Text
     minimize: bool
     fold_count: int = Field(ge=2, le=5)
@@ -1404,7 +1406,7 @@ def build_report_from_run(
         reason, ident = state.get("stop_rationale"), advice.get("experiment_id")
         if (advice.get("action") == "report_dev_results" and advice.get("source") == "researcher"
                 and isinstance(reason, str) and 0 < len(reason.strip()) <= 500
-                and (ident is None or ident in {row.experiment_id for row in dev_measurements})):
+                and (ident is None or ident in {row.experiment_id for row in dev_measurements if row.measurement_kind == "model"})):
             dev_advice, dev_recommended = reason, ident
     completed, diagnostics = _search_evidence(state, primary)
     search_gates = chosen.get("gates") or {}
@@ -1429,7 +1431,7 @@ def build_report_from_run(
         failure_stage = "finalization"
     enrichment = state.get("enrichment") if status == "needs_enrichment" else None
     design_summary = DesignJournalSummary(
-        status=status or "unknown", turns=state.get("turns", 0), completed_search=len(completed) + len(dev_measurements),
+        status=status or "unknown", turns=state.get("turns", 0), completed_search=len(completed) + sum(row.measurement_kind == "model" for row in dev_measurements),
         eligible_search=eligible, journal_entries=event_count, selected_bundle_id=selected,
         recommended_rule=recommended_rule, selection_explanation=selection_explanation,
         failure_stage=failure_stage,
@@ -2208,7 +2210,11 @@ def _brief(report: CustomerFeedbackReport) -> _Brief:
         facts.append((stage, f"{measure} · {_reference(item.label)} {baseline}, 새 예측 {model} ({change})"))
     for index, item in enumerate(report.declarative_dev_measurements, 1):
         label, _ = humanize_metric(item.metric_id)
-        family = {"linear_regularized": "정규화 선형 모델", "hist_gbdt": "히스토그램 그라디언트 부스팅"}[item.estimator_id]
+        if item.measurement_kind == "baseline":
+            family = {"majority_class": "최빈 클래스", "class_prior": "클래스 사전확률",
+                      "constant_mean": "평균값", "constant_median": "중앙값"}.get(item.rule_id, "기준 규칙") + " 기준 측정"
+        else:
+            family = {"linear_regularized": "정규화 선형 모델", "hist_gbdt": "히스토그램 그라디언트 부스팅"}.get(item.estimator_id, "개발 모델")
         family += " (AI의 개발 단계 추천)" if item.experiment_id == report.declarative_dev_recommended else ""
         params = ", ".join(f"{key}={value:.6g}" for key, value in sorted(item.parameters.items()))
         settings = (f"입력 {item.feature_count}개 · " if item.feature_count else "") + (f"{params} · " if params else "")

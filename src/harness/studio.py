@@ -538,7 +538,7 @@ def _experiments(run, snapshot):
                 state, _ = read_design_journal(journal)
             except (OSError, ValueError):
                 return []  # May be a concurrent append; do not substitute unverified scores.
-        return [{"number": index, "family": row["estimator_id"], "metric": row["metric_id"],
+        return [{"number": index, "family": row.get("estimator_id") or row["rule_id"], "measurement_kind": row["measurement_kind"], "metric": row["metric_id"],
                  "score": row["mean_score"], "qualified": False, "selected": False,
                  "development_measured": True, "fold_count": row["fold_count"],
                  "search_rows": row["search_rows"], "worst_score": row["worst_score"],

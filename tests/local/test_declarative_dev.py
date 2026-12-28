@@ -51,7 +51,8 @@ def test_existing_app_role_syntax_real_models_and_metric(monkeypatch):
         assert result["execution_kind"] == "trusted_declarative_dev"
         assert set(result) == {"status", "official_evaluation", "execution_kind", "estimator_id",
                                "training_objective", "metric_id", "minimize", "fold_count", "search_rows",
-                               "mean_score", "worst_score", "fold_scores", "class_resolution_sha256", "class_count"}
+                               "mean_score", "worst_score", "fold_scores", "class_resolution_sha256", "class_count",
+                               "search_folds_sha256"}
     assert left["estimator_id"] != right["estimator_id"]
 
 
@@ -188,3 +189,86 @@ def test_invalid_class_population_rejected_before_fit(task, labels, explicit, mo
         port.resolve_declarative_class_order(raw, recipe)
     with pytest.raises(ValueError, match="Search class order"):
         port.measure_declarative_dev(_action(task=task), raw, recipe)
+
+
+def _baseline(rule_id, **extra):
+    return json.dumps({"action": "measure_baseline", "experiment": {"rule_id": rule_id, **extra}}).encode()
+
+
+def test_baseline_real_locked_fold_predictions_not_pooled_majority(monkeypatch):
+    from dataclasses import replace
+    # Uneven class proportions and fixed non-stratified folds illustrate why
+    # a global label proportion is NOT a measured cross-validation score.
+    recipe, raw = _case()
+    recipe = replace(recipe, split_mode="kfold", objective_spec=port.objective_for({
+        "task": "multiclass", "objective_spec": {"metric_id": "accuracy"}}))
+    search = prepare_frame(raw, recipe, search_only=True, preserve_source_rows=True)
+    folds = make_folds(search, recipe)
+    expected = [float((fold.evaluation["target"] == max(recipe.classes,
+                    key=lambda c: int((fold.train["target"] == c).sum()))).mean()) for fold in folds]
+    seen = []
+    fit = port.fit_baselines
+    def observe(task, train, target, **kwargs):
+        assert list(train.columns) == [target]
+        seen.append(list(train.index))
+        return fit(task, train, target, **kwargs)
+    predict = port.predict_baselines
+    def predict_one(states, validation):
+        assert set(states) == {"majority_class"}
+        assert not list(validation.columns)
+        return predict(states, validation)
+    monkeypatch.setattr(port, "fit_baselines", observe)
+    monkeypatch.setattr(port, "predict_baselines", predict_one)
+    monkeypatch.setattr(port, "make_standard_estimator", lambda *a, **k: pytest.fail("A rule never fits a model"))
+    result = port.measure_declarative_baseline(_baseline("majority_class"), raw, recipe)
+    assert seen == [list(f.train.index) for f in folds]
+    assert result["fold_scores"] == pytest.approx(expected)
+    assert result["mean_score"] == pytest.approx(sum(expected)/len(expected))
+    assert result["mean_score"] != pytest.approx(search["target"].value_counts(normalize=True).max())
+    assert result["search_folds_sha256"] == port.resolve_declarative_search_layout(raw, recipe)["search_folds_sha256"]
+    assert result["measurement_kind"] == "baseline" and result["rule_id"] == "majority_class"
+    assert "estimator_id" not in result and not result["official_evaluation"]
+
+
+@pytest.mark.parametrize("rule_id", ["constant_mean", "constant_median"])
+def test_regression_rule_and_model_use_identical_membership(rule_id):
+    recipe, raw = _case("regression")
+    result = port.measure_declarative_baseline(_baseline(rule_id), raw, recipe)
+    model = port.measure_declarative_dev(_action(task="regression", params={"alpha": 0}), raw, recipe)
+    folds = make_folds(prepare_frame(raw, recipe, search_only=True, preserve_source_rows=True), recipe)
+    op = "mean" if rule_id == "constant_mean" else "median"
+    expected = [float((fold.evaluation["target"] - getattr(fold.train["target"], op)()).abs().mean()) for fold in folds]
+    assert result["fold_scores"] == pytest.approx(expected)
+    assert result["search_folds_sha256"] == model["search_folds_sha256"]
+
+
+@pytest.mark.parametrize("payload", [_baseline("constant_mean"), _baseline("strongest"),
+                                     _baseline("class_prior", params={}),
+                                     b'{"action":"measure_baseline","experiment":{"rule_id":"class_prior","rule_id":"majority_class"}}'])
+def test_disallow_unregistered_or_nonliteral_reference(payload, monkeypatch):
+    recipe, raw = _case()
+    monkeypatch.setattr(port, "fit_baselines", lambda *args, **kwargs: pytest.fail("No unapproved rule fits"))
+    with pytest.raises(ValueError):
+        port.measure_declarative_baseline(payload, raw, recipe)
+
+
+@pytest.mark.parametrize("task,metric", [("binary", "brier"), ("binary", "log_loss"),
+                                         ("multiclass", "log_loss")])
+def test_class_prior_scores_training_fold_probabilities(task, metric):
+    from dataclasses import replace
+    from harness.model_lab._referee_metrics import score_objective
+    recipe, raw = _case()
+    if task == "binary":
+        frame = pd.read_csv(__import__("io").BytesIO(raw))
+        frame["target"] %= 2
+        raw = frame.to_csv(index=False).encode()
+    recipe = replace(recipe, task=task, classes=(1, 0) if task == "binary" else recipe.classes,
+                     objective_spec=port.objective_for({"task": task, "objective_spec": {"metric_id": metric}}))
+    folds = make_folds(prepare_frame(raw, recipe, search_only=True, preserve_source_rows=True), recipe)
+    expected = []
+    for fold in folds:
+        probs = [float((fold.train["target"] == c).mean()) for c in recipe.classes]
+        expected.append(score_objective(task, recipe.objective_spec, fold.evaluation["target"],
+                        np.tile(probs, (len(fold.evaluation), 1)), classes=recipe.classes))
+    result = port.measure_declarative_baseline(_baseline("class_prior"), raw, recipe)
+    assert result["fold_scores"] == pytest.approx(expected)

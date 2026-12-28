@@ -1329,3 +1329,19 @@ def test_declarative_dev_report_reads_measured_receipt_without_promotion(tmp_pat
     assert item.mean_score == .75
     body = render_customer_report_markdown(report)
     assert "공식 평가·배포 승인 아님" in body and "개발 점수만 비교했습니다." in body and "AI의 개발 단계 추천" in body
+
+
+def test_declarative_baseline_display_is_not_model_or_official():
+    from harness.reporting.customer_report import DeclarativeDevMeasurement
+    report = _sample_report(living=False)
+    report.holdout_scored = False
+    report.recommendation_code = "search_only"
+    report.prediction_command = report.prediction_template = None
+    report.comparisons = []
+    report.declarative_dev_measurements = [DeclarativeDevMeasurement(experiment_id="decl-"+"a"*24,
+        measurement_kind="baseline", rule_id="majority_class", metric_id="accuracy", minimize=False,
+        fold_count=2, search_rows=100, mean_score=.4, worst_score=.3)]
+    for render in (render_customer_report_markdown, render_customer_report_html):
+        body = render(report)
+        assert "최빈 클래스 기준 측정" in body and "0.4" in body and "공식 평가·배포 승인 아님" in body
+    assert not _brief(report).approved and not _brief(report).reuse

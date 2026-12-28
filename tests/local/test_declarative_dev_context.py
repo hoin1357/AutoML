@@ -34,9 +34,10 @@ def test_wire_mode_is_explicit_and_native_schema_unchanged():
     schema = declarative_dev_schema()
     assert schema["additionalProperties"] is False
     assert set(schema["properties"]["action"]["enum"]) == {
-        "screen_candidate", "submit_candidate", "report_dev_results", "needs_enrichment"}
+        "screen_candidate", "submit_candidate", "measure_baseline", "report_dev_results", "needs_enrichment"}
     assert not {"source_code", "workspace", "compose", "patch"} & set(schema["properties"])
     assert "report_dev_results" not in ordinary["properties"]["action"]["enum"]
+    assert "measure_baseline" not in ordinary["properties"]["action"]["enum"]
     assert "source_code" in ordinary["properties"]
     validator = Draft202012Validator(schema)
     raw = action()
@@ -51,11 +52,16 @@ def test_wire_mode_is_explicit_and_native_schema_unchanged():
                 recommended_bundle_id=None, experiment=None)
     assert validator.is_valid(hold)
     assert decode_declarative_dev_turn(hold) == hold
+    baseline = {**raw, "action": "measure_baseline", "experiment": '{"rule_id":"majority_class"}'}
+    assert validator.is_valid(baseline)
+    assert decode_declarative_dev_turn(baseline)["experiment"] == {"rule_id": "majority_class"}
 
 
 @pytest.mark.parametrize("raw", [
     {**action(), "action": "deploy_rule"},
     {**action(), "action": "stop_and_promote"},
+    {**action(), "action": "measure_baseline", "experiment": '{"rule_id":"strongest"}'},
+    {**action(), "action": "measure_baseline", "experiment": '{"rule_id":"majority_class","params":{}}'},
     {**action(), "source_code": "untrusted"},
     {**action(), "experiment": None},
     action("catboost"), action(objective=None), action(feature_cols=[]), action(params={"alpha": True}),
@@ -151,6 +157,31 @@ def test_profile_of_immutable_bytes_matches_file_and_does_not_reopen(tmp_path):
     assert build_search_data_profile(content, contract) == profile
     source.write_bytes(b"unrelated")
     assert build_search_data_profile(content, contract) == profile
+
+
+def test_agreed_comparison_stays_unmeasured_until_exact_selected_rule():
+    package, contract = case()
+    package = package.model_copy(update={"decision_terms": {"rule_policy": {
+        "comparison_rule_id": "constant_median", "allowed_fallback_rule_ids": []}}})
+    initial = build_declarative_dev_context(package, contract)
+    assert initial["comparison_reference"]["comparison_rule_id"] == "constant_median"
+    assert initial["comparison_reference"]["comparison_rule_measured"] is False
+    assert initial["comparison_reference"]["comparison_rule_supported"] is True
+    # A fallback prohibition is not permission to select any replacement and
+    # does not forbid measuring a reference under the existing DEV scope.
+    assert "constant_mean" in initial["tool_capabilities"]["comparison_rule_ids"]
+    recipe = referee.parse_recipe(execution_contract_to_referee_recipe(contract))
+    raw = ("x,outcome,group\n" + "".join(f"{i},{i*2},unit-{i//4}\n" for i in range(80))).encode()
+    entries = []
+    for idx, rule_id in enumerate(("constant_mean", "constant_median")):
+        spec = {"rule_id": rule_id}
+        measurement = declarative_dev.measure_declarative_baseline(json.dumps({"action": "measure_baseline",
+                    "experiment": spec}).encode(), raw, recipe)
+        entries.append({"experiment_id": "decl-" + str(idx)*24, "action": "measure_baseline",
+                        "experiment": spec, "evaluation_status": "completed", "measurement": measurement})
+        context = build_declarative_dev_context(package, contract, declarative_measurements=entries)
+        assert context["comparison_reference"]["comparison_rule_measured"] is (idx == 1)
+        assert context["comparison_reference"]["deployment_rule_selection_available"] is False
 
 
 @pytest.mark.parametrize("kind", ["kitchen", "trusted_declarative_dev"])

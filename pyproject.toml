@@ -14,6 +14,7 @@ dependencies = ["pydantic>=2.10,<3", "linkml-runtime>=1.10,<2", "pyyaml>=6,<7"]
 research = ["openpyxl>=3.1,<4"]
 dev = ["pytest>=8.3,<10"]
 api = ["openai>=2,<3", "python-dotenv>=1,<2"]
+assessment-vault = ["cryptography>=45,<51"]
 studio = [
     "fastapi>=0.115,<1",
     "uvicorn>=0.30,<1",

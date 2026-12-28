@@ -30,7 +30,6 @@ def measured_dev_rows(state: dict) -> list[dict]:
             continue
         if (value.get("status") != "DEV_SEARCH_MEASURED" or value.get("official_evaluation") is not False
                 or value.get("execution_kind") != "trusted_declarative_dev"
-                or value.get("estimator_id") not in ("linear_regularized", "hist_gbdt")
                 or not isinstance(value.get("metric_id"), str) or value["metric_id"] not in METRIC_REGISTRY
                 or type(value.get("minimize")) is not bool
                 or type(value.get("fold_count")) is not int or not 2 <= value["fold_count"] <= 5
@@ -44,20 +43,49 @@ def measured_dev_rows(state: dict) -> list[dict]:
                 or not isclose(value["worst_score"], (max if value["minimize"] else min)(scores), rel_tol=1e-10, abs_tol=1e-12)):
             continue
         experiment = entry.get("experiment")
-        if (not isinstance(experiment, dict) or experiment.get("estimator_id") != value["estimator_id"]
-                or not isinstance(experiment.get("feature_cols"), list) or not isinstance(experiment.get("params"), dict)
-                or any(not isinstance(k, str) or type(v) not in (int, float) or not isfinite(v)
-                       for k, v in experiment["params"].items())
+        if (not isinstance(experiment, dict)
                 or any(binding[f"{key}_sha256"] != run_binding.get(key)
                        for key in ("development", "contract", "recipe", "engine"))):
+            continue
+        kind = value.get("measurement_kind", "model")
+        if kind == "baseline":
+            rid = value.get("rule_id")
+            if (entry.get("action") != "measure_baseline" or rid not in {"majority_class", "class_prior", "constant_mean", "constant_median"}
+                    or experiment != {"rule_id": rid} or value.get("estimator_id") is not None):
+                continue
+            descriptor = {"measurement_kind": "baseline", "rule_id": rid, "feature_count": 0, "parameters": {}}
+        elif kind == "model":
+            if (value.get("estimator_id") not in ("linear_regularized", "hist_gbdt")
+                    or experiment.get("estimator_id") != value["estimator_id"]
+                    or not isinstance(experiment.get("feature_cols"), list) or not 1 <= len(experiment["feature_cols"]) <= 64
+                    or not isinstance(experiment.get("params"), dict)
+                    or any(not isinstance(k, str) or type(v) not in (int, float) or not isfinite(v)
+                           for k, v in experiment["params"].items())):
+                continue
+            descriptor = {"measurement_kind": "model", "estimator_id": value["estimator_id"],
+                          "feature_count": len(experiment["feature_cols"]), "parameters": experiment["params"]}
+        else:
+            continue
+        # These optional receipts were introduced on later engine versions. A
+        # legacy model measurement is still displayable; new rows must match
+        # the same class ordering and exact Search fold membership.
+        if any(binding.get(key + "_sha256") != run_binding.get(key)
+               or value.get(key + "_sha256") != run_binding.get(key)
+               for key in ("class_resolution", "search_folds")):
+            continue
+        if kind == "baseline" and not isinstance(run_binding.get("search_folds"), str):
             continue
         try:
             if (entry.get("measurement_sha256") != canonical_sha256(value)
                     or binding["spec_sha256"] != canonical_sha256(experiment)
                     or ident != "decl-" + canonical_sha256(binding)[:24]):
                 continue
+            if run_binding.get("class_resolution") is not None and (
+                canonical_sha256(state.get("class_resolution")) != run_binding["class_resolution"]
+                or value.get("class_count") != len((state.get("class_resolution") or {}).get("classes", []))):
+                continue
         except (TypeError, ValueError):
             continue
         seen.add(ident)
-        rows.append({"experiment_id": ident, "feature_count": len(experiment["feature_cols"]), "parameters": experiment["params"], **{key: value[key] for key in ("estimator_id", "metric_id", "minimize", "fold_count", "search_rows", "mean_score", "worst_score")}})
+        rows.append({"experiment_id": ident, **descriptor, **{key: value[key] for key in ("metric_id", "minimize", "fold_count", "search_rows", "mean_score", "worst_score")}})
     return rows

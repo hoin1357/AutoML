@@ -203,3 +203,52 @@ def test_model_sees_search_class_order_resolution_without_private_class_names(tm
     assert entry["measurement"]["class_resolution_sha256"] == canonical_sha256(order)
     assert entry["measurement"]["class_count"] == 3
     assert "synthetic-private-label-" not in json.dumps(result)
+
+
+def test_baseline_is_role_selected_same_fold_evidence_and_spends_screen_budget(tmp_path, monkeypatch):
+    controller, args = _case(tmp_path, turns=6, max_screen_attempts=1)
+    monkeypatch.setattr(referee, "evaluate_search_rules", _no_stock)
+    monkeypatch.setattr(referee, "freeze_and_evaluate_holdout", _no_stock)
+    monkeypatch.setattr(kitchen, "_request", _no_stock)
+
+    def rule(rule_id):
+        return {"action": "measure_baseline", "experiment": json.dumps({"rule_id": rule_id}),
+                "reason": None, "recommended_bundle_id": None, "missing_signals": None}
+
+    def answer(index, view):
+        prior = view["declarative_measurements"]
+        assert set(view["tool_capabilities"]["comparison_rule_ids"]) == {"constant_mean", "constant_median"}
+        if index == 1:
+            assert not prior and view["comparison_reference"]["measured_rule_ids"] == []
+            return _measure(alpha=1)
+        if index == 2:
+            assert len(prior) == 1 and prior[0]["action"] == "submit_candidate"
+            return rule("constant_median")
+        if index == 3:
+            assert len(prior) == 2
+            assert prior[1]["measurement"]["measurement_kind"] == "baseline"
+            assert prior[1]["measurement"]["rule_id"] == "constant_median"
+            assert view["comparison_reference"]["measured_rule_ids"] == ["constant_median"]
+            assert view["remaining_budget"]["screen_attempts"] == 0
+            return rule("constant_median")  # cannot repeat an already used ID
+        if index == 4:
+            return rule("constant_mean")  # no remaining screen attempts
+        if index == 5:
+            return _report(prior[1]["experiment_id"])  # not a candidate
+        return _report(prior[0]["experiment_id"])
+
+    result, _ = _run_relay(controller, args, answer)
+    assert result["status"] == "search_only" and not result["official_evaluation"]
+    assert result["candidate_attempts"] == result["screen_attempts"] == 1
+    assert result["confirmation_attempts"] == 0 and result["selected_bundle_id"] is None
+    model, baseline = result["declarative_measurements"]
+    assert baseline["binding"]["search_folds_sha256"] == model["binding"]["search_folds_sha256"]
+    for entry in (baseline, model):
+        assert entry["measurement"]["search_folds_sha256"] == entry["binding"]["search_folds_sha256"]
+        assert entry["measurement_sha256"] == canonical_sha256(entry["measurement"])
+    state = DesignJournal(args[-1]).restore()
+    assert state["research"]["search_evidence"]["measured_candidates"] == 1
+    assert state["research"]["search_evidence"]["measured_baselines"] == 1
+    assert state["research"]["decision"]["experiment_id"] == model["experiment_id"]
+    assert {f["code"] for f in state["feedback"]} >= {"declarative_experiment_already_reserved",
+        "declarative_experiment_budget_exhausted", "declarative_report_unknown_experiment"}
