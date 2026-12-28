@@ -201,11 +201,11 @@ def checkpoint_new_phase(store:IndependentCheckpointStore,*,expected_version:int
     Host supplies the version and digest from the independent pinned location.
     A claimed save without exact readback never returns a permit. A duplicated
     source/phase burns the opportunity even when the original process was lost.
-    Invented fixture only for score reservations. Use the native operator for
-    actual scoring; do not treat a generic store as app-attestation evidence.
+    Invented fixture only for ALL phases. Use the native operator for any
+    actual transition; a generic store is never original app evidence.
     """
     _need(type(expected_version) is int and expected_version>=0)
-    if phase in ('confirmation','final'):_fixture_only_source(source)
+    _fixture_only_source(source)
     v,raw=store.read();_need(v==expected_version and _hash(raw)==_digest(expected_checkpoint_sha256),'Independent checkpoint changed or unavailable.')
     current=RecoveryCheckpointJournal.read(raw)
     _need(current.store_identity_sha256==_digest(expected_store_identity_sha256),'Independent checkpoint store pin differs.')

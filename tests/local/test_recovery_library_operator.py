@@ -14,7 +14,7 @@ from harness.source_intake_reservation import ApprovedSource
 M=RecoveryEpochManifest('2'*32,('1'*32,),1,(HistoricalExclusion('past','completed_report',(),(),'invented'),))
 B=RecoveryEpochBinding(M.epoch_id,M.sha256,'3'*32,'4'*32,'5'*32,'6'*32,'e'*64,'d'*64)
 J=RecoveryCheckpointJournal(M.epoch_id,M.sha256,B.sha256)
-A=ApprovedSource('invented','test',(),'https://fixture.invalid/test','a'*64,'b'*64)
+A=ApprovedSource('synthetic:invented','synthetic:test',(),'https://fixture.invalid/test','a'*64,'b'*64)
 P=PrivateLibraryPin('lib-invented','test-stable.json','personal-root:v1',0,J.sha256)
 
 CREATE={'structuredContent':dict(operation='create_library_file',status='succeeded',library_file_id=P.library_file_id,
@@ -61,7 +61,7 @@ def runner(tmp):
     path,=d.glob('*.request.json')
     return path,dict(staging_directory=s,pin=P,binding=B,expected_binding_sha256=B.sha256,manifest=M,
         creation_result=CREATE,native_metadata=META,current_private_scope=lambda p,f:p==P and f=='file-0',
-        reviewed_transition=ReviewedTransition(A.binding_sha256,'source','1'*64)),got,stopped,t
+        reviewed_transition=ReviewedTransition(A.binding_sha256,'source','1'*64),fixture_source=A),got,stopped,t
 
 
 def test_native_connector_roundtrip(tmp_path):

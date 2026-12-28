@@ -40,24 +40,23 @@ def test_explicit_phase_one_shot_and_reopen():
     with pytest.raises(ValueError):check(s,'final')
     assert s.v==7
 
-def test_generic_journal_helper_cannot_authorize_actual_score():
-    # Merely exercise the generic metadata store in memory: no body fetch or
-    # ledger. Actual-style locator is a reserved invented example.
+@pytest.mark.parametrize('phase',['source','intake_committed','confirmation','confirmation_committed','final',
+                                  'final_committed','completed','closed'])
+def test_generic_journal_helper_cannot_authorize_actual_phase(phase):
+    # Construct prior metadata entirely in memory, not by granting a source
+    # reservation or score permit. Actual-style locator is a reserved example.
     from dataclasses import replace
     actual=replace(A,family='reviewed-new',edition='reviewed-edition',aliases=(),locator='https://example.test/no-body')
-    for phase in ('confirmation','final'):
-        s=Store()
-        check(s,'source',actual)
-        check(s,'intake_committed',actual,hashes=('7'*64,))
-        if phase=='final':
-            # Construct the prior metadata in memory (not a score or permit).
-            j=RecoveryCheckpointJournal.read(s.raw)
-            for p in ('confirmation','confirmation_committed'):
-                j=j.next(manifest=M,source=actual,phase=p,evidence_sha256='8'*64)
-            s.raw,s.v=j.bytes,4
-        old=(s.raw,s.v)
-        with pytest.raises(ValueError,match='invented-fixture-only'):check(s,phase,actual)
-        assert (s.raw,s.v)==old
+    chain=('source','intake_committed','confirmation','confirmation_committed','final','final_committed','completed')
+    s=Store(); j=J
+    for p in chain[:1 if phase=='closed' else chain.index(phase)]:
+        j=j.next(manifest=M,source=actual,phase=p,evidence_sha256='8'*64,
+                 observed_content_sha256=('7'*64,) if p=='intake_committed' else ())
+    s.raw,s.v=j.bytes,len(j.events)
+    old=(s.raw,s.v)
+    with pytest.raises(ValueError,match='invented-fixture-only'):check(s,phase,actual,
+        hashes=('7'*64,) if phase=='intake_committed' else ())
+    assert (s.raw,s.v)==old
 
 def test_uncertain_write_must_remain_spent():
     s=Store();s.fail='uncertain'
@@ -83,7 +82,7 @@ def test_bad_readback_and_tampered_history_never_permit():
 
 def test_observed_content_per_epoch():
     s=Store();check(s,'source');check(s,'intake_committed',hashes=('9'*64,));check(s,'closed')
-    c=ApprovedSource('other-clean','fixture',(),'https://fixture.invalid/clean.csv','a'*64,'b'*64)
+    c=ApprovedSource('synthetic:other-clean','synthetic:fixture',(),'https://fixture.invalid/clean.csv','a'*64,'b'*64)
     check(s,'source',c)
     with pytest.raises(ValueError,match='Content already checkpointed'):
         check(s,'intake_committed',c,hashes=('9'*64,))
@@ -94,7 +93,7 @@ def test_one_active_family_partial_content_and_prior_collision_on_close():
     # content. It must burn all of it, not permit resuming a different attempt.
     m=RecoveryEpochManifest('2'*32,('1'*32,),1,(HistoricalExclusion('old','completed_report',(),('9'*64,),'invented'),))
     cur=RecoveryCheckpointJournal(m.epoch_id,m.sha256,'c'*64)
-    c=ApprovedSource('other-clean','fixture',(),'https://fixture.invalid/clean.csv','a'*64,'b'*64)
+    c=ApprovedSource('synthetic:other-clean','synthetic:fixture',(),'https://fixture.invalid/clean.csv','a'*64,'b'*64)
     def add(j,source,phase,hashes=()):
         return j.next(manifest=m,source=source,phase=phase,evidence_sha256='4'*64,observed_content_sha256=hashes)
     active=add(cur,A,'source')
@@ -107,7 +106,7 @@ def test_one_active_family_partial_content_and_prior_collision_on_close():
 
 
 def test_guard_remains_between_each_protected_step_and_further_source():
-    c=ApprovedSource('other-clean','fixture',(),'https://fixture.invalid/clean.csv','a'*64,'b'*64)
+    c=ApprovedSource('synthetic:other-clean','synthetic:fixture',(),'https://fixture.invalid/clean.csv','a'*64,'b'*64)
     s=Store()
     for p in ('source','intake_committed','confirmation','confirmation_committed','final','final_committed'):
         check(s,p,hashes=('0'*64,) if p=='intake_committed' else ())

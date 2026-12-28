@@ -19,7 +19,7 @@ from .recovery_checkpoint_mailbox import (
     _directory, _publish, _read, _sibling, _version, claim_checkpoint_request, confirm_checkpoint_readback,
 )
 from .recovery_epoch_guard import _digest, _id, _need
-from .recovery_epoch_journal import RecoveryCheckpointJournal, _hash
+from .recovery_epoch_journal import RecoveryCheckpointJournal, _fixture_only_source, _hash
 from .source_intake_reservation import ApprovedSource
 
 
@@ -290,7 +290,8 @@ class LibraryCheckpointTransaction:
 
 def prepare_library_checkpoint(request_path, *, staging_directory, pin, prior_current_read,
                                binding, expected_binding_sha256, manifest, reviewed_transition, creation_result,
-                               native_metadata, current_private_scope, score_review=None):
+                               native_metadata, current_private_scope, score_review=None,
+                               native_host_review=None, fixture_source=None):
     """Expose a canonical, validated CAS payload, never a caller-supplied raw body/path."""
     prior = checked_current_read(prior_current_read, pin)
     verify_write_scope(pin,prior,creation_result=creation_result,metadata=native_metadata,current_private_scope=current_private_scope)
@@ -303,7 +304,8 @@ def prepare_library_checkpoint(request_path, *, staging_directory, pin, prior_cu
     event = RecoveryCheckpointJournal.read(claim.next_journal_bytes).events[-1]
     recheck = None
     if event.phase in ('confirmation','final'):
-        _need(type(score_review) is ScoreReviewContext and reviewed_transition is None,
+        _need(type(score_review) is ScoreReviewContext and reviewed_transition is None
+              and native_host_review is None and fixture_source is None,
               'Score CAS requires independent app review, not a ReviewedTransition.')
         verified = score_review.verify(claim,binding=binding,expected_binding_sha256=expected_binding_sha256,prior=prior)
 
@@ -314,8 +316,30 @@ def prepare_library_checkpoint(request_path, *, staging_directory, pin, prior_cu
                                       prior=prior) == verified,
                   'Independent score evidence changed after preparation; do not dispatch.')
             score_review.verify_current_run(expected_binding_sha256=expected_binding_sha256)
+    elif native_host_review is not None:
+        from .recovery_host_review import NativeHostReviewContext
+        _need(type(native_host_review) is NativeHostReviewContext and reviewed_transition is None
+              and score_review is None and fixture_source is None,
+              'Native non-score CAS requires original app review.')
+        verified = native_host_review.verify(claim,binding=binding,expected_binding_sha256=expected_binding_sha256,
+                                            manifest=manifest,prior=prior)
+
+        def recheck():
+            verify_write_scope(pin,prior,creation_result=creation_result,metadata=native_metadata,
+                               current_private_scope=current_private_scope)
+            _need(native_host_review.verify(claim,binding=binding,expected_binding_sha256=expected_binding_sha256,
+                                            manifest=manifest,prior=prior)==verified,
+                  'Independent native evidence changed after preparation; do not dispatch.')
+            native_host_review.verify_current_run(expected_binding_sha256=expected_binding_sha256)
     else:
+        # The historical ReviewedTransition shortcut is not live evidence.
+        # Allow it only for the explicitly pinned synthetic namespace that
+        # the actual evaluator itself rejects. No live closed/completed path
+        # until an independent terminal/archive proof can be enforced here.
         _need(type(reviewed_transition) is ReviewedTransition and score_review is None)
+        _fixture_only_source(fixture_source)
+        _need((event.family,event.source_binding_sha256)==(fixture_source.family,fixture_source.binding_sha256),
+              'Synthetic transition differs from independent fixture source.')
         reviewed_transition.verify(event)
     # Library names replacements from the uploaded local basename. Never invent
     # a differently named file, even for a concurrent/stale request.
@@ -327,14 +351,16 @@ def prepare_library_checkpoint(request_path, *, staging_directory, pin, prior_cu
 
 def service_library_checkpoint(request_path, *, read, replace, staging_directory, pin, binding,
                                expected_binding_sha256, manifest, reviewed_transition, creation_result,
-                               native_metadata, current_private_scope, score_review=None):
+                               native_metadata, current_private_scope, score_review=None,
+                               native_host_review=None, fixture_source=None):
     """Sync wrapper for a trusted action host; staged methods also accept async connector results."""
     op = prepare_library_checkpoint(request_path, staging_directory=staging_directory, pin=pin,
                                     prior_current_read=read(pin.read_args()),binding=binding,
                                     expected_binding_sha256=expected_binding_sha256,manifest=manifest,
                                     reviewed_transition=reviewed_transition,creation_result=creation_result,
                                     native_metadata=native_metadata,current_private_scope=current_private_scope,
-                                    score_review=score_review)
+                                    score_review=score_review,native_host_review=native_host_review,
+                                    fixture_source=fixture_source)
     receipt = replace(op.replace_args())
     read_args = op.readback_args(receipt)
     return op.finish(read(read_args))
