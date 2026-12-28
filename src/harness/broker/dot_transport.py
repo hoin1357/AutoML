@@ -95,7 +95,8 @@ class DotAgentMailboxTransport:
                 "timeout_seconds": self._timeout}
 
     def send(self, context: RoleContext) -> TransportResult:
-        if self._used or context.role not in _DEV_ROLES or context.schema_name == "CombinedSourceAdmissionProposal":
+        if (self._used or context.role not in _DEV_ROLES
+                or context.schema_name in {"CombinedSourceAdmissionProposal", "TemporalFinalPlanProposal"}):
             return TransportResult("unsupported")
         self._used = True
         return self._exchange(context, timeout=self._timeout, max_response_bytes=_MAX_RESPONSE_BYTES)
@@ -103,11 +104,13 @@ class DotAgentMailboxTransport:
     def _exchange(self, context: RoleContext, *, timeout: float, max_response_bytes: int,
                   dev_action: bool = False, cancelled=None, assessment_authority_sha256: str | None = None,
                   on_split_plan_schema_rejection=None, combined_planning_authority_sha256: str | None = None,
-                  on_combined_plan_settlement=None) -> TransportResult:
+                  on_combined_plan_settlement=None, temporal_planning_authority_sha256: str | None = None,
+                  on_temporal_plan_settlement=None, temporal_planning_deadline_monotonic: float | None = None) -> TransportResult:
         try:
             # This new schema is never part of the ordinary DEV/assessment
             # protocol, even when a generic role name happens to be allowed.
-            if context.schema_name == "CombinedSourceAdmissionProposal" and combined_planning_authority_sha256 is None:
+            if ((context.schema_name == "CombinedSourceAdmissionProposal" and combined_planning_authority_sha256 is None)
+                    or (context.schema_name == "TemporalFinalPlanProposal" and temporal_planning_authority_sha256 is None)):
                 return TransportResult("unsupported")
             # A separate opt-in wire binding only for the metadata-only
             # combined planning relay. It is never an assessment claim.
@@ -122,6 +125,23 @@ class DotAgentMailboxTransport:
                         or not re.fullmatch(r"[a-f0-9]{64}", combined_planning_authority_sha256)
                         or not callable(on_combined_plan_settlement)):
                     return TransportResult("rejected")
+            if temporal_planning_authority_sha256 is not None:
+                # Only the new inactive metadata-only temporal relay can
+                # publish this distinct wire; no change to prior protocols.
+                from .dot_temporal_planning_transport import DotTemporalPlanningTransport
+
+                if (type(self) is not DotTemporalPlanningTransport
+                        or not self._is_app_dispatch(context, temporal_planning_authority_sha256)
+                        or assessment_authority_sha256 is not None or combined_planning_authority_sha256 is not None
+                        or not dev_action or (context.role, context.schema_name) != ("split_designer","TemporalFinalPlanProposal")
+                        or type(temporal_planning_authority_sha256) is not str
+                        or not re.fullmatch(r"[a-f0-9]{64}", temporal_planning_authority_sha256)
+                        or not callable(on_temporal_plan_settlement)
+                        or type(temporal_planning_deadline_monotonic) not in (int,float)
+                        or not math.isfinite(temporal_planning_deadline_monotonic)):
+                    return TransportResult("rejected")
+                if temporal_planning_deadline_monotonic <= monotonic():
+                    return TransportResult("timeout")
             self._mailbox.mkdir(mode=0o700, parents=True, exist_ok=True)
             parent = require_plain(self._mailbox)
             # No silent use of a shared/group/world-accessible POSIX mailbox.
@@ -149,13 +169,22 @@ class DotAgentMailboxTransport:
                 body.update(relay_scope="combined_source_planning_only",
                             combined_planning_authority_sha256=combined_planning_authority_sha256)
                 response_eligibility_key = "research_response_eligible"
+            if temporal_planning_authority_sha256 is not None:
+                body.update(relay_scope="temporal_planning_only",
+                            temporal_planning_authority_sha256=temporal_planning_authority_sha256)
+                response_eligibility_key = "research_response_eligible"
             request_hash = sha256(json_bytes(body))
             request_bytes = json_bytes({**body, "request_sha256": request_hash})
-            if combined_planning_authority_sha256 is not None and len(request_bytes) > 2_000_000:
+            if ((combined_planning_authority_sha256 is not None or temporal_planning_authority_sha256 is not None)
+                    and len(request_bytes) > 2_000_000):
                 return TransportResult("rejected")
+            if temporal_planning_authority_sha256 is not None and temporal_planning_deadline_monotonic <= monotonic():
+                return TransportResult("timeout")
             write_atomic_bytes(folder / "request.json", request_bytes)
             timeout = min(timeout, context.timeout_seconds or timeout)
             deadline = monotonic() + timeout
+            if temporal_planning_authority_sha256 is not None:
+                deadline = min(deadline, temporal_planning_deadline_monotonic)
             response_path = folder / "response.json"
             while monotonic() < deadline:
                 if cancelled is not None and cancelled():
@@ -201,6 +230,8 @@ class DotAgentMailboxTransport:
                     # and checks semantics; unbound/uncertain replies fail.
                     on_combined_plan_settlement(request_id, status, sha256(request_bytes),
                                                 sha256(encoded), diagnostic_file_sha256)
+                if temporal_planning_authority_sha256 is not None:
+                    on_temporal_plan_settlement(request_id,status,sha256(request_bytes),sha256(encoded),diagnostic_file_sha256)
                 # No provider token counts or attestations are available. The
                 # raw response remains in the dedicated DEV mailbox for audit;
                 # it cannot be used as an accepted research/design response.
@@ -275,7 +306,7 @@ class DotDevMailboxTransport(DotAgentMailboxTransport):
 
     def send(self, context: RoleContext) -> TransportResult:
         with self._lock:
-            if (context.role not in _DEV_ACTION_ROLES or context.schema_name == "CombinedSourceAdmissionProposal"
+            if (context.role not in _DEV_ACTION_ROLES or context.schema_name in {"CombinedSourceAdmissionProposal","TemporalFinalPlanProposal"}
                     or not self.remaining_calls or (self._cancelled and self._cancelled())):
                 return TransportResult("unsupported")
             self._calls += 1  # debit before any request becomes visible
