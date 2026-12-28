@@ -22,11 +22,13 @@ from uuid import uuid4
 
 from ._artifact_io import ArtifactIntegrityError, json_bytes, read_artifact_bytes, require_plain, sha256
 from .assessment_host import AssessmentHostRegistry
+from .combined_assessment_authority import CombinedAssessmentHostAuthority
 from .model_lab.declarative_dev import MAX_DATA_BYTES, MAX_ROWS
 from .reporting.declarative_assessment_report import (
     FixtureReportInputs, FixturePredictionResult, read_fixture_assessment, render_fixture_assessment_html,
     render_fixture_assessment_markdown, fixture_prediction_template, predict_committed_fixture,
-    AppAssessmentReportInputs, AppAssessmentPredictionResult, read_app_assessment,
+    AppAssessmentReportInputs, AppAssessmentEvidence, AppAssessmentPredictionResult,
+    CombinedAppAssessmentEvidence, CombinedAppAssessmentPredictionResult, read_app_assessment,
     render_app_assessment_html, render_app_assessment_markdown, app_prediction_template,
     predict_committed_app,
 )
@@ -82,7 +84,8 @@ class AssessmentPublication:
         if isinstance(inputs, Path):
             inputs = AppAssessmentReportInputs(inputs, self.registry, project_id)
             return inputs, read_app_assessment(inputs)
-        if type(inputs) is not FixtureReportInputs or not authority.final_capable:
+        if (type(inputs) is not FixtureReportInputs or not authority.final_capable
+                or type(authority) is CombinedAssessmentHostAuthority):
             raise ValueError("No supported committed evaluator result for this project.")
         manifest, binding = inputs.manifest, inputs.sealed_binding
         source = authority.receipt.source
@@ -122,8 +125,19 @@ class AssessmentPublication:
                 or type(doc["prediction"]) is not dict
                 or type(doc["input_sha256"]) is not str or not re.fullmatch("[0-9a-f]{64}", doc["input_sha256"])):
             raise ValueError("Invalid stored assessment prediction identity.")
-        native = doc["prediction"].get("schema_version") == "app-owned-frozen-prediction.v1"
-        value = (AppAssessmentPredictionResult if native else FixturePredictionResult).model_validate(doc["prediction"])
+        schema = doc["prediction"].get("schema_version")
+        combined = type(evidence) is CombinedAppAssessmentEvidence
+        if combined:
+            if schema != "app-owned-combined-frozen-prediction.v2":
+                raise ValueError("Combined assessment requires its own prediction receipt schema.")
+            value = CombinedAppAssessmentPredictionResult.model_validate(doc["prediction"])
+            if value.derivation_sha256 != evidence.derivation_sha256:
+                raise ValueError("Stored prediction differs from the combined-source derivation.")
+        else:
+            if schema == "app-owned-combined-frozen-prediction.v2":
+                raise ValueError("Combined prediction cannot publish under a separate-source assessment.")
+            value = (AppAssessmentPredictionResult if schema == "app-owned-frozen-prediction.v1"
+                     else FixturePredictionResult).model_validate(doc["prediction"])
         if (value.final_receipt_sha256 != evidence.final_receipt_sha256
                 or value.model_sha256 != evidence.model_sha256 or not evidence.prediction_available
                 or value.fixture_only != evidence.fixture_only or value.synthetic != evidence.synthetic
@@ -169,7 +183,7 @@ class AssessmentPublication:
         except _UNAVAILABLE:
             return None
         available = evidence.prediction_available
-        return {"assessment_verified": True,
+        details = {"assessment_verified": True,
                 "assessment_status": "fixture_final_committed" if evidence.fixture_only else "app_owned_final_committed",
                 "fixture_only": evidence.fixture_only, "synthetic": evidence.synthetic,
                 "official_evaluation": evidence.official_evaluation,
@@ -182,11 +196,21 @@ class AssessmentPublication:
                     "baseline_rule_id": evidence.baseline_rule_id, "baseline_score": evidence.final.baseline_score,
                     "baseline_gain": evidence.final.baseline_gain, "passed": evidence.final.passed,
                 }}
+        if type(evidence) is CombinedAppAssessmentEvidence:
+            details.update(assessment_source_kind=evidence.assessment_source_kind,
+                           assessment_source_rows={"full": evidence.full_source_rows,
+                                                   "development": evidence.development_source_rows,
+                                                   "outer_holdout": evidence.outer_holdout_rows})
+        elif type(evidence) is AppAssessmentEvidence:
+            details["assessment_source_kind"] = "separate-publisher-holdout"
+        return details
 
     def report(self, project_id, kind):
         inputs, evidence = self.read(project_id)
         native = type(inputs) is AppAssessmentReportInputs
         prefix = "합성" if evidence.fixture_only else "앱평가"
+        if type(evidence) is CombinedAppAssessmentEvidence:
+            prefix = "단일원본분할_" + prefix
         if kind == "report":
             return (render_app_assessment_html if native else render_fixture_assessment_html)(inputs).encode(), "text/html", prefix + "평가보고서.html"
         if kind == "markdown":
@@ -211,9 +235,13 @@ class AssessmentPublication:
             names = ["positive_class_probability_" + json.dumps(value.class_order[1], ensure_ascii=False)]
         else:
             names = ["probability_" + json.dumps(label, ensure_ascii=False) for label in value.class_order]
-        writer.writerow(["fixture_only", "row", *names])
+        combined = type(value) is CombinedAppAssessmentPredictionResult
+        source_fields = ["assessment_source_kind"] if combined else []
+        writer.writerow(["fixture_only", *source_fields, "row", *names])
         for number, prediction in enumerate(value.predictions, 1):
-            writer.writerow(["true" if value.fixture_only else "false", number, *(prediction if isinstance(prediction, list) else [prediction])])
+            writer.writerow(["true" if value.fixture_only else "false",
+                             *([value.assessment_source_kind] if combined else []),
+                             number, *(prediction if isinstance(prediction, list) else [prediction])])
         return stream.getvalue().encode("utf-8")
 
     def predict(self, project_id, feature_csv):
@@ -246,6 +274,11 @@ class AssessmentPublication:
         checked, _ = self._result(path, evidence)
         if checked != value:
             raise ValueError("Unable to verify the saved prediction output.")
-        return {"id": ident, "rows": len(value.predictions), "actions": None,
+        result = {"id": ident, "rows": len(value.predictions), "actions": None,
                 "fixture_only": value.fixture_only, "synthetic": value.synthetic, "official_evaluation": value.official_evaluation,
                 "provider_verified": False}
+        if type(value) is CombinedAppAssessmentPredictionResult:
+            result["assessment_source_kind"] = value.assessment_source_kind
+        elif type(value) is AppAssessmentPredictionResult:
+            result["assessment_source_kind"] = "separate-publisher-holdout"
+        return result

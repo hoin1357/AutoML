@@ -21,6 +21,7 @@ import pandas as pd
 
 from harness import _llm_json
 from harness.assessment_host import AssessmentHostAuthority
+from harness.combined_assessment_authority import CombinedAssessmentHostAuthority
 from harness._artifact_io import json_bytes, require_plain, sha256
 from harness.broker.codex_transport import CODEX_EFFORTS, _prompt_message
 from harness.broker.injection_guard import validate_output
@@ -28,7 +29,9 @@ from harness.broker.release import canonical_json
 from harness.broker.transport import wire_schema_json
 from harness.contracts.common import canonical_sha256
 from harness.evaluator_reservation import CustodyContext, FrozenEvaluation, LedgerState
-from harness.source_intake_reservation import SourceIntakeLedger, SourceIntakeReceipt
+from harness.source_intake_reservation import (
+    CombinedDerivation, CombinedSourceIntakeReceipt, SourceIntakeLedger, SourceIntakeReceipt,
+)
 from harness._pipeline_partition import PartitionOverlapError, _validate_deferred_external
 from harness.evaluator_failure import FinalStageFailure, FinalEvaluationFailure, safe_overlap_kind
 from . import declarative_judge as judge, declarative_source_vault as vault
@@ -153,10 +156,106 @@ class AppOwnedFinalBinding(SealedFixtureFinalBinding):
             manifest.model_sha256, manifest.holdout_alias_digests)
 
 
+@dataclass(frozen=True)
+class CombinedAppOwnedJudgeManifest(AppOwnedJudgeManifest):
+    """Distinct combined-source frozen manifest; no v1 receipt substitution."""
+
+    combined_derivation: CombinedDerivation | None = None
+    source_full_raw_sha256: str | None = None
+    schema_version: str = "app-owned-combined-frozen-manifest.v2"
+
+    def __post_init__(self):
+        super().__post_init__()
+        derivation = self.combined_derivation
+        if (type(derivation) is not CombinedDerivation
+                or type(self.schema_version) is not str or self.schema_version != "app-owned-combined-frozen-manifest.v2"
+                or self.binding.source_sha256 != derivation.development_sha256
+                or self.holdout_sha256 != derivation.holdout_sha256
+                or not {_digest(self.source_full_raw_sha256), derivation.full_normalized_sha256}
+                    <= set(self.holdout_alias_digests)):
+            raise ValueError("Combined frozen manifest differs from the exact outer partition.")
+
+    def digest(self):
+        return canonical_sha256(asdict(self))
+
+
+@dataclass(frozen=True)
+class CombinedAppOwnedFinalBinding(AppOwnedFinalBinding):
+    """Combined-source prefinal role commitment and exact derivation identity."""
+
+    derivation_sha256: str | None = None
+    schema_version: str = "app-owned-combined-sealed-final-binding.v2"
+
+    def __post_init__(self):
+        super().__post_init__()
+        _digest(self.derivation_sha256)
+        if type(self.schema_version) is not str or self.schema_version != "app-owned-combined-sealed-final-binding.v2":
+            raise ValueError("Require the exact combined final-binding schema.")
+
+    def digest(self):
+        return canonical_sha256(asdict(self))
+
+    def frozen(self, manifest):
+        if (type(manifest) is not CombinedAppOwnedJudgeManifest
+                or manifest.digest() != self.manifest_sha256
+                or manifest.combined_derivation.derivation_sha256 != self.derivation_sha256):
+            raise ValueError("Require exact combined frozen model and derivation.")
+        return FrozenEvaluation(manifest.family, manifest.edition, manifest.aliases, manifest.holdout_sha256,
+            self.digest(), manifest.recipe_file_sha256, manifest.binding.experiment_sha256,
+            manifest.model_sha256, manifest.holdout_alias_digests)
+
+
+def _combined_receipt_fields(manifest):
+    """Receipt-only provenance facts, no source body or row memberships."""
+    if type(manifest) is not CombinedAppOwnedJudgeManifest:
+        raise ValueError("Require the exact combined frozen manifest.")
+    derivation = manifest.combined_derivation
+    return {"assessment_source_kind": "combined-source-derived",
+            "derivation_sha256": derivation.derivation_sha256,
+            "full_source_rows": derivation.full_rows,
+            "development_source_rows": derivation.development_rows,
+            "outer_holdout_rows": derivation.holdout_rows}
+
+
+def _verify_combined_app_authority(manifest, authority, intake_receipt, *, binding=None):
+    if (type(manifest) is not CombinedAppOwnedJudgeManifest
+            or type(authority) is not CombinedAssessmentHostAuthority
+            or type(intake_receipt) is not CombinedSourceIntakeReceipt
+            or authority.final_capable is not True
+            or manifest.authority_sha256 != authority.authority_sha256
+            or intake_receipt != authority.receipt
+            or manifest.source_intake_receipt_sha256 != intake_receipt.receipt_sha256
+            or manifest.combined_derivation != intake_receipt.derivation
+            or manifest.source_full_raw_sha256 != intake_receipt.raw_sha256
+            or authority.plan_sha256 != intake_receipt.derivation.plan_sha256
+            or authority.role_evidence_sha256 != intake_receipt.derivation.role_evidence_sha256
+            or authority.development_sha256 != manifest.binding.source_sha256
+            or authority.confirmation_store_id != manifest.confirmation_store_id
+            or authority.final_store_id != manifest.final_store_id
+            or authority.holdout_alias_digests != manifest.holdout_alias_digests
+            or (manifest.family, manifest.edition, manifest.aliases, manifest.holdout_sha256) != (
+                intake_receipt.source.family, intake_receipt.source.edition, intake_receipt.source.aliases,
+                intake_receipt.holdout_sha256)):
+        raise ValueError("Combined evaluator authority differs from the committed source and frozen model.")
+    if binding is not None and (
+            type(binding) is not CombinedAppOwnedFinalBinding
+            or binding.authority_sha256 != authority.authority_sha256
+            or binding.intake_store_id != authority.intake_store_id
+            or binding.intake_receipt_sha256 != intake_receipt.receipt_sha256
+            or binding.derivation_sha256 != intake_receipt.derivation.derivation_sha256
+            or binding.manifest_sha256 != manifest.digest()
+            or binding.requested_model != authority.model or binding.requested_effort != authority.effort
+            or binding.candidate_id != manifest.candidate_id or binding.baseline_id != manifest.baseline_id):
+        raise ValueError("Combined prefinal role differs from the confirmed assessment.")
+
+
 def _verify_app_authority(manifest, authority, intake_receipt, *, binding=None):
     # The evaluator process must re-read the exact durable registry claim
     # before supplying this private authority. Neither this record nor a
     # researcher response grants the evaluator's cryptographic capability.
+    if (type(manifest) is CombinedAppOwnedJudgeManifest or type(authority) is CombinedAssessmentHostAuthority
+            or type(intake_receipt) is CombinedSourceIntakeReceipt or type(binding) is CombinedAppOwnedFinalBinding):
+        return _verify_combined_app_authority(manifest, authority, intake_receipt, binding=binding)
     if (type(manifest) is not AppOwnedJudgeManifest or type(authority) is not AssessmentHostAuthority
             or authority.final_capable is not True or authority.authority_sha256 != manifest.authority_sha256
             or authority.receipt != intake_receipt or intake_receipt.receipt_sha256 != manifest.source_intake_receipt_sha256
@@ -168,7 +267,8 @@ def _verify_app_authority(manifest, authority, intake_receipt, *, binding=None):
                 (intake_receipt.source.family, intake_receipt.source.edition, intake_receipt.source.aliases,
                  intake_receipt.normalized_sha256)):
         raise ValueError("App evaluator authority differs from the exact admitted source and frozen model.")
-    if binding is not None and (binding.authority_sha256 != authority.authority_sha256
+    if binding is not None and (type(binding) is not AppOwnedFinalBinding
+            or binding.authority_sha256 != authority.authority_sha256
             or binding.intake_store_id != authority.intake_store_id
             or binding.requested_model != authority.model or binding.requested_effort != authority.effort
             or binding.candidate_id != manifest.candidate_id or binding.baseline_id != manifest.baseline_id):
@@ -180,16 +280,23 @@ def _app_confirmation_base(manifest, phase, frozen, ledger, objective):
     record.update(schema_version="app-owned-confirmation-receipt.v1", synthetic=manifest.fixture_only,
         fixture_only=manifest.fixture_only, provider_verified=False,
         authority_sha256=manifest.authority_sha256, custody_mode="app_owned_process")
+    if type(manifest) is CombinedAppOwnedJudgeManifest:
+        record.update(_combined_receipt_fields(manifest))
+        record["schema_version"] = "app-owned-combined-confirmation-receipt.v2"
     return record
 
 
 def _evaluate_app_owned_confirmation(*, manifest, approved_manifest_sha256, authority, intake_receipt,
         custody, confirmation_ledger, development_csv, recipe_bytes, model_bytes, baseline_bytes,
-        partition_receipt_sha256, result_path):
+        partition_receipt_sha256, result_path, intake_ledger=None):
     """Private evaluator-process call; no plaintext Confirmation file or role access."""
     _verify_app_authority(manifest, authority, intake_receipt)
+    combined = type(manifest) is CombinedAppOwnedJudgeManifest
+    if combined:
+        _verify_combined_intake(manifest, None, custody, confirmation_ledger, intake_ledger, intake_receipt)
     recipe, info, objective, minimize = judge._validate_frozen_host(manifest, approved_manifest_sha256,
-        custody, confirmation_ledger, recipe_bytes, model_bytes, baseline_bytes, manifest_type=AppOwnedJudgeManifest)
+        custody, confirmation_ledger, recipe_bytes, model_bytes, baseline_bytes,
+        manifest_type=CombinedAppOwnedJudgeManifest if combined else AppOwnedJudgeManifest)
     parts = materialize_static_dev_partitions(development_csv, recipe_bytes,
         expected_development_sha256=manifest.binding.source_sha256, expected_recipe_sha256=manifest.binding.recipe_sha256)
     part = parts.receipt
@@ -197,7 +304,8 @@ def _evaluate_app_owned_confirmation(*, manifest, approved_manifest_sha256, auth
             or part["training_sha256"] != manifest.binding.training_sha256
             or part["confirmation_sha256"] != manifest.confirmation_sha256
             or part["class_order_sha256"] != manifest.binding.class_order_sha256
-            or part["training_rows"] != info["training_rows"]):
+            or part["training_rows"] != info["training_rows"]
+            or (combined and part["training_rows"] + part["confirmation_rows"] != manifest.combined_derivation.development_rows)):
         raise ValueError("Frozen model and Confirmation differ from admitted DEV membership.")
     if custody.ledger.state(manifest._frozen("holdout", manifest.digest())).status != "unattempted":
         raise ValueError("A previous final reservation prevents this Confirmation.")
@@ -208,6 +316,8 @@ def _evaluate_app_owned_confirmation(*, manifest, approved_manifest_sha256, auth
     try:
         rows, score, baseline_score = judge._score_bytes(parts.confirmation_csv, manifest.confirmation_sha256,
             recipe, info, objective, model_bytes, manifest, baseline_bytes)
+        if combined and rows != part["confirmation_rows"]:
+            raise ValueError("Measured Confirmation population differs from committed derived DEV.")
         passed = judge._passes(recipe, score, minimize)
         result = {**_app_confirmation_base(manifest, "confirmation", frozen, confirmation_ledger, objective),
                   "rows": rows, "score": score, "confirmation_passed": passed}
@@ -234,6 +344,10 @@ def build_sealed_fixture_final_packet(*, manifest, confirmation, confirmation_re
     payload["confirmation_measurement"] = {name: confirmation[name] for name in
         ("metric_id", "rows", "score", "baseline_rule_id", "baseline_score", "baseline_gain",
          "baseline_gain_passed") if name in confirmation}
+    if type(manifest) is CombinedAppOwnedJudgeManifest:
+        # A factual scope distinction, not protected population or score
+        # information. Do not project the derivation or its outer row counts.
+        payload["assessment_source_kind"] = "combined-source-derived"
     validate_output(payload, packet.role_context.messages[0][1])
     context = replace(packet.role_context,
         messages=(packet.role_context.messages[0], ("user", canonical_json(payload))))
@@ -281,6 +395,9 @@ def _verified_prefinal(binding, relay, packet):
 
 
 def _verify_intake(manifest, binding, custody, confirmation_ledger, intake_ledger, intake_receipt):
+    if (type(manifest) is CombinedAppOwnedJudgeManifest or type(binding) is CombinedAppOwnedFinalBinding
+            or type(intake_receipt) is CombinedSourceIntakeReceipt):
+        return _verify_combined_intake(manifest, binding, custody, confirmation_ledger, intake_ledger, intake_receipt)
     if (type(intake_ledger) is not SourceIntakeLedger or type(intake_receipt) is not SourceIntakeReceipt
             or intake_ledger.store_id != binding.intake_store_id
             or intake_receipt.store_id != binding.intake_store_id
@@ -299,6 +416,33 @@ def _verify_intake(manifest, binding, custody, confirmation_ledger, intake_ledge
         raise ValueError("Source intake requires its own existing pinned store.")
     if intake_ledger.verify_receipt(intake_receipt) != binding.intake_receipt_sha256:
         raise ValueError("Could not verify committed source intake custody.")
+
+
+def _verify_combined_intake(manifest, binding, custody, confirmation_ledger, intake_ledger, intake_receipt):
+    if (type(manifest) is not CombinedAppOwnedJudgeManifest
+            or type(intake_ledger) is not SourceIntakeLedger
+            or type(intake_receipt) is not CombinedSourceIntakeReceipt
+            or intake_ledger.store_id != intake_receipt.store_id
+            or intake_receipt.receipt_sha256 != manifest.source_intake_receipt_sha256
+            or intake_receipt.derivation != manifest.combined_derivation
+            or intake_receipt.raw_sha256 != manifest.source_full_raw_sha256
+            or (intake_receipt.source.family, intake_receipt.source.edition, intake_receipt.source.aliases,
+                intake_receipt.holdout_sha256) != (manifest.family, manifest.edition, manifest.aliases,
+                                                 manifest.holdout_sha256)
+            or not {intake_receipt.raw_sha256, intake_receipt.normalized_sha256} <= set(manifest.holdout_alias_digests)
+            or (binding is not None and (
+                type(binding) is not CombinedAppOwnedFinalBinding
+                or binding.intake_store_id != intake_ledger.store_id
+                or binding.intake_receipt_sha256 != intake_receipt.receipt_sha256
+                or binding.derivation_sha256 != intake_receipt.derivation.derivation_sha256))):
+        raise ValueError("Committed combined-source custody differs from the outer partition manifest.")
+    details = require_plain(intake_ledger.path)
+    if (not stat.S_ISREG(details.st_mode)
+            or intake_ledger.store_id in (custody.ledger.store_id, confirmation_ledger.store_id)
+            or any(intake_ledger.path.samefile(other.path) for other in (custody.ledger, confirmation_ledger))):
+        raise ValueError("Combined source intake requires its own existing pinned store.")
+    if intake_ledger.verify_combined_receipt(intake_receipt) != intake_receipt.receipt_sha256:
+        raise ValueError("Could not verify committed combined-source intake custody.")
 
 
 def _stage(code, function, *args, **kwargs):
@@ -320,6 +464,8 @@ def _score(raw, *, development_csv, recipe, info, objective, model_bytes, manife
     if type(raw) is not bytes or sha256(raw) != manifest.holdout_sha256:
         raise FinalStageFailure("final_source_binding_mismatch")
     _, records = _stage("final_source_schema_invalid", _read_csv, raw)
+    if type(manifest) is CombinedAppOwnedJudgeManifest and len(records) != manifest.combined_derivation.holdout_rows:
+        raise FinalStageFailure("final_source_binding_mismatch")
     # Compare ALL admitted TRAIN rows (including Confirmation). Preserve the
     # exact stock gates; the optional allowlisted kind identifies only the
     # first failed existing check, for the private post-reservation diagnostic.
@@ -370,7 +516,7 @@ def _record_final_failure(code, *, result_path, binding, manifest, custody, froz
         status = "unknown"
     result = {"schema_version": "sealed-final-failure.v1", "phase": "holdout",
         "error_code": code, "ledger_status": status, "retry_permitted": False,
-        "fixture_only": manifest.fixture_only if type(manifest) is AppOwnedJudgeManifest else True,
+        "fixture_only": manifest.fixture_only if type(manifest) in (AppOwnedJudgeManifest, CombinedAppOwnedJudgeManifest) else True,
         "score_committed": status == "committed" if status != "unknown" else None,
         "final_binding_sha256": binding.digest(), "custody_binding_sha256": custody.binding_sha256(frozen)}
     kind = safe_overlap_kind(overlap_kind)
@@ -438,6 +584,11 @@ def _assemble_final_result(*, native, manifest, binding, custody, frozen, proof,
         "absolute_gate_passed": absolute_passed, "final_gate_passed": absolute_passed}
     if native:
         result.update(authority_sha256=manifest.authority_sha256, custody_mode="app_owned_process")
+    if type(manifest) is CombinedAppOwnedJudgeManifest:
+        if rows != manifest.combined_derivation.holdout_rows:
+            raise ValueError("Measured final population differs from the committed outer partition.")
+        result.update(_combined_receipt_fields(manifest))
+        result["schema_version"] = "app-owned-combined-final-receipt.v2"
     if baseline_score is not None:
         result.update(baseline_rule_id=manifest.baseline_rule_id, baseline_sha256=manifest.baseline_sha256,
             baseline_decision_sha256=manifest.baseline_decision_sha256, baseline_score=baseline_score,
@@ -452,8 +603,9 @@ def _evaluate_sealed_final(*, manifest, binding, approved_final_binding_sha256,
         development_csv, recipe_bytes, model_bytes, baseline_bytes, confirmation_receipt_path,
         prefinal_relay, result_path, app_authority):
     native = app_authority is not None
-    binding_type = AppOwnedFinalBinding if native else SealedFixtureFinalBinding
-    manifest_type = AppOwnedJudgeManifest if native else judge.SyntheticJudgeManifest
+    combined = type(app_authority) is CombinedAssessmentHostAuthority
+    binding_type = CombinedAppOwnedFinalBinding if combined else AppOwnedFinalBinding if native else SealedFixtureFinalBinding
+    manifest_type = CombinedAppOwnedJudgeManifest if combined else AppOwnedJudgeManifest if native else judge.SyntheticJudgeManifest
     if (os.name != "posix" or type(binding) is not binding_type
             or binding.digest() != _digest(approved_final_binding_sha256)
             or type(evaluator_key) is not bytes or len(evaluator_key) != 32):
@@ -472,7 +624,8 @@ def _evaluate_sealed_final(*, manifest, binding, approved_final_binding_sha256,
             or part["training_sha256"] != manifest.binding.training_sha256
             or part["confirmation_sha256"] != manifest.confirmation_sha256
             or part["class_order_sha256"] != manifest.binding.class_order_sha256
-            or part["training_rows"] != info["training_rows"]):
+            or part["training_rows"] != info["training_rows"]
+            or (combined and part["training_rows"] + part["confirmation_rows"] != manifest.combined_derivation.development_rows)):
         raise ValueError("Frozen model/Confirmation do not match the exact admitted DEV split.")
 
     sealed = Path(sealed_path).absolute()
@@ -511,9 +664,15 @@ def _evaluate_sealed_final(*, manifest, binding, approved_final_binding_sha256,
     try:
         # This is the first sealed artifact-body read and the only decryption.
         # The source ledger is revalidated inside the authenticated vault.
-        encrypted = _stage("final_sealed_read_failed", judge._read_body, sealed, _MAX_SEALED_BYTES)
-        raw = _stage("final_vault_open_failed", vault.open_committed_source,
-            artifact=encrypted, key=evaluator_key, intake_ledger=intake_ledger, intake_receipt=intake_receipt)
+        encrypted = _stage("final_sealed_read_failed", judge._read_body, sealed,
+            vault._MAX_COMBINED_ARTIFACT_BYTES if combined else _MAX_SEALED_BYTES)
+        if combined:
+            raw = _stage("final_vault_open_failed", vault.open_committed_combined_holdout,
+                artifact=encrypted, key=evaluator_key, intake_ledger=intake_ledger, intake_receipt=intake_receipt,
+                final_custody=custody, frozen_binding=frozen, final_attempt_id=attempt)
+        else:
+            raw = _stage("final_vault_open_failed", vault.open_committed_source,
+                artifact=encrypted, key=evaluator_key, intake_ledger=intake_ledger, intake_receipt=intake_receipt)
         rows, score, baseline_score = _score(raw, development_csv=development_csv, recipe=recipe,
             info=info, objective=objective, model_bytes=model_bytes, manifest=manifest, baseline_bytes=baseline_bytes)
         absolute_passed = _stage("final_metric_failed", judge._passes, recipe, score, minimize)

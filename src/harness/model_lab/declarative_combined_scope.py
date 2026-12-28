@@ -1,4 +1,4 @@
-"""Inactive structural locks for the combined static-source foundation.
+"""Structural locks and app role facts for the combined static-source path.
 
 These checks do not choose a task, target, grain, split, feature, or fallback.
 They neither establish approval nor acquire, inspect, score or expose source
@@ -8,6 +8,7 @@ the accepted goal and prior static same-observation scope must remain bound in
 the actual app dialogue. Rejection is a technical reason, never permission to
 repartition an already admitted source.
 """
+from dataclasses import dataclass
 from enum import Enum
 from functools import lru_cache
 
@@ -138,6 +139,82 @@ def _protected(plan, descriptor):
                for col in key})
 
 
+COMBINED_SCOPE_CONTEXT_NOTE = (
+    "\nThe combined_outer_scope object contains app-verified facts from the previously locked "
+    "combined-source partition plan. The prior target, task, physical observation grain or "
+    "explicit row grain, and required group boundary cannot be revised for this admitted source. "
+    "Keep the same static same-observation scope and the prior decision point and prediction horizon "
+    "recorded as data in that object. Do not invent identity keys, use protected "
+    "structural/label columns as inputs, or request another outer split. If the accepted goal "
+    "cannot be satisfied within these facts, stop or explain the limitation; no new evaluation "
+    "authority is granted here."
+)
+
+
+@dataclass(frozen=True, repr=False)
+class CombinedRoleScopeProjection:
+    """Typed, revalidated source of bounded app-authored role facts only."""
+    plan: CombinedOuterSplitPlan
+    descriptor: CombinedPublisherDescriptor
+    expected_plan_sha256: str
+    expected_descriptor_sha256: str
+
+    def checked(self):
+        return _checked_outer(self.plan, self.descriptor, expected_plan_sha256=self.expected_plan_sha256,
+                              expected_descriptor_sha256=self.expected_descriptor_sha256)
+
+    def role_facts(self):
+        plan, descriptor = self.checked()
+        allowed_groups = (list(plan.group_cols) if plan.strategy == "group_hash" else sorted({
+            key[0] for key in descriptor.documented_group_keys
+            if len(key) == 1 and key[0] not in plan.grain_columns and key[0] != plan.target_col
+        }))
+        return {"scope": "static_same_observation", "table_id": descriptor.table_id,
+                "task": plan.task, "target_col": plan.target_col,
+                "prior_decision_time":plan.decision_time, "prior_prediction_horizon":plan.prediction_horizon,
+                "grain_columns": list(plan.grain_columns), "row_grain_table": plan.row_grain_table,
+                "outer_strategy": plan.strategy, "required_group_cols": list(plan.group_cols),
+                "documented_inner_group_columns": allowed_groups,
+                "protected_feature_columns": sorted(_protected(plan, descriptor))}
+
+
+def _check_accepted_terms(plan, descriptor, terms):
+    if type(terms) is not dict or not {"grain_columns", "outcome_columns", "signal_columns",
+                                      "prediction_kind"} <= terms.keys():
+        _reject(CombinedScopeReason.ACCEPTED_SCOPE_MISSING)
+    input_table = descriptor.table_id
+    if (_refs(terms["outcome_columns"]) != {(input_table, plan.target_col)} or terms.get("alternative_outcomes")):
+        _reject(CombinedScopeReason.TARGET_MISMATCH)
+    expected_kind = "quantity" if plan.task == "regression" else "category"
+    if terms["prediction_kind"] != expected_kind:
+        _reject(CombinedScopeReason.TASK_MISMATCH)
+    if (_refs(terms["grain_columns"]) != {(input_table, name) for name in plan.grain_columns}
+            or terms.get("row_grain_table") != plan.row_grain_table):
+        _reject(CombinedScopeReason.GRAIN_MISMATCH)
+    if _temporal(terms):
+        _reject(CombinedScopeReason.TEMPORAL_UNSUPPORTED)
+    if terms.get("accepted_external_tables") or terms.get("approved_public_sources"):
+        _reject(CombinedScopeReason.EXTERNAL_INPUT_UNSUPPORTED)
+    signals = _refs(terms["signal_columns"])
+    names = {column.name for column in descriptor.columns}
+    if any(table != input_table for table, _ in signals):
+        _reject(CombinedScopeReason.EXTERNAL_INPUT_UNSUPPORTED)
+    if any(col not in names for _, col in signals):
+        _reject(CombinedScopeReason.SOURCE_STRUCTURE_MISMATCH)
+    if any(col in _protected(plan, descriptor) for _, col in signals):
+        _reject(CombinedScopeReason.PROTECTED_FEATURE)
+    if plan.strategy == "group_hash" and terms.get("preserve_class_ratio") is True:
+        _reject(CombinedScopeReason.GROUP_STRATIFICATION_UNSUPPORTED)
+
+
+def validate_combined_accepted_terms(projection: CombinedRoleScopeProjection, terms: dict) -> None:
+    """Validate accepted physical scope immediately, before ontology dispatch."""
+    if type(projection) is not CombinedRoleScopeProjection:
+        _reject(CombinedScopeReason.INVALID_LOCK)
+    plan, descriptor = projection.checked()
+    _check_accepted_terms(plan, descriptor, terms)
+
+
 def _check_package(plan, descriptor, package):
     if type(package) is not ValidatedDesignPackage:
         _reject(CombinedScopeReason.PACKAGE_INVALID)
@@ -148,9 +225,7 @@ def _check_package(plan, descriptor, package):
     except (ValueError, TypeError, KeyError, RecursionError):
         _reject(CombinedScopeReason.PACKAGE_INVALID)
     terms = package.decision_terms
-    if type(terms) is not dict or not {"grain_columns", "outcome_columns", "signal_columns",
-                                      "prediction_kind"} <= terms.keys():
-        _reject(CombinedScopeReason.ACCEPTED_SCOPE_MISSING)
+    _check_accepted_terms(plan, descriptor, terms)
     input_table = descriptor.table_id
     target = (input_table, plan.target_col)
     if (_refs(terms["outcome_columns"]) != {target} or terms.get("alternative_outcomes")

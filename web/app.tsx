@@ -7,6 +7,7 @@ import {Budget,Composer,FileInfo,FilePicker,Help,Intake,Modal,ProjectEntry,Setti
 import {dropped,FolderPicker,importProfile,picked,tables,UploadProgress,useNativePicker,type TableFile,type NativeSelection} from './folder'
 import {Elapsed,Hardware,LegacyProgress} from './large'
 import {FileChart,Turn} from './consultation'
+import {CombinedEntry} from './combined'
 
 function Mark(){
   return <svg className="mark" viewBox="0 0 32 32" fill="currentColor" aria-hidden>
@@ -163,6 +164,8 @@ function Results({job,reload,desktop,recovery}:{job:Project,reload:()=>void,desk
     {score?.score!=null&&<div className="scores"><div>{fixture?'합성 평가':'최종 독립 평가'} · {metric(score.primary_metric)}<b>{nice(score.score)}</b></div>
       {score.baseline_score!=null&&<div>같은 조건의 비교 규칙<b>{nice(score.baseline_score)}</b></div>}
       {reduction!=null&&Math.abs(reduction)>=0.05&&<div>규칙 대비 {reduction>0?'감소':'증가'}<b className={reduction>0?'gain':''}>{Math.abs(reduction).toFixed(1)}%</b></div>}</div>}
+    {job.assessment_verified&&job.assessment_source_kind==='combined-source-derived'&&job.assessment_source_rows&&
+      <p className="well">단일 원본 분할 · 전체 {nice(job.assessment_source_rows.full)}행 · 개발 {nice(job.assessment_source_rows.development)}행 · 독립평가 {nice(job.assessment_source_rows.outer_holdout)}행</p>}
     <div className="row wrap">
       {(!formats||formats.includes('pdf'))&&<button className="primary" onClick={downloadPdf} disabled={printing}>
         {printing?<><LoaderCircle className="spin"/>PDF 준비 중</>:<><ArrowDownToLine/>PDF 보고서 받기</>}</button>}
@@ -527,6 +530,7 @@ function App(){
             <div className="hints"><span>{device?'CSV, XLSX, TSV, Parquet, JSON, JSONL, CSV.GZ, ZIP · 끌어놓기 지원':'CSV, XLSX · 합계 70MB까지'}</span>
               <button disabled={busy||picker.busy} onClick={()=>choose()}><Table2/>예시 자료로 시작<ChevronRight/></button></div>
           </ProjectEntry>
+          {!!conn&&<CombinedEntry disabled={busy||picker.busy||!!profile} onProject={load}/>}
           {(drag||picker.drag)&&<div className="drop">파일이나 폴더를 여기에 놓으세요</div>}
         </div>
         {!inspectionOnly&&<div className="hintbottom">이 PC에 프로젝트가 저장되고, 상담과 연구에 연결한 AI 계정이 사용돼요.</div>}

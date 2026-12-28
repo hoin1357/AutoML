@@ -23,6 +23,7 @@ from ._llm_json import loads
 from ._pipeline_intake import IntakeConclusion, _blocking_conditions, attach_modeling_tables, run_intake
 from ._pipeline_partition import ReservedDataset
 from .assessment_host import ClaimedAssessmentHost
+from .combined_assessment_authority import CombinedAssessmentHostAuthority
 from .broker.context import RoleContext
 from .broker.codex_transport import _prompt_message
 from .broker.dot_assessment_transport import DotAssessmentResearchTransport, send_assessment_research_attempt
@@ -33,6 +34,10 @@ from .broker.transport import observe_attempts, wire_schema_json
 from .contracts.common import Contract, canonical_sha256
 from .model_lab import referee
 from .model_lab.declarative_dev import _SUPPORTED_METRICS, _search_layout, pre_design_capabilities
+from .model_lab.declarative_combined_scope import (
+    COMBINED_SCOPE_CONTEXT_NOTE, CombinedRoleScopeProjection, CombinedScopeRejected,
+    validate_combined_accepted_terms, validate_combined_inner_recipe, validate_combined_scope,
+)
 from .model_lab.declarative_limits import MAX_DATA_BYTES, validate_csv_bounds
 from .model_lab.declarative_final_plan import (
     FinalPlanningAuthority, FinalPlanCompilation, FinalSplitPlanProposal, _FINAL_INSTRUCTION,
@@ -100,23 +105,41 @@ def _checked_session(project, claim, session):
             or assessment_scope_sha256(meta["message"], meta["research_mode"]) != a.approved_scope_sha256
             or getattr(session, "first_message", None) != meta["message"]):
         raise ValueError("Initial app goal and mode differ from the claimed host scope.")
-    claim.intake_ledger.verify_receipt(a.receipt)
+    claim.verify_source()
     return transport, meta, fixture_only
+
+
+def _combined_projection(authority):
+    if type(authority) is not CombinedAssessmentHostAuthority:
+        return None
+    projection = CombinedRoleScopeProjection(
+        authority.scope_lock.plan, authority.scope_lock.descriptor,
+        authority.plan_sha256, authority.planning.descriptor_sha256)
+    projection.checked()
+    return projection
+
+
+def _combined_pins(projection):
+    return {"expected_plan_sha256":projection.expected_plan_sha256,
+            "expected_descriptor_sha256":projection.expected_descriptor_sha256}
 
 
 def _reserve_development_admission(raw, output, claim):
     """Full unchanged TRAIN snapshot only; no split mode chosen before planning."""
     a = claim.authority
     receipt = a.receipt
-    receipt_sha = claim.intake_ledger.verify_receipt(receipt)
+    receipt_sha = claim.verify_source()
     digest = sha256(raw)
     if (digest != a.development_sha256 or digest != a.upload_sha256
             or receipt_sha != receipt.receipt_sha256
-            or digest in {receipt.raw_sha256, receipt.normalized_sha256, *a.holdout_alias_digests}):
+            or digest in {receipt.raw_sha256, receipt.normalized_sha256, a.holdout_sha256, *a.holdout_alias_digests}):
         raise ValueError("Exact admitted development snapshot and separate registered source required.")
     # Count CSV records incrementally (quoted line breaks are not new rows).
     # Do not allocate a matrix of Python strings just to count observations.
     row_count = validate_csv_bounds(raw, skip_blank_rows=True)
+    if type(a) is CombinedAssessmentHostAuthority and (digest != receipt.derivation.development_sha256
+            or row_count != receipt.derivation.development_rows):
+        raise ValueError("Admitted development differs from the committed combined derivation.")
     split_dir = output / "05_splits"
     split_dir.mkdir(mode=0o700, exist_ok=False)
     path = split_dir / "development.csv"
@@ -128,10 +151,13 @@ def _reserve_development_admission(raw, output, claim):
         "time_column":None,"target_on_column":None,"origin_column":None,
         "target_maturity_days":None,"group_column":None,"holdout_start":None,
         "development_rows":row_count,"holdout_rows":None,"crossing_rows_excluded":0,
-        "development_sha256":digest,"holdout_sha256":receipt.normalized_sha256,
+        "development_sha256":digest,"holdout_sha256":a.holdout_sha256,
         "external_holdout_deferred":True,"external_holdout_descriptor_only":True,
         "source_intake_receipt_sha256":receipt_sha}
-    return ReservedDataset(path, None, receipt.normalized_sha256, None, None, metadata)
+    if type(a) is CombinedAssessmentHostAuthority:
+        metadata.update(schema_version="prospective-combined-development-admission.v2",
+                        combined_derivation_sha256=receipt.derivation.derivation_sha256)
+    return ReservedDataset(path, None, a.holdout_sha256, None, None, metadata)
 
 
 def _binding_for_target(package, primary, frame):
@@ -158,7 +184,7 @@ def _binding_for_target(package, primary, frame):
     return target, grains
 
 
-def _worker_plan_context(package, primary, frame, authority, host):
+def _worker_plan_context(package, primary, frame, authority, host, *, combined_scope=None):
     """App-authored wire. Role explicitly chooses task and structural keys."""
     terms = _decision_terms(package)
     target, grains = _binding_for_target(package, primary, frame)
@@ -172,6 +198,29 @@ def _worker_plan_context(package, primary, frame, authority, host):
                                 target_col={"type": "string", "enum": [target]},
                                 group_col={"type": ["string", "null"], "enum": [*ids, None]},
                                 row_id_col={"type": ["string", "null"], "enum": [*ids, None]})
+    if combined_scope is not None:
+        projected = combined_scope.role_facts()
+        expected_row_id = projected["grain_columns"][0] if projected["grain_columns"] else None
+        groups = projected["documented_inner_group_columns"]
+        # Preserve exact lexical key values for structural counts. No
+        # protected observations or group values appear in the role packet.
+        grains = []
+        for name in dict.fromkeys([*projected["grain_columns"], *groups]):
+            if name not in frame.columns or name in package.approved_inputs or name == target:
+                raise ValueError("Locked physical structure is not present in development.")
+            column = frame[name]
+            missing = column.isna() | column.astype(str).str.strip().eq("")
+            grains.append({"column":name, "distinct_count":int(column.loc[~missing].nunique()),
+                           "missing_rows":int(missing.sum()), "unique":bool(column.is_unique)})
+        tasks = (projected["task"],)
+        group_choices = groups if projected["required_group_cols"] else [*groups, None]
+        schema["properties"].update(task={"type":"string","enum":list(tasks)},
+            group_col={"type":["string","null"],"enum":group_choices},
+            row_id_col={"type":["string","null"],"enum":[expected_row_id]})
+        if projected["required_group_cols"]:
+            schema["properties"]["split_mode"]["enum"] = ["group_kfold"]
+        elif not groups:
+            schema["properties"]["split_mode"]["enum"] = ["kfold","stratified_kfold"]
     schema["required"] = list(schema["properties"])
     instruction = _FINAL_INSTRUCTION + (
         "\nThis app worker also requires explicit task, exact agreed target_col, and nullable group_col/row_id_col "
@@ -200,12 +249,21 @@ def _worker_plan_context(package, primary, frame, authority, host):
                    "official_evaluation_authorized": False, "evaluation_body_open": False},
                "research_delegation": {"criterion_delegated": authority.allow_research_criterion,
                                        "final_fit_scope_delegated": authority.allow_fit_scope_choice}}
+    if combined_scope is not None:
+        payload["combined_outer_scope"] = projected
+        instruction += COMBINED_SCOPE_CONTEXT_NOTE + (
+            "\nSelect the exact locked task and physical row ID, or null for explicit row grain. "
+            "For a locked outer group boundary select the same documented group and group_kfold. "
+            "Otherwise choose a compatible registered static inner split; any group choice must "
+            "name an advertised documented group, and actual independence remains subject to app checks. "
+            "Do not substitute a different target or key."
+        )
     validate_output(payload, instruction)
     return RoleContext((("system", instruction), ("user", canonical_json(payload))),
                        "split_designer", "FinalSplitPlanProposal", canonical_json(schema)), grains, target, tasks
 
 
-def _decode_worker_plan(raw, *, package, primary, grains, target, tasks, partition, authority):
+def _decode_worker_plan(raw, *, package, primary, grains, target, tasks, partition, authority, combined_scope=None):
     doc = loads(raw)
     fields = {"task", "target_col", "group_col", "row_id_col"}
     if type(doc) is not dict or not fields <= doc.keys():
@@ -218,7 +276,8 @@ def _decode_worker_plan(raw, *, package, primary, grains, target, tasks, partiti
             or any(key is not None and (type(key) is not str or key not in options
                                        or options[key]["missing_rows"]) for key in (group, row_id))
             or (row_id is not None and not options[row_id]["unique"])
-            or (group is not None and (plan.split_mode != "group_kfold" or options[group]["unique"]))
+            or (group is not None and (plan.split_mode != "group_kfold"
+                                      or (combined_scope is None and options[group]["unique"])))
             or (plan.split_mode == "group_kfold" and group is None)
             or (group is not None and group == row_id)):
         raise ValueError("Worker final plan differs from accepted target, task or grain identities.")
@@ -233,6 +292,9 @@ def _decode_worker_plan(raw, *, package, primary, grains, target, tasks, partiti
     if terms.get("objective_spec") is not None:
         config["objective_spec"] = terms["objective_spec"]
     compilation = compile_final_split_plan(plan, package, config, authority)
+    if combined_scope is not None and compilation.prototype_compatible:
+        validate_combined_inner_recipe(combined_scope.plan, combined_scope.descriptor, package,
+            compilation.contract, compilation.recipe, **_combined_pins(combined_scope))
     return compilation, doc
 
 
@@ -301,6 +363,7 @@ _PLAN_FAILURE_GUIDANCE = {
     "invalid_or_unsupported_llm_plan": "Check the agreed task, metric, comparison and grain locks, and the fold identifiers against the chosen fold count.",
     "unsupported_registered_plan": "The proposed plan cannot be executed by the current technical capabilities. Reconsider only choices delegated in the accepted agreement.",
     "invalid_registered_search_layout": "The registered split could not construct a valid Search and Confirmation boundary for its proposed configuration. Select a permitted plan only if supported by the agreed scope.",
+    "combined_locked_scope_conflict": "The proposed internal split or structure differs from the locked outer scope. Choose only an explicitly compatible registered plan, or stop if unavailable.",
 }
 # Compiler-emitted app constants only, never exception text or user/model values.
 _PLAN_CAPABILITY_BLOCKERS = frozenset({
@@ -378,6 +441,7 @@ def run_assessment_intake_and_search(project, claim, session, *, root=None):
     root = Path(root) if root is not None else project_root()
     transport, meta, fixture_only = _checked_session(project, claim, session)
     auth = claim.authority
+    combined_scope = _combined_projection(auth)
     raw = read_artifact_bytes(project / "input.csv", limit=MAX_DATA_BYTES)
     if sha256(raw) != auth.development_sha256 or sha256(raw) != auth.upload_sha256:
         raise ValueError("Claimed staged development bytes differ from the current project.")
@@ -429,10 +493,16 @@ def run_assessment_intake_and_search(project, claim, session, *, root=None):
         session.check_cancel()
         progress("consultation_ontology", "running")
         primary = "input"
-        intake = run_intake(source_paths={primary:part.development_path}, primary_table=primary, output_dir=output,
-            root=root, service_client=session, customer_client=session.answer,
-            offline=True, ontology_options={"public_research":False}, reserved_source_paths=(project/"input.csv",),
-            has_decision_clock=False, max_consultation_turns=min(32, auth.max_calls), intake_max_attempts=2)
+        try:
+            intake = run_intake(source_paths={primary:part.development_path}, primary_table=primary, output_dir=output,
+                root=root, service_client=session, customer_client=session.answer,
+                offline=True, ontology_options={"public_research":False}, reserved_source_paths=(project/"input.csv",),
+                has_decision_clock=False, max_consultation_turns=min(32, auth.max_calls), intake_max_attempts=2,
+                **({"combined_scope":combined_scope,
+                    "accepted_scope_check":lambda terms: validate_combined_accepted_terms(combined_scope, terms)}
+                   if combined_scope is not None else {}))
+        except CombinedScopeRejected as error:
+            return stopped("evaluation_criteria_unresolved", "consultation_ontology", (error.code,), reason=error.code)
         if isinstance(intake, IntakeConclusion):
             return stopped(intake.status, "consultation_ontology", intake.unresolved, handoff=intake.handoff)
         handoff = intake.agreement["handoff"]
@@ -441,6 +511,13 @@ def run_assessment_intake_and_search(project, claim, session, *, root=None):
             return stopped("blocked_needs_data", "consultation_ontology", blockers, handoff=handoff)
         package = build_design_package(ontology=intake.ontology, design_agreement=intake.agreement,
                                        include_verified_public=False)
+        if combined_scope is not None:
+            try:
+                validate_combined_scope(combined_scope.plan, combined_scope.descriptor, package,
+                    **_combined_pins(combined_scope))
+            except CombinedScopeRejected as error:
+                return stopped("evaluation_criteria_unresolved", "consultation_ontology", (error.code,),
+                               reason=error.code, handoff=handoff)
         package_dir = output / "04_package"
         package_dir.mkdir()
         save_design_package(package, package_dir / "design_package.json", exclusive=True)
@@ -468,10 +545,12 @@ def run_assessment_intake_and_search(project, claim, session, *, root=None):
             "official_access_authorized":False}
         _write_once(output/"05_splits"/"research_delegation.json", delegation)
         # Reading the admitted development side for structural counts only.
-        frame = pd.read_csv(io.BytesIO(raw))
+        frame = pd.read_csv(io.BytesIO(raw), **({"dtype":str,"keep_default_na":False}
+                                               if combined_scope is not None else {}))
         development_rows = len(frame)
         try:
-            base_context, grains, target, tasks = _worker_plan_context(package, primary, frame, authority, claim.authority_sha256)
+            base_context, grains, target, tasks = _worker_plan_context(package, primary, frame, authority, claim.authority_sha256,
+                **({"combined_scope":combined_scope} if combined_scope is not None else {}))
             del frame
         except (ValueError, KeyError, TypeError):
             return stopped("evaluation_criteria_unresolved", "final_split_plan", ("unsupported_accepted_scope",),
@@ -503,11 +582,14 @@ def run_assessment_intake_and_search(project, claim, session, *, root=None):
                 try:
                     validate_output(loads(response.output), context.messages[0][1])
                     compilation, exact_plan = _decode_worker_plan(response.output, package=package, primary=primary,
-                        grains=grains, target=target, tasks=tasks, partition=part, authority=authority)
+                        grains=grains, target=target, tasks=tasks, partition=part, authority=authority,
+                        **({"combined_scope":combined_scope} if combined_scope is not None else {}))
                 except InjectionBlocked:
                     _record_plan_attempt(split_dir, ordinal, relay, failure={"reason":"plan_injection_blocked"})
                     return stopped("evaluation_criteria_unresolved", "final_split_plan", ("plan_injection_blocked",),
                         reason="plan_injection_blocked", handoff=handoff, package=package)
+                except CombinedScopeRejected as error:
+                    previous_failure = {"reason":"combined_locked_scope_conflict", "lock_error":error.code}
                 except (ValueError, TypeError, KeyError):
                     previous_failure = {"reason": "invalid_or_unsupported_llm_plan"}
                 else:

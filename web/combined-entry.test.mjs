@@ -1,0 +1,37 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {createRequire} from 'node:module'
+import {fileURLToPath} from 'node:url'
+import {buildSync} from 'esbuild'
+import {createElement} from 'react'
+import {renderToStaticMarkup} from 'react-dom/server'
+
+const require=createRequire(import.meta.url)
+const built=buildSync({entryPoints:[fileURLToPath(new URL('./combined.tsx',import.meta.url))],
+  bundle:true,write:false,platform:'node',packages:'external'})
+const module={exports:{}}
+new Function('require','module','exports',built.outputFiles[0].text)(require,module,module.exports)
+const {CombinedCardList,CombinedEntry,combinedStartBody}=module.exports
+const sample={handle:'a'.repeat(64),name:'Invented approved source',message:'Invented accepted goal',
+  research_mode:'guided',fixture_only:true,model:'gpt-6.2-astra',effort:'ultra',max_calls:24,
+  max_seconds:180,available:true}
+const noop=()=>{}
+
+test('approved source shows separate metadata entry and synthetic label',()=>{
+  const markup=renderToStaticMarkup(createElement(CombinedCardList,{cards:[sample],disabled:false,select:noop}))
+  assert.match(markup,/승인된 공개 원본에서 시작/)
+  assert.match(markup,/평가자만 취득해 개발 자료와 독립평가 자료로 분리/)
+  assert.match(markup,/합성 검증용 · 실제 데이터 아님/)
+  assert.match(markup,/연구 범위 확인/)
+  assert.doesNotMatch(markup.replace('xmlns="http://www.w3.org/2000/svg"',''),/type="file"|http:\/\/|https:\/\//)
+})
+test('consent payload has only the approved browser fields',()=>{
+  assert.deepEqual(combinedStartBody(sample),{name:sample.name,message:sample.message,research_mode:'guided',consent:true})
+})
+test('spent approval and active work disable the source card',()=>{
+  for(const [card,disabled] of [[{...sample,available:false},false],[sample,true]]){
+    const markup=renderToStaticMarkup(createElement(CombinedCardList,{cards:[card],disabled,select:noop}))
+    assert.match(markup,/disabled=""/)
+  }
+  assert.equal(renderToStaticMarkup(createElement(CombinedEntry,{disabled:false,onProject:noop})),'')
+})

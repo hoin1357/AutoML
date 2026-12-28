@@ -18,7 +18,7 @@ import pytest
 from harness._artifact_io import json_bytes, sha256, write_atomic_bytes
 from harness.broker.dot_combined_planning_transport import DotCombinedPlanningTransport
 from harness.combined_assessment_authority import (
-    CombinedPlanningAuthority, CombinedAssessmentHostAuthority,
+    CombinedPlanningAuthority, CombinedAssessmentHostAuthority, CombinedScopeLock,
     combined_authority_json, combined_authority_from_json,
 )
 from harness.contracts.common import canonical_sha256
@@ -254,7 +254,8 @@ def test_metadata_mailbox_verified_fixture_child_and_inactive_authority(tmp_path
             approved_scope_sha256=planning.approved_scope_sha256, receipt=receipt,
             holdout_alias_digests=tuple(sorted({receipt.raw_sha256, receipt.normalized_sha256})),
             intake_store_id=store.store_id, confirmation_store_id=conf.store_id, final_store_id=final.store_id,
-            planning=planning, plan_sha256=evidence.proposal.plan.plan_sha256,
+            planning=planning, scope_lock=CombinedScopeLock.from_plan_descriptor(plan=evidence.proposal.plan, descriptor=descriptor),
+            plan_sha256=evidence.proposal.plan.plan_sha256,
             role_evidence_sha256=evidence.role_evidence_sha256, admission_calls=result.calls_consumed,
             admission_elapsed_seconds=elapsed, final_capable=True)
         assert combined_authority_from_json(combined_authority_json(authority)) == authority

@@ -172,7 +172,7 @@ def _intake_rules_digest():
     return canonical_sha256({p: hashlib.sha256((source / p).read_bytes()).hexdigest() for p in paths})
 
 
-def _broker(root: Path, transport: APITransport, audit_dir: Path, limit: int | None) -> AutoMessageBroker:
+def _broker(root: Path, transport: APITransport, audit_dir: Path, limit: int | None, *, combined_scope=None) -> AutoMessageBroker:
     release = PromptRelease.load(root / "prompts", model_config=transport.run_spec())
     rules_digest = _intake_rules_digest()
     attempts = 0
@@ -204,7 +204,8 @@ def _broker(root: Path, transport: APITransport, audit_dir: Path, limit: int | N
 
     audit_dir.mkdir()
     return AutoMessageBroker(release, transport, authorize_attempt=authorize, record_attempt_result=record,
-                             require_decision_terms=True)
+                             require_decision_terms=True,
+                             **({"combined_scope":combined_scope} if combined_scope is not None else {}))
 
 
 def _dispatch(broker, scope, artifacts, *, audit_dir, max_attempts, convert=None, **state):
@@ -327,7 +328,7 @@ def _identity_register(decision, profile, local_tables, source_clocks=None) -> d
 
 def _run_consultation(*, card, profile_artifact, source_register, profile, directory, root, service_client,
                       customer_client, case_id, episode_id, max_consultation_turns, intake_max_attempts, local_tables,
-                      public_research=None, source_clocks=None):
+                      public_research=None, source_clocks=None, combined_scope=None):
     interactive = callable(customer_client)
     semantic = interactive and bool(getattr(service_client, "semantic_consultation", False))
     if not interactive and (not isinstance(card, dict) or not card):
@@ -342,7 +343,8 @@ def _run_consultation(*, card, profile_artifact, source_register, profile, direc
         raise ValueError("Consultation call limit must be from 1 to 32.")
     service_attempts = directory / "service_attempts"
     customer_attempts = directory / "customer_attempts"
-    adviser = _broker(root, service_client, service_attempts, call_limit)
+    adviser = _broker(root, service_client, service_attempts, call_limit,
+                      **({"combined_scope":combined_scope} if combined_scope is not None else {}))
     adviser_scope = RoleScope(case_id, episode_id, "consultation", "CONSULTING")
     turns, adviser_calls = [], []
     receipt = {"handoff_accepted": False, "calls": adviser_calls}
@@ -632,7 +634,8 @@ def _verify_development_keys(ontology, source_paths, local_tables, *, stream_tab
 def run_intake(*, source_paths, primary_table, output_dir, root, service_client, customer_client=None,
                agreement=None, customer_card=None, offline=False, ontology_options=None, source_register=None,
                max_consultation_turns=8, intake_max_attempts=4, case_id=None, episode_id=None,
-               reserved_source_paths=(), has_decision_clock=True, source_clocks=None) -> IntakeResult | IntakeConclusion:
+               reserved_source_paths=(), has_decision_clock=True, source_clocks=None,
+               combined_scope=None, accepted_scope_check=None) -> IntakeResult | IntakeConclusion:
     """Use development-only source paths and issue an ontology from a receipt-backed agreement."""
     _validate_consultation_source(agreement, customer_card, customer_client)
     if service_client is None:
@@ -707,7 +710,8 @@ def run_intake(*, source_paths, primary_table, output_dir, root, service_client,
                                       directory=consult_dir, root=root, service_client=service_client,
                                       customer_client=customer_client, case_id=case_id, episode_id=episode_id,
                                       max_consultation_turns=max_consultation_turns, intake_max_attempts=intake_max_attempts,
-                                      local_tables=local_tables, public_research=public_research, source_clocks=source_clocks)
+                                      local_tables=local_tables, public_research=public_research, source_clocks=source_clocks,
+                                      **({"combined_scope":combined_scope} if combined_scope is not None else {}))
         if isinstance(agreement, IntakeConclusion):
             return agreement
     else:
@@ -720,6 +724,10 @@ def run_intake(*, source_paths, primary_table, output_dir, root, service_client,
     track = decision.handoff.get("recommended_track")
     if track in {"rule_first", "blocked_needs_data"}:
         return IntakeConclusion(track, decision.handoff)
+    if accepted_scope_check is not None:
+        # The approved agreement is recorded above. Check the exact locked
+        # scope now, before any ontology request or subsequent data access.
+        accepted_scope_check(decision.terms)
     ontology_dir.mkdir(exist_ok=True)
     handoff = RoleArtifact.freeze("consultation-handoff", "consultation_handoff", case_id, episode_id,
                                  frozenset({"ontology"}), decision.handoff)
@@ -744,7 +752,8 @@ def run_intake(*, source_paths, primary_table, output_dir, root, service_client,
     service_attempts = ontology_dir / "service_attempts"
     human = agreement["consultation_receipt"].get("customer_source") == "human"
     # A second, evidence-based decision is distinct from retries of malformed proposals.
-    broker = _broker(root, service_client, service_attempts, intake_max_attempts * (2 if human else 1))
+    broker = _broker(root, service_client, service_attempts, intake_max_attempts * (2 if human else 1),
+                     **({"combined_scope":combined_scope} if combined_scope is not None else {}))
     ontology_scope = RoleScope(case_id, episode_id, "ontology", "ONTOLOGY_BUILDING")
     checks = {}
 

@@ -36,6 +36,7 @@ from harness.model_lab._referee_data import parse_recipe
 from harness.model_lab._referee_metrics import objective_for, lower_is_better
 from harness.model_lab.declarative_sealed_receiver import (
     SealedFixtureFinalBinding, AppOwnedJudgeManifest, AppOwnedFinalBinding, _RESULT_SCHEMA,
+    CombinedAppOwnedJudgeManifest, CombinedAppOwnedFinalBinding, _combined_receipt_fields,
     _app_confirmation_base, _verify_app_authority,
 )
 from .customer_report import (
@@ -124,6 +125,17 @@ class AppAssessmentEvidence(FixtureAssessmentEvidence):
     custody_mode: Literal["app_owned_process"] = "app_owned_process"
 
 
+@dataclass(frozen=True, kw_only=True)
+class CombinedAppAssessmentEvidence(AppAssessmentEvidence):
+    """Verified same-source outer-slice result, never a separate publisher test."""
+
+    assessment_source_kind: Literal["combined-source-derived"] = "combined-source-derived"
+    derivation_sha256: str
+    full_source_rows: int
+    development_source_rows: int
+    outer_holdout_rows: int
+
+
 class FixturePredictionResult(Contract):
     fixture_only: Literal[True] = True
     synthetic: Literal[True] = True
@@ -155,6 +167,12 @@ class AppAssessmentPredictionResult(Contract):
         if self.synthetic != self.fixture_only or self.official_evaluation == self.fixture_only:
             raise ValueError("Native app prediction must preserve the committed evaluation scope.")
         return self
+
+
+class CombinedAppAssessmentPredictionResult(AppAssessmentPredictionResult):
+    schema_version: Literal["app-owned-combined-frozen-prediction.v2"] = "app-owned-combined-frozen-prediction.v2"
+    assessment_source_kind: Literal["combined-source-derived"] = "combined-source-derived"
+    derivation_sha256: SHA256
 
 
 def _committed(raw, ledger, frozen):
@@ -288,7 +306,9 @@ def _verified_app(inputs):
     authority = claim.authority
     loaded = load_committed_app_evaluation(inputs.state_dir, registry, inputs.project_id)
     manifest, binding = loaded["manifest"], loaded["binding"]
-    if type(manifest) is not AppOwnedJudgeManifest or type(binding) is not AppOwnedFinalBinding:
+    combined = type(manifest) is CombinedAppOwnedJudgeManifest
+    if ((type(binding) is not CombinedAppOwnedFinalBinding) if combined else (
+            type(manifest) is not AppOwnedJudgeManifest or type(binding) is not AppOwnedFinalBinding)):
         raise ValueError("Require exact native app evaluator receipt schema.")
     _verify_app_authority(manifest, authority, authority.receipt, binding=binding)
     _, confirm_ledger, final_ledger = registry._ledgers()
@@ -338,11 +358,20 @@ def _verified_app(inputs):
     if comparison:
         fixed.update(baseline_rule_id=manifest.baseline_rule_id, baseline_sha256=manifest.baseline_sha256,
                      baseline_decision_sha256=manifest.baseline_decision_sha256)
+    if combined:
+        fixed.update(_combined_receipt_fields(manifest))
+        fixed["schema_version"] = "app-owned-combined-final-receipt.v2"
     measured = _check_measurement(final, fixed, recipe, objective, minimize, comparison=comparison,
                                   final=True, sealed=True)
     if final_sha != loaded["receipt_sha256"]:
         raise ValueError("Native final receipt differs from its committed digest.")
-    evidence = AppAssessmentEvidence(
+    combined_fields = _combined_receipt_fields(manifest) if combined else {}
+    if combined and (canonical_sha256(loaded["partition"]) != binding.partition_receipt_sha256
+            or measured.rows != manifest.combined_derivation.holdout_rows
+            or confirmed.rows != loaded["partition"]["confirmation_rows"]
+            or loaded["partition"]["training_rows"] + confirmed.rows != manifest.combined_derivation.development_rows):
+        raise ValueError("Committed combined assessment population differs from its exact outer/inner partition.")
+    evidence = (CombinedAppAssessmentEvidence if combined else AppAssessmentEvidence)(
         fixture_only=manifest.fixture_only, synthetic=manifest.fixture_only,
         official_evaluation=not manifest.fixture_only, provider_verified=False,
         manifest_sha256=manifest.digest(), sealed_binding_sha256=binding.digest(),
@@ -352,6 +381,7 @@ def _verified_app(inputs):
         metric_id=objective.metric_id, lower_is_better=minimize, baseline_id=manifest.baseline_id,
         baseline_rule_id=manifest.baseline_rule_id, baseline_sha256=manifest.baseline_sha256,
         registered_gate=tuple(sorted(recipe.gate.items())), confirmation=confirmed, final=measured,
+        **combined_fields,
     )
     return evidence, info, loaded
 
@@ -401,8 +431,24 @@ def _customer_report(facts):
                            else "동일한 고정 모델과 동일 입력 범위로 참고용 예측 가능. 실제 업무 적용 승인 없음.")
                     if facts.prediction_available else "최종 기준 미달로 예측 제공 안 함."),
     }
+    title = "합성 최종 평가 결과 · 공식 평가 아님" if facts.fixture_only else "앱 자체 최종 평가 결과 · 배포 승인 아님"
+    window = ("합성 평가 기록에 한함. 공식 독립 평가 기록으로 이용하지 않습니다." if facts.fixture_only
+              else "등록한 자료와 평가 조건에 국한한 실제 앱 평가 기록입니다.")
+    limitations = (["합성 자료 평가 결과입니다. 실제 자료와 독립 평가 운영 환경은 검증되지 않았습니다."] if facts.fixture_only
+                   else ["앱 내부 프로세스의 평가이며 별도 외부 기관·계정 격리를 입증하지 않습니다. 실제 사용 환경과 일반화 성능, 공급자 인증은 확인되지 않았습니다."])
+    if type(facts) is CombinedAppAssessmentEvidence:
+        title = "단일 원본 사전 분할 · " + title
+        summary["자료 분리"] = (
+            f"같은 하나의 원본 {facts.full_source_rows:,}행에서 원본 취득 전에 정한 분할 규칙으로 "
+            f"개발 {facts.development_source_rows:,}행과 최종 평가 {facts.outer_holdout_rows:,}행을 분리했습니다. "
+            "발행자가 별도로 제공한 독립 평가 자료가 아닙니다."
+        )
+        window += " 단일 원본에서 사전 분리해 보관한 최종 자료의 측정값으로 한정합니다."
+        limitations.append("동일 원본 내 별도 분할 결과입니다. 다른 원본·기관·기간으로의 일반화는 검증하지 않았습니다.")
+    elif type(facts) is AppAssessmentEvidence:
+        summary["자료 분리"] = "개발에 사용한 자료와 별도 등록된 최종 평가 원본을 사용했습니다."
     return CustomerFeedbackReport(
-        report_title=("합성 최종 평가 결과 · 공식 평가 아님" if facts.fixture_only else "앱 자체 최종 평가 결과 · 배포 승인 아님"),
+        report_title=title,
         service_name="합성 평가 시험" if facts.fixture_only else "앱 자체 최종 평가",
         recommendation_code="assessment_recorded",
         recommendation_headline=(f"{scope} 최종 기준을 통과했습니다" if facts.final.passed else f"{scope} 최종 기준을 통과하지 못했습니다"),
@@ -412,12 +458,10 @@ def _customer_report(facts):
         comparisons=([MetricComparisonItem(label=metric, model_value=facts.final.score,
                     baseline_value=facts.final.baseline_score, lower_is_better=facts.lower_is_better,
                     is_primary=True)] if facts.final.baseline_score is not None else []),
-        evaluation_window_summary=("합성 평가 기록에 한함. 공식 독립 평가 기록으로 이용하지 않습니다." if facts.fixture_only
-                                   else "등록한 자료와 평가 조건에 국한한 실제 앱 평가 기록입니다."),
+        evaluation_window_summary=window,
         timestamp_notice="실자료의 제공 시점 및 운영 조건은 확인되지 않았습니다.",
         holdout_scored=False, consultation_summary=summary,
-        limitations=(["합성 자료 평가 결과입니다. 실제 자료와 독립 평가 운영 환경은 검증되지 않았습니다."] if facts.fixture_only
-                     else ["앱 내부 프로세스의 평가이며 별도 외부 기관·계정 격리를 입증하지 않습니다. 실제 사용 환경과 일반화 성능, 공급자 인증은 확인되지 않았습니다."]),
+        limitations=limitations,
         executive_points=["실제 업무에 적용하기 전에 운영 환경과 사용 조건을 검토하세요."],
     )
 
@@ -481,9 +525,11 @@ def predict_committed_app(inputs: AppAssessmentReportInputs, feature_csv: bytes)
     values = predict_frozen(loaded["model_bytes"], manifest.model_sha256, manifest.binding, feature_csv)
     if not np.isfinite(values).all():
         raise ValueError("Nonfinite app assessment prediction.")
-    return AppAssessmentPredictionResult(
+    combined = type(evidence) is CombinedAppAssessmentEvidence
+    return (CombinedAppAssessmentPredictionResult if combined else AppAssessmentPredictionResult)(
         fixture_only=evidence.fixture_only, synthetic=evidence.synthetic, official_evaluation=evidence.official_evaluation,
         final_receipt_sha256=evidence.final_receipt_sha256, model_sha256=evidence.model_sha256,
         prediction_kind={"regression": "numeric_value", "binary": "positive_class_probability",
                          "multiclass": "class_probabilities"}[info["task"]],
-        class_order=info["classes"], predictions=values.tolist())
+        class_order=info["classes"], predictions=values.tolist(),
+        **({"derivation_sha256": evidence.derivation_sha256} if combined else {}))

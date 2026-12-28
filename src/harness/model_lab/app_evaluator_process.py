@@ -24,10 +24,12 @@ import secrets
 import stat
 import sys
 from threading import Lock, Thread
+from time import monotonic
 
 from harness import _llm_json
 from harness._artifact_io import json_bytes, require_plain, sha256
 from harness.assessment_host import AssessmentHostRegistry, ClaimedAssessmentHost
+from harness.combined_assessment_authority import CombinedAssessmentHostAuthority, CombinedPlanningAuthority, CombinedScopeLock
 from harness.contracts.common import canonical_sha256
 from harness.evaluator_reservation import CustodyContext, CustodyLedger, LedgerState
 from harness.evaluator_failure import EvaluatorProcessFailure, FinalEvaluationFailure, EVALUATOR_STAGES
@@ -35,12 +37,14 @@ from harness.source_intake_reservation import (
     ApprovedSource, CombinedDerivation, CombinedSourceIntakeReceipt, SourceIntakeLedger, SourceIntakeReceipt,
 )
 from . import declarative_judge as judge, declarative_sealed_receiver as receiver
-from .declarative_combined_plan import CombinedPublisherDescriptor, CombinedSourceAdmissionProposal
+from .declarative_combined_plan import (
+    CombinedPublisherDescriptor, CombinedSourceAdmissionProposal, verify_combined_admission_evidence,
+)
 from .declarative_frozen import FrozenTrainingBinding
 from .declarative_partition import materialize_static_dev_partitions
 from .declarative_source_intake import (
-    CombinedFixtureIntake, NormalizationPlan, acquire_approved_source, acquire_combined_fixture,
-    acquire_synthetic_source_fixture,
+    CombinedFixtureIntake, CombinedSourceIntake, NormalizationPlan, acquire_approved_combined_source,
+    acquire_approved_source, acquire_combined_fixture, acquire_combined_verified_fixture, acquire_synthetic_source_fixture,
     validate_development_csv_against_source_plan,
 )
 from .declarative_dev import MAX_DATA_BYTES, MAX_ROWS
@@ -89,7 +93,86 @@ def _manifest(doc):
     value["aliases"] = tuple(value["aliases"])
     value["holdout_alias_digests"] = tuple(value["holdout_alias_digests"])
     value["binding"] = FrozenTrainingBinding(**value["binding"])
+    if value.get("schema_version") == "app-owned-combined-frozen-manifest.v2":
+        value["combined_derivation"] = CombinedDerivation(**value["combined_derivation"])
+        return receiver.CombinedAppOwnedJudgeManifest(**value)
+    if "schema_version" in value:
+        raise ValueError("Unknown evaluator manifest schema.")
     return receiver.AppOwnedJudgeManifest(**value)
+
+
+def _final_binding(doc):
+    if type(doc) is not dict:
+        raise ValueError("Require exact evaluator final binding.")
+    if doc.get("schema_version") == "app-owned-combined-sealed-final-binding.v2":
+        return receiver.CombinedAppOwnedFinalBinding(**doc)
+    if "schema_version" in doc:
+        raise ValueError("Unknown evaluator final binding schema.")
+    return receiver.AppOwnedFinalBinding(**doc)
+
+
+_COMBINED_ACQUIRE_COMMANDS = {"acquire_combined", "acquire_combined_verified_fixture"}
+_COMBINED_WIRE_LIMITS = {"request_json": 2_000_000, "diagnostic_json": 16_384}
+
+
+def _verify_combined_claim_context(authority, context, wires, *, live=False):
+    """Read-only metadata binding for child Confirmation and keyless publication."""
+    if (type(authority) is not CombinedAssessmentHostAuthority or type(context) is not dict
+            or set(context) != {"schema_version", "planning", "descriptor", "accepted_goal",
+                "previous_validation_error", "admission_calls", "prebody_elapsed_seconds",
+                "admission_elapsed_floor", "planning_deadline_monotonic", "plan_sha256", "role_evidence_sha256"}
+            or context["schema_version"] != "combined-child-admission.v1"):
+        raise ValueError("Require the exact independently verified combined admission context.")
+    planning = CombinedPlanningAuthority(**context["planning"])
+    descriptor = CombinedPublisherDescriptor.model_validate(context["descriptor"])
+    if (planning != authority.planning or type(context["admission_calls"]) is not int
+            or context["admission_calls"] != authority.admission_calls
+            or context["plan_sha256"] != authority.plan_sha256
+            or context["role_evidence_sha256"] != authority.role_evidence_sha256
+            or any(type(value) not in (int, float) or not math.isfinite(value) for value in (
+                context["prebody_elapsed_seconds"], context["admission_elapsed_floor"],
+                context["planning_deadline_monotonic"]))
+            or not 0 <= context["prebody_elapsed_seconds"] <= context["admission_elapsed_floor"]
+                <= authority.admission_elapsed_seconds <= planning.max_seconds
+            or (live and monotonic() >= context["planning_deadline_monotonic"])
+            or len(wires["response_json"]) > 6*planning.max_response_bytes + 4096):
+        raise ValueError("Combined authority differs from the original planning and elapsed budget.")
+    evidence = verify_combined_admission_evidence(
+        descriptor=descriptor, accepted_goal=context["accepted_goal"], attempt_ordinal=authority.admission_calls,
+        previous_validation_error=context["previous_validation_error"],
+        expected_planning_authority_sha256=planning.planning_authority_sha256,
+        expected_model=planning.model, expected_effort=planning.effort, **wires)
+    proposal = evidence.proposal
+    if (proposal.action != "propose" or proposal.plan is None
+            or evidence.role_evidence_sha256 != authority.role_evidence_sha256
+            or evidence.receipt["accepted_goal_sha256"] != planning.accepted_goal_sha256
+            or len(_llm_json.loads(wires["response_json"])["raw_response"].encode("utf-8")) > planning.max_response_bytes
+            or authority.scope_lock != CombinedScopeLock.from_plan_descriptor(plan=proposal.plan, descriptor=descriptor)):
+        raise ValueError("Combined scope differs from its independently verified role settlement.")
+
+
+def _verify_combined_recipe(authority, recipe_doc):
+    """Independently check physical recipe fields against the pre-body lock."""
+    from .declarative_combined_scope import validate_combined_outer_lock, _protected, _temporal
+    plan, descriptor = authority.scope_lock.plan, authority.scope_lock.descriptor
+    validate_combined_outer_lock(plan, descriptor, expected_plan_sha256=authority.plan_sha256,
+                                 expected_descriptor_sha256=authority.planning.descriptor_sha256)
+    recipe = parse_recipe(recipe_doc)
+    group = recipe.group_col
+    identity = plan.grain_columns[0] if plan.grain_columns else None
+    if (recipe.task != plan.task or recipe.target_col != plan.target_col
+            or recipe.row_id_col != identity or recipe.duplicate_unit_col is not None
+            or recipe.holdout_sha256 != authority.holdout_sha256
+            or recipe.auxiliary_target_cols or _temporal(recipe_doc)
+            or recipe.split_mode not in {"kfold", "stratified_kfold", "group_kfold"}
+            or not recipe.feature_cols or set(recipe.feature_cols) & _protected(plan, descriptor)
+            or not set(recipe.feature_cols) <= {column.name for column in descriptor.columns}
+            or (plan.strategy == "group_hash" and (recipe.split_mode != "group_kfold" or group != plan.group_cols[0]))
+            or (recipe.split_mode == "group_kfold" and (
+                group == identity or frozenset({group}) not in
+                    {frozenset(key) for key in descriptor.documented_group_keys}))
+            or (recipe.split_mode != "group_kfold" and group is not None)):
+        raise ValueError("Inner recipe physical fields differ from the exact combined pre-body scope.")
 
 
 def _private_dir(path):
@@ -162,7 +245,7 @@ def _receive(pipe):
 
 def _exchange(pipe, command, timeout):
     phase = command.get("command", "unknown")
-    if phase == "acquire_combined_fixture":
+    if phase == "acquire_combined_fixture" or phase in _COMBINED_ACQUIRE_COMMANDS:
         phase = "acquire"  # same bounded failure vocabulary, no new score path
     try:
         _send(pipe, command)
@@ -195,6 +278,8 @@ def _child(pipe, config, state_dir, fixture_only):
         key = secrets.token_bytes(32)  # created ONLY inside hardened process
         receipt = None
         source_plan = None
+        combined_context = None
+        combined_wires = None
         confirmed = None
         _send(pipe, {"status": "ready", "non_dumpable": True, "core_dumps_disabled": True,
                      "fixture_only": fixture_only, "custody_mode": "app_owned_process"})
@@ -256,19 +341,81 @@ def _child(pipe, config, state_dir, fixture_only):
                 # This stage does not enable a combined Confirmation or Final.
                 # No raw/held plaintext or derived snapshots persist here.
                 del admitted, command
+            elif phase in _COMBINED_ACQUIRE_COMMANDS:
+                verified_fixture = phase == "acquire_combined_verified_fixture"
+                phase = "acquire"
+                if fixture_only != verified_fixture or receipt is not None:
+                    raise ValueError("Verified combined source acquisition cannot mix modes or reuse an evaluator.")
+                fields = {"command", "source", "normalization", "descriptor", "planning",
+                    "expected_planning_authority_sha256", "expected_plan_sha256", "expected_role_evidence_sha256",
+                    "accepted_goal", "previous_validation_error", "request_json", "response_json", "diagnostic_json",
+                    "observed_admission_calls", "observed_admission_elapsed_seconds", "planning_deadline_monotonic",
+                    "approved_publisher_host"}
+                if set(command) != fields | ({"fixture"} if verified_fixture else set()):
+                    raise ValueError("Invalid verified combined acquisition command.")
+                doc = dict(command["source"]); doc["aliases"] = tuple(doc["aliases"])
+                source = ApprovedSource(**doc)
+                normalization = dict(command["normalization"]); normalization["columns"] = tuple(normalization["columns"])
+                source_plan = NormalizationPlan(**normalization)
+                planning = CombinedPlanningAuthority(**command["planning"])
+                descriptor = CombinedPublisherDescriptor.model_validate(command["descriptor"])
+                combined_wires = {name:_decode(command[name], limit) for name,limit in (
+                    *_COMBINED_WIRE_LIMITS.items(), ("response_json", 6*planning.max_response_bytes + 4096))}
+                options = {name:command[name] for name in (
+                    "expected_planning_authority_sha256","expected_plan_sha256","expected_role_evidence_sha256",
+                    "accepted_goal","previous_validation_error","observed_admission_calls",
+                    "observed_admission_elapsed_seconds","planning_deadline_monotonic","approved_publisher_host")}
+                kwargs = dict(source=source, normalization=source_plan, descriptor=descriptor,planning=planning,
+                    intake_ledger=intake,pinned_store_id=intake.store_id,evaluator_key=key,
+                    sealed_destination=root/"source.sealed", **combined_wires, **options)
+                if verified_fixture:
+                    admitted, evidence = acquire_combined_verified_fixture(
+                        fixture_bytes=_decode(command["fixture"], MAX_DATA_BYTES), **kwargs)
+                else:
+                    admitted, evidence = acquire_approved_combined_source(**kwargs)
+                receipt = admitted.receipt
+                # Durable exact metadata, only after source custody commit.
+                # No raw or held plaintext is persisted or returned.
+                _write_once(root/"source_receipt.json", json_bytes(asdict(receipt)))
+                for name, raw in combined_wires.items():
+                    _write_once(root/("combined_"+name), raw)
+                elapsed = planning.max_seconds - (command["planning_deadline_monotonic"] - monotonic())
+                if not 0 <= elapsed <= planning.max_seconds - 60.:
+                    raise ValueError("Combined planning deadline lacks remaining research time.")
+                combined_context = {"schema_version":"combined-child-admission.v1","planning":asdict(planning),
+                    "descriptor":descriptor.model_dump(mode="json"), "accepted_goal":command["accepted_goal"],
+                    "previous_validation_error":command["previous_validation_error"],
+                    "admission_calls":command["observed_admission_calls"],
+                    "prebody_elapsed_seconds":command["observed_admission_elapsed_seconds"],
+                    "admission_elapsed_floor":elapsed,"planning_deadline_monotonic":command["planning_deadline_monotonic"],
+                    "plan_sha256":evidence.proposal.plan.plan_sha256,"role_evidence_sha256":evidence.role_evidence_sha256}
+                _write_once(root/"combined_admission.json", json_bytes(combined_context))
+                if command["planning_deadline_monotonic"] - monotonic() < 60:
+                    raise ValueError("Combined planning deadline lacks remaining research time.")
+                _send(pipe, {"status":"ok","receipt":asdict(receipt),"development":_encode(admitted.development_csv)})
+                del admitted, command
             elif phase == "confirm":
-                if type(receipt) is not SourceIntakeReceipt or confirmed is not None:
+                combined = type(receipt) is CombinedSourceIntakeReceipt
+                if (type(receipt) not in (SourceIntakeReceipt, CombinedSourceIntakeReceipt)
+                        or (combined and combined_context is None) or confirmed is not None):
                     raise ValueError("A fresh admitted evaluator source is required.")
                 ref = command["claim"]
                 authority = registry.verify_claim(**ref)
-                if authority.receipt != receipt or not authority.final_capable:
+                if (authority.receipt != receipt or not authority.final_capable
+                        or combined != (type(authority) is CombinedAssessmentHostAuthority)):
                     raise ValueError("App claim does not bind this evaluator source.")
+                if combined:
+                    _verify_combined_claim_context(authority, combined_context, combined_wires, live=True)
                 development = _decode(command["development"], MAX_DATA_BYTES)
                 # For an explicitly registered numeric padding convention,
                 # fail closed on differently formatted DEV instead of missing
                 # a lexical duplicate at Final. Never rewrite admitted bytes.
                 validate_development_csv_against_source_plan(development, source_plan)
                 recipe = _decode(command["recipe"], MAX_RECIPE_BYTES)
+                if combined:
+                    if sha256(development) != receipt.derivation.development_sha256:
+                        raise ValueError("Combined DEV differs from the exact committed derived bytes.")
+                    _verify_combined_recipe(authority, _llm_json.loads(recipe))
                 model = _decode(command["model"], _MAX_MODEL)
                 baseline = None if command["baseline"] is None else _decode(command["baseline"], _MAX_BASELINE)
                 training = FrozenTrainingBinding(**command["training_binding"])
@@ -278,19 +425,25 @@ def _child(pipe, config, state_dir, fixture_only):
                 part = parts.receipt
                 if canonical_sha256(part) != command["partition_receipt_sha256"]:
                     raise ValueError("App model training partition differs from evaluator's registered membership.")
+                if combined and part["training_rows"] + part["confirmation_rows"] != receipt.derivation.development_rows:
+                    raise ValueError("Combined inner populations differ from the committed DEV row count.")
                 custody = CustodyContext(final_ledger, receipt.source.family, receipt.source.edition,
                     receipt.source.aliases, authority.holdout_alias_digests)
-                manifest = receiver.AppOwnedJudgeManifest(custody.family, custody.edition, custody.aliases,
-                    part["confirmation_sha256"], receipt.normalized_sha256, custody.holdout_alias_digests,
+                manifest_type = receiver.CombinedAppOwnedJudgeManifest if combined else receiver.AppOwnedJudgeManifest
+                combined_fields = ({"combined_derivation":receipt.derivation,"source_full_raw_sha256":receipt.raw_sha256}
+                                   if combined else {})
+                manifest = manifest_type(custody.family, custody.edition, custody.aliases,
+                    part["confirmation_sha256"], receipt.holdout_sha256 if combined else receipt.normalized_sha256, custody.holdout_alias_digests,
                     sha256(recipe), sha256(model), training, confirmation_ledger.store_id, final_ledger.store_id,
                     baseline_rule_id=command["baseline_rule_id"], baseline_sha256=sha256(baseline) if baseline else None,
                     baseline_decision_sha256=command["baseline_decision_sha256"],
                     authority_sha256=authority.authority_sha256, source_intake_receipt_sha256=receipt.receipt_sha256,
-                    candidate_id=command["candidate_id"], baseline_id=command["baseline_id"], fixture_only=fixture_only)
+                    candidate_id=command["candidate_id"], baseline_id=command["baseline_id"], fixture_only=fixture_only,
+                    **combined_fields)
                 # Verify exact recipe/model and source before persisting inert artifacts.
                 receiver._verify_app_authority(manifest, authority, receipt)
                 judge._validate_frozen_host(manifest, manifest.digest(), custody, confirmation_ledger, recipe,
-                    model, baseline, manifest_type=receiver.AppOwnedJudgeManifest)
+                    model, baseline, manifest_type=manifest_type)
                 for name, value in (("admission.json", json_bytes({**ref, "project_id": authority.project_id})),
                     ("manifest.json", json_bytes(asdict(manifest))), ("partition.json", json_bytes(part)),
                     ("recipe.json", recipe), ("model.json", model)):
@@ -301,7 +454,8 @@ def _child(pipe, config, state_dir, fixture_only):
                     approved_manifest_sha256=manifest.digest(), authority=authority, intake_receipt=receipt,
                     custody=custody, confirmation_ledger=confirmation_ledger, development_csv=development,
                     recipe_bytes=recipe, model_bytes=model, baseline_bytes=baseline,
-                    partition_receipt_sha256=command["partition_receipt_sha256"], result_path=root / "confirmation.json")
+                    partition_receipt_sha256=command["partition_receipt_sha256"], result_path=root / "confirmation.json",
+                    **({"intake_ledger":intake} if combined else {}))
                 # Confirmation bytes never written or returned; only aggregate.
                 confirmed = (ref, manifest, custody, development, recipe, model, baseline)
                 del parts
@@ -311,7 +465,12 @@ def _child(pipe, config, state_dir, fixture_only):
                     raise ValueError("Exact previously confirmed app claim required.")
                 ref, manifest, custody, development, recipe, model, baseline = confirmed
                 authority = registry.verify_claim(**ref)
-                binding = receiver.AppOwnedFinalBinding(**command["binding"])
+                combined = type(manifest) is receiver.CombinedAppOwnedJudgeManifest
+                if combined:
+                    _verify_combined_claim_context(authority, combined_context, combined_wires, live=True)
+                binding = _final_binding(command["binding"])
+                if combined != (type(binding) is receiver.CombinedAppOwnedFinalBinding):
+                    raise ValueError("Combined and separated final bindings cannot be substituted.")
                 relay = receiver.PrefinalRelayEvidence(
                     *(_decode(command["relay"][name], limit) for name, limit in
                       (("request_json", 2_000_000), ("response_json", 32768), ("diagnostic_json", 16384))))
@@ -365,7 +524,8 @@ def _confirm_command(claim, *, development_csv, recipe_bytes, model_bytes, train
 
 
 def _final_command(claim, *, binding, prefinal_relay):
-    if type(binding) is not receiver.AppOwnedFinalBinding or type(prefinal_relay) is not receiver.PrefinalRelayEvidence:
+    if (type(binding) not in (receiver.AppOwnedFinalBinding, receiver.CombinedAppOwnedFinalBinding)
+            or type(prefinal_relay) is not receiver.PrefinalRelayEvidence):
         raise ValueError("Require exact app-owned prefinal decision evidence.")
     return {"command": "final", "claim": _claim_ref(claim), "binding": asdict(binding),
         "approved_binding_sha256": binding.digest(), "relay": {name: _encode(getattr(prefinal_relay, name))
@@ -441,14 +601,14 @@ class AppEvaluatorProcess:
     def _call(self, command):
         with self._lock:
             phase = command.get("command")
-            combined = phase == "acquire_combined_fixture"
+            combined = phase == "acquire_combined_fixture" or phase in _COMBINED_ACQUIRE_COMMANDS
             if combined and self._worker_bound:
                 raise ValueError("Combined fixture acquisition is not a worker operation.")
             if not self._process.is_alive():
                 raise EvaluatorProcessFailure("acquire" if combined else phase, "evaluator_unavailable")
             try:
                 result = _exchange(self._pipe, command, 180)
-                if combined:
+                if phase == "acquire_combined_fixture":
                     self._combined_fixture_admitted = True
                 return result
             except BaseException:
@@ -496,6 +656,60 @@ class AppEvaluatorProcess:
         except Exception:
             self._stop_child()
             raise ValueError("Combined fixture reply failed validation; no retry.") from None
+
+    def _acquire_combined_verified_rpc(self, source, normalization, descriptor, planning, *,
+            fixture_only, fixture_bytes, expected_planning_authority_sha256, expected_plan_sha256,
+            expected_role_evidence_sha256, accepted_goal, previous_validation_error,
+            request_json, response_json, diagnostic_json, observed_admission_calls,
+            observed_admission_elapsed_seconds, planning_deadline_monotonic, approved_publisher_host):
+        if (self.fixture_only != fixture_only or type(source) is not ApprovedSource
+                or type(normalization) is not NormalizationPlan or type(descriptor) is not CombinedPublisherDescriptor
+                or type(planning) is not CombinedPlanningAuthority):
+            raise ValueError("Require exact combined planning authority and evaluator mode.")
+        markers = [value.startswith("synthetic:") for value in (source.family,source.edition,*source.aliases)]
+        if ((fixture_only and (not all(markers) or type(fixture_bytes) is not bytes
+                or not 0 < len(fixture_bytes) <= MAX_DATA_BYTES))
+                or (not fixture_only and (any(markers) or fixture_bytes is not None))):
+            raise ValueError("Verified synthetic fixture and actual combined source modes cannot be mixed.")
+        command = {"command":"acquire_combined_verified_fixture" if fixture_only else "acquire_combined",
+            "source":asdict(source), "normalization":asdict(normalization),
+            "descriptor":descriptor.model_dump(mode="json"), "planning":asdict(planning),
+            "expected_planning_authority_sha256":expected_planning_authority_sha256,
+            "expected_plan_sha256":expected_plan_sha256,"expected_role_evidence_sha256":expected_role_evidence_sha256,
+            "accepted_goal":accepted_goal,"previous_validation_error":previous_validation_error,
+            "request_json":_encode(request_json),"response_json":_encode(response_json),
+            "diagnostic_json":_encode(diagnostic_json),"observed_admission_calls":observed_admission_calls,
+            "observed_admission_elapsed_seconds":observed_admission_elapsed_seconds,
+            "planning_deadline_monotonic":planning_deadline_monotonic,
+            "approved_publisher_host":approved_publisher_host}
+        if fixture_only:
+            command["fixture"] = _encode(fixture_bytes)
+        result = self._call(command)
+        try:
+            if set(result) != {"status","receipt","development"}:
+                raise ValueError
+            receipt = _combined_receipt(result["receipt"])
+            if (receipt.source != source or receipt.derivation.plan_sha256 != expected_plan_sha256
+                    or receipt.derivation.role_evidence_sha256 != expected_role_evidence_sha256
+                    or self._registry._ledgers()[0].verify_combined_receipt(receipt) != receipt.receipt_sha256):
+                raise ValueError
+            if planning_deadline_monotonic - monotonic() < 60:
+                raise ValueError
+            result_type = CombinedFixtureIntake if fixture_only else CombinedSourceIntake
+            return result_type(receipt, _decode(result["development"], MAX_DATA_BYTES))
+        except Exception:
+            self._stop_child()
+            raise ValueError("Verified combined acquisition reply failed validation; no retry.") from None
+
+    def acquire_combined(self, source, normalization, descriptor, planning, **kwargs):
+        """Actual combined publisher intake on the trusted evaluator only."""
+        return self._acquire_combined_verified_rpc(source, normalization, descriptor, planning,
+            fixture_only=False, fixture_bytes=None, **kwargs)
+
+    def acquire_combined_verified_fixture(self, source, normalization, descriptor, planning, *, fixture_bytes, **kwargs):
+        """Invented-data equivalent with independently checked pre-body evidence."""
+        return self._acquire_combined_verified_rpc(source, normalization, descriptor, planning,
+            fixture_only=True, fixture_bytes=fixture_bytes, **kwargs)
 
     def confirm(self, claim, **kwargs):
         result = self._call(_confirm_command(claim, **kwargs))
@@ -592,9 +806,19 @@ def load_committed_app_evaluation(state_dir, registry, project_id):
         raise ValueError("App evaluation project identity differs.")
     authority = registry.verify_claim(handle=admission["handle"], claim_id=admission["claim_id"],
                                      authority_sha256=admission["authority_sha256"])
-    receipt = _receipt(_llm_json.loads(read("source_receipt.json")))
+    combined = type(authority) is CombinedAssessmentHostAuthority
+    receipt = (_combined_receipt(_llm_json.loads(read("source_receipt.json", 512*1024))) if combined
+               else _receipt(_llm_json.loads(read("source_receipt.json"))))
     manifest = _manifest(_llm_json.loads(read("manifest.json")))
-    binding = receiver.AppOwnedFinalBinding(**_llm_json.loads(read("final_binding.json")))
+    binding = _final_binding(_llm_json.loads(read("final_binding.json")))
+    if combined:
+        context = _llm_json.loads(read("combined_admission.json", 2_000_000))
+        wires = {name:read("combined_"+name,limit) for name,limit in (
+            *_COMBINED_WIRE_LIMITS.items(), ("response_json", 6*authority.planning.max_response_bytes + 4096))}
+        _verify_combined_claim_context(authority, context, wires)
+    if (combined != (type(manifest) is receiver.CombinedAppOwnedJudgeManifest)
+            or combined != (type(binding) is receiver.CombinedAppOwnedFinalBinding)):
+        raise ValueError("Committed combined and separated manifest schemas differ from the authority.")
     receiver._verify_app_authority(manifest, authority, receipt, binding=binding)
     custody = CustodyContext(final, manifest.family, manifest.edition, manifest.aliases, manifest.holdout_alias_digests)
     receiver._verify_intake(manifest, binding, custody, conf, intake, receipt)
@@ -615,6 +839,9 @@ def load_committed_app_evaluation(state_dir, registry, project_id):
         "confirmation_receipt_sha256": binding.confirmation_receipt_sha256,
         "source_intake_receipt_sha256": receipt.receipt_sha256, "prefinal_choice_sha256": binding.prefinal_choice_sha256,
         "custody_mode": "app_owned_process", "custody_binding_sha256": custody.binding_sha256(frozen)}
+    if combined:
+        fixed.update(receiver._combined_receipt_fields(manifest))
+        fixed["schema_version"] = "app-owned-combined-final-receipt.v2"
     if any(result.get(k) != v or type(result.get(k)) is not type(v) for k, v in fixed.items()):
         raise ValueError("Committed app aggregate differs from exact authority.")
     recipe, model = read("recipe.json", MAX_RECIPE_BYTES), read("model.json", _MAX_MODEL)
@@ -629,6 +856,10 @@ def load_committed_app_evaluation(state_dir, registry, project_id):
     if relay.digest() != binding.prefinal_relay_evidence_sha256:
         raise ValueError("Saved prefinal relay evidence changed.")
     recipe_spec = parse_recipe(_llm_json.loads(recipe))
+    if combined:
+        _verify_combined_recipe(authority, _llm_json.loads(recipe))
+        if part["training_rows"] + part["confirmation_rows"] != receipt.derivation.development_rows:
+            raise ValueError("Committed combined DEV population differs from the derivation.")
     objective = objective_for(recipe_spec)
     minimize = lower_is_better(objective)
     proof = judge._valid_confirmation_record(root / "confirmation.json", manifest, recipe_spec, objective, minimize,
@@ -645,6 +876,7 @@ def load_committed_app_evaluation(state_dir, registry, project_id):
             "baseline_gain","baseline_gain_passed","strict_baseline_improvement","comparative_passed"})
     if (set(result) != set(fixed) | extras or result["metric_id"] != objective.metric_id
             or type(result["rows"]) is not int or not 1 <= result["rows"] <= MAX_ROWS
+            or (combined and result["rows"] != receipt.derivation.holdout_rows)
             or type(result["score"]) not in (int, float) or not math.isfinite(result["score"])):
         raise ValueError("Committed final aggregate has an invalid metric/population schema.")
     abs_pass = judge._passes(recipe_spec, result["score"], minimize)

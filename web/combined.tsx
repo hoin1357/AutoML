@@ -1,0 +1,143 @@
+import {useEffect,useRef,useState} from 'react'
+import {LoaderCircle,Table2} from 'lucide-react'
+import {api,effortName} from './api'
+import {Modal} from './controls'
+import type {ResearchMode} from './api'
+
+export type CombinedSourceCard={
+  handle:string,name:string,message:string,research_mode:ResearchMode,fixture_only:boolean,
+  model:string,effort:string,max_calls:number,max_seconds:number,available:boolean
+}
+type AdmissionStatus={
+  id:string,status:'planning'|'acquiring'|'staging'|'started'|'deferred'|'failed'|'cancelled',
+  reason:string|null,calls_consumed:number,cancel_requested:boolean,project_id:string|null
+}
+const storageKey='studio-combined-admission'
+const liveAdmission=(value?:AdmissionStatus)=>!!value&&['planning','acquiring','staging'].includes(value.status)
+const statusText:Record<AdmissionStatus['status'],string>={
+  planning:'공개 자료의 설명만으로 분할 계획을 검토하고 있어요.',
+  acquiring:'평가자가 승인된 원본을 취득해 개발 자료와 최종평가 자료를 분리하고 있어요.',
+  staging:'분리된 개발 자료로 작업을 준비하고 있어요.',
+  started:'개발 자료 상담을 시작했어요.',
+  deferred:'자료 설명만으로는 계획을 확정하지 못했어요. 원본을 취득하지 않았어요.',
+  failed:'승인된 접수를 완료하지 못했어요. 이미 사용한 접수 권한은 다시 쓰지 않아요.',
+  cancelled:'접수를 중단했어요. 이미 사용한 접수 권한은 다시 쓰지 않아요.'
+}
+export function combinedStartBody(source:CombinedSourceCard){
+  // No caller-selected split, locator, model or evaluator authority.
+  return {name:source.name,message:source.message,research_mode:source.research_mode,consent:true}
+}
+export function CombinedCardList({cards,disabled,select}:{cards:CombinedSourceCard[],disabled:boolean,select:(c:CombinedSourceCard)=>void}){
+  return <div className="combined-entry">
+    <h3><Table2 aria-hidden/>승인된 공개 원본에서 시작</h3>
+    <p>전체 원본은 평가자만 취득해 개발 자료와 독립평가 자료로 분리합니다.</p>
+    {cards.map(card=><div className="combined-card" key={card.handle}>
+      <div><strong>{card.name}</strong><small>{card.fixture_only?'합성 검증용 · 실제 데이터 아님':'승인된 원본'}</small></div>
+      <button type="button" className="soft" disabled={disabled||!card.available} onClick={()=>select(card)}>
+        {card.available?'연구 범위 확인':'접수 권한 사용됨'}
+      </button>
+    </div>)}
+  </div>
+}
+
+export function CombinedEntry({disabled,onProject}:{disabled:boolean,onProject:(id:string)=>void}){
+  const [cards,setCards]=useState<CombinedSourceCard[]>([])
+  const [enabled,setEnabled]=useState(false)
+  const [selected,setSelected]=useState<CombinedSourceCard>()
+  const [consent,setConsent]=useState(false)
+  const [busy,setBusy]=useState(false)
+  const [failure,setFailure]=useState('')
+  const [admission,setAdmission]=useState<AdmissionStatus>()
+  const [admissionId,setAdmissionId]=useState('')
+  const onProjectRef=useRef(onProject)
+  onProjectRef.current=onProject
+  async function refresh(){
+    try{
+      const value=await api<{enabled:boolean,sources:CombinedSourceCard[]}>('combined-sources')
+      setEnabled(value.enabled===true)
+      setCards(value.enabled&&Array.isArray(value.sources)?value.sources:[])
+    }catch{setEnabled(false);setCards([])}
+  }
+  useEffect(()=>{
+    refresh()
+    const saved=sessionStorage.getItem(storageKey)
+    if(saved&&/^[a-f0-9]{32}$/.test(saved))setAdmissionId(saved)
+  },[])
+  useEffect(()=>{
+    if(!admissionId)return
+    let stopped=false,timer:ReturnType<typeof setTimeout>,failures=0
+    async function poll(){
+      try{
+        const value=await api<AdmissionStatus>('combined-admissions/'+admissionId)
+        if(stopped)return
+        failures=0;setFailure('');setAdmission(value)
+        if(value.status==='started'&&value.project_id&&/^[a-f0-9]{32}$/.test(value.project_id)){
+          sessionStorage.removeItem(storageKey);setAdmissionId('');onProjectRef.current(value.project_id);return
+        }
+        if(liveAdmission(value))timer=setTimeout(poll,700)
+        else{sessionStorage.removeItem(storageKey);setAdmissionId('');refresh()}
+      }catch{
+        if(stopped)return
+        failures++
+        setFailure(failures<5?'새 접수를 만들지 않고 현재 접수의 상태를 확인하고 있어요.':
+          '접수 상태를 확인하려면 창을 다시 열어 주세요. 새 접수를 요청하지 않아요.')
+        if(failures<5)timer=setTimeout(poll,2000)
+      }
+    }
+    poll()
+    return ()=>{stopped=true;clearTimeout(timer)}
+  },[admissionId])
+  async function start(){
+    if(!selected||!selected.available||!consent||busy||admissionId)return
+    setBusy(true);setFailure('')
+    try{
+      const value=await api<AdmissionStatus>('combined-sources/'+selected.handle+'/start',combinedStartBody(selected))
+      if(!/^[a-f0-9]{32}$/.test(value.id))throw Error('접수 상태를 확인할 수 없어요.')
+      sessionStorage.setItem(storageKey,value.id)
+      setAdmission(value);setAdmissionId(value.id);setSelected(undefined);setConsent(false)
+    }catch(e){
+      setFailure(e instanceof Error?e.message:'접수 상태를 확인할 수 없어요.')
+      // An uncertain send is not automatically replayed. Re-read cards
+      // and require an independently remaining approval before another start.
+      refresh()
+    }finally{setBusy(false)}
+  }
+  async function cancel(){
+    if(!admissionId||busy)return
+    setBusy(true)
+    try{
+      const value=await api<AdmissionStatus>('combined-admissions/'+admissionId+'/cancel',{})
+      setAdmission(value)
+    }catch(e){setFailure(e instanceof Error?e.message:'접수 상태를 확인할 수 없어요.')}
+    finally{setBusy(false)}
+  }
+  if(!enabled&&!admissionId&&!admission)return null
+  if(!cards.length&&!admissionId&&!admission)return null
+  return <>
+    {!!cards.length&&<CombinedCardList cards={cards} disabled={disabled||busy||!!admissionId}
+      select={card=>{setSelected(card);setConsent(false);setFailure('')}}/>}
+    {(admission||admissionId)&&<section className="well combined-progress" aria-live="polite">
+      <strong>{admission&&statusText[admission.status]||'승인된 접수 상태를 확인하고 있어요.'}</strong>
+      {!!admissionId&&<div className="row wrap"><LoaderCircle className="spin"/>
+        <button type="button" className="soft" disabled={busy||!!admission?.cancel_requested} onClick={cancel}>
+          {admission?.cancel_requested?'중단 요청됨':'접수 중단'}
+        </button></div>}
+      {admission&&<small>계획 요청 {admission.calls_consumed}회 · 제공자 사용량 미확정</small>}
+    </section>}
+    {failure&&!selected&&<p role="alert" className="combined-progress">{failure}</p>}
+    {selected&&<Modal title="승인된 분석 범위를 확인하세요" close={()=>{if(!busy)setSelected(undefined)}}>
+      <div className="prose"><strong>{selected.name}</strong><p>{selected.message}</p>
+        <small>{selected.model} · {effortName(selected.effort)} · 최대 {selected.max_calls}회 / {Math.floor(selected.max_seconds/60)}분</small>
+        {selected.fixture_only&&<p>이 카드는 합성 검증용입니다. 실제 데이터 평가로 집계되지 않아요.</p>}
+      </div>
+      <p>앱은 자료 설명으로 먼저 계획을 확정합니다. 전체 원본은 평가자만 취득하며 독립평가용 자료는 모델 설계 역할에 보내지 않아요.</p>
+      <label className="row"><input type="checkbox" checked={consent} disabled={busy} onChange={e=>setConsent(e.target.checked)}/>
+        표시된 연구 범위로 접수하는 데 동의합니다.</label>
+      {failure&&<p role="alert">{failure}</p>}
+      <div className="buttons"><button type="button" className="plain" disabled={busy} onClick={()=>setSelected(undefined)}>취소</button>
+        <button type="button" className="primary" disabled={!consent||busy||!selected.available} onClick={start}>
+          {busy?'접수 중…':'승인된 원본 연구 시작'}
+        </button></div>
+    </Modal>}
+  </>
+}

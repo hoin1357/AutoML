@@ -16,6 +16,7 @@ from pathlib import Path
 import re
 import stat
 from tempfile import NamedTemporaryFile
+from time import monotonic
 from urllib.parse import urlsplit
 from urllib.request import Request, HTTPRedirectHandler, build_opener
 
@@ -26,8 +27,10 @@ from .declarative_limits import MAX_COLS, MAX_DATA_BYTES, MAX_ROWS, validate_csv
 from .declarative_source_vault import seal_combined_source, seal_source, verify_vault_available
 from .declarative_combined_partition import derive_combined_static_partitions
 from .declarative_combined_plan import (
-    CombinedPublisherDescriptor, CombinedSourceAdmissionProposal, decode_combined_source_admission_proposal,
+    CombinedAdmissionEvidence, CombinedPublisherDescriptor, CombinedSourceAdmissionProposal,
+    MAX_COMBINED_PLAN_ATTEMPTS, decode_combined_source_admission_proposal, verify_combined_admission_evidence,
 )
+from harness import _llm_json
 
 # Nonempty str.splitlines() records, without allocating a list of every line.
 _WHITESPACE_LINES = re.compile(r"[^\r\n\v\f\x1c-\x1e\x85\u2028\u2029]+")
@@ -110,11 +113,12 @@ class _NoRedirect(HTTPRedirectHandler):
         raise ValueError("Redirects are not approved by this custody intake.")
 
 
-def _fetch_exact(locator):
+def _fetch_exact(locator, *, deadline_monotonic=None):
     """One body request; reject redirects and read at most the registered size bound."""
     opener = build_opener(_NoRedirect())
     request = Request(locator, headers={"Accept-Encoding": "identity", "User-Agent": "AutoML source custody"}, method="GET")
-    with opener.open(request, timeout=30) as response:
+    timeout = 30 if deadline_monotonic is None else min(30, _remaining(deadline_monotonic))
+    with opener.open(request, timeout=timeout) as response:
         if response.geturl() != locator or response.status != 200:
             raise ValueError("Publisher response does not match its exact approved locator.")
         encoding = response.headers.get("Content-Encoding", "identity").lower()
@@ -126,8 +130,14 @@ def _fetch_exact(locator):
         # Bound memory and consume at most one byte beyond the declared cap.
         limit = MAX_DATA_BYTES if expected is None else expected
         body = io.BytesIO()
+        # A combined intake also carries the original live planning deadline.
+        # Prefer one underlying read at a time when available so a trickling
+        # publisher cannot silently restart that deadline between chunks.
+        read = response.read if deadline_monotonic is None else getattr(response, "read1", response.read)
         while True:
-            chunk = response.read(min(64 * 1024, limit - body.tell() + 1))
+            if deadline_monotonic is not None:
+                _remaining(deadline_monotonic)
+            chunk = read(min(64 * 1024, limit - body.tell() + 1))
             if not chunk:
                 break
             if body.tell() + len(chunk) > limit:
@@ -362,6 +372,92 @@ class CombinedFixtureIntake:
             raise ValueError("Combined fixture DEV differs from its committed derivation.")
 
 
+@dataclass(frozen=True, repr=False)
+class CombinedSourceIntake:
+    """Trusted actual-source handoff. Only the committed DEV slice is returned."""
+    receipt: CombinedSourceIntakeReceipt
+    development_csv: bytes
+
+    def __post_init__(self):
+        if (type(self.receipt) is not CombinedSourceIntakeReceipt
+                or any(value.startswith("synthetic:") for value in (
+                    self.receipt.source.family, self.receipt.source.edition, *self.receipt.source.aliases))
+                or type(self.development_csv) is not bytes or not 0 < len(self.development_csv) <= MAX_DATA_BYTES
+                or hashlib.sha256(self.development_csv).hexdigest() != self.receipt.derivation.development_sha256):
+            raise ValueError("Actual combined DEV differs from its committed source derivation.")
+
+
+def _remaining(deadline_monotonic, minimum=0.):
+    if type(deadline_monotonic) not in (int, float) or not math.isfinite(deadline_monotonic):
+        raise ValueError("Require the original live combined admission deadline.")
+    remaining = deadline_monotonic - monotonic()
+    if remaining <= 0 or remaining < minimum:
+        raise ValueError("Combined admission research deadline has insufficient remaining time.")
+    return remaining
+
+
+def verify_combined_prebody_admission(*, source, normalization, descriptor, planning,
+        expected_planning_authority_sha256, expected_plan_sha256, expected_role_evidence_sha256,
+        accepted_goal, previous_validation_error, request_json, response_json, diagnostic_json,
+        observed_admission_calls, observed_admission_elapsed_seconds, planning_deadline_monotonic,
+        approved_publisher_host):
+    """Independently reconstruct the exact pre-body role evidence and pins.
+
+    This is a metadata verifier, not authority to access a body by itself.
+    The trusted host must have independently approved the original planning
+    authority, source, scope and relay. Provider identity remains unverified.
+    """
+    from harness.combined_assessment_authority import CombinedPlanningAuthority, CombinedScopeLock
+    from harness.broker.dot_combined_planning_transport import MIN_POST_PLANNING_CALLS
+    from .declarative_combined_scope import validate_combined_outer_lock
+
+    if (type(source) is not ApprovedSource or type(normalization) is not NormalizationPlan
+            or type(descriptor) is not CombinedPublisherDescriptor or type(planning) is not CombinedPlanningAuthority
+            or planning.planning_authority_sha256 != expected_planning_authority_sha256
+            or planning.source_binding_sha256 != source.binding_sha256
+            or descriptor.descriptor_sha256 != planning.descriptor_sha256
+            or source.descriptor_sha256 != planning.descriptor_sha256
+            or type(accepted_goal) is not str or canonical_sha256(accepted_goal) != planning.accepted_goal_sha256
+            or normalization.digest != source.normalization_sha256
+            or normalization.columns != tuple(col.name for col in descriptor.columns)
+            or urlsplit(source.locator).hostname != approved_publisher_host
+            or any(type(value) is not str or not re.fullmatch(r"[0-9a-f]{64}", value)
+                   for value in (expected_planning_authority_sha256, expected_plan_sha256, expected_role_evidence_sha256))
+            or type(observed_admission_calls) is not int
+            or not 1 <= observed_admission_calls <= MAX_COMBINED_PLAN_ATTEMPTS
+            or planning.max_calls - observed_admission_calls < MIN_POST_PLANNING_CALLS
+            or type(observed_admission_elapsed_seconds) not in (int, float)
+            or not math.isfinite(observed_admission_elapsed_seconds)
+            or not 0 <= observed_admission_elapsed_seconds < planning.max_seconds
+            or type(response_json) is not bytes or not 0 < len(response_json) <= 6*planning.max_response_bytes + 4096):
+        raise ValueError("Combined source, planning authority, approval metadata or observed research budget differs.")
+    # Same system monotonic clock in parent and child. Never reconstruct a
+    # later deadline from a supplied historical elapsed/remaining snapshot.
+    if _remaining(planning_deadline_monotonic, 60.) > planning.max_seconds - observed_admission_elapsed_seconds:
+        raise ValueError("Combined admission deadline differs from its original observed budget.")
+    evidence = verify_combined_admission_evidence(
+        descriptor=descriptor, accepted_goal=accepted_goal,
+        attempt_ordinal=observed_admission_calls, previous_validation_error=previous_validation_error,
+        request_json=request_json, response_json=response_json, diagnostic_json=diagnostic_json,
+        expected_planning_authority_sha256=expected_planning_authority_sha256,
+        expected_model=planning.model, expected_effort=planning.effort)
+    if (type(evidence) is not CombinedAdmissionEvidence
+            or evidence.role_evidence_sha256 != expected_role_evidence_sha256
+            or len(_llm_json.loads(response_json)["raw_response"].encode("utf-8")) > planning.max_response_bytes):
+        raise ValueError("Combined admission evidence differs from the independently pinned role settlement.")
+    chosen = evidence.proposal
+    if (chosen.action != "propose" or chosen.plan is None or chosen.plan.plan_sha256 != expected_plan_sha256
+            or evidence.receipt["descriptor_sha256"] != planning.descriptor_sha256
+            or evidence.receipt["accepted_goal_sha256"] != planning.accepted_goal_sha256):
+        raise ValueError("Need the exact explicitly accepted combined role plan, not an inferred split.")
+    validate_combined_outer_lock(chosen.plan, descriptor,
+        expected_plan_sha256=expected_plan_sha256, expected_descriptor_sha256=planning.descriptor_sha256)
+    # Ensure the exact approved metadata can also be represented by the
+    # downstream v2 authority before consuming any source access.
+    CombinedScopeLock.from_plan_descriptor(plan=chosen.plan, descriptor=descriptor)
+    return evidence
+
+
 def acquire_combined_fixture(*, fixture_bytes: bytes, source: ApprovedSource,
         pinned_source_binding_sha256: str, normalization: NormalizationPlan,
         descriptor: CombinedPublisherDescriptor, proposal: CombinedSourceAdmissionProposal,
@@ -394,6 +490,16 @@ def acquire_combined_fixture(*, fixture_bytes: bytes, source: ApprovedSource,
             or normalization.columns != tuple(column.name for column in descriptor.columns)):
         raise ValueError("Synthetic combined source differs from its exact approved descriptor, normalization or plan.")
 
+    return _acquire_combined_reserved(
+        source=source, normalization=normalization, plan=chosen.plan,
+        plan_sha256=pinned_plan_sha256, role_evidence_sha256=role_evidence_sha256,
+        intake_ledger=intake_ledger, evaluator_key=evaluator_key, sealed_destination=sealed_destination,
+        fetch=lambda locator: (fixture_bytes, locator), delivery_type=CombinedFixtureIntake)
+
+
+def _acquire_combined_reserved(*, source, normalization, plan, plan_sha256, role_evidence_sha256,
+        intake_ledger, evaluator_key, sealed_destination, fetch, delivery_type, deadline_monotonic=None):
+    """Single evaluator-owned body consumption, after verified metadata and preflight."""
     path = Path(sealed_destination).absolute()
     parent = require_plain(path.parent)
     if not stat.S_ISDIR(parent.st_mode) or parent.st_mode & 0o077:
@@ -406,36 +512,46 @@ def acquire_combined_fixture(*, fixture_bytes: bytes, source: ApprovedSource,
         raise ValueError("Sealed combined destination already exists.")
     verify_vault_available(evaluator_key)
     _preflight_destination(path.parent)
-    pins = {"plan_sha256": pinned_plan_sha256, "role_evidence_sha256": role_evidence_sha256}
+    if deadline_monotonic is not None:
+        _remaining(deadline_monotonic, 60.)
+    pins = {"plan_sha256": plan_sha256, "role_evidence_sha256": role_evidence_sha256}
     attempt = intake_ledger.reserve_combined(source, **pins)
     try:
-        # In fixture mode this is the only consumption of the invented full
-        # body. Never call the network fetcher or use the ordinary v1 path.
-        raw = fixture_bytes
+        if deadline_monotonic is not None:
+            _remaining(deadline_monotonic, 60.)
+        raw, actual_locator = fetch(source.locator)
+        if actual_locator != source.locator:
+            raise ValueError("Unapproved combined publisher redirect.")
+        if deadline_monotonic is not None:
+            _remaining(deadline_monotonic, 60.)
         normalized = _normalize(raw, normalization)
         full_digest = hashlib.sha256(normalized).hexdigest()
-        partitions = derive_combined_static_partitions(normalized, chosen.plan,
-            expected_source_sha256=full_digest, expected_plan_sha256=pinned_plan_sha256,
+        partitions = derive_combined_static_partitions(normalized, plan,
+            expected_source_sha256=full_digest, expected_plan_sha256=plan_sha256,
             source_binding_sha256=source.binding_sha256, role_evidence_sha256=role_evidence_sha256)
         derivation = partitions.derivation
         if (derivation.full_normalized_sha256 != full_digest
                 or hashlib.sha256(partitions.development_csv).hexdigest() != derivation.development_sha256
                 or hashlib.sha256(partitions.holdout_csv).hexdigest() != derivation.holdout_sha256
                 or (derivation.plan_sha256, derivation.role_evidence_sha256)
-                != (pinned_plan_sha256, role_evidence_sha256)):
+                != (plan_sha256, role_evidence_sha256)):
             raise ValueError("Derived combined partitions differ from their exact bound identities.")
+        if deadline_monotonic is not None:
+            _remaining(deadline_monotonic, 60.)
         sealed = seal_combined_source(raw_bytes=raw, holdout_bytes=partitions.holdout_csv,
             derivation=derivation, key=evaluator_key, source_binding_sha256=source.binding_sha256,
             intake_attempt_id=attempt)
         _store_sealed(path, sealed.artifact)
-        receipt = intake_ledger.commit_combined(source, attempt, retrieved_locator=source.locator,
+        receipt = intake_ledger.commit_combined(source, attempt, retrieved_locator=actual_locator,
             raw_sha256=sealed.raw_sha256, normalized_sha256=sealed.normalized_sha256,
             custody_artifact_sha256=sealed.custody_artifact_sha256, derivation=derivation)
         # No release on uncertain commit/readback. The receipt cannot be
         # forged or replayed as a separated v1 holdout admission.
         if intake_ledger.verify_combined_receipt(receipt) != receipt.receipt_sha256:
             raise ValueError("Combined source receipt readback differs.")
-        return CombinedFixtureIntake(receipt, partitions.development_csv)
+        if deadline_monotonic is not None:
+            _remaining(deadline_monotonic, 60.)
+        return delivery_type(receipt, partitions.development_csv)
     except Exception:
         # If storage/commit succeeded but a response was lost, only metadata
         # remains recoverable. Never authorize another retrieval or DEV release.
@@ -444,4 +560,51 @@ def acquire_combined_fixture(*, fixture_bytes: bytes, source: ApprovedSource,
                 intake_ledger.close_combined_without_receipt(source, attempt, **pins)
         except Exception:
             pass  # uncertain remains spent; do not expose store error detail
-        raise ValueError("Synthetic combined source intake failed; no further body retrieval is permitted.") from None
+        raise ValueError("Combined source intake failed; no further body retrieval is permitted.") from None
+
+
+def _acquire_verified_combined(*, fixture_bytes, fixture_only, source, normalization, descriptor, planning,
+        expected_planning_authority_sha256, expected_plan_sha256, expected_role_evidence_sha256,
+        accepted_goal, previous_validation_error, request_json, response_json, diagnostic_json,
+        observed_admission_calls, observed_admission_elapsed_seconds, planning_deadline_monotonic,
+        approved_publisher_host, intake_ledger, pinned_store_id, evaluator_key, sealed_destination):
+    if (type(fixture_only) is not bool or type(source) is not ApprovedSource
+            or type(intake_ledger) is not SourceIntakeLedger or intake_ledger.store_id != pinned_store_id
+            or type(evaluator_key) is not bytes or len(evaluator_key) != 32 or os.name != "posix"):
+        raise ValueError("Require the exact existing evaluator source custody.")
+    markers = [value.startswith("synthetic:") for value in (source.family, source.edition, *source.aliases)]
+    if fixture_only:
+        if not all(markers) or type(fixture_bytes) is not bytes or not 0 < len(fixture_bytes) <= MAX_DATA_BYTES:
+            raise ValueError("Verified combined fixtures require synthetic source identities and bounded invented bytes.")
+        fetch = lambda locator: (fixture_bytes, locator)
+        delivery_type = CombinedFixtureIntake
+    else:
+        if any(markers) or fixture_bytes is not None:
+            raise ValueError("Actual combined acquisition cannot use any synthetic identity or fixture body.")
+        fetch = lambda locator: _fetch_exact(locator, deadline_monotonic=planning_deadline_monotonic)
+        delivery_type = CombinedSourceIntake
+    evidence = verify_combined_prebody_admission(
+        source=source, normalization=normalization, descriptor=descriptor, planning=planning,
+        expected_planning_authority_sha256=expected_planning_authority_sha256,
+        expected_plan_sha256=expected_plan_sha256, expected_role_evidence_sha256=expected_role_evidence_sha256,
+        accepted_goal=accepted_goal, previous_validation_error=previous_validation_error,
+        request_json=request_json, response_json=response_json, diagnostic_json=diagnostic_json,
+        observed_admission_calls=observed_admission_calls,
+        observed_admission_elapsed_seconds=observed_admission_elapsed_seconds,
+        planning_deadline_monotonic=planning_deadline_monotonic, approved_publisher_host=approved_publisher_host)
+    delivery = _acquire_combined_reserved(
+        source=source, normalization=normalization, plan=evidence.proposal.plan,
+        plan_sha256=expected_plan_sha256, role_evidence_sha256=expected_role_evidence_sha256,
+        intake_ledger=intake_ledger, evaluator_key=evaluator_key, sealed_destination=sealed_destination,
+        fetch=fetch, delivery_type=delivery_type, deadline_monotonic=planning_deadline_monotonic)
+    return delivery, evidence
+
+
+def acquire_approved_combined_source(**kwargs):
+    """Actual source intake on the trusted host; never accepts fixture bytes."""
+    return _acquire_verified_combined(fixture_bytes=None, fixture_only=False, **kwargs)
+
+
+def acquire_combined_verified_fixture(*, fixture_bytes, **kwargs):
+    """Synthetic-only equivalent with the same independent authority checks."""
+    return _acquire_verified_combined(fixture_bytes=fixture_bytes, fixture_only=True, **kwargs)

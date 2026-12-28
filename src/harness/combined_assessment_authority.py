@@ -1,10 +1,11 @@
-"""Inactive, metadata-only host authority for a combined publisher source.
+"""Metadata-only host authority for a combined publisher source.
 
 The existing separated-source authority and its canonical v1 bytes are
 unchanged. A combined authority binds the distinct, ledger-committed v2
 intake receipt to one explicitly authorized pre-body planning scope and
 one finite remaining research budget. This module never stages input,
-registers/claims a launch, grants source or evaluator access, or scores.
+grants source or evaluator access, or scores. The host registry is the
+separate caller responsible for atomic registration and claim.
 """
 from __future__ import annotations
 
@@ -25,7 +26,9 @@ from .source_intake_reservation import (
 
 _PLANNING_SCHEMA = "combined-planning-authority.v1"
 _AUTHORITY_SCHEMA = "prospective-combined-assessment-host.v2"
-_MAX_AUTHORITY_BYTES = 512 * 1024
+_LOCK_SCHEMA = "combined-private-scope-lock.v1"
+_MAX_SCOPE_LOCK_BYTES = 2 * 1024 * 1024
+_MAX_AUTHORITY_BYTES = 4 * 1024 * 1024
 
 
 def _settings(model, effort, max_calls, max_seconds, max_response_bytes):
@@ -74,6 +77,53 @@ class CombinedPlanningAuthority:
 
 
 @dataclass(frozen=True, repr=False)
+class CombinedScopeLock:
+    """Canonical private plan and reviewed descriptor, not a role packet.
+
+    Both accessors return fresh validated copies. No raw relay text, source
+    bytes, membership lists, paths or held values are stored here. A lock is
+    inert until its exact hashes and contents are checked against actual role
+    evidence by the host registry.
+    """
+    plan_json: str
+    descriptor_json: str
+    schema_version: str = _LOCK_SCHEMA
+
+    def __post_init__(self):
+        from .model_lab.declarative_combined_scope import validate_combined_outer_lock
+
+        if (self.schema_version != _LOCK_SCHEMA or type(self.schema_version) is not str
+                or type(self.plan_json) is not str or type(self.descriptor_json) is not str
+                or not 0 < len(self.plan_json.encode("utf-8")) + len(self.descriptor_json.encode("utf-8"))
+                    <= _MAX_SCOPE_LOCK_BYTES):
+            raise ValueError("Require a bounded canonical private combined scope lock.")
+        plan, descriptor = self.plan, self.descriptor
+        if (canonical_json(plan.model_dump(mode="json")).decode("utf-8") != self.plan_json
+                or canonical_json(descriptor.model_dump(mode="json")).decode("utf-8") != self.descriptor_json):
+            raise ValueError("Private combined scope lock differs from its canonical records.")
+        validate_combined_outer_lock(plan, descriptor, expected_plan_sha256=plan.plan_sha256,
+                                     expected_descriptor_sha256=descriptor.descriptor_sha256)
+
+    @property
+    def plan(self):
+        from .model_lab.declarative_combined_plan import CombinedOuterSplitPlan
+        return CombinedOuterSplitPlan.model_validate(_llm_json.loads(self.plan_json))
+
+    @property
+    def descriptor(self):
+        from .model_lab.declarative_combined_plan import CombinedPublisherDescriptor
+        return CombinedPublisherDescriptor.model_validate(_llm_json.loads(self.descriptor_json))
+
+    @classmethod
+    def from_plan_descriptor(cls, *, plan, descriptor):
+        from .model_lab.declarative_combined_plan import CombinedOuterSplitPlan, CombinedPublisherDescriptor
+        if type(plan) is not CombinedOuterSplitPlan or type(descriptor) is not CombinedPublisherDescriptor:
+            raise ValueError("Require the exact typed combined plan and reviewed descriptor.")
+        return cls(canonical_json(plan.model_dump(mode="json")).decode("utf-8"),
+                   canonical_json(descriptor.model_dump(mode="json")).decode("utf-8"))
+
+
+@dataclass(frozen=True, repr=False)
 class CombinedAssessmentHostAuthority:
     """Private v2 source/derivation and future launch metadata, not a ticket.
 
@@ -99,6 +149,7 @@ class CombinedAssessmentHostAuthority:
     admission_calls: int
     admission_elapsed_seconds: int | float
     final_capable: bool
+    scope_lock: CombinedScopeLock
     schema_version: str = _AUTHORITY_SCHEMA
 
     def __post_init__(self):
@@ -114,6 +165,7 @@ class CombinedAssessmentHostAuthority:
                 or type(self.receipt) is not CombinedSourceIntakeReceipt
                 or type(self.receipt.source) is not ApprovedSource
                 or type(self.receipt.derivation) is not CombinedDerivation
+                or type(self.scope_lock) is not CombinedScopeLock
                 or self.receipt.store_id != self.intake_store_id
                 or len({self.intake_store_id, self.confirmation_store_id, self.final_store_id}) != 3):
             raise ValueError("Require the exact combined source receipt and distinct pinned stores.")
@@ -125,7 +177,9 @@ class CombinedAssessmentHostAuthority:
                 or parent.descriptor_sha256 != receipt.source.descriptor_sha256
                 or parent.approved_scope_sha256 != self.approved_scope_sha256
                 or self.upload_sha256 != derivation.development_sha256
-                or self.development_sha256 != derivation.development_sha256):
+                or self.development_sha256 != derivation.development_sha256
+                or self.scope_lock.plan.plan_sha256 != self.plan_sha256
+                or self.scope_lock.descriptor.descriptor_sha256 != parent.descriptor_sha256):
             raise ValueError("Combined authority differs from its exact planned scope or derived DEV source.")
         markers = [value.startswith("synthetic:") for value in
                    (receipt.source.family, receipt.source.edition, *receipt.source.aliases)]
@@ -202,9 +256,12 @@ def combined_authority_from_json(encoded: str) -> CombinedAssessmentHostAuthorit
         if type(doc) is not dict or doc.get("schema_version") != _AUTHORITY_SCHEMA:
             raise ValueError
         planning, receipt = doc.pop("planning"), doc.pop("receipt")
+        lock = doc.pop("scope_lock")
         if type(planning) is not dict or planning.get("schema_version") != _PLANNING_SCHEMA:
             raise ValueError
         if type(receipt) is not dict:
+            raise ValueError
+        if type(lock) is not dict or lock.get("schema_version") != _LOCK_SCHEMA:
             raise ValueError
         source = receipt.pop("source")
         if (type(source) is not dict or type(source.get("aliases")) is not list
@@ -216,6 +273,7 @@ def combined_authority_from_json(encoded: str) -> CombinedAssessmentHostAuthorit
         receipt["derivation"] = CombinedDerivation(**receipt["derivation"])
         doc["planning"] = CombinedPlanningAuthority(**planning)
         doc["receipt"] = CombinedSourceIntakeReceipt(**receipt)
+        doc["scope_lock"] = CombinedScopeLock(**lock)
         doc["holdout_alias_digests"] = tuple(doc["holdout_alias_digests"])
         authority = CombinedAssessmentHostAuthority(**doc)
         if combined_authority_json(authority) != encoded:
@@ -238,7 +296,7 @@ def _known_source_keys(authority):
     return keys
 
 
-def _stored_authority_keys(row):
+def _read_stored_authority(row):
     """Validate a private existing row's canonical authority commitment."""
     draft_id, project_id, receipt_sha, authority_sha, encoded, status, claim_id = row
     try:
@@ -264,33 +322,45 @@ def _stored_authority_keys(row):
             _hex(claim_id, 32)
     except (ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError, UnicodeError):
         raise ValueError("An existing host source authority record is not verified.") from None
-    return _known_source_keys(stored)
+    return stored
 
 
-def verify_combined_authority(authority, *, registry, expected_authority_sha256,
-                              expected_planning_authority_sha256,
-                              descriptor, accepted_goal, previous_validation_error,
-                              request_json, response_json, diagnostic_json,
-                              observed_admission_calls, observed_admission_elapsed_seconds):
-    """Read-only fresh-authority validation; returns an opaque commitment only.
+def _reject_registry_source_overlap(db, authority, *, exclude_handle=None):
+    """Check combined-versus-v1/v2 identities in the caller's registry transaction.
 
-    Reconstruct the exact app role request and verify the actual recorded
-    response/diagnostic bytes using the pinned original planning authority.
-    A preconstructed evidence object is not accepted as proof. This seam
-    checks immutable commitments against the intake receipt and separately
-    observed coordinator budgets; it never authenticates the provider.
-
-    An existing evaluator claim (even reserved/closed) blocks a fresh
-    authority. This is neither a registration/claim transaction nor a
-    publication reader; a future launch must independently revalidate before
-    consuming its own durable authority under the existing master registry.
+    Keep separated-v1 versus separated-v1 launch behavior unchanged. A
+    combined source may never collide with a known existing authority of
+    either type, including an unclaimed one; the inverse is also required.
     """
+    known = _known_source_keys(authority)
+    rows = db.execute("""SELECT handle,draft_id,project_id,source_receipt,authority_sha,authority,status,claim_id
+                         FROM authorities""")
+    for row in rows:
+        if row[0] == exclude_handle:
+            continue
+        if type(authority) is AssessmentHostAuthority:
+            # V1 historically did not compare DEV/alternate source identity
+            # between v1 registrations. Do not change that route's policy.
+            if type(row[5]) is not str or not 0 < len(row[5].encode("utf-8")) <= _MAX_AUTHORITY_BYTES:
+                raise ValueError("Invalid bounded existing host source authority record.")
+            hint = _llm_json.loads(row[5])
+            if type(hint) is dict and "schema_version" not in hint:
+                continue
+        if known & _known_source_keys(_read_stored_authority(row[1:])):
+            raise ValueError("An existing host authority already binds a combined source identity.")
+
+
+def _verify_combined_admission(authority, *, expected_authority_sha256,
+                               expected_planning_authority_sha256, descriptor, accepted_goal,
+                               previous_validation_error, request_json, response_json, diagnostic_json,
+                               observed_admission_calls, observed_admission_elapsed_seconds):
+    """Pure check of the pinned plan, locked metadata, and actual relay wire."""
     from .model_lab.declarative_combined_plan import (
-        CombinedAdmissionEvidence, CombinedSourceAdmissionProposal, verify_combined_admission_evidence,
+        CombinedAdmissionEvidence, CombinedPublisherDescriptor, CombinedSourceAdmissionProposal,
+        verify_combined_admission_evidence,
     )
 
     if (type(authority) is not CombinedAssessmentHostAuthority
-            or type(registry) is not AssessmentHostRegistry
             or authority.authority_sha256 != _digest(expected_authority_sha256)
             or authority.planning.planning_authority_sha256 != _digest(expected_planning_authority_sha256)
             or combined_authority_from_json(combined_authority_json(authority)) != authority
@@ -317,6 +387,8 @@ def verify_combined_authority(authority, *, registry, expected_authority_sha256,
             or len(_llm_json.loads(response_json)["raw_response"].encode("utf-8")) > planning.max_response_bytes):
         raise ValueError("Expected the exact validated combined role evidence.")
     evidence, proposal = admission_evidence.receipt, admission_evidence.proposal
+    reviewed = CombinedPublisherDescriptor.model_validate(descriptor.model_dump(mode="json")
+        if type(descriptor) is CombinedPublisherDescriptor else descriptor)
     expected = {
         "schema_version": "combined-admission-role-evidence.v1",
         "planning_authority_sha256": planning.planning_authority_sha256,
@@ -339,11 +411,29 @@ def verify_combined_authority(authority, *, registry, expected_authority_sha256,
             or type(proposal) is not CombinedSourceAdmissionProposal
             or proposal.action != "propose" or proposal.plan is None
             or proposal.plan.plan_sha256 != authority.plan_sha256
+            or authority.scope_lock != CombinedScopeLock.from_plan_descriptor(plan=proposal.plan,descriptor=reviewed)
             or canonical_sha256(proposal.model_dump(mode="json")) != evidence["proposal_sha256"]
             or any(evidence[name] is not None for name in unknown_usage)):
         raise ValueError("Combined admission role evidence differs from the planned source, model or split.")
     for name in committed_digests:
         _digest(evidence[name])
+    return authority.authority_sha256
+
+
+def verify_combined_authority(authority, *, registry, expected_authority_sha256,
+                              expected_planning_authority_sha256,
+                              descriptor, accepted_goal, previous_validation_error,
+                              request_json, response_json, diagnostic_json,
+                              observed_admission_calls, observed_admission_elapsed_seconds):
+    """Read-only diagnostic validation, not a registration or launch grant."""
+    if type(registry) is not AssessmentHostRegistry:
+        raise ValueError("Require the exact existing host registry.")
+    _verify_combined_admission(authority, expected_authority_sha256=expected_authority_sha256,
+        expected_planning_authority_sha256=expected_planning_authority_sha256, descriptor=descriptor,
+        accepted_goal=accepted_goal, previous_validation_error=previous_validation_error,
+        request_json=request_json, response_json=response_json, diagnostic_json=diagnostic_json,
+        observed_admission_calls=observed_admission_calls,
+        observed_admission_elapsed_seconds=observed_admission_elapsed_seconds)
 
     intake, confirmation, final = registry._ledgers()
     if (type(intake) is not SourceIntakeLedger
@@ -361,15 +451,7 @@ def verify_combined_authority(authority, *, registry, expected_authority_sha256,
                       (authority.draft_id, authority.project_id, authority.draft_id,
                        authority.project_id, authority.receipt.receipt_sha256)).fetchone():
             raise ValueError("Combined source or project already has prospective authority.")
-        # Alternate held digests and prior DEV identities can appear in a
-        # registered-but-unused authority before any evaluator claim exists.
-        # Inspect only the stored canonical source metadata, not project
-        # files, body bytes or evaluator state artifacts.
-        known = _known_source_keys(authority)
-        for row in db.execute("""SELECT draft_id,project_id,source_receipt,authority_sha,authority,status,claim_id
-                                 FROM authorities"""):
-            if known & _stored_authority_keys(row):
-                raise ValueError("An existing host authority already binds a combined source identity.")
+        _reject_registry_source_overlap(db, authority)
         source = authority.receipt.source
         keys = {"id:" + key for key in (source.family, *source.aliases)}
         keys.update("content:" + digest for digest in (

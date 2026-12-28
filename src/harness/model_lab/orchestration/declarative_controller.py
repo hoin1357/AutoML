@@ -54,7 +54,7 @@ def run_prospective_host_search(controller, package, compilation, development_pa
     source = authority.receipt.source
     if any(v.startswith("synthetic:") for v in (source.family, source.edition, *source.aliases)):
         raise ValueError("Actual host route cannot relabel synthetic sources.")
-    claim.intake_ledger.verify_receipt(authority.receipt)
+    claim.verify_source()
     spec = controller.transport.run_spec()
     if (any(spec.get(k) != v for k,v in claim.research_settings().items())
             or hashlib.sha256(read_artifact_bytes(development_path, limit=MAX_DATA_BYTES)).hexdigest() != authority.development_sha256):

@@ -83,6 +83,15 @@ class Start(BaseModel):
         return value
 
 
+class CombinedStart(BaseModel):
+    """Browser requests one host-approved metadata card, never a source body."""
+    model_config = ConfigDict(extra="forbid", strict=True)
+    name: str = Field(min_length=1, max_length=80)
+    message: str = Field(min_length=1, max_length=4000)
+    research_mode: str = Field(pattern="^(guided|team|legacy)$")
+    consent: bool
+
+
 def assessment_scope_sha256(message: str, research_mode: str) -> str:
     """Canonical browser goal to match a separately approved host scope.
 
@@ -651,6 +660,17 @@ def _assessment_details(meta, state, *, folder=None, verified_publication=None):
                          "cancelled": "cancelled_unverified"}.get(worker_status, "admitted_pending_verification")
     public = {name: meta[name] for name in ("id", "name", "filename", "message", "created", "research_mode", "model",
         "effort", "max_calls", "max_seconds", "max_response_bytes", "final_capable") if name in meta}
+    # A combined worker debits pre-admission calls before launch. The stored
+    # max_calls/max_seconds are the remaining internal bounds; show the
+    # original approved totals only for the explicitly recorded host mode.
+    total_calls, admission_calls, total_seconds = (meta.get(k) for k in
+        ("combined_total_calls","combined_admission_calls","combined_total_seconds"))
+    if (type(total_calls) is int and type(admission_calls) is int
+            and 1 <= admission_calls <= 3 and admission_calls < total_calls <= 24
+            and meta.get("max_calls") == total_calls-admission_calls
+            and type(total_seconds) in (int,float) and math.isfinite(total_seconds)
+            and 60 <= total_seconds <= 1800):
+        public.update(max_calls=total_calls, max_seconds=total_seconds, combined_admission_calls=admission_calls)
     profile = meta.get("profile", {})
     public["profile"] = {name: profile[name] for name in ("id", "filename", "columns", "rows", "warnings", "dates", "ids")
                          if name in profile}
@@ -745,6 +765,21 @@ def _assessment_details(meta, state, *, folder=None, verified_publication=None):
             and all(type(item) is dict and set(item) == {"id", "created"}
                     and type(item["id"]) is str and re.fullmatch(r"[a-f0-9]{32}", item["id"])
                     and type(item["created"]) in (int, float) and math.isfinite(item["created"]) for item in predictions)):
+        return view
+    # Source-kind appears only on the independently verified publication, not
+    # on the mutable worker state or pre-admission draft profile.
+    source_kind = publication.get("assessment_source_kind")
+    source_rows = publication.get("assessment_source_rows")
+    if source_kind == "combined-source-derived":
+        if (type(source_rows) is not dict or set(source_rows) != {"full","development","outer_holdout"}
+                or any(type(x) is not int or x <= 0 for x in source_rows.values())
+                or source_rows["full"] != source_rows["development"] + source_rows["outer_holdout"]
+                or source_rows["outer_holdout"] != result["rows"]):
+            return view
+        view.update(assessment_source_kind=source_kind, assessment_source_rows=source_rows)
+    elif source_kind == "separate-publisher-holdout" and source_rows is None:
+        view["assessment_source_kind"] = source_kind
+    elif source_kind is not None or source_rows is not None:
         return view
     for key in ("assessment_verified", "assessment_status", "fixture_only", "synthetic", "official_evaluation",
                 "report", "assessment_prediction_available", "fixture_prediction_available", "report_formats",
@@ -982,7 +1017,7 @@ class RunSupervisor:
 
 
 def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
-               assessment_registry=None, assessment_launcher=None, assessment_publication=None):
+               assessment_registry=None, assessment_launcher=None, assessment_publication=None, combined_admission=None):
     # No default host or evaluator: CLI, native and ordinary DEV launch have
     # no assessment authority. Only a trusted host explicitly injecting both
     # dependencies can claim a handle. The callback owns registration of the
@@ -990,6 +1025,13 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
     root = root or project_root()
     web = root / "web" / "public"
     storage.mkdir(parents=True, exist_ok=True)
+    if combined_admission is not None:
+        from .combined_admission_runtime import CombinedAdmissionRuntime
+        if (type(combined_admission) is not CombinedAdmissionRuntime
+                or combined_admission.registry is not assessment_registry
+                or combined_admission.private_root.resolve().is_relative_to(storage.resolve())
+                or storage.resolve().is_relative_to(combined_admission.private_root.resolve())):
+            raise ValueError("Require private, explicitly host-approved combined admission outside Studio storage.")
     session = secrets.token_urlsafe(32)
     drafts = storage / ".drafts"
     drafts.mkdir(exist_ok=True)
@@ -1041,6 +1083,9 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
                 return JSONResponse({"detail": "허용된 파일 크기나 요청 형식을 확인하세요."}, 400)
             if path != "/api/session" and not secrets.compare_digest(request.cookies.get(cookie, ""), session):
                 return JSONResponse({"detail": "시작 창의 주소로 다시 열어 주세요."}, 401)
+            if (request.method == "POST" and (path.startswith("/api/combined-sources/") or
+                    path.startswith("/api/combined-admissions/")) and int(length) > 32_768):
+                return JSONResponse({"detail":"자료 설명과 명시적 동의만 전송할 수 있어요."}, 400)
             if request.method == "POST" and int(length) > 71_000_000:
                 if not re.fullmatch(r"/api/projects/[a-f0-9]{32}/predict", path):
                     return JSONResponse({"detail": "허용된 파일 크기를 확인하세요."}, 400)
@@ -1202,11 +1247,15 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
     supervisor = RunSupervisor(lock, in_use, conn.settings, projects, assessment_publication)
     supervisor.reattach(storage)
 
-    def start_assessment(body: Start, draft, profile):
+    def start_assessment(body: Start, draft, profile, *, combined_launcher=None):
         """Claim one exact normalized draft and pass the private ticket only to the host launcher."""
         from .assessment_host import AssessmentHostRegistry, ClaimedAssessmentHost
+        from .combined_assessment_authority import CombinedAssessmentHostAuthority
+        launcher = assessment_launcher if combined_launcher is None else combined_launcher
+        combined = combined_launcher is not None
         # Never allow browser controls to override a prospective host scope.
-        if (type(assessment_registry) is not AssessmentHostRegistry or not callable(assessment_launcher)
+        if (type(assessment_registry) is not AssessmentHostRegistry or not callable(launcher)
+                or (profile.get("combined_admission_only") is True) != combined
                 or body.dot_dev is not None or body.search_only or body.public_research
                 or body.options is not None or any(value is not None for value in (
                     body.max_tokens, body.max_seconds, body.input_price, body.output_price))
@@ -1226,7 +1275,8 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
             claim = assessment_registry.claim(body.assessment_handle, draft_id=body.draft, project_id=body.draft,
                 upload_bytes=content, development_bytes=content,
                 approved_scope_sha256=assessment_scope_sha256(body.message, body.research_mode))
-            if type(claim) is not ClaimedAssessmentHost:
+            if (type(claim) is not ClaimedAssessmentHost
+                    or (type(claim.authority) is CombinedAssessmentHostAuthority) != combined):
                 raise ValueError("Invalid host launch ticket.")
         except Exception:
             # Host errors may contain private source/store information. An
@@ -1245,6 +1295,10 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
                 "max_response_bytes": authority.max_response_bytes, "final_capable": authority.final_capable,
                 "provider_verified": False, "usage_available": False, "official_evaluation_authorized": False,
                 "reasoning_effort_policy": "as_selected"}
+        if combined:
+            meta.update(combined_admission_calls=authority.admission_calls,
+                        combined_total_calls=authority.planning.max_calls,
+                        combined_total_seconds=authority.planning.max_seconds)
         generation = uuid.uuid4().hex
         try:
             folder.mkdir(mode=0o700)
@@ -1259,7 +1313,7 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
                 raise ValueError("Draft changed after the host claim.")
             _discard_draft(draft)
             with ledger_lock(folder / "supervisor"):
-                process = assessment_launcher(folder, claim, generation)
+                process = launcher(folder, claim, generation)
                 ref = lifecycle.worker_ref(folder)
                 if (not callable(getattr(process, "wait", None)) or type(getattr(process, "pid", None)) is not int
                         or ref.get("pid") != process.pid or ref.get("generation") != generation
@@ -1278,15 +1332,72 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
                                           "offer": False, "usage_missing": True, "generation": generation})
         return supervisor.details(folder)
 
+    def _stage_start_combined(prepared):
+        # Host-only coordinator callback: preserve exact DEV bytes, register
+        # approved residual authority, then use normal assessment launch.
+        with lock:
+            draft, profile = combined_admission.stage_development(drafts, prepared)
+            handle = combined_admission.register_launch(prepared)
+            body = Start(draft=prepared.id, name=prepared.name, message=prepared.goal,
+                         research_mode=prepared.research_mode, consent=True, assessment_handle=handle)
+            view = start_assessment(body, draft, profile, combined_launcher=combined_admission.launcher(prepared))
+            if view.get("worker_status") == "failed":
+                raise ValueError("Combined launch did not register a live worker.")
+
+    @app.get("/api/combined-sources")
+    def combined_sources():
+        if combined_admission is None:
+            return {"enabled": False, "sources": []}
+        try:
+            return {"enabled": True, "sources": combined_admission.cards()}
+        except Exception:
+            return {"enabled": False, "sources": []}
+
+    @app.post("/api/combined-sources/{handle}/start")
+    def combined_source_start(handle: str, body: CombinedStart):
+        if combined_admission is None:
+            raise HTTPException(409, "승인된 단일 원본 평가 연결이 준비되지 않았습니다.")
+        try:
+            with lock:
+                if any(p["status"] in ("running","recovering") for p in projects()):
+                    raise ValueError("Another project is processing.")
+                return combined_admission.begin(handle, name=body.name, message=body.message,
+                    research_mode=body.research_mode, consent=body.consent, stage_and_start=_stage_start_combined)
+        except Exception:
+            raise HTTPException(409, "승인된 원본과 연구 범위를 확인하세요. 이미 사용한 원본 접수는 다시 시작하지 않아요.") from None
+
+    @app.get("/api/combined-admissions/{ident}")
+    def combined_admission_status(ident: str):
+        if combined_admission is None:
+            raise HTTPException(404, "단일 원본 접수를 찾지 못했습니다.")
+        try:
+            return combined_admission.status(ident)
+        except Exception:
+            raise HTTPException(404, "단일 원본 접수를 찾지 못했습니다.") from None
+
+    @app.post("/api/combined-admissions/{ident}/cancel")
+    def combined_admission_cancel(ident: str):
+        if combined_admission is None:
+            raise HTTPException(404, "단일 원본 접수를 찾지 못했습니다.")
+        try:
+            return combined_admission.cancel(ident)
+        except Exception:
+            raise HTTPException(409, "단일 원본 접수 상태를 확인하세요.") from None
+
     @app.post("/api/projects")
     def start(body: Start):
         if not body.consent or not body.message.strip() or not body.name.strip():
             raise HTTPException(400, "분석 목표와 프로젝트 이름을 입력하고 전송 범위를 확인하세요.")
         with lock:
+            if combined_admission is not None and combined_admission.active():
+                raise HTTPException(409, "승인된 단일 원본 접수를 처리 중이에요.")
             if body.assessment_handle is not None and (assessment_registry is None or assessment_launcher is None):
                 raise HTTPException(409, "별도로 승인된 평가 연결이 아직 준비되지 않았습니다.")
             draft = _checked(drafts, body.draft)
             profile = read_json(draft / "profile.json")
+            if (profile.get("combined_admission_only") is True
+                    or (combined_admission is not None and combined_admission.managed(body.draft))):
+                raise HTTPException(409, "단일 원본에서 분리한 자료는 승인된 평가 접수로만 실행할 수 있어요.")
             if body.assessment_handle is not None:
                 return start_assessment(body, draft, profile)
             if "local_parquet_inspection" in profile:

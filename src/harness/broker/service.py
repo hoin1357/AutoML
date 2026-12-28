@@ -212,6 +212,7 @@ class AutoMessageBroker:
         authorize_attempt: Callable[[BrokerRequest], None] | None = None,
         record_attempt_result: Callable[[BrokerRequest, TransportResult], None] | None = None,
         require_decision_terms: bool | None = None,
+        combined_scope=None,
     ):
         self.release = release
         self.transport = transport
@@ -219,6 +220,15 @@ class AutoMessageBroker:
         self._record_attempt_result = record_attempt_result
         self._require_decision_terms = transport.live or require_decision_terms is True
         self._builder = ContextBuilder(release)
+        if combined_scope is not None:
+            from harness.model_lab.declarative_combined_scope import CombinedRoleScopeProjection
+            from .dot_assessment_transport import DotAssessmentResearchTransport
+
+            candidate = transport if type(transport) is DotAssessmentResearchTransport else getattr(transport, "transport", None)
+            if type(combined_scope) is not CombinedRoleScopeProjection or type(candidate) is not DotAssessmentResearchTransport:
+                raise ValueError("Require an app-owned combined assessment scope projection.")
+            combined_scope.checked()
+        self._combined_scope = combined_scope
         self._requests: dict[str, BrokerRequest] = {}
         self._attempts: set[str] = set()
         self._receipts: dict[str, tuple[TransportResult, str | None, BrokerError | None]] = {}
@@ -323,6 +333,15 @@ class AutoMessageBroker:
                           "온톨로지는 해당 합의에서만 key_columns=[] 및 source_status=documented인 실제 표의 직접 속성을 제시할 수 있습니다. "
                           "근거 있는 물리 관측 키를 선택한 경우 row_grain_table=null. 행 단위나 물리 키를 모두 비워 두지 마세요."),
                         ("user", canonical_json(facts))))
+            if self._combined_scope is not None and scope.actor in {"consultation", "ontology"}:
+                from harness.model_lab.declarative_combined_scope import COMBINED_SCOPE_CONTEXT_NOTE
+
+                facts = json.loads(context.messages[1][1])
+                projected = self._combined_scope.role_facts()
+                injection_guard.validate_output(projected, COMBINED_SCOPE_CONTEXT_NOTE)
+                facts["combined_outer_scope"] = projected
+                context = replace(context, messages=(("system", context.messages[0][1] + COMBINED_SCOPE_CONTEXT_NOTE),
+                                                     ("user", canonical_json(facts))))
             request = BrokerRequest(
                 request_id=request_id,
                 logical_request_id=logical_request_id or request_id,

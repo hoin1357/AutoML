@@ -14,7 +14,7 @@ from pathlib import Path
 from harness._artifact_io import json_bytes, read_artifact_bytes, sha256
 from harness import _llm_json
 from harness.assessment_host import ClaimedAssessmentHost
-from harness.assessment_worker import AssessmentSearchResult, _relay_evidence
+from harness.assessment_worker import AssessmentSearchResult, _relay_evidence, _combined_projection, _combined_pins
 from harness.broker.dot_assessment_transport import DotAssessmentResearchTransport, send_assessment_research_attempt
 from harness.contracts.common import canonical_sha256
 from harness.evaluator_reservation import LedgerState
@@ -22,11 +22,13 @@ from . import referee
 from .app_evaluator_process import AppEvaluatorProcess, AppEvaluatorWorkerClient
 from .declarative_assessment import _selected_entry, _verified_compilation, _verified_search, _verified_finish, _write_once
 from .declarative_baseline import freeze_target_baseline
+from .declarative_combined_scope import validate_combined_inner_recipe
 from .declarative_final_choice import build_freeze_choice, decode_assessment_choice
 from .declarative_frozen import FrozenTrainingBinding, fit_frozen
 from .declarative_partition import materialize_static_dev_partitions
 from .declarative_sealed_receiver import (
-    AppOwnedFinalBinding, AppOwnedJudgeManifest, PrefinalRelayEvidence, build_sealed_fixture_final_packet,
+    AppOwnedFinalBinding, AppOwnedJudgeManifest, CombinedAppOwnedFinalBinding, CombinedAppOwnedJudgeManifest,
+    PrefinalRelayEvidence, build_sealed_fixture_final_packet,
 )
 
 
@@ -59,6 +61,13 @@ def run_app_owned_assessment(search, claim, session, evaluator, *, output_dir):
 
     compilation = search.compilation
     plan, contract, recipe_doc, recipe, baseline_plan = _verified_compilation(compilation, app_owned=not fixture)
+    combined_scope = _combined_projection(authority)
+    if combined_scope is not None:
+        claim.verify_source()
+        if recipe.holdout_sha256 != authority.holdout_sha256:
+            raise ValueError("Compiled recipe differs from the exact derived final slice.")
+        validate_combined_inner_recipe(combined_scope.plan, combined_scope.descriptor, search.package,
+            contract, recipe_doc, **_combined_pins(combined_scope))
     state, _, layout = _verified_search(state, search.search_state_sha256, compilation=compilation,
         contract=contract, recipe=recipe, development_csv=search.development_csv,
         plan_receipt_sha256=search.plan_receipt_sha256, app_owned=not fixture,
@@ -177,12 +186,18 @@ def run_app_owned_assessment(search, claim, session, evaluator, *, output_dir):
         recipe_bytes=recipe_bytes,model_bytes=model,training_binding=fit_binding,partition_receipt_sha256=canonical_sha256(part),
         candidate_id=candidate_id,baseline_id=baseline_id,baseline_rule_id=baseline_plan["rule_id"] if baseline_plan else None,
         baseline_decision_sha256=base_decision,baseline_bytes=base_bytes)
-    if (type(manifest) is not AppOwnedJudgeManifest or manifest.fixture_only is not fixture
+    expected_manifest = CombinedAppOwnedJudgeManifest if combined_scope is not None else AppOwnedJudgeManifest
+    if (type(manifest) is not expected_manifest or manifest.fixture_only is not fixture
             or manifest.binding != fit_binding or manifest.model_sha256 != sha256(model)
             or manifest.candidate_id != candidate_id or manifest.baseline_id != baseline_id
             or manifest.confirmation_sha256 != part["confirmation_sha256"]
             or manifest.authority_sha256 != claim.authority_sha256):
         raise ValueError("Evaluator Confirmation differs from the exact frozen app candidate.")
+    if combined_scope is not None and (manifest.combined_derivation != authority.receipt.derivation
+            or manifest.source_full_raw_sha256 != authority.receipt.raw_sha256
+            or manifest.holdout_sha256 != authority.holdout_sha256
+            or manifest.source_intake_receipt_sha256 != authority.receipt.receipt_sha256):
+        raise ValueError("Evaluator Confirmation differs from the committed combined-source derivation.")
     proof = sha256(json_bytes(confirmation))
     if claim.confirmation_ledger.state(manifest._frozen("confirmation",manifest.digest())) != LedgerState("committed",proof):
         raise ValueError("Missing exact ledger-committed app Confirmation.")
@@ -197,9 +212,11 @@ def run_app_owned_assessment(search, claim, session, evaluator, *, output_dir):
     if final_choice["decision"]["action"] != "evaluate_frozen":
         return stop(final_choice["decision"]["action"],"prefinal",confirmation=confirmation,
                     research_decision=final_choice["decision"])
-    binding = AppOwnedFinalBinding(manifest.digest(),authority.receipt.receipt_sha256,authority.intake_store_id,
+    binding_type = CombinedAppOwnedFinalBinding if combined_scope is not None else AppOwnedFinalBinding
+    binding = binding_type(manifest.digest(),authority.receipt.receipt_sha256,authority.intake_store_id,
         canonical_sha256(part),proof,claim.authority_sha256,candidate_id,baseline_id,final_packet.digest(),
-        canonical_sha256(final_choice),final_relay.digest(),authority.model,authority.effort)
+        canonical_sha256(final_choice),final_relay.digest(),authority.model,authority.effort,
+        **({"derivation_sha256":manifest.combined_derivation.derivation_sha256} if combined_scope is not None else {}))
     session.check_cancel()
     publish("holdout","running")
     final = evaluator.final(claim,binding=binding,prefinal_relay=final_relay)

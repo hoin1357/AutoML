@@ -26,6 +26,7 @@ type Result = {status?:string, primary_metric?:string, score?:number, baseline_s
 type Stage = {status:string, evaluation_status?:string, turns?:number, screen_attempts?:number, candidate_attempts?:number}
 export type AssessmentCard = {generation:string,turn:number,card_sha256:string,kind:'scope_offer'|'question',text:string}
 export type Project = Summary & {
+  assessment_source_kind?:'combined-source-derived'|'separate-publisher-holdout', assessment_source_rows?:{full:number,development:number,outer_holdout:number},
   assessment_mode?:boolean, assessment_card?:AssessmentCard|null, assessment_verified?:boolean, fixture_only?:boolean, synthetic?:boolean, official_evaluation?:boolean, fixture_prediction_available?:boolean, assessment_prediction_available?:boolean, assessment_result?:{metric_id:string,rows:number,score:number,baseline_score?:number|null,passed:boolean}, report_formats?:string[],
   // Only projects created by the previous local XGBoost workflow use these fields.
   large?:boolean, stage_message?:string, advice?:string,

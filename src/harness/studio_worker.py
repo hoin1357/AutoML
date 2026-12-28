@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -442,7 +443,8 @@ class _AssessmentSession(_Session):
         _Session.__init__(self, project, {**meta, "max_tokens": None}, transport, state, allow_brief_effort=False)
         self.deadline = monotonic() + min(self.transport.remaining_seconds, meta["max_seconds"])
         self.publish(provider_verified=False, usage_missing=True, usage_accounting="unknown",
-                     unknown_usage_calls=0, total_tokens=None, known_provider_tokens=0,
+                     unknown_usage_calls=meta.get("combined_admission_calls", 0),
+                     llm_calls=meta.get("combined_admission_calls", 0), total_tokens=None, known_provider_tokens=0,
                      provider_cost=None, assessment_calls_remaining=transport.remaining_calls)
 
     def remaining(self):
@@ -490,7 +492,7 @@ class _AssessmentSession(_Session):
         # Direct prospective split/Search/model-choice calls use the same
         # mailbox and share its finite reservation count. remaining_calls can
         # become zero on expiry/error, so never infer call count from it.
-        calls = self.transport._calls
+        calls = self.meta.get("combined_admission_calls", 0) + self.transport._calls
         self.publish(llm_calls=calls, unknown_usage_calls=calls, usage_missing=True,
             usage_accounting="unknown", total_tokens=None, known_provider_tokens=0,
             provider_cost=None, assessment_calls_remaining=self.transport.remaining_calls, **changes)
@@ -715,7 +717,7 @@ def _record_assessment_failure(project, receipt):
         stream.flush()
         os.fsync(stream.fileno())
 
-def run_assessment_studio_worker(project, claim, generation, *, run_assessment):
+def run_assessment_studio_worker(project, claim, generation, *, run_assessment, deadline_monotonic=None):
     """Host-only worker entrypoint for the actual assessment app pipeline.
 
     The launcher must already have bound this child to the durable generation
@@ -725,6 +727,7 @@ def run_assessment_studio_worker(project, claim, generation, *, run_assessment):
     """
     from . import studio_lifecycle as lifecycle, studio
     from .assessment_host import ClaimedAssessmentHost
+    from .combined_assessment_authority import CombinedAssessmentHostAuthority
     from ._artifact_io import read_artifact_bytes, sha256, require_plain
     from .broker.dot_assessment_transport import DotAssessmentResearchTransport
 
@@ -750,9 +753,20 @@ def run_assessment_studio_worker(project, claim, generation, *, run_assessment):
             raise ValueError("Assessment launch differs from host claim.")
         # Validate committed metadata only. The actual holdout body remains
         # restricted to the evaluator, not read by this worker bootstrap.
-        claim.intake_ledger.verify_receipt(claim.authority.receipt)
+        if type(claim.authority) is CombinedAssessmentHostAuthority:
+            remaining = (deadline_monotonic - monotonic()) if type(deadline_monotonic) in (int,float) else -1
+            if (not math.isfinite(remaining) or not 0 < remaining <= claim.authority.max_seconds
+                    or meta.get("combined_admission_calls") != claim.authority.admission_calls
+                    or meta.get("combined_total_calls") != claim.authority.planning.max_calls
+                    or meta.get("combined_total_seconds") != claim.authority.planning.max_seconds):
+                raise ValueError("Combined worker does not bind original research budget and live deadline.")
+        elif deadline_monotonic is not None or any(key in meta for key in (
+                "combined_admission_calls", "combined_total_calls", "combined_total_seconds")):
+            raise ValueError("Separated assessment cannot use combined admission budget.")
+        claim.verify_source()
         transport = DotAssessmentResearchTransport(project / "dot-assessment-mailbox",
-            **claim.research_settings(), cancelled=lambda: (project / "cancel").exists())
+            **claim.research_settings(), cancelled=lambda: (project / "cancel").exists(),
+            deadline_monotonic=deadline_monotonic)
         state.update(tokens=0, messages=[], waited_seconds=0, started=time(), ended=None, error="")
         session = _AssessmentSession(project, meta, transport, state)
         session.check_cancel()
@@ -795,13 +809,13 @@ def run_assessment_studio_worker(project, claim, generation, *, run_assessment):
     return 0 if state["status"] == "completed" else 1
 
 
-def _assessment_child(project, claim, generation, run_assessment, released):
+def _assessment_child(project, claim, generation, run_assessment, released, deadline_monotonic=None):
     # Multiprocessing's private parent pipe passes only trusted host objects.
     # No arguments/environment/browser JSON carry a private claim or receipt.
     if not released.wait(timeout=30):
         raise SystemExit(1)
     raise SystemExit(run_assessment_studio_worker(project, claim, generation,
-                                                  run_assessment=run_assessment))
+                                                  run_assessment=run_assessment, deadline_monotonic=deadline_monotonic))
 
 
 class _AssessmentProcess:
@@ -816,7 +830,7 @@ class _AssessmentProcess:
         return self._process.exitcode
 
 
-def assessment_launcher(run_assessment):
+def assessment_launcher(run_assessment, *, deadline_monotonic=None):
     """Factory for Studio's trusted host launcher, using a fresh child.
 
     run_assessment must be trusted, importable host app code (or a trusted
@@ -833,7 +847,7 @@ def assessment_launcher(run_assessment):
         ctx = get_context("spawn")
         released = ctx.Event()
         process = ctx.Process(target=_assessment_child,
-            args=(project, claim, generation, run_assessment, released))
+            args=(project, claim, generation, run_assessment, released, deadline_monotonic))
         process.start()
         try:
             lifecycle.register(project, process.pid, generation, assessment=True)

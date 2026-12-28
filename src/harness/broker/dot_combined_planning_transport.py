@@ -140,6 +140,11 @@ class DotCombinedPlanningTransport:
         return max(0, self._max_calls - self._calls)
 
     @property
+    def deadline_monotonic(self):
+        """Private original live deadline; never reset at downstream handoff."""
+        return self._deadline
+
+    @property
     def remaining_seconds(self):
         return max(0., self._deadline - monotonic())
 

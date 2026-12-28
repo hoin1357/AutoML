@@ -12,6 +12,8 @@ from __future__ import annotations
 
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
+import csv
+import io
 import json
 import math
 import os
@@ -20,6 +22,7 @@ import re
 import secrets
 import sqlite3
 import stat
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from ._artifact_io import require_plain, sha256
@@ -28,6 +31,9 @@ from .contracts.common import Contract, SHA256, canonical_sha256
 from .evaluator_reservation import CustodyContext, CustodyLedger
 from .model_lab.declarative_limits import MAX_DATA_BYTES, validate_csv_bounds
 from .source_intake_reservation import ApprovedSource, SourceIntakeLedger, SourceIntakeReceipt
+
+if TYPE_CHECKING:
+    from .combined_assessment_authority import CombinedAssessmentHostAuthority
 
 _SCHEMA = "prospective-assessment-host.v1"
 _MAX_UPLOAD_BYTES = 70_000_000
@@ -124,6 +130,11 @@ class AssessmentHostAuthority:
     def authority_sha256(self):
         return canonical_sha256({"schema_version": _SCHEMA, **asdict(self)})
 
+    @property
+    def holdout_sha256(self):
+        # Accessor only; preserve the exact v1 serialized fields and digest.
+        return self.receipt.normalized_sha256
+
 
 @dataclass(frozen=True, repr=False)
 class ClaimedAssessmentHost:
@@ -131,7 +142,7 @@ class ClaimedAssessmentHost:
 
     handle: str
     claim_id: str
-    authority: AssessmentHostAuthority
+    authority: AssessmentHostAuthority | CombinedAssessmentHostAuthority
     intake_ledger: SourceIntakeLedger
     confirmation_ledger: CustodyLedger
     custody: CustodyContext
@@ -148,12 +159,16 @@ class ClaimedAssessmentHost:
                 "max_seconds": a.max_seconds, "max_response_bytes": a.max_response_bytes,
                 "assessment_authority_sha256": self.authority_sha256}
 
+    def verify_source(self):
+        """Check the committed source metadata, never grant source access."""
+        return _verify_authority_receipt(self.authority, self.intake_ledger)
+
 
 @dataclass(frozen=True, repr=False)
 class AssessmentPublicationIdentity:
     """Read-only host metadata after a claim, never a fresh launch ticket."""
 
-    authority: AssessmentHostAuthority
+    authority: AssessmentHostAuthority | CombinedAssessmentHostAuthority
     claim_id: str
 
 
@@ -176,6 +191,36 @@ def _authority_from_json(encoded):
     if _authority_json(authority) != encoded:
         raise ValueError("Stored assessment authority is not its exact canonical record.")
     return authority
+
+
+def _registry_authority_from_json(encoded):
+    """Explicit v1/v2 dispatch; do not reinterpret v1 canonical records."""
+    from . import _llm_json
+    from .combined_assessment_authority import combined_authority_from_json, _MAX_AUTHORITY_BYTES
+
+    if type(encoded) is not str or not 0 < len(encoded.encode("utf-8")) <= _MAX_AUTHORITY_BYTES:
+        raise ValueError("Invalid bounded stored assessment authority.")
+    doc = _llm_json.loads(encoded)
+    if type(doc) is not dict:
+        raise ValueError("Invalid stored assessment authority.")
+    if "schema_version" in doc:
+        return combined_authority_from_json(encoded)
+    return _authority_from_json(encoded)
+
+
+def _verify_authority_receipt(authority, intake):
+    from .combined_assessment_authority import CombinedAssessmentHostAuthority
+
+    if (type(authority) not in (AssessmentHostAuthority, CombinedAssessmentHostAuthority)
+            or type(intake) is not SourceIntakeLedger or authority.intake_store_id != intake.store_id):
+        raise ValueError("Authority differs from its existing pinned source-intake store.")
+    if type(authority) is CombinedAssessmentHostAuthority:
+        proof = intake.verify_combined_receipt(authority.receipt)
+    else:
+        proof = intake.verify_receipt(authority.receipt)
+    if proof != authority.receipt.receipt_sha256:
+        raise ValueError("Could not verify committed source intake receipt.")
+    return proof
 
 
 def _read_bytes_digest(value, limit):
@@ -277,24 +322,55 @@ class AssessmentHostRegistry:
             yield db
 
     def _current(self, authority):
+        """Fresh metadata check, not a scoring reservation."""
         self._verify_store_identities()
         if ((authority.intake_store_id, authority.confirmation_store_id, authority.final_store_id)
                 != tuple(ledger.store_id for ledger in self._ledgers())):
             raise ValueError("Authority differs from its existing pinned stores.")
-        self._intake.verify_receipt(authority.receipt)
-        # No fabricated evaluation binding: just fail closed on an existing
-        # source family/alias/content claim in either trusted evaluator ledger.
+        _verify_authority_receipt(authority, self._intake)
+        for ledger in (self._confirmation, self._final):
+            with ledger._transaction(False) as db:
+                self._no_existing_evaluation(authority,db)
+
+    @staticmethod
+    def _no_existing_evaluation(authority, db):
+        """Check existing evaluator lineage claims in a supplied transaction."""
+        from .combined_assessment_authority import CombinedAssessmentHostAuthority
+
         source = authority.receipt.source
         keys = {"id:" + key for key in (source.family, *source.aliases)}
         keys.update("content:" + digest for digest in (
-            authority.receipt.normalized_sha256, *authority.holdout_alias_digests))
+            authority.holdout_sha256, *authority.holdout_alias_digests))
+        if type(authority) is CombinedAssessmentHostAuthority:
+            # Combined DEV must also be fresh relative to prior *evaluation*
+            # identities, even though it must not appear in held aliases.
+            keys.update("content:" + digest for digest in (
+                authority.receipt.raw_sha256, authority.receipt.normalized_sha256,
+                authority.development_sha256))
         keys = tuple(sorted(keys))
-        for ledger in (self._confirmation, self._final):
-            with ledger._transaction(False) as db:
-                if (db.execute("SELECT 1 FROM attempts WHERE family=?", (source.family,)).fetchone()
-                        or db.execute(f"SELECT 1 FROM aliases WHERE key IN ({','.join('?' for _ in keys)})",
-                                      keys).fetchone()):
-                    raise ValueError("Existing evaluation claim prevents fresh prospective launch.")
+        if (db.execute("SELECT 1 FROM attempts WHERE family=?", (source.family,)).fetchone()
+                or db.execute(f"SELECT 1 FROM aliases WHERE key IN ({','.join('?' for _ in keys)})",
+                              keys).fetchone()):
+            raise ValueError("Existing evaluation claim prevents fresh prospective launch.")
+
+    @contextmanager
+    def _combined_fresh_locks(self, authority):
+        """Serialize freshness checks with live evaluator reservations.
+
+        The caller already holds the host registry's BEGIN IMMEDIATE lock.
+        Verify the immutable committed intake metadata first (release the
+        intake transaction), then acquire Confirmation and Final in that
+        order. Neither ledger is modified or given a scoring reservation.
+        The host metadata mutation must commit *inside* this context.
+        Existing evaluator paths don't hold a ledger lock while obtaining a
+        registry claim; preserving this order avoids lock inversion.
+        """
+        self._verify_claimed_source(authority)
+        with self._confirmation._transaction(True) as confirmation:
+            with self._final._transaction(True) as final:
+                self._no_existing_evaluation(authority, confirmation)
+                self._no_existing_evaluation(authority, final)
+                yield
 
     @staticmethod
     def _project(handle, status, authority):
@@ -311,7 +387,7 @@ class AssessmentHostRegistry:
                             FROM authorities WHERE handle=?""", (_hex(handle, 64),)).fetchone()
         if row is None:
             raise ValueError("No matching prospective launch handle.")
-        authority = _authority_from_json(row[4])
+        authority = _registry_authority_from_json(row[4])
         if (row[:4] != (authority.draft_id, authority.project_id, authority.receipt.receipt_sha256,
                        authority.authority_sha256) or row[5] not in {"registered", "claimed"}
                 or (row[6] is not None) != (row[5] == "claimed")):
@@ -342,6 +418,8 @@ class AssessmentHostRegistry:
             if db.execute("""SELECT 1 FROM authorities WHERE draft_id IN (?,?) OR project_id IN (?,?)""",
                           (draft_id, project_id, draft_id, project_id)).fetchone():
                 raise ValueError("Draft or project already has prospective authority.")
+            from .combined_assessment_authority import _reject_registry_source_overlap
+            _reject_registry_source_overlap(db, authority)
             try:
                 db.execute("INSERT INTO authorities VALUES (?,?,?,?,?,?,'registered',NULL)",
                            (handle, draft_id, project_id, receipt.receipt_sha256,
@@ -351,6 +429,55 @@ class AssessmentHostRegistry:
         with self._transaction(False) as db:
             if self._lookup(db, handle) != (authority, "registered", None):
                 raise ValueError("Could not verify the committed prospective authority.")
+        return self._project(handle, "registered", authority)
+
+    def register_combined(self, authority, *, expected_authority_sha256,
+                          expected_planning_authority_sha256, descriptor, accepted_goal,
+                          previous_validation_error, request_json, response_json, diagnostic_json,
+                          observed_admission_calls, observed_admission_elapsed_seconds):
+        """Trusted host registration of one exact pre-body combined plan.
+
+        A caller must supply the full verified relay evidence, exact source
+        commitment and externally pinned approvals. Parsing a v2 record or
+        constructing a scope lock never grants a launch on its own.
+        """
+        from .combined_assessment_authority import (
+            _verify_combined_admission, _reject_registry_source_overlap,
+            combined_authority_from_json, combined_authority_json,
+        )
+        _verify_combined_admission(authority, expected_authority_sha256=expected_authority_sha256,
+            expected_planning_authority_sha256=expected_planning_authority_sha256, descriptor=descriptor,
+            accepted_goal=accepted_goal, previous_validation_error=previous_validation_error,
+            request_json=request_json,response_json=response_json,diagnostic_json=diagnostic_json,
+            observed_admission_calls=observed_admission_calls,
+            observed_admission_elapsed_seconds=observed_admission_elapsed_seconds)
+        encoded = combined_authority_json(authority)
+        authority = combined_authority_from_json(encoded)
+        if authority.authority_sha256 != _digest(expected_authority_sha256):
+            raise ValueError("Combined authority changed after evidence verification.")
+        handle = secrets.token_hex(32)
+        with self._transaction(True) as db:
+            with self._combined_fresh_locks(authority):
+                if db.execute("""SELECT 1 FROM authorities
+                                 WHERE draft_id IN (?,?) OR project_id IN (?,?) OR source_receipt=?""",
+                              (authority.draft_id, authority.project_id, authority.draft_id,
+                               authority.project_id, authority.receipt.receipt_sha256)).fetchone():
+                    raise ValueError("Combined source or project already has prospective authority.")
+                _reject_registry_source_overlap(db, authority)
+                try:
+                    db.execute("INSERT INTO authorities VALUES (?,?,?,?,?,?,'registered',NULL)",
+                               (handle, authority.draft_id, authority.project_id,authority.receipt.receipt_sha256,
+                                authority.authority_sha256, encoded))
+                except sqlite3.IntegrityError:
+                    raise ValueError("Combined source or launch identity already has prospective authority.") from None
+                # Commit before the evaluator metadata locks are released.
+                # An uncertain committed row must not produce a handle or
+                # permit a second registration.
+                db.commit()
+        with self._transaction(False) as db:
+            if self._lookup(db, handle) != (authority, "registered", None):
+                raise ValueError("Could not verify the committed combined authority.")
+            self._current(authority)
         return self._project(handle, "registered", authority)
 
     def public_status(self, handle):
@@ -366,7 +493,7 @@ class AssessmentHostRegistry:
         if ((authority.intake_store_id, authority.confirmation_store_id, authority.final_store_id)
                 != tuple(ledger.store_id for ledger in self._ledgers())):
             raise ValueError("Claimed authority differs from its pinned existing stores.")
-        self._intake.verify_receipt(authority.receipt)
+        return _verify_authority_receipt(authority, self._intake)
 
     def verify_claim(self, handle, claim_id, authority_sha256):
         """Verify exact consumed authority, with no launch/retry permission."""
@@ -407,6 +534,8 @@ class AssessmentHostRegistry:
         development = upload_bytes if development_bytes is None else development_bytes
         development_sha = _read_bytes_digest(development, MAX_DATA_BYTES)
         claim_id = uuid4().hex
+        from .combined_assessment_authority import CombinedAssessmentHostAuthority, _reject_registry_source_overlap
+
         with self._transaction(True) as db:
             authority, status, _ = self._lookup(db, handle)
             if status != "registered":
@@ -415,11 +544,29 @@ class AssessmentHostRegistry:
                     authority.development_sha256, authority.approved_scope_sha256) != (
                     draft_id, project_id, upload_sha, development_sha, approved_scope_sha256):
                 raise ValueError("Launch differs from the exact authorized draft, project, bytes or scope.")
-            self._current(authority)
-            # Only parse the exact registered development side, never an unmatched
-            # body. Reject resource overflow before consuming the one-shot launch.
-            validate_csv_bounds(development, skip_blank_rows=True)
-            db.execute("UPDATE authorities SET status='claimed',claim_id=? WHERE handle=?", (claim_id, handle))
+            if type(authority) is CombinedAssessmentHostAuthority:
+                # The derived DEV snapshot has one exact canonical CSV
+                # population and column order; no upload-side reserialization
+                # or alternate training/final slice can spend its handle.
+                if (upload_bytes != development
+                        or validate_csv_bounds(development, max_header_chars=256)
+                            != authority.receipt.derivation.development_rows):
+                    raise ValueError("Combined development snapshot differs from its exact derived membership.")
+                with io.TextIOWrapper(io.BytesIO(development), encoding="utf-8-sig", newline="") as stream:
+                    header = next(csv.reader(stream, strict=True), [])
+                if header != [column.name for column in authority.scope_lock.descriptor.columns]:
+                    raise ValueError("Combined development header differs from the exact reviewed descriptor.")
+                with self._combined_fresh_locks(authority):
+                    _reject_registry_source_overlap(db, authority, exclude_handle=handle)
+                    db.execute("UPDATE authorities SET status='claimed',claim_id=? WHERE handle=?", (claim_id, handle))
+                    db.commit()
+            else:
+                self._current(authority)
+                # Only parse the exact registered development side, never an unmatched
+                # body. Reject resource overflow before consuming the one-shot launch.
+                validate_csv_bounds(development, skip_blank_rows=True)
+                _reject_registry_source_overlap(db, authority, exclude_handle=handle)
+                db.execute("UPDATE authorities SET status='claimed',claim_id=? WHERE handle=?", (claim_id, handle))
         with self._transaction(False) as db:
             if self._lookup(db, handle) != (authority, "claimed", claim_id):
                 raise ValueError("Could not verify the consumed prospective launch handle.")

@@ -52,7 +52,7 @@ class DotAssessmentResearchTransport:
 
     def __init__(self, mailbox: Path, *, model: str, reasoning_effort: str,
                  assessment_authority_sha256: str, max_calls: int, max_seconds: float,
-                 max_response_bytes: int, cancelled=None):
+                 max_response_bytes: int, cancelled=None, deadline_monotonic: float | None = None):
         if (type(model) is not str or model.lower().startswith("sk-") or model.lower() == "codex-default"
                 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", model)
                 or type(reasoning_effort) is not str or reasoning_effort not in CODEX_EFFORTS
@@ -62,7 +62,9 @@ class DotAssessmentResearchTransport:
         if (type(max_calls) is not int or not 1 <= max_calls <= 24
                 or type(max_response_bytes) is not int or not 1024 <= max_response_bytes <= _MAX_RESPONSE_BYTES
                 or type(max_seconds) not in (int, float) or not 0 < max_seconds <= 1800 or not math.isfinite(max_seconds)
-                or (cancelled is not None and not callable(cancelled))):
+                or (cancelled is not None and not callable(cancelled))
+                or (deadline_monotonic is not None and (type(deadline_monotonic) not in (int,float)
+                    or not math.isfinite(deadline_monotonic) or deadline_monotonic <= monotonic()))):
             raise ValueError("Require finite assessment research call/time/response limits.")
         self._mailbox = Path(mailbox)
         self._mailbox.mkdir(mode=0o700, exist_ok=False)
@@ -70,6 +72,8 @@ class DotAssessmentResearchTransport:
         self._authority = assessment_authority_sha256
         self._max_calls, self._max_seconds, self._max_response_bytes = max_calls, max_seconds, max_response_bytes
         self._deadline = monotonic() + max_seconds
+        if deadline_monotonic is not None:
+            self._deadline = min(self._deadline, deadline_monotonic)
         self._calls, self._terminal = 0, False
         self._split_plan_rejection = None
         self._lock, self._cancelled = Lock(), cancelled
