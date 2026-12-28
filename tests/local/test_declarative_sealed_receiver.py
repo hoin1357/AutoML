@@ -388,3 +388,102 @@ def test_failure_or_uncertain_publication_never_reopens(tmp_path, monkeypatch, d
     monkeypatch.setattr(vault, "open_committed_source", _fail)
     with pytest.raises(ValueError, match="already spent"):
         receiver.evaluate_sealed_fixture_final(**kwargs)
+
+
+@pytest.mark.parametrize("stage,code,ledger_status", [
+    ("sealed_read","final_sealed_read_failed","closed_without_result"),
+    ("vault_open","final_vault_open_failed","closed_without_result"),
+    ("source_binding","final_source_binding_mismatch","closed_without_result"),
+    ("overlap","final_source_overlap","closed_without_result"),
+    ("schema","final_source_schema_invalid","closed_without_result"),
+    ("feature_prep","final_feature_preparation_failed","closed_without_result"),
+    ("candidate","final_candidate_inference_failed","closed_without_result"),
+    ("baseline","final_baseline_inference_failed","closed_without_result"),
+    ("metric","final_metric_failed","closed_without_result"),
+    ("assembly","final_result_assembly_failed","closed_without_result"),
+    ("storage","final_result_storage_failed","reserved"),
+    ("commit","final_result_commit_unconfirmed","reserved"),
+])
+def test_allowlisted_final_stage_diagnostic_is_private_one_shot(tmp_path, monkeypatch, stage, code, ledger_status):
+    from harness.evaluator_failure import FinalEvaluationFailure
+    kwargs, final, _, _ = _case(tmp_path, monkeypatch, overlap="id" if stage=="overlap" else None)
+    reservation = kwargs["binding"].frozen(kwargs["manifest"])
+    private_text = "INVENTED_PRIVATE_LABEL_529 /private/example/held.csv"
+    def bad(*a, **k):
+        assert final.state(reservation) == LedgerState("reserved")
+        raise ValueError(private_text)
+    if stage == "sealed_read":
+        original = judge._read_body
+        def read(path, limit):
+            if path == kwargs["sealed_path"]: bad()
+            return original(path, limit)
+        monkeypatch.setattr(judge, "_read_body", read)
+    elif stage == "vault_open":
+        monkeypatch.setattr(vault, "open_committed_source", bad)
+    elif stage == "source_binding":
+        monkeypatch.setattr(vault, "open_committed_source", lambda **k: b"wrong invented bytes")
+    elif stage == "schema":
+        monkeypatch.setattr(receiver, "prepare_frame", bad)
+    elif stage == "feature_prep":
+        monkeypatch.setattr(receiver, "_numeric", bad)
+    elif stage == "candidate":
+        monkeypatch.setattr(receiver, "predict_frozen", bad)
+    elif stage == "baseline":
+        monkeypatch.setattr(receiver, "predict_target_baseline", bad)
+    elif stage == "metric":
+        monkeypatch.setattr(receiver, "score_objective", bad)
+    elif stage == "assembly":
+        monkeypatch.setattr(receiver, "_assemble_final_result", bad)
+    elif stage == "storage":
+        original = judge._durable_result
+        def storage(path, payload):
+            if path == kwargs["result_path"]: bad()
+            return original(path,payload)
+        monkeypatch.setattr(judge,"_durable_result",storage)
+    elif stage == "commit":
+        original = CustodyLedger.finish
+        def finish(self, binding, attempt, **options):
+            if self.store_id == final.store_id and options.get("result_sha256"): bad()
+            return original(self,binding,attempt,**options)
+        monkeypatch.setattr(CustodyLedger,"finish",finish)
+    with pytest.raises(FinalEvaluationFailure) as caught:
+        receiver.evaluate_sealed_fixture_final(**kwargs)
+    error = caught.value
+    assert error.error_code == code and error.ledger_status == ledger_status and error.failure_receipt_recorded
+    assert final.state(reservation).status == ledger_status
+    path = kwargs["result_path"].with_name(kwargs["result_path"].stem+".failure.json")
+    raw = path.read_bytes()
+    doc = json.loads(raw)
+    assert doc == {"schema_version":"sealed-final-failure.v1","phase":"holdout","error_code":code,
+        "ledger_status":ledger_status,"retry_permitted":False,"fixture_only":True,"score_committed":False,
+        "final_binding_sha256":kwargs["binding"].digest(),
+        "custody_binding_sha256":kwargs["custody"].binding_sha256(reservation)}
+    assert private_text not in raw.decode() and private_text not in str(error)
+    assert os.stat(path).st_mode & 0o077 == 0
+    assert kwargs["result_path"].exists() is (stage=="commit")
+    monkeypatch.setattr(vault,"open_committed_source",_fail)
+    with pytest.raises(ValueError,match="already spent|Result path already exists"):
+        receiver.evaluate_sealed_fixture_final(**kwargs)
+    assert path.read_bytes()==raw
+
+
+def test_post_commit_error_records_committed_but_does_not_reopen(tmp_path, monkeypatch):
+    from harness.evaluator_failure import FinalEvaluationFailure
+    kwargs, final, _, _ = _case(tmp_path, monkeypatch)
+    reservation = kwargs["binding"].frozen(kwargs["manifest"])
+    original = CustodyLedger.finish
+
+    def finish(self,binding,attempt,**options):
+        result = original(self,binding,attempt,**options)
+        if self.store_id==final.store_id and options.get("result_sha256"):
+            raise OSError("invented lost commit response")
+        return result
+
+    monkeypatch.setattr(CustodyLedger,"finish",finish)
+    with pytest.raises(FinalEvaluationFailure) as caught:
+        receiver.evaluate_sealed_fixture_final(**kwargs)
+    assert caught.value.error_code=="final_result_commit_unconfirmed"
+    assert caught.value.ledger_status=="committed"
+    assert final.state(reservation)==LedgerState("committed",sha256(kwargs["result_path"].read_bytes()))
+    failure=json.loads(kwargs["result_path"].with_name(kwargs["result_path"].stem+".failure.json").read_bytes())
+    assert failure["score_committed"] is True and failure["retry_permitted"] is False

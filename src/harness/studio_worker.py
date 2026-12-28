@@ -531,6 +531,7 @@ _ASSESSMENT_FAILURE_STAGES = frozenset({
 # Class labels are fixed technical names. Unknown/custom exception names can
 # themselves contain data, so they do not become free-text diagnostics.
 _ASSESSMENT_FAILURE_KINDS = frozenset({
+    "EvaluatorProcessFailure",
     "_Stopped", "_BudgetExhausted", "ValueError", "TypeError", "KeyError", "IndexError",
     "AttributeError", "RuntimeError", "AssertionError", "MemoryError", "OverflowError",
     "ZeroDivisionError", "ArithmeticError", "ImportError", "ModuleNotFoundError", "NotImplementedError",
@@ -555,7 +556,13 @@ def public_assessment_failure(diagnostic):
     if (type(stage) is not str or stage not in _ASSESSMENT_FAILURE_STAGES
             or type(kind) is not str or kind not in _ASSESSMENT_FAILURE_KINDS):
         return None
-    return {"stage": stage, "kind": kind}
+    projected = {"stage": stage, "kind": kind}
+    if kind == "EvaluatorProcessFailure":
+        from .evaluator_failure import EVALUATOR_ERROR_CODES
+        code = diagnostic.get("error_code")
+        if type(code) is str and code in EVALUATOR_ERROR_CODES:
+            projected["error_code"] = code
+    return projected
 
 
 def _assessment_failure_receipt(error, *, generation, stage, stage_state, terminal):
@@ -594,11 +601,19 @@ def _assessment_failure_receipt(error, *, generation, stage, stage_state, termin
             pass  # non-harness frame or malformed code path; do not export it
         current = current.tb_next
     kind = type(error).__name__
-    return {"schema_version": "assessment-technical-failure.v1", "generation": generation,
+    receipt = {"schema_version": "assessment-technical-failure.v1", "generation": generation,
             "stage": stage if type(stage) is str and stage in _ASSESSMENT_FAILURE_STAGES else "unknown",
             "stage_state": stage_state if type(stage_state) is str and stage_state in _ASSESSMENT_STAGE_STATES else "unknown",
             "kind": kind if kind in _ASSESSMENT_FAILURE_KINDS else "UnexpectedException",
             "status": terminal, "frames": frames}
+    from .evaluator_failure import EvaluatorProcessFailure, EVALUATOR_ERROR_CODES, LEDGER_STATES
+    if (type(error) is EvaluatorProcessFailure and type(error.error_code) is str
+            and error.error_code in EVALUATOR_ERROR_CODES):
+        receipt["error_code"] = error.error_code
+        receipt["evaluator_ledger_status"] = (error.ledger_status if type(error.ledger_status) is str
+            and error.ledger_status in LEDGER_STATES else "unknown")
+        receipt["evaluator_failure_receipt_recorded"] = error.failure_receipt_recorded is True
+    return receipt
 
 
 def _record_assessment_failure(project, receipt):
@@ -679,8 +694,10 @@ def run_assessment_studio_worker(project, claim, generation, *, run_assessment):
             recorded = True
         except (OSError, ValueError, TypeError):
             pass  # a diagnostic write cannot replace the original failure
-        state.update(status=terminal, diagnostic={"stage": receipt["stage"], "kind": receipt["kind"],
-                                                 "receipt_recorded": recorded})
+        diagnostic = {"stage": receipt["stage"], "kind": receipt["kind"], "receipt_recorded": recorded}
+        if "error_code" in receipt:
+            diagnostic["error_code"] = receipt["error_code"]
+        state.update(status=terminal, diagnostic=diagnostic)
     if session is not None:
         session.sync_usage()
     state.update(ended=time(), offer=False, assessment_card_sha256=None)

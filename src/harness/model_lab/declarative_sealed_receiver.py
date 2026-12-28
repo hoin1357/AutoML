@@ -29,7 +29,8 @@ from harness.broker.transport import wire_schema_json
 from harness.contracts.common import canonical_sha256
 from harness.evaluator_reservation import CustodyContext, FrozenEvaluation, LedgerState
 from harness.source_intake_reservation import SourceIntakeLedger, SourceIntakeReceipt
-from harness._pipeline_partition import _validate_deferred_external
+from harness._pipeline_partition import PartitionOverlapError, _validate_deferred_external
+from harness.evaluator_failure import FinalStageFailure, FinalEvaluationFailure
 from . import declarative_judge as judge, declarative_source_vault as vault
 from .declarative_dev import MAX_DATA_BYTES, _numeric
 from .declarative_final_choice import build_final_choice, decode_assessment_choice
@@ -300,32 +301,82 @@ def _verify_intake(manifest, binding, custody, confirmation_ledger, intake_ledge
         raise ValueError("Could not verify committed source intake custody.")
 
 
-def _score(raw, *, development_csv, recipe, info, objective, model_bytes, manifest, baseline_bytes):
-    if sha256(raw) != manifest.holdout_sha256:
-        raise ValueError("Opened input differs from the exact normalized source digest.")
-    _, records = _read_csv(raw)
-    # Compare ALL admitted publisher TRAIN rows (including Confirmation), not
-    # just the fitted Search population. Stock raw overlap rules are reused;
-    # no unsupported overlap transformation or source-specific exception.
-    _validate_deferred_external(development_csv, raw, recipe)
-    frame = prepare_frame(raw, recipe, holdout=True)
-    if len(frame) != len(records):
-        raise ValueError("Evaluation row population changed.")
-    numeric = _numeric(frame, info["feature_cols"])
-    feature_csv = pd.DataFrame(numeric, columns=info["feature_cols"]).to_csv(index=False).encode()
-    prediction = predict_frozen(model_bytes, manifest.model_sha256, manifest.binding, feature_csv)
-    score = score_objective(recipe.task, objective, frame[recipe.target_col], prediction, classes=recipe.classes)
+def _stage(code, function, *args, **kwargs):
+    try:
+        return function(*args, **kwargs)
+    except Exception:
+        # No third-party exception text escapes an evaluator stage.
+        raise FinalStageFailure(code) from None
+
+
+def _checked_metric(function, *args, **kwargs):
+    score = function(*args, **kwargs)
     if score is None or not math.isfinite(float(score)):
         raise ValueError("Registered evaluation metric is undefined.")
+    return float(score)
+
+
+def _score(raw, *, development_csv, recipe, info, objective, model_bytes, manifest, baseline_bytes):
+    if type(raw) is not bytes or sha256(raw) != manifest.holdout_sha256:
+        raise FinalStageFailure("final_source_binding_mismatch")
+    _, records = _stage("final_source_schema_invalid", _read_csv, raw)
+    # Compare ALL admitted TRAIN rows (including Confirmation). Preserve the
+    # exact stock gates; only the exception class identifies overlap.
+    try:
+        _validate_deferred_external(development_csv, raw, recipe)
+    except PartitionOverlapError:
+        raise FinalStageFailure("final_source_overlap") from None
+    except Exception:
+        raise FinalStageFailure("final_source_schema_invalid") from None
+    frame = _stage("final_source_schema_invalid", prepare_frame, raw, recipe, holdout=True)
+    if len(frame) != len(records):
+        raise FinalStageFailure("final_source_schema_invalid")
+    labels = _stage("final_source_schema_invalid", lambda: frame[recipe.target_col])
+    numeric = _stage("final_feature_preparation_failed", _numeric, frame, info["feature_cols"])
+    feature_csv = _stage("final_feature_preparation_failed",
+        lambda: pd.DataFrame(numeric, columns=info["feature_cols"]).to_csv(index=False).encode())
+    prediction = _stage("final_candidate_inference_failed", predict_frozen,
+        model_bytes, manifest.model_sha256, manifest.binding, feature_csv)
+    score = _stage("final_metric_failed", _checked_metric, score_objective,
+        recipe.task, objective, labels, prediction, classes=recipe.classes)
     baseline_score = None
     if baseline_bytes is not None:
-        rule = predict_target_baseline(baseline_bytes, manifest.baseline_sha256, manifest.binding,
+        rule = _stage("final_baseline_inference_failed", predict_target_baseline,
+            baseline_bytes, manifest.baseline_sha256, manifest.binding,
             manifest.baseline_rule_id, manifest.baseline_decision_sha256, len(frame))
-        baseline_score = score_objective(recipe.task, objective, frame[recipe.target_col], rule, classes=recipe.classes)
-        if baseline_score is None or not math.isfinite(float(baseline_score)):
-            raise ValueError("Registered baseline metric is undefined.")
-        baseline_score = float(baseline_score)
-    return len(frame), float(score), baseline_score
+        baseline_score = _stage("final_metric_failed", _checked_metric, score_objective,
+            recipe.task, objective, labels, rule, classes=recipe.classes)
+    return len(frame), score, baseline_score
+
+
+def _record_final_failure(code, *, result_path, binding, manifest, custody, frozen, attempt,
+                          close_without_result):
+    """One private readback/fsync diagnostic, never a score or retry ticket."""
+    if close_without_result:
+        try:
+            custody.ledger.finish(frozen, attempt)
+        except Exception:
+            # The reserve is still spent; do not pretend close was verified.
+            pass
+    try:
+        state = custody.ledger.state(frozen)
+        status = state.status
+    except Exception:
+        status = "unknown"
+    result = {"schema_version": "sealed-final-failure.v1", "phase": "holdout",
+        "error_code": code, "ledger_status": status, "retry_permitted": False,
+        "fixture_only": manifest.fixture_only if type(manifest) is AppOwnedJudgeManifest else True,
+        "score_committed": status == "committed" if status != "unknown" else None,
+        "final_binding_sha256": binding.digest(), "custody_binding_sha256": custody.binding_sha256(frozen)}
+    recorded = False
+    try:
+        # Do not overwrite a prior diagnostic or a possible successful score.
+        judge._durable_result(result_path.with_name(result_path.stem + ".failure.json"), result)
+        recorded = True
+    except Exception:
+        pass    # the typed code survives even if diagnostic storage failed
+    raise FinalEvaluationFailure(code, status, recorded) from None
+
 
 
 def _probe_result_storage(result_path):
@@ -363,6 +414,29 @@ def _evaluate_app_owned_sealed_final(*, authority, **kwargs):
     """Private evaluator-process call; reverified registry authority required."""
     _verify_app_authority(kwargs["manifest"], authority, kwargs["intake_receipt"], binding=kwargs["binding"])
     return _evaluate_sealed_final(**kwargs, app_authority=authority)
+
+
+def _assemble_final_result(*, native, manifest, binding, custody, frozen, proof, objective,
+                           rows, score, baseline_score, absolute_passed, gain, gain_passed):
+    fixture_only = manifest.fixture_only if native else True
+    result = {"schema_version": "app-owned-sealed-final-receipt.v1" if native else _RESULT_SCHEMA,
+        "phase": "holdout", "fixture_only": fixture_only,
+        "synthetic": fixture_only, "official_evaluation": native and not fixture_only, "provider_verified": False,
+        "final_binding_sha256": binding.digest(), "frozen_manifest_sha256": manifest.digest(),
+        "model_sha256": manifest.model_sha256, "custody_binding_sha256": custody.binding_sha256(frozen),
+        "source_intake_receipt_sha256": binding.intake_receipt_sha256,
+        "confirmation_receipt_sha256": proof, "prefinal_choice_sha256": binding.prefinal_choice_sha256,
+        "metric_id": objective.metric_id, "rows": rows, "score": score,
+        "absolute_gate_passed": absolute_passed, "final_gate_passed": absolute_passed}
+    if native:
+        result.update(authority_sha256=manifest.authority_sha256, custody_mode="app_owned_process")
+    if baseline_score is not None:
+        result.update(baseline_rule_id=manifest.baseline_rule_id, baseline_sha256=manifest.baseline_sha256,
+            baseline_decision_sha256=manifest.baseline_decision_sha256, baseline_score=baseline_score,
+            baseline_gain=gain, baseline_gain_passed=gain_passed, strict_baseline_improvement=gain > 0,
+            comparative_passed=gain_passed and gain > 0,
+            final_gate_passed=absolute_passed and gain_passed and gain > 0)
+    return result
 
 
 def _evaluate_sealed_final(*, manifest, binding, approved_final_binding_sha256,
@@ -429,37 +503,40 @@ def _evaluate_sealed_final(*, manifest, binding, approved_final_binding_sha256,
     try:
         # This is the first sealed artifact-body read and the only decryption.
         # The source ledger is revalidated inside the authenticated vault.
-        encrypted = judge._read_body(sealed, _MAX_SEALED_BYTES)
-        raw = vault.open_committed_source(artifact=encrypted, key=evaluator_key,
-            intake_ledger=intake_ledger, intake_receipt=intake_receipt)
+        encrypted = _stage("final_sealed_read_failed", judge._read_body, sealed, _MAX_SEALED_BYTES)
+        raw = _stage("final_vault_open_failed", vault.open_committed_source,
+            artifact=encrypted, key=evaluator_key, intake_ledger=intake_ledger, intake_receipt=intake_receipt)
         rows, score, baseline_score = _score(raw, development_csv=development_csv, recipe=recipe,
             info=info, objective=objective, model_bytes=model_bytes, manifest=manifest, baseline_bytes=baseline_bytes)
-        absolute_passed = judge._passes(recipe, score, minimize)
+        absolute_passed = _stage("final_metric_failed", judge._passes, recipe, score, minimize)
         if baseline_score is not None:
-            gain, gain_passed = judge._gain_and_gate(recipe, objective, score, baseline_score)
-    except Exception:
-        custody.ledger.finish(frozen, attempt)  # no result; no second read, even on repair
-        raise ValueError("Sealed fixture final evaluation failed; reservation consumed.") from None
+            gain, gain_passed = _stage("final_metric_failed", judge._gain_and_gate, recipe, objective, score, baseline_score)
+    except Exception as error:
+        code = error.error_code if type(error) is FinalStageFailure else "final_scoring_failed"
+        _record_final_failure(code, result_path=result_path, binding=binding, manifest=manifest,
+            custody=custody, frozen=frozen, attempt=attempt, close_without_result=True)
 
-    fixture_only = manifest.fixture_only if native else True
-    result = {"schema_version": "app-owned-sealed-final-receipt.v1" if native else _RESULT_SCHEMA,
-        "phase": "holdout", "fixture_only": fixture_only,
-        "synthetic": fixture_only, "official_evaluation": native and not fixture_only, "provider_verified": False,
-        "final_binding_sha256": binding.digest(), "frozen_manifest_sha256": manifest.digest(),
-        "model_sha256": manifest.model_sha256, "custody_binding_sha256": custody.binding_sha256(frozen),
-        "source_intake_receipt_sha256": binding.intake_receipt_sha256,
-        "confirmation_receipt_sha256": proof, "prefinal_choice_sha256": binding.prefinal_choice_sha256,
-        "metric_id": objective.metric_id, "rows": rows, "score": score,
-        "absolute_gate_passed": absolute_passed, "final_gate_passed": absolute_passed}
-    if native:
-        result.update(authority_sha256=manifest.authority_sha256, custody_mode="app_owned_process")
-    if baseline_score is not None:
-        result.update(baseline_rule_id=manifest.baseline_rule_id, baseline_sha256=manifest.baseline_sha256,
-            baseline_decision_sha256=manifest.baseline_decision_sha256, baseline_score=baseline_score,
-            baseline_gain=gain, baseline_gain_passed=gain_passed, strict_baseline_improvement=gain > 0,
-            comparative_passed=gain_passed and gain > 0,
-            final_gate_passed=absolute_passed and gain_passed and gain > 0)
-    digest = judge._durable_result(result_path, result)
-    if custody.ledger.finish(frozen, attempt, result_sha256=digest) != LedgerState("committed", digest):
-        raise ValueError("Sealed fixture final aggregate commit could not be verified.")
+    try:
+        result = _assemble_final_result(native=native, manifest=manifest, binding=binding, custody=custody,
+            frozen=frozen, proof=proof, objective=objective, rows=rows, score=score, baseline_score=baseline_score,
+            absolute_passed=absolute_passed, gain=gain if baseline_score is not None else None,
+            gain_passed=gain_passed if baseline_score is not None else None)
+    except Exception:
+        _record_final_failure("final_result_assembly_failed", result_path=result_path, binding=binding,
+            manifest=manifest, custody=custody, frozen=frozen, attempt=attempt, close_without_result=True)
+    try:
+        digest = judge._durable_result(result_path, result)
+    except Exception:
+        # Possible partial or fully fsynced result, but never a confirmed
+        # ledger score. Keep reservation consumed/unconfirmed, not closed.
+        _record_final_failure("final_result_storage_failed", result_path=result_path, binding=binding,
+            manifest=manifest, custody=custody, frozen=frozen, attempt=attempt, close_without_result=False)
+    try:
+        if custody.ledger.finish(frozen, attempt, result_sha256=digest) != LedgerState("committed", digest):
+            raise ValueError("Final aggregate commit could not be verified.")
+    except Exception:
+        # State may prove it already committed; only keyless publication
+        # recovery is allowed, never a repeat evaluation.
+        _record_final_failure("final_result_commit_unconfirmed", result_path=result_path, binding=binding,
+            manifest=manifest, custody=custody, frozen=frozen, attempt=attempt, close_without_result=False)
     return result

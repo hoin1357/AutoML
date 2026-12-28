@@ -97,3 +97,45 @@ def test_public_technical_failure_is_allowlisted_and_does_not_copy_extra_fields(
                  {"stage":[],"kind":"ValueError"}, {"stage":"search","kind":[]}):
         view=studio._assessment_details({"assessment_mode":True},{"status":"failed","diagnostic":diag})
         assert view["assessment_failure"] is None
+
+
+def _fixture_evaluator_failure(*, project, claim, session):
+    from harness.evaluator_failure import EvaluatorProcessFailure
+    session.publish(assessment_stage="holdout",assessment_status="running")
+    raise EvaluatorProcessFailure("final","final_source_overlap","closed_without_result",True)
+
+
+def test_studio_public_failure_has_only_allowlisted_evaluator_error_code(tmp_path,monkeypatch):
+    registry,receipt,custody=_stores(tmp_path)
+    with _start_client(tmp_path,monkeypatch,registry=registry,
+                       launcher=assessment_launcher(_fixture_evaluator_failure)) as client:
+        ident,draft,staged=_draft(client,tmp_path)
+        handle=_register(registry,receipt,custody,ident,staged)
+        assert client.post("/api/projects",json=_body(ident,handle)).status_code==200
+        folder=tmp_path/"projects"/ident
+        end=time.monotonic()+15
+        while time.monotonic()<end:
+            state=json.loads((folder/"state.json").read_text())
+            if state.get("status")=="failed" and state.get("ended"):break
+            time.sleep(.05)
+        else:pytest.fail("Typed fixture failure not persisted.")
+        expected={"stage":"holdout","kind":"EvaluatorProcessFailure","error_code":"final_source_overlap"}
+        view=client.get("/api/projects/"+ident).json()
+        assert view["assessment_failure"]==expected
+        assert state["diagnostic"]=={**expected,"receipt_recorded":True}
+        private=json.loads((folder/"assessment_failure.json").read_bytes())
+        assert private["evaluator_ledger_status"]=="closed_without_result"
+        assert private["evaluator_failure_receipt_recorded"] is True
+        assert not view["report"] and not view["can_resume"]
+        assert "evaluator_ledger_status" not in view["assessment_failure"]
+
+
+def test_unrecognised_evaluator_codes_are_not_projected():
+    from harness.studio_worker import public_assessment_failure
+    from harness.evaluator_failure import EvaluatorProcessFailure
+    diag={"stage":"holdout","kind":"EvaluatorProcessFailure","error_code":_PRIVATE}
+    assert public_assessment_failure(diag)=={"stage":"holdout","kind":"EvaluatorProcessFailure"}
+    error=EvaluatorProcessFailure("final",_PRIVATE, _PRIVATE)
+    assert error.error_code=="evaluator_protocol_failed" and error.ledger_status=="unknown"
+    assert _PRIVATE not in str(error) and _PRIVATE not in json.dumps(error.envelope())
+    assert EvaluatorProcessFailure.from_envelope({**error.envelope(),"raw":_PRIVATE},"final").error_code=="evaluator_protocol_failed"

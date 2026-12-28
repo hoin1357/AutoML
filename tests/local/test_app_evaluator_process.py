@@ -33,10 +33,12 @@ def provision(tmp_path):
     return root, registry, intake, confirmation, final
 
 
-def invented_source():
+def invented_source(*, overlap=False):
     # Generic headerless normalization, actual invented bytes only.
     hold = pd.DataFrame({"id": [f"fixture-{i}" for i in range(500, 540)],
         "x": np.arange(500, 540), "y": np.arange(500, 540)*2+3})
+    if overlap:
+        hold.loc[0, "id"] = "fixture-0"  # invented known TRAIN row ID
     raw = hold.to_csv(index=False, header=False, lineterminator="\r\n").encode()
     normalized = hold.to_csv(index=False).encode()
     normalization = NormalizationPlan("csv_headerless", ("id","x","y"), expected_rows=len(hold))
@@ -45,8 +47,8 @@ def invented_source():
     return source, normalization, raw, normalized
 
 
-def _acquire(evaluator):
-    source, normalization, raw, normalized = invented_source()
+def _acquire(evaluator, *, overlap=False):
+    source, normalization, raw, normalized = invented_source(overlap=overlap)
     receipt = evaluator.acquire(source, normalization, pinned_source_binding_sha256=source.binding_sha256,
         approved_publisher_host="publisher.example", fixture_bytes=raw)
     assert receipt.raw_sha256 == sha256(raw) and receipt.normalized_sha256 == sha256(normalized)
@@ -213,3 +215,85 @@ def test_spawned_worker_uses_one_claim_private_client_not_evaluator_key_or_path(
         assert final.state(binding.frozen(manifest)).status == "committed"
     recovered = process.load_committed_app_evaluation(root/"worker-case",registry,claim.authority.project_id)
     assert recovered["final"] == result
+
+
+def _trusted_worker_failure(client, claim, confirm, mailbox, out):
+    from harness.evaluator_failure import EvaluatorProcessFailure
+    try:
+        _trusted_worker(client,claim,confirm,mailbox,out)
+    except EvaluatorProcessFailure as error:
+        out.put(error.envelope())
+
+
+def test_evaluator_child_overlap_failure_reaches_spawned_worker_not_eof(tmp_path):
+    import multiprocessing
+    root,registry,_,_,final = provision(tmp_path)
+    state_dir=root/"overlap"
+    with process.AppEvaluatorProcess(state_dir,registry,fixture_only=True) as evaluator:
+        receipt,_ = _acquire(evaluator,overlap=True)
+        claim,confirm = _claim_and_freeze(registry,final,receipt)
+        client=evaluator.bind_worker(claim)
+        ctx=multiprocessing.get_context("spawn")
+        out=ctx.Queue()
+        worker=ctx.Process(target=_trusted_worker_failure,args=(client,claim,confirm,tmp_path/"failure-mailbox",out))
+        worker.start()
+        client.close()
+        try:
+            result=out.get(timeout=30)
+        finally:
+            worker.join(10)
+            if worker.is_alive():
+                worker.terminate();worker.join(5)
+        assert worker.exitcode==0
+        assert result=={"status":"failed","stage":"final","error_code":"final_source_overlap",
+            "ledger_status":"closed_without_result","failure_receipt_recorded":True,"retry_permitted":False}
+        manifest=process._manifest(json.loads((state_dir/"manifest.json").read_bytes()))
+        binding=receiver.AppOwnedFinalBinding(**json.loads((state_dir/"final_binding.json").read_bytes()))
+        assert final.state(binding.frozen(manifest))==LedgerState("closed_without_result")
+    failure=json.loads((state_dir/"final.failure.json").read_bytes())
+    assert failure["error_code"]=="final_source_overlap" and not failure["score_committed"]
+    assert not (state_dir/"final.json").exists()
+    assert "fixture-0" not in json.dumps(failure)
+    with pytest.raises(ValueError,match="No ledger-committed"):
+        process.load_committed_app_evaluation(state_dir,registry,claim.authority.project_id)
+
+
+def test_actual_process_post_commit_response_loss_recovers_publication_only(tmp_path,monkeypatch):
+    from harness.evaluator_failure import EvaluatorProcessFailure
+    root,registry,intake,conf,final=provision(tmp_path)
+    state_dir=root/"post-commit"
+    with process.AppEvaluatorProcess(state_dir,registry,fixture_only=True) as evaluator:
+        receipt,_=_acquire(evaluator)
+        claim,confirm=_claim_and_freeze(registry,final,receipt)
+        manifest,confirmation=evaluator.confirm(claim,**confirm)
+        proof=conf.state(manifest._frozen("confirmation",manifest.digest())).result_sha256
+        packet=receiver.build_sealed_fixture_final_packet(manifest=manifest,confirmation=confirmation,
+            confirmation_receipt_sha256=proof,authority_sha256=claim.authority_sha256,
+            candidate_id=manifest.candidate_id,baseline_id=manifest.baseline_id)
+        raw=json.dumps({"action":"evaluate_frozen","candidate_id":manifest.candidate_id,
+            "baseline_id":manifest.baseline_id,"reason":"Invented response-loss fixture."})
+        relay=_relay(tmp_path/"lost-response-mailbox",packet,raw)
+        binding=receiver.AppOwnedFinalBinding(manifest.digest(),receipt.receipt_sha256,intake.store_id,
+            confirm["partition_receipt_sha256"],proof,claim.authority_sha256,manifest.candidate_id,manifest.baseline_id,
+            packet.digest(),canonical_sha256(decode_assessment_choice(packet,raw)),relay.digest(),
+            claim.authority.model,claim.authority.effort)
+        original=process._exchange
+        def lost(pipe,command,timeout):
+            value=original(pipe,command,timeout)
+            if command["command"]=="final":
+                raise EvaluatorProcessFailure("final","evaluator_response_lost")
+            return value
+        monkeypatch.setattr(process,"_exchange",lost)
+        with pytest.raises(EvaluatorProcessFailure) as caught:
+            evaluator.final(claim,binding=binding,prefinal_relay=relay)
+        assert caught.value.error_code=="evaluator_response_lost"
+        assert caught.value.ledger_status=="unknown"  # no inference from a lost pipe
+        assert final.state(binding.frozen(manifest)).status=="committed"
+    original_read=process.judge._read_body
+    def read(path,limit):
+        assert path.name!="source.sealed"
+        return original_read(path,limit)
+    monkeypatch.setattr(process.judge,"_read_body",read)
+    recovered=process.load_committed_app_evaluation(state_dir,registry,claim.authority.project_id)
+    assert recovered["final"]["fixture_only"] and not recovered["final"]["official_evaluation"]
+    assert recovered["receipt_sha256"]==final.state(binding.frozen(manifest)).result_sha256

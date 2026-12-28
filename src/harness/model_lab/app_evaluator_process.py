@@ -30,6 +30,7 @@ from harness._artifact_io import json_bytes, require_plain, sha256
 from harness.assessment_host import AssessmentHostRegistry, ClaimedAssessmentHost
 from harness.contracts.common import canonical_sha256
 from harness.evaluator_reservation import CustodyContext, CustodyLedger, LedgerState
+from harness.evaluator_failure import EvaluatorProcessFailure, FinalEvaluationFailure, EVALUATOR_STAGES
 from harness.source_intake_reservation import ApprovedSource, SourceIntakeLedger, SourceIntakeReceipt
 from . import declarative_judge as judge, declarative_sealed_receiver as receiver
 from .declarative_frozen import FrozenTrainingBinding
@@ -144,6 +145,28 @@ def _receive(pipe):
     return _llm_json.loads(pipe.recv_bytes(maxlength=_MAX_RPC))
 
 
+def _exchange(pipe, command, timeout):
+    phase = command.get("command", "unknown")
+    try:
+        _send(pipe, command)
+        if not pipe.poll(timeout):
+            raise EvaluatorProcessFailure(phase, "evaluator_response_timeout")
+        result = _receive(pipe)
+    except EvaluatorProcessFailure:
+        raise
+    except (EOFError, OSError, BrokenPipeError):
+        # May be post-commit response loss. Never claim no score, and never
+        # open a source or retry; durable aggregate recovery is separate.
+        raise EvaluatorProcessFailure(phase, "evaluator_response_lost") from None
+    except Exception:
+        raise EvaluatorProcessFailure(phase, "evaluator_protocol_failed") from None
+    if type(result) is not dict:
+        raise EvaluatorProcessFailure(phase, "evaluator_protocol_failed")
+    if result.get("status") != "ok":
+        raise EvaluatorProcessFailure.from_envelope(result, phase)
+    return result
+
+
 def _child(pipe, config, state_dir, fixture_only):
     phase = "startup"
     try:
@@ -256,10 +279,19 @@ def _child(pipe, config, state_dir, fixture_only):
                 return
             else:
                 raise ValueError("Unknown evaluator command.")
-    except (Exception, EOFError):
-        # Do not print exceptions, payloads, paths, keys or protected rows.
+    except Exception as error:
+        # No raw error text, payload, paths, keys or protected rows. A typed
+        # post-reservation failure has its own one-shot diagnostic; otherwise
+        # do not guess the ledger state or the original cause.
+        if type(error) is FinalEvaluationFailure and phase == "final":
+            failure = EvaluatorProcessFailure("final", error.error_code, error.ledger_status,
+                                              error.failure_receipt_recorded)
+        else:
+            code = {"startup":"evaluator_startup_failed", "acquire":"evaluator_acquire_failed",
+                    "confirm":"evaluator_confirm_failed", "final":"evaluator_final_pre_reservation_failed"}
+            failure = EvaluatorProcessFailure(phase, code.get(phase, "evaluator_protocol_failed"))
         try:
-            _send(pipe, {"status": "failed", "stage": phase, "retry_permitted": False})
+            _send(pipe, failure.envelope())
         except Exception:
             pass
     finally:
@@ -300,15 +332,11 @@ class AppEvaluatorWorkerClient:
     def _call(self, command):
         if command["claim"] != self._ref or command["command"] not in {"confirm", "final"}:
             raise ValueError("Evaluator endpoint is bound to a different app claim.")
-        _send(self._pipe, command)
-        if not self._pipe.poll(200):
+        try:
+            return _exchange(self._pipe, command, 200)
+        except BaseException:
             self.close()
-            raise RuntimeError("App evaluator response unavailable; no automatic retry.")
-        result = _receive(self._pipe)
-        if result.get("status") != "ok":
-            self.close()
-            raise RuntimeError("App evaluator worker request failed; no automatic retry.")
-        return result
+            raise
 
     def confirm(self, claim, **kwargs):
         result = self._call(_confirm_command(claim, **kwargs))
@@ -359,15 +387,13 @@ class AppEvaluatorProcess:
     def _call(self, command):
         with self._lock:
             if not self._process.is_alive():
-                raise RuntimeError("Evaluator process unavailable; memory-only key cannot be recovered.")
+                raise EvaluatorProcessFailure(command.get("command"), "evaluator_unavailable")
             try:
-                _send(self._pipe, command)
-                result = self._await(180)
-                if result.get("status") != "ok":
-                    raise RuntimeError("App evaluator failed at " + str(result.get("stage", "unknown")) + "; no automatic retry.")
-                return result
+                return _exchange(self._pipe, command, 180)
             except BaseException:
-                self.close()
+                # Stop ONLY the key-owning child here. The bridge must still
+                # have its open host→worker endpoint to deliver typed failure.
+                self._stop_child()
                 raise
 
     def acquire(self, source, normalization, *, pinned_source_binding_sha256, approved_publisher_host, fixture_bytes=None):
@@ -408,18 +434,29 @@ class AppEvaluatorProcess:
         return AppEvaluatorWorkerClient(worker, ref)
 
     def _bridge(self, host, ref):
+        phase = "unknown"
         try:
             while True:
                 command = _receive(host)
+                if type(command) is dict and type(command.get("command")) is str and command["command"] in EVALUATOR_STAGES:
+                    phase = command["command"]
                 if (type(command) is not dict or command.get("command") not in {"confirm", "final"}
                         or command.get("claim") != ref):
-                    raise ValueError("Unapproved app evaluator worker command.")
+                    raise EvaluatorProcessFailure(phase, "evaluator_protocol_failed")
                 _send(host, self._call(command))
-                if command["command"] == "final":
+                if phase == "final":
                     return
+        except EvaluatorProcessFailure as error:
+            try:
+                _send(host, error.envelope())
+            except Exception:
+                pass
+        except (EOFError, OSError):
+            # Worker disconnected. Key is lost on shutdown; no retry.
+            pass
         except Exception:
             try:
-                _send(host, {"status": "failed"})
+                _send(host, EvaluatorProcessFailure(phase, "evaluator_protocol_failed").envelope())
             except Exception:
                 pass
         finally:
@@ -429,6 +466,9 @@ class AppEvaluatorProcess:
     def close(self):
         if hasattr(self, "_bridge_pipe"):
             self._bridge_pipe.close()
+        self._stop_child()
+
+    def _stop_child(self):
         if hasattr(self, "_pipe"):
             self._pipe.close()
         if hasattr(self, "_process") and self._process.pid is not None:
