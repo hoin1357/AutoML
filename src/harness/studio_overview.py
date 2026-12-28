@@ -15,7 +15,7 @@ from .broker.capabilities import _column_name, reserved_identifier
 from .broker.context import RoleContext
 from .broker.injection_guard import validate_output
 from .broker.release import canonical_json
-from .broker.transport import TransportFailure, send_attempt
+from .broker.transport import TransportFailure, is_dot_dev_runtime, send_attempt
 from .contracts.common import canonical_sha256
 from .studio_composite_contract import (CompositeContractError, CompositeProposal, composite_offer,
                                       has_composite_intent, reject_unapproved_composite_options)
@@ -142,6 +142,13 @@ def review_tables(session, tables, feedback="", *, confirmed_history=False):
     hints = ["predict" if hint == "ambiguous" else hint for hint in hints]
     goal = session.first_message
     request = {"goal": goal, "tables": list(_schema_summary(tables, hints))}
+    capability_note = ""
+    if (is_dot_dev_runtime(session)
+            and session.run_spec().get("execution_kind") == "trusted_declarative_dev"):
+        from .model_lab.declarative_dev import PRE_DESIGN_CAPABILITY_NOTE, pre_design_capabilities
+
+        request["app_tool_capabilities"] = pre_design_capabilities()
+        capability_note = PRE_DESIGN_CAPABILITY_NOTE
     if feedback:
         request["retry"] = feedback
     try:
@@ -149,7 +156,7 @@ def review_tables(session, tables, feedback="", *, confirmed_history=False):
     except ValueError:
         return None
     schema = OntologyOverview.model_json_schema()
-    instruction = _INSTRUCTION
+    instruction = _INSTRUCTION + capability_note
     if len(tables) > 1:
         instruction += "\n" + _JOIN_INSTRUCTION
         schema["required"].append("join_keys")

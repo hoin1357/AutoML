@@ -1,0 +1,169 @@
+"""Synthetic mailbox relays exercise real trusted app measurements, never a live provider."""
+from hashlib import sha256
+import json
+from pathlib import Path
+from threading import Thread
+from time import monotonic, sleep
+
+import pytest
+
+from harness._artifact_io import json_bytes, write_atomic_bytes
+from harness.broker.dot_transport import DotDevMailboxTransport
+from harness.contracts.common import canonical_sha256
+from harness.model_lab import kitchen, referee
+from harness.model_lab.design_package import build_design_package, build_execution_contract
+from harness.model_lab.orchestration import DesignBudget, DesignJournal, IterativeDesignController
+from test_design_package import agreement, config, ontology
+
+PROMPTS = Path(__file__).resolve().parents[2] / "prompts"
+
+
+def _case(tmp_path, *, turns=6, mode="trusted_declarative_dev", **budget_changes):
+    package = build_design_package(ontology=ontology(), design_agreement=agreement())
+    contract = build_execution_contract(package, {
+        **config(), "split_mode": "kfold", "group_col": None,
+        "feature_cols": ["x"], "objective_spec": {"metric_id": "mae"},
+    })
+    development = tmp_path / "development.csv"
+    development.write_text("x,outcome,excluded\n" + "".join(
+        f"{i},{2*i+3},never-release-private-row-{i}\n" for i in range(120)), encoding="utf8")
+    transport = DotDevMailboxTransport(tmp_path / "mailbox", model="gpt-6.2-astra",
+                                       reasoning_effort="ultra", dev_only=True, max_calls=turns,
+                                       max_seconds=60, max_response_bytes=100_000,
+                                       execution_kind=mode)
+    budget = DesignBudget(**{"search_only": True, "max_turns": turns, "max_tokens": None,
+                             "max_runtime_seconds": 60, "allow_library_install": False, **budget_changes})
+    controller = IterativeDesignController(transport, prompts_dir=PROMPTS, budget=budget,
+                                           llm_owned_research=True, evaluator=_no_stock, screener=_no_stock)
+    return controller, (package, contract, development, tmp_path / "run")
+
+
+def _no_stock(*_args, **_kwargs):
+    pytest.fail("Declarative DEV must not invoke stock candidate workers or write a qualified bundle")
+
+
+def _measure(estimator="linear_regularized", **params):
+    spec = {"estimator_id": estimator, "objective": "mse", "feature_cols": ["x"], "params": params}
+    return {"action": "submit_candidate", "experiment": json.dumps(spec), "reason": None,
+            "recommended_bundle_id": None, "missing_signals": None}
+
+
+def _report(ident=None):
+    return {"action": "report_dev_results", "reason": "I choose to record the measured development comparison.",
+            "experiment": None, "recommended_bundle_id": ident, "missing_signals": None}
+
+
+def _run_relay(controller, args, reply):
+    outcome, errors, requests = [], [], []
+    mailbox = args[-1].parent / "mailbox"
+
+    def run():
+        try:
+            outcome.append(controller.run(*args))
+        except BaseException as exc:
+            errors.append(exc)
+
+    worker = Thread(target=run, daemon=True)
+    worker.start()
+    handled = set()
+    deadline = monotonic() + 30
+    while worker.is_alive() and monotonic() < deadline:
+        for path in mailbox.glob("*/request.json"):
+            if path in handled:
+                continue
+            request = json.loads(path.read_bytes())
+            handled.add(path)
+            view = json.loads(request["messages"][1][1])
+            requests.append(view)
+            assert request["role"] == "model_design"
+            assert request["requested_model"] == "gpt-6.2-astra"
+            assert request["requested_effort"] == "ultra"
+            assert request["schema_name"] == "DeclarativeDevDesignTurn"
+            assert "never-release-private-row-" not in request["agent_message"]
+            assert str(args[2]) not in request["agent_message"]
+            write_atomic_bytes(path.parent / "response.json", json_bytes({
+                "request_id": request["request_id"], "request_sha256": request["request_sha256"],
+                "raw_response": json.dumps(reply(len(requests), view)),
+            }))
+        sleep(.01)
+    worker.join(.2)
+    assert not worker.is_alive()
+    if errors:
+        raise errors[0]
+    return outcome[0], requests
+
+
+def test_same_role_receives_real_measurements_and_decides_report(tmp_path, monkeypatch):
+    controller, args = _case(tmp_path, turns=4)
+    monkeypatch.setattr(kitchen, "_request", _no_stock)
+    monkeypatch.setattr(referee, "freeze_and_evaluate_holdout", _no_stock)
+
+    def answer(index, view):
+        prior = view["declarative_measurements"]
+        if index == 1:
+            assert not prior
+            return _measure(alpha=1)
+        if index == 2:
+            assert len(prior) == 1 and prior[0]["evaluation_status"] == "completed"
+            assert prior[0]["measurement"]["mean_score"] < 1
+            return _measure("hist_gbdt", max_iter=30)
+        if index == 3:
+            assert len(prior) == 2
+            return _measure(alpha=1)  # exact repeat: no second measurement
+        assert index == 4 and len(prior) == 2
+        return _report(prior[1]["experiment_id"])  # not a host-ranked leader
+
+    result, requests = _run_relay(controller, args, answer)
+    assert result["status"] == "search_only"
+    assert result["selected_bundle_id"] is None and result["confirmation_attempts"] == 0
+    assert result["candidate_attempts"] == 2 and result["turns"] == 4
+    assert result["official_evaluation"] is result["provider_verified"] is False
+    assert result["tokens_used"] is None and result["unknown_usage_calls"] == 4
+    entries = result["declarative_measurements"]
+    assert all(e["measurement_sha256"] == canonical_sha256(e["measurement"]) for e in entries)
+    assert all(e["binding"]["development_sha256"] == sha256(args[2].read_bytes()).hexdigest() for e in entries)
+    assert result["research"]["decision"]["experiment_id"] == entries[1]["experiment_id"]
+    state = DesignJournal(args[-1]).restore()
+    assert state["candidates"] == state["screened_candidates"] == [] and state["confirmation"] is None
+    assert not (args[-1] / "ready_for_holdout.json").exists()
+    assert not (args[-1] / "bundles").exists()
+    assert not (args[-1] / "confirmation").exists()
+    assert any(item["code"] == "declarative_experiment_already_reserved" for item in state["feedback"])
+
+
+def test_budget_exhaustion_keeps_measurement_but_no_report_or_promotion(tmp_path):
+    controller, args = _case(tmp_path, turns=1)
+    result, _ = _run_relay(controller, args, lambda *_: _measure(alpha=1))
+    assert result["status"] == "research_budget_exhausted"
+    assert len(result["declarative_measurements"]) == 1
+    assert result["declarative_measurements"][0]["evaluation_status"] == "completed"
+    assert "decision" not in result["research"]
+    assert result["selected_bundle_id"] is None
+
+
+def test_unknown_recommendation_is_rejected_until_role_reports_again(tmp_path):
+    controller, args = _case(tmp_path, turns=3)
+
+    def answer(index, view):
+        if index == 1:
+            return _measure(alpha=1)
+        return _report("decl-" + "a" * 24 if index == 2 else None)
+
+    result, _ = _run_relay(controller, args, answer)
+    assert result["status"] == "search_only"
+    assert "experiment_id" not in result["research"]["decision"]
+    state = DesignJournal(args[-1]).restore()
+    assert any(item["code"] == "declarative_report_unknown_experiment" for item in state["feedback"])
+
+
+def test_disallow_resume_and_non_search_budget_and_keep_ordinary_mode(tmp_path):
+    controller, args = _case(tmp_path)
+    with pytest.raises(ValueError, match="fresh bounded Search-only"):
+        controller.run(*args, resume=True)
+    controller.budget = controller.budget.model_copy(update={"search_only": False})
+    with pytest.raises(ValueError, match="fresh bounded Search-only"):
+        controller.run(*args)
+    other = tmp_path / "other"
+    other.mkdir(mode=0o700)
+    standard, _ = _case(other, mode="kitchen")
+    assert not standard.trusted_declarative_dev

@@ -1,0 +1,259 @@
+"""Explicit, bounded controller for the operator-selected trusted DEV tool.
+
+Uses the existing model-design broker role and application-owned evidence.
+No user-authored Python execution, kitchen replacement or final evaluation.
+The ordinary orchestration path is untouched; these measurements can never
+be promoted as stock candidate bundles.
+"""
+import hashlib
+from pathlib import Path
+import time
+
+from harness import _llm_json
+from harness._artifact_io import ArtifactIntegrityError, read_artifact_bytes
+from harness.broker import RoleContext
+from harness.broker.injection_guard import validate_output
+from harness.broker.release import canonical_json
+from harness.broker.transport import send_attempt
+from harness.contracts.common import canonical_sha256
+
+from .. import referee
+from ..declarative_dev import MAX_DATA_BYTES, measure_declarative_dev
+from ..design_package import execution_contract_to_referee_recipe
+from . import context as design_context, schema as design_schema
+from .journal import DesignJournal, atomic_json
+from .research import research_state
+
+
+EXECUTION_KIND = "trusted_declarative_dev"
+
+
+def _engine_digest():
+    directory = Path(__file__).parent
+    files = {name: hashlib.sha256((directory / name).read_bytes()).hexdigest()
+             for name in ("declarative_controller.py", "controller.py", "context.py", "schema.py")}
+    return canonical_sha256({"referee": referee._engine_digest(), "orchestration": files})
+
+
+def run_trusted_declarative(controller, package, contract, development_path, output_dir, *, search_eda_dir=None):
+    """Called only by the recognized, explicitly configured Dot DEV runtime."""
+    transport, budget = controller.transport, controller.budget
+    instruction = design_context.trusted_declarative_dev_instruction()
+    wire = canonical_json(design_schema.declarative_dev_schema())
+    raw = read_artifact_bytes(development_path, limit=MAX_DATA_BYTES)
+    document = execution_contract_to_referee_recipe(contract)
+    recipe = referee.parse_recipe(document)
+    development_sha = hashlib.sha256(raw).hexdigest()
+    if development_sha in recipe.holdout_digests:
+        raise ValueError("Identified Holdout cannot be used for declarative DEV.")
+    engine = _engine_digest()
+    binding = {"package": canonical_sha256(package.model_dump(mode="json")),
+               "contract": canonical_sha256(contract.model_dump(mode="json")),
+               "development": development_sha, "recipe": canonical_sha256(document),
+               "engine": engine, "budget": canonical_sha256(budget.model_dump(mode="json")),
+               "instruction": hashlib.sha256(instruction.encode()).hexdigest(),
+               "schema": hashlib.sha256(wire.encode()).hexdigest(), "decision_policy": EXECUTION_KIND}
+    from harness.service_ontology.search_eda import load_search_eda
+
+    journal = DesignJournal(output_dir)
+    with journal.exclusive():
+        if any((output_dir / name).exists() for name in (
+                "design_journal.jsonl", "orchestration_state.json", "recipe.json", "design_package.json",
+                "ready_for_holdout.json", "confirmation")):
+            raise ValueError("Declarative DEV requires a fresh design output.")
+        ontology = load_search_eda(output_dir, package, contract, development_sha,
+                                   search_eda_dir=search_eda_dir, prompts_dir=controller.prompts_dir)
+        if ontology is not None:
+            binding["search_eda"] = ontology.digest()
+        profile = design_context.build_search_data_profile(raw, contract)
+        state = {
+            "version": 1, "execution_kind": EXECUTION_KIND, "binding": binding,
+            "budget": budget.model_dump(mode="json"), "phase": "VALIDATE_DESIGN", "status": "running",
+            "turns": 0, "candidate_attempts": 0, "screen_attempts": 0, "failed_attempts": 0,
+            "consecutive_failures": 0, "transport_failures": 0, "explore_turns": 0, "inspect_turns": 0,
+            "library_requests": 0, "token_usage": {"input_tokens": 0, "output_tokens": 0, "estimated_tokens": 0},
+            "candidates": [], "screened_candidates": [], "confirmation": None, "selected_bundle_id": None,
+            "extra_allowed_modules": [], "feedback": [], "research": research_state(budget),
+            "declarative_measurements": [], "dev_only_unmetered": True, "provider_verified": False,
+            "unknown_usage_calls": 0, "total_provider_tokens": None, "provider_cost": None,
+            "official_evaluation": False,
+        }
+        started = time.monotonic()
+        check_cancel = getattr(transport, "check_cancel", None)
+        measurements = state["declarative_measurements"]
+
+        def check_engine():
+            if _engine_digest() != engine:
+                raise ArtifactIntegrityError("Declarative DEV engine changed during its locked run.")
+
+        def elapsed():
+            return time.monotonic() - started
+
+        def remaining():
+            def left(limit, used):
+                return None if limit is None else max(0, limit - used)
+            full = sum(item["action"] == "submit_candidate" for item in measurements)
+            screen = sum(item["action"] == "screen_candidate" for item in measurements)
+            return {"turns": left(budget.max_turns, state["turns"]), "tokens": None,
+                    "runtime_seconds": left(budget.max_runtime_seconds, elapsed()),
+                    "candidates": left(budget.max_candidates, full),
+                    "screen_attempts": left(budget.max_screen_attempts, screen),
+                    "failed_attempts": left(budget.max_failed_attempts, state["failed_attempts"]),
+                    "consecutive_failures": left(budget.max_consecutive_failures, state["consecutive_failures"])}
+
+        def checkpoint(phase, event):
+            state["phase"] = phase
+            state["elapsed_seconds"] = elapsed()
+            state["checkpoint_at"] = time.time()
+            state["research"]["search_evidence"] = {
+                "primary_metric": referee._primary_metric(recipe),
+                "measured_candidates": sum(x["evaluation_status"] == "completed" for x in measurements),
+                "eligible_candidates": 0, "execution_kind": EXECUTION_KIND,
+            }
+            journal.record(state, event)
+
+        def feedback(action, status, code, *, experiment_id=None, charge=False):
+            value = {"action": action, "status": status, "code": code}
+            if experiment_id:
+                value["experiment_id"] = experiment_id
+            validate_output(value, instruction)
+            state["feedback"].append(value)
+            if charge:
+                state["failed_attempts"] += 1
+                state["consecutive_failures"] += 1
+            elif status == "completed":
+                state["consecutive_failures"] = 0
+            checkpoint("RETURN_FEEDBACK", code)
+
+        def result():
+            return {**controller._result(state, output_dir), "execution_kind": EXECUTION_KIND,
+                    "official_evaluation": False, "declarative_measurements": measurements}
+
+        checkpoint("VALIDATE_DESIGN", "declarative_dev_validated")
+        atomic_json(output_dir / "design_package.json", package.model_dump(mode="json"))
+        atomic_json(output_dir / "recipe.json", document)
+        try:
+            while True:
+                if check_cancel:
+                    check_cancel()
+                check_engine()
+                available = remaining()
+                exhausted = next((key for key in ("runtime_seconds", "turns", "failed_attempts", "consecutive_failures")
+                                  if available[key] == 0), None)
+                if exhausted:
+                    state.update(status="runtime_exhausted" if exhausted == "runtime_seconds"
+                                 else "research_budget_exhausted", stop_reason=exhausted)
+                    checkpoint("STOPPED", exhausted)
+                    return result()
+                # Build the exact app-authored role request with only admitted
+                # aggregate observations and previous trusted DEV measurements.
+                view = design_context.build_declarative_dev_context(
+                    package, contract, declarative_measurements=measurements, remaining_budget=available,
+                    feedback=state["feedback"], search_data_profile=profile, search_ontology=ontology,
+                    system_instruction=instruction,
+                )
+                validate_output(view, instruction)
+                request = RoleContext(messages=(("system", instruction), ("user", canonical_json(view))),
+                                      role="model_design", schema_name="DeclarativeDevDesignTurn",
+                                      schema_json=wire, timeout_seconds=available["runtime_seconds"])
+                state["turns"] += 1
+                checkpoint("WAIT_FOR_DESIGN", "declarative_turn_reserved")
+                response = send_attempt(transport, request)
+                state["unknown_usage_calls"] += 1
+                state["transport_status"] = response.status
+                if response.status != "completed":
+                    state["transport_failures"] += 1
+                    state.update(status="transport_failed", stop_reason="transport_failed")
+                    checkpoint("STOPPED", "transport_failed")
+                    return result()
+                try:
+                    if len(response.output.encode("utf8")) > 1024 * 1024:
+                        raise ValueError("Oversized response.")
+                    decoded = _llm_json.loads(response.output)
+                    validate_output(decoded, instruction)
+                    turn = design_schema.decode_declarative_dev_turn(decoded, execution_contract_id=contract.contract_id)
+                except Exception:
+                    feedback("invalid", "rejected", "invalid_declarative_turn", charge=True)
+                    continue
+                action = turn["action"]
+                if action == "report_dev_results":
+                    completed = {m["experiment_id"] for m in measurements if m["evaluation_status"] == "completed"}
+                    chosen = turn.get("recommended_bundle_id")
+                    if not completed:
+                        feedback(action, "rejected", "declarative_report_no_measurement", charge=True)
+                        continue
+                    if chosen is not None and chosen not in completed:
+                        feedback(action, "rejected", "declarative_report_unknown_experiment", charge=True)
+                        continue
+                    decision = {"action": action, "source": "researcher"}
+                    if chosen:
+                        decision["experiment_id"] = chosen
+                    state["research"]["decision"] = decision
+                    state.update(status="search_only", stop_reason=action, stop_rationale=turn["reason"])
+                    checkpoint("DONE", "researcher_reported_dev_results")
+                    return result()
+                if action == "needs_enrichment":
+                    state["enrichment"] = {"missing_signals": turn["missing_signals"], "reason": turn["reason"]}
+                    state["research"]["decision"] = {"action": action, "source": "researcher"}
+                    state.update(status="needs_enrichment", stop_reason=action, stop_rationale=turn["reason"])
+                    checkpoint("STOPPED", "researcher_requested_enrichment")
+                    return result()
+                if action not in {"screen_candidate", "submit_candidate"}:
+                    feedback("invalid", "rejected", "invalid_declarative_turn", charge=True)
+                    continue
+                # A completed tool call is not a stock bundle, and neither
+                # action may promote a model. Both measure all registered Search folds.
+                experiment = turn["experiment"]
+                entry_binding = {"development_sha256": development_sha,
+                                 "contract_sha256": binding["contract"], "recipe_sha256": binding["recipe"],
+                                 "engine_sha256": engine, "spec_sha256": canonical_sha256(experiment)}
+                experiment_id = "decl-" + canonical_sha256(entry_binding)[:24]
+                if any(item["experiment_id"] == experiment_id for item in measurements):
+                    feedback(action, "skipped", "declarative_experiment_already_reserved",
+                             experiment_id=experiment_id)
+                    continue
+                if remaining()["screen_attempts" if action == "screen_candidate" else "candidates"] == 0:
+                    feedback(action, "denied", "declarative_experiment_budget_exhausted", charge=True)
+                    continue
+                if check_cancel:
+                    check_cancel()
+                if remaining()["runtime_seconds"] == 0:
+                    state.update(status="runtime_exhausted", stop_reason="runtime_seconds")
+                    checkpoint("STOPPED", "runtime_seconds")
+                    return result()
+                check_engine()
+                entry = {"experiment_id": experiment_id, "action": action, "experiment": experiment,
+                         "evaluation_status": "reserved", "binding": entry_binding}
+                validate_output(entry, instruction)
+                measurements.append(entry)
+                checkpoint("SEARCH_EVALUATE", "declarative_experiment_reserved")
+                try:
+                    # Only the validated, exact experiment is relayed to the
+                    # app's trusted literal API. Nothing is compiled or loaded.
+                    measurement = measure_declarative_dev(canonical_json({
+                        "action": action, "experiment": experiment,
+                    }).encode(), raw, recipe)
+                    check_engine()
+                    if (measurement.get("official_evaluation") is not False
+                            or measurement.get("execution_kind") != EXECUTION_KIND
+                            or measurement.get("status") != "DEV_SEARCH_MEASURED"
+                            or measurement.get("estimator_id") != experiment["estimator_id"]
+                            or measurement.get("metric_id") != referee._primary_metric(recipe)):
+                        raise ArtifactIntegrityError("Unexpected declarative measurement receipt.")
+                    validate_output(measurement, instruction)
+                    entry.update(evaluation_status="completed", measurement=measurement,
+                                 measurement_sha256=canonical_sha256(measurement))
+                    state["screen_attempts" if action == "screen_candidate" else "candidate_attempts"] += 1
+                except ArtifactIntegrityError:
+                    raise
+                except Exception:
+                    entry.update(evaluation_status="failed", error_code="declarative_experiment_rejected")
+                    feedback(action, "rejected", "declarative_experiment_rejected",
+                             experiment_id=experiment_id, charge=True)
+                else:
+                    feedback(action, "completed", "declarative_measurement_available", experiment_id=experiment_id)
+        except BaseException:
+            # A crash/cancellation leaves the write-ahead reservation spent.
+            # Dot DEV requires a new project; never resume this journal.
+            checkpoint(state["phase"], "declarative_dev_interrupted")
+            raise

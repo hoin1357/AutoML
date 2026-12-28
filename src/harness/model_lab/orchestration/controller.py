@@ -164,6 +164,8 @@ class IterativeDesignController:
         self.prompts_dir = Path(prompts_dir)
         self.budget = budget or DesignBudget()
         self.dot_dev = is_dot_dev_runtime(transport)
+        self.trusted_declarative_dev = (self.dot_dev and
+            transport.run_spec().get("execution_kind") == "trusted_declarative_dev")
         self.evaluator = evaluator or referee.run_development
         self.screener = screener
         self.library_installer = library_installer or _install
@@ -195,6 +197,11 @@ class IterativeDesignController:
                 raise ValueError("Resume inputs, instructions or budget differ from the saved run.") from None
             raise
         development_path, output_dir = Path(development_path).resolve(), Path(output_dir).resolve()
+        if self.trusted_declarative_dev:
+            from .declarative_controller import run_trusted_declarative
+
+            return run_trusted_declarative(self, package, contract, development_path, output_dir,
+                                           search_eda_dir=search_eda_dir)
         from . import rule_selection
         strict_rule = self.llm_owned_research is True
         rule_policy = (package.decision_terms or {}).get("rule_policy")

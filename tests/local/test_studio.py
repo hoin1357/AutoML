@@ -924,10 +924,13 @@ def test_cancel_and_prepare_new_project(browser, prepared):
     assert browser.get(url).json()["status"] == "cancelled"
 
 
-def test_explicit_bounded_dot_dev_start_is_per_project_and_never_retryable(browser, prepared, monkeypatch):
+@pytest.mark.parametrize("execution_kind", [None, "trusted_declarative_dev"])
+def test_explicit_bounded_dot_dev_start_is_per_project_and_never_retryable(browser, prepared, monkeypatch, execution_kind):
     body, launched = prepared
     mode = {"provider": "dot-dev-mailbox", "model": "fixture-agent", "effort": "medium",
             "max_calls": 24, "max_response_bytes": 200_000}
+    if execution_kind is not None:
+        mode["execution_kind"] = execution_kind
     request = {**body, "dot_dev": mode, "search_only": True, "max_tokens": None, "max_seconds": 1800}
     before = browser.get("/api/settings").json()
     monkeypatch.delenv("HARNESS_STUDIO_DOT_DEV_MAILBOX", raising=False)
@@ -939,6 +942,7 @@ def test_explicit_bounded_dot_dev_start_is_per_project_and_never_retryable(brows
         {"options": {"mode": "auto", "holdout": "not-authorized"}},
         {"dot_dev": {**mode, "max_calls": 25}}, {"dot_dev": {**mode, "max_response_bytes": 2_000_001}},
         {"dot_dev": {**mode, "effort": ""}}, {"dot_dev": {**mode, "model": "codex-default"}},
+        {"dot_dev": {**mode, "execution_kind": "auto"}},
         {"dot_dev": {**mode, "mailbox": "/unapproved"}}, {"dot_dev": {**mode, "provider": "openai"}},
     ):
         assert browser.post("/api/projects", json={**request, **change}).status_code in (400, 422)
@@ -952,6 +956,7 @@ def test_explicit_bounded_dot_dev_start_is_per_project_and_never_retryable(brows
     assert settings["model"] == meta["model"] == mode["model"]
     assert settings["effort"] == meta["effort"] == mode["effort"]
     assert settings["dev_only"] is meta["dev_only"] is True
+    assert settings["execution_kind"] == meta["dot_dev"]["execution_kind"] == project["execution_kind"] == (execution_kind or "kitchen")
     assert settings["max_calls"] == meta["max_calls"] == 24
     assert settings["max_response_bytes"] == meta["max_response_bytes"] == mode["max_response_bytes"]
     assert meta["max_seconds"] == 1800 and meta["max_tokens"] is None
@@ -1004,3 +1009,26 @@ def test_journal_retry_outlasts_short_viewer_lock(tmp_path, monkeypatch):
     monkeypatch.setattr(_artifact_io.os, "replace", temporarily_busy)
     _artifact_io.write_atomic_bytes(path, b"new")
     assert path.read_bytes() == b"new"
+
+
+def test_declarative_dev_experiments_are_measured_not_qualified(tmp_path):
+    folder = tmp_path / "07_design_run"
+    folder.mkdir()
+    stage = {"stages": {"design_run": {}}}
+    value = {"status": "DEV_SEARCH_MEASURED", "official_evaluation": False,
+             "execution_kind": "trusted_declarative_dev", "estimator_id": "hist_gbdt", "metric_id": "accuracy",
+             "minimize": False, "fold_count": 2, "search_rows": 100, "mean_score": .75,
+             "worst_score": .5, "fold_scores": [.5, 1]}
+    from harness.contracts.common import canonical_sha256
+
+    run_binding = {key: "b"*64 for key in ("development", "contract", "recipe", "engine")}
+    experiment = {"estimator_id": "hist_gbdt", "feature_cols": ["PRIVATE"], "params": {"max_iter": 10}}
+    binding = {key+"_sha256": value for key,value in run_binding.items()} | {"spec_sha256": canonical_sha256(experiment)}
+    item = {"experiment_id": "decl-" + canonical_sha256(binding)[:24], "evaluation_status": "completed", "measurement": value,
+            "measurement_sha256": canonical_sha256(value), "binding": binding, "experiment": experiment}
+    studio._save(folder / "orchestration_state.json", {"execution_kind": "trusted_declarative_dev", "binding": run_binding,
+        "declarative_measurements": [item, {**item, "experiment_id": "decl-" + "c"*24, "evaluation_status": "reserved"},
+           {**item, "experiment_id": "decl-" + "d"*24, "measurement": {**value, "mean_score": .99}}]})
+    trial, = studio._experiments(tmp_path, stage)
+    assert trial["development_measured"] and trial["score"] == .75
+    assert not trial["qualified"] and not trial["selected"] and "PRIVATE" not in str(trial)

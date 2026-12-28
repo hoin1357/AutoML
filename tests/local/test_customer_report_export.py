@@ -1286,3 +1286,46 @@ def test_design_report_prints_on_two_pages(tmp_path, example):
     pdf_out = tmp_path / "single.pdf"
     render_and_export_customer_report(report, html_path=html_out, pdf_path=pdf_out, browser_path=browser)
     assert len(re.findall(rb"/Type\s*/Page\b", pdf_out.read_bytes())) == 2
+
+
+def test_declarative_dev_report_displays_actual_fold_scores_without_deployment():
+    from harness.reporting.customer_report import DeclarativeDevMeasurement
+    report = _sample_report(living=False)
+    report.holdout_scored = False
+    report.recommendation_code = "search_only"
+    report.prediction_command = report.prediction_template = None
+    report.comparisons = []
+    report.declarative_dev_measurements = [DeclarativeDevMeasurement(experiment_id="decl-"+"a"*24,
+        estimator_id="hist_gbdt", metric_id="accuracy", minimize=False, fold_count=2, search_rows=100,
+        mean_score=.75, worst_score=.5)]
+    for render in (render_customer_report_markdown, render_customer_report_html):
+        body = render(report)
+        assert "개발 실험 1" in body and "100행" in body and "0.75" in body and "0.5" in body
+        assert "공식 평가·배포 승인 아님" in body
+        assert "decl-" not in body
+    assert not _brief(report).approved and not _brief(report).reuse
+
+
+def test_declarative_dev_report_reads_measured_receipt_without_promotion(tmp_path):
+    from harness.contracts.common import canonical_sha256
+
+    run_binding = {key: "b"*64 for key in ("development", "contract", "recipe", "engine")}
+    experiment = {"estimator_id": "linear_regularized", "feature_cols": ["f"], "params": {"C": 1.0}}
+    binding = {key+"_sha256": value for key,value in run_binding.items()} | {"spec_sha256": canonical_sha256(experiment)}
+    ident = "decl-" + canonical_sha256(binding)[:24]
+    value = {"status": "DEV_SEARCH_MEASURED", "official_evaluation": False, "execution_kind": "trusted_declarative_dev",
+             "estimator_id": "linear_regularized", "metric_id": "accuracy", "minimize": False,
+             "fold_count": 2, "search_rows": 100, "mean_score": .75, "worst_score": .5, "fold_scores": [.5, 1.]}
+    _write_json(tmp_path, "orchestration_state.json", {"status": "search_only", "execution_kind": "trusted_declarative_dev",
+        "candidates": [], "turns": 2, "binding": run_binding, "research": {"decision": {"action": "report_dev_results", "source": "researcher", "experiment_id": ident}},
+        "stop_rationale": "개발 점수만 비교했습니다.", "declarative_measurements": [
+        {"experiment_id": ident, "evaluation_status": "completed", "measurement": value, "binding": binding, "experiment": experiment, "measurement_sha256": canonical_sha256(value)},
+        {"experiment_id": "decl-" + "c"*24, "evaluation_status": "completed", "measurement": {**value, "official_evaluation": True}, "binding": binding}]})
+    report = build_report_from_run(tmp_path)
+    assert report.recommendation_code == "search_only" and report.holdout_scored is False
+    assert report.prediction_template is None and report.deployment_recommendation is None
+    assert report.design_summary.completed_search == 1 and report.design_summary.eligible_search == 0
+    item, = report.declarative_dev_measurements
+    assert item.mean_score == .75
+    body = render_customer_report_markdown(report)
+    assert "공식 평가·배포 승인 아님" in body and "개발 점수만 비교했습니다." in body and "AI의 개발 단계 추천" in body

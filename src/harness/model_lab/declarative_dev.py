@@ -32,6 +32,29 @@ _SUPPORTED_METRICS = {
     "multiclass": {"accuracy", "balanced_accuracy", "macro_f1", "log_loss"},
 }
 
+# App-authored capability metadata. It does not change any confirmed research scope.
+PRE_DESIGN_CAPABILITY_NOTE = (
+    "\napp_tool_capabilities는 이번 프로젝트에서 명시적으로 선택된 개발용 도구의 실제 지원 범위입니다. "
+    "고객의 목표·대상·평가 기준·시간 조건·필수 검증 구간을 임의로 바꾸거나 생략하지 마세요. "
+    "조건이 이 도구와 맞지 않으면 그 한계를 밝히고, 합의가 필요한 부분만 확인하세요. "
+    "지원되지 않는 조건을 지원한다고 주장하거나 다른 도구로 자동 전환하지 마세요."
+)
+
+
+def pre_design_capabilities():
+    """Facts available before a task/metric or execution recipe has been chosen."""
+    return {
+        "execution_kind": "trusted_declarative_dev",
+        "supported_metrics_by_task": {task: sorted(metrics) for task, metrics in _SUPPORTED_METRICS.items()},
+        "registered_search_folds": {"min": 2, "max": MAX_FOLDS},
+        "data_limits": {"max_rows": MAX_ROWS, "max_columns": MAX_COLUMNS, "max_features": MAX_FEATURES,
+                        "max_classes": MAX_CLASSES},
+        "feature_input": "finite numeric or boolean columns; no automatic encoding or imputation",
+        "unsupported": ["chronological", "history_policy", "feature_available_on", "slice_specs",
+                        "custom_metric_parameters", "multiple_table_materialization"],
+        "official_evaluation": False,
+    }
+
 
 @dataclass(frozen=True)
 class _Spec:
@@ -46,6 +69,21 @@ def _bounded(value, limits):
     if type(value) not in kind or not low <= value <= high:
         raise ValueError("Estimator parameter is outside the supported DEV range.")
     return value
+
+
+def parameter_limits(task, estimator_id):
+    """The same admissible parameter vocabulary used by the evaluator and the role context."""
+    number, integer = (int, float), (int,)
+    if estimator_id == "linear_regularized" and task in _SUPPORTED_METRICS:
+        return ({"alpha": (number, 0, 10_000), "tol": (number, 1e-8, .1),
+                 "max_iter": (integer, 1, 1000)} if task == "regression"
+                else {"C": (number, 1e-4, 10_000), "tol": (number, 1e-8, .1),
+                      "max_iter": (integer, 1, 1000)})
+    if estimator_id == "hist_gbdt" and task in _SUPPORTED_METRICS:
+        return {"max_iter": (integer, 1, 100), "max_depth": (integer, 1, 8),
+                "max_leaf_nodes": (integer, 2, 31), "min_samples_leaf": (integer, 1, 256),
+                "learning_rate": (number, 1e-4, 1), "l2_regularization": (number, 0, 10_000)}
+    raise ValueError("Estimator not supported by this DEV tool.")
 
 
 def _spec(action_json, recipe):
@@ -74,19 +112,7 @@ def _spec(action_json, recipe):
         raise ValueError("Specify approved numeric features, not labels or identity columns.")
     if spec.objective != ("mse" if task == "regression" else "logloss"):
         raise ValueError("Choose the supported training objective explicitly.")
-    number = (int, float)
-    integer = (int,)
-    if spec.estimator_id == "linear_regularized":
-        limits = ({"alpha": (number, 0, 10_000), "tol": (number, 1e-8, .1),
-                   "max_iter": (integer, 1, 1000)} if task == "regression"
-                  else {"C": (number, 1e-4, 10_000), "tol": (number, 1e-8, .1),
-                        "max_iter": (integer, 1, 1000)})
-    elif spec.estimator_id == "hist_gbdt":
-        limits = {"max_iter": (integer, 1, 100), "max_depth": (integer, 1, 8),
-                  "max_leaf_nodes": (integer, 2, 31), "min_samples_leaf": (integer, 1, 256),
-                  "learning_rate": (number, 1e-4, 1), "l2_regularization": (number, 0, 10_000)}
-    else:
-        raise ValueError("Estimator not supported by this DEV tool.")
+    limits = parameter_limits(task, spec.estimator_id)
     if set(spec.params) - limits.keys():
         raise ValueError("Unsupported estimator parameter; no arbitrary parameter maps accepted.")
     params = {k: _bounded(v, limits[k]) for k, v in spec.params.items()}

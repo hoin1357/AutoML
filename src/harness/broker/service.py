@@ -19,7 +19,7 @@ from .column_eligibility import column_input_exclusion
 from .context import ContextBuilder, RoleArtifact, RoleContext, RoleScope
 from .dto import ROLE_DTOS
 from .release import UNTRUSTED_DATA_CONTEXT_VERSION, PromptRelease, canonical_json, digest
-from .transport import APITransport, TransportResult, TransportStatus, normalize_transport_result, send_attempt
+from .transport import APITransport, TransportResult, TransportStatus, is_dot_dev_runtime, normalize_transport_result, send_attempt
 
 
 STATUS_ERRORS = {
@@ -286,6 +286,14 @@ class AutoMessageBroker:
                 )
             if scope.actor == "ontology" and "public_research" in state:
                 context = context.for_research(state["public_research"])
+            if (scope.actor in {"consultation", "ontology"} and is_dot_dev_runtime(self.transport)
+                    and self.transport.run_spec().get("execution_kind") == "trusted_declarative_dev"):
+                from harness.model_lab.declarative_dev import PRE_DESIGN_CAPABILITY_NOTE, pre_design_capabilities
+
+                facts = json.loads(context.messages[1][1])
+                facts["app_tool_capabilities"] = pre_design_capabilities()
+                context = replace(context, messages=(("system", context.messages[0][1] + PRE_DESIGN_CAPABILITY_NOTE),
+                                                     ("user", canonical_json(facts))))
             request = BrokerRequest(
                 request_id=request_id,
                 logical_request_id=logical_request_id or request_id,

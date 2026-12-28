@@ -54,6 +54,7 @@ class DotDevStart(BaseModel):
     effort: str
     max_calls: int = Field(strict=True, ge=1, le=24)
     max_response_bytes: int = Field(strict=True, ge=1024, le=2_000_000)
+    execution_kind: Literal["kitchen", "trusted_declarative_dev"] = "kitchen"
 
 
 class Start(BaseModel):
@@ -527,6 +528,22 @@ def _experiments(run, snapshot):
     if "design_run" not in snapshot.get("stages", {}):
         return []
     state = _get(run / "07_design_run/orchestration_state.json", {})
+    if state.get("execution_kind") == "trusted_declarative_dev":
+        from .model_lab.declarative_dev_evidence import measured_dev_rows
+        from .model_lab.orchestration.journal import read_design_journal
+
+        journal = run / "07_design_run/design_journal.jsonl"
+        if journal.is_file():
+            try:
+                state, _ = read_design_journal(journal)
+            except (OSError, ValueError):
+                return []  # May be a concurrent append; do not substitute unverified scores.
+        return [{"number": index, "family": row["estimator_id"], "metric": row["metric_id"],
+                 "score": row["mean_score"], "qualified": False, "selected": False,
+                 "development_measured": True, "fold_count": row["fold_count"],
+                 "search_rows": row["search_rows"], "worst_score": row["worst_score"],
+                 "feature_count": row["feature_count"], "parameters": row["parameters"]}
+                for index, row in enumerate(measured_dev_rows(state), 1)]
     trials = []
     for index, row in enumerate(state.get("candidates", []), 1):
         search = row.get("search") or {}
@@ -1019,7 +1036,7 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None)
                                                 else "as_selected")}
             if diagnostic is not None:
                 meta.update(dev_only=True, provider_verified=False, usage_available=False,
-                            dot_dev=body.dot_dev.model_dump(),
+                            dot_dev=body.dot_dev.model_dump(), execution_kind=diagnostic["execution_kind"],
                             max_calls=diagnostic["max_calls"], max_response_bytes=diagnostic["max_response_bytes"])
             if profile.get("tables"):
                 meta.update(source_profile=profile, desktop=native)

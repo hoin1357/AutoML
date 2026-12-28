@@ -56,11 +56,15 @@ def _transport(settings, *, project=None, meta=None):
                 or limits.get("provider") != "dot-dev-mailbox" or limits.get("model") != model
                 or limits.get("effort") != effort
                 or limits.get("max_calls") != settings.get("max_calls")
-                or limits.get("max_response_bytes") != settings.get("max_response_bytes")):
+                or limits.get("max_response_bytes") != settings.get("max_response_bytes")
+                or limits.get("execution_kind", "kitchen") != settings.get("execution_kind", "kitchen")
+                or meta.get("execution_kind", "kitchen") != settings.get("execution_kind", "kitchen")
+                or settings.get("execution_kind", "kitchen") not in ("kitchen", "trusted_declarative_dev")):
             raise _Stopped("명시된 DEV 전용 Dot 연결과 연구 한도를 확인해 주세요.")
         return DotDevMailboxTransport(project / "dot-dev-mailbox", model=model, reasoning_effort=effort,
             dev_only=True, max_calls=settings["max_calls"], max_seconds=settings["max_seconds"],
-            max_response_bytes=settings["max_response_bytes"], cancelled=lambda: (project / "cancel").exists())
+            max_response_bytes=settings["max_response_bytes"], cancelled=lambda: (project / "cancel").exists(),
+            execution_kind=settings.get("execution_kind", "kitchen"))
     if settings["provider"] == "codex-cli":
         return CodexCLITransport(model, executable=os.environ.get("CODEX_APP_RUNTIME_CLI_PATH") or "codex",
                                  reasoning_effort=effort)

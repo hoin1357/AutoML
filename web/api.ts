@@ -31,7 +31,7 @@ export type Project = Summary & {
   research_mode?:ResearchMode,
   public_research?:boolean, public_research_summary?:{status:string,papers:number,joined:number,blocked:number}|null,
   llm_in_flight?:boolean, usage_missing?:boolean,
-  cost?:number, experiments?:{number:number, family:string, metric:string, score:number,qualified:boolean,selected:boolean,incomplete_check?:boolean}[],
+  cost?:number, experiments?:{number:number, family:string, metric:string, score:number,qualified:boolean,selected:boolean,incomplete_check?:boolean,development_measured?:boolean,feature_count?:number,parameters?:Record<string,number>}[],
   profile:Profile, message:string, filename:string, model:string, provider:string, effort?:string, max_tokens:number|null, max_seconds:number|null,
   source_profile?:Profile, selected_indices?:number[], reviewing?:boolean,
   review?:{roles?:string[]}|null,
@@ -72,6 +72,7 @@ export const isAssistedProject=(job:Pick<Project,'provider'>)=>job.provider==='a
 export function providerLabel(provider:string){
   if(provider==='openai')return 'OpenAI API'
   if(provider==='codex-cli')return 'Codex CLI'
+  if(provider==='dot-dev-mailbox')return 'Dot DEV 중계 · 제공자 및 사용량 미확인'
   if(provider==='agent-assisted-replay')return '보조 검증 · 실제 제공자 호출 없음'
   return '연결 방식 미확인'
 }

@@ -1,9 +1,11 @@
 """Strict provider schema and host binding for candidate turns."""
 
+import re
+
 from harness import _llm_json
 
 from ..candidates import CandidateDesignTurn
-from ..candidates.contracts import SCHEMA_VERSION, _PUBLIC_BRANCHES, _SUBMISSION_ACTIONS, _optional_fields
+from ..candidates.contracts import SCHEMA_VERSION, PipelineSpec, _PUBLIC_BRANCHES, _SUBMISSION_ACTIONS, _optional_fields
 
 
 def _payload_hint(action, required):
@@ -91,6 +93,77 @@ def candidate_design_schema() -> dict:
         if field in schema.get("properties", {}):
             schema["properties"][field]["description"] = hint
     return schema
+
+
+_DEV_ACTIONS = ("screen_candidate", "submit_candidate", "report_dev_results", "needs_enrichment")
+_DEV_EXPERIMENT_KEYS = frozenset({"estimator_id", "objective", "feature_cols", "params", "task", "target_col"})
+_DEV_EXPERIMENT_REQUIRED = _DEV_EXPERIMENT_KEYS - {"task", "target_col"}
+_DEV_ID = re.compile(r"decl-[0-9a-f]{24}\Z")
+
+
+def declarative_dev_schema() -> dict:
+    """A separate, closed tool schema. Never offer Python or promotion in this mode."""
+    fields = {
+        "action": {"type": "string", "enum": list(_DEV_ACTIONS),
+                   "description": "Measure one exact experiment, report the observed DEV results, or hold for missing inputs."},
+        "experiment": {"type": ["string", "null"], "description": (
+            "Only for screen_candidate or submit_candidate. A JSON object encoded as a string: "
+            "estimator_id, objective, feature_cols (nonempty approved names), params (explicit numeric map, "
+            "or {} to request the factory constants). Optional task and target_col assert the existing contract. "
+            "No code, transformations, batches, parent candidates or unlisted parameters."
+        )},
+        "reason": {"type": ["string", "null"], "maxLength": 500,
+                   "description": "Required for report_dev_results or needs_enrichment; optional experiment rationale."},
+        "recommended_bundle_id": {"type": ["string", "null"], "pattern": r"^decl-[0-9a-f]{24}$",
+                                  "description": "Optional only for report_dev_results, exact measured experiment ID. Never promotion."},
+        "missing_signals": {"type": ["array", "null"], "minItems": 1, "maxItems": 16,
+                            "items": {"type": "string", "minLength": 1, "maxLength": 200},
+                            "description": "Only needs_enrichment: explain what is missing; no collection or external call."},
+    }
+    return {"type": "object", "additionalProperties": False, "required": list(fields), "properties": fields}
+
+
+def decode_declarative_dev_turn(raw: dict, *, execution_contract_id: str | None = None) -> dict:
+    """Decode one narrow experiment or report request; no arbitrary candidate code."""
+    fields = declarative_dev_schema()["properties"]
+    if type(raw) is not dict or set(raw) - (set(fields) | {"execution_contract_id"}):
+        raise ValueError("Unsupported declarative DEV response fields.")
+    if "execution_contract_id" in raw and (
+        execution_contract_id is None or raw["execution_contract_id"] != execution_contract_id
+    ):
+        raise ValueError("Execution contract mismatch.")
+    action, experiment, reason, recommendation, missing = (raw.get(k) for k in fields)
+    if action not in _DEV_ACTIONS:
+        raise ValueError("Unsupported declarative DEV action.")
+    if reason is not None and (type(reason) is not str or not reason.strip() or len(reason) > 500):
+        raise ValueError("Invalid declarative DEV reason.")
+    if action in _SUBMISSION_ACTIONS:
+        if recommendation is not None or missing is not None:
+            raise ValueError("A measurement requests exactly one experiment.")
+        if isinstance(experiment, str):
+            experiment = _llm_json.loads(experiment)
+        if (type(experiment) is not dict or set(experiment) - _DEV_EXPERIMENT_KEYS
+                or not _DEV_EXPERIMENT_REQUIRED <= set(experiment)
+                or type(experiment["params"]) is not dict
+                or any(type(value) not in (int, float) for value in experiment["params"].values())):
+            raise ValueError("Choose an explicit declarative experiment with numeric parameters.")
+        spec = PipelineSpec.model_validate(experiment)
+        if (spec.estimator_id not in {"linear_regularized", "hist_gbdt"}
+                or spec.objective not in {"mse", "logloss"} or not spec.feature_cols
+                or any(not name.strip() for name in spec.feature_cols)):
+            raise ValueError("Unsupported declarative DEV experiment.")
+    elif experiment is not None or reason is None:
+        raise ValueError("A report or hold must not request a model experiment.")
+    elif action == "report_dev_results":
+        if missing is not None or (recommendation is not None and (
+            type(recommendation) is not str or not _DEV_ID.fullmatch(recommendation)
+        )):
+            raise ValueError("Only an exact DEV experiment ID may be recommended.")
+    elif (recommendation is not None or type(missing) is not list or not 1 <= len(missing) <= 16
+          or any(type(value) is not str or not value.strip() or len(value) > 200 for value in missing)):
+        raise ValueError("A hold needs explicit missing signals.")
+    return dict(action=action, experiment=experiment, reason=reason, recommended_bundle_id=recommendation,
+                missing_signals=missing)
 
 
 def decode_candidate_turn(raw: dict, *, execution_contract_id: str | None = None) -> dict:

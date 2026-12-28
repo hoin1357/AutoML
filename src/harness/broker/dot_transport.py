@@ -184,12 +184,16 @@ class DotDevMailboxTransport(DotAgentMailboxTransport):
     """
 
     def __init__(self, mailbox: Path, *, model: str, reasoning_effort: str, dev_only: bool,
-                 max_calls: int, max_seconds: float, max_response_bytes: int, cancelled=None):
+                 max_calls: int, max_seconds: float, max_response_bytes: int, cancelled=None,
+                 execution_kind: str = "kitchen"):
         if (type(max_calls) is not int or not 1 <= max_calls <= 24
                 or type(max_response_bytes) is not int or not 1024 <= max_response_bytes <= _MAX_RESPONSE_BYTES
                 or type(max_seconds) not in (int, float) or not math.isfinite(max_seconds)
                 or not 0 < max_seconds <= 1800):
             raise ValueError("A finite DEV role-count, runtime and response-byte budget is required.")
+        if execution_kind not in ("kitchen", "trusted_declarative_dev"):
+            raise ValueError("Unknown DEV execution capability.")
+        self._execution_kind = execution_kind
         super().__init__(mailbox, model=model, reasoning_effort=reasoning_effort, dev_only=dev_only,
                          timeout_seconds=max_seconds)
         # Interrupted calls consume their reservation, and never reopen an old
@@ -215,7 +219,7 @@ class DotDevMailboxTransport(DotAgentMailboxTransport):
                 "dev_only": True, "search_only": True, "provider_verified": False,
                 "usage_available": False, "usage_accounting": "unknown", "cost": None,
                 "max_calls": self._max_calls, "max_seconds": self._max_seconds,
-                "max_response_bytes": self._max_response_bytes}
+                "max_response_bytes": self._max_response_bytes, "execution_kind": self._execution_kind}
 
     def send(self, context: RoleContext) -> TransportResult:
         with self._lock:

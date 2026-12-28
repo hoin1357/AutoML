@@ -17,12 +17,12 @@ _PREFIX = b"window.AutoMLRun = "
 _STAGES = ("reserve_data", "intake", "build_package", "design_splits", "search_eda",
            "design_run", "holdout", "study_decision", "customer_report")
 _SCHEMAS = ("CustomerTurn", "ConsultationStep", "OntologyProposal", "SplitPlanProposal",
-            "SearchEDATurn", "CandidateDesignTurn", "StudyDecision")
+            "SearchEDATurn", "CandidateDesignTurn", "DeclarativeDevDesignTurn", "StudyDecision")
 _VERDICTS = ("deploy_ml", "deploy_rule", "hold_needs_data_or_enrichment")
 _OUTCOMES = (*_VERDICTS, "running", "failed", "declined", "rule_first", "blocked_needs_data", "pending_operations", "search_only",
              "grouped_preview_only", "evaluation_criteria_unresolved", "needs_enrichment", "ready_for_holdout",
              "confirmation_failed", "confirmation_interrupted", "runtime_exhausted",
-             "token_budget_exhausted", "no_qualified_candidate", "transport_failed")
+             "token_budget_exhausted", "research_budget_exhausted", "no_qualified_candidate", "transport_failed")
 _OFFICIAL = "OFFICIAL_HOLDOUT_SCORED"
 _active = ContextVar("dashboard_run", default=None)
 

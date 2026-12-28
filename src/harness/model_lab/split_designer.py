@@ -18,7 +18,7 @@ from harness import _llm_json
 from harness.broker.context import RoleContext
 from harness.broker.injection_guard import InjectionBlocked, validate_output
 from harness.broker.release import canonical_json, split_design_instruction
-from harness.broker.transport import APITransport, TransportFailure, send_attempt, transport_retry_delay
+from harness.broker.transport import APITransport, TransportFailure, is_dot_dev_runtime, send_attempt, transport_retry_delay
 from harness.contracts.common import Contract, Text
 from harness.contracts.consultation import _scope_keys
 from harness.contracts.modeling import ObjectiveSpec
@@ -697,8 +697,15 @@ def design_splits_with_llm(
                               and (not agreed_objective or metric_id == summary["objective_spec"]["metric_id"])},
         "min_train_rows": min_train_rows, "min_val_rows": min_val_rows,
     }
+    capability_note = ""
+    if (is_dot_dev_runtime(transport)
+            and transport.run_spec().get("execution_kind") == "trusted_declarative_dev"):
+        from .declarative_dev import PRE_DESIGN_CAPABILITY_NOTE, pre_design_capabilities
+
+        payload["app_tool_capabilities"] = pre_design_capabilities()
+        capability_note = PRE_DESIGN_CAPABILITY_NOTE
     validate_output(payload, "")
-    instruction = split_design_instruction(prompts_dir)
+    instruction = split_design_instruction(prompts_dir) + capability_note
     if (human or allow_diagnostic_gaps) and terms.get("critical_slices"):
         instruction += ("\n전체 표본이 주 평가 대상이면 승인된 입력으로 측정 가능한 추가 구간을 모두 등록한다. "
                         "확인할 수 없는 추가 구간은 추측하거나 대체 열을 쓰지 않고 rationale에 남긴다. "

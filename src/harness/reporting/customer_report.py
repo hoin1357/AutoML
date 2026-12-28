@@ -434,6 +434,19 @@ class AlternativeComparison(Contract):
         return "검증을 통과한 결과가 없어 적용을 보류합니다. 기존 절차를 유지하세요."
 
 
+class DeclarativeDevMeasurement(Contract):
+    experiment_id: Text
+    feature_count: int = Field(default=0, ge=0, le=64)
+    parameters: dict[str, float] = Field(default_factory=dict)
+    estimator_id: Literal["linear_regularized", "hist_gbdt"]
+    metric_id: Text
+    minimize: bool
+    fold_count: int = Field(ge=2, le=5)
+    search_rows: int = Field(ge=1, le=20000)
+    mean_score: float
+    worst_score: float
+
+
 class CustomerFeedbackReport(Contract):
     schema_version: Literal["customer-feedback.v1"] = "customer-feedback.v1"
     report_title: Text
@@ -477,6 +490,9 @@ class CustomerFeedbackReport(Contract):
     alternative_results: list[AlternativeComparison] = Field(default_factory=list, exclude_if=lambda values: not values)
     safety_gates: list[SafetyGateItem] = Field(default_factory=list)
     search_diagnostics: list[SearchDiagnosticItem] = Field(default_factory=list)
+    declarative_dev_measurements: list[DeclarativeDevMeasurement] = Field(default_factory=list, exclude_if=lambda values: not values)
+    declarative_dev_advice: str | None = Field(default=None, max_length=500, exclude_if=lambda value: value is None)
+    declarative_dev_recommended: str | None = Field(default=None, exclude_if=lambda value: value is None)
     waves: list[WaveSummaryItem] = Field(default_factory=list)
     limitations: list[Text] = Field(default_factory=list)
     deployment_conditions: list[Text] = Field(default_factory=list)
@@ -1334,7 +1350,7 @@ def build_report_from_run(
         rec_code = status
     elif status in {"ready_for_holdout", "deploy_rule"} or (not status and pre_holdout in {"deploy_ml", "deploy_rule"}):
         rec_code = "ready_for_holdout"
-    elif status in {"token_budget_exhausted", "runtime_exhausted"}:
+    elif status in {"token_budget_exhausted", "runtime_exhausted", "research_budget_exhausted"}:
         rec_code = "research_budget_exhausted"
     elif status in {"transport_failed", "no_qualified_candidate", "confirmation_failed", "confirmation_interrupted", "failed"}:
         rec_code = status
@@ -1379,6 +1395,17 @@ def build_report_from_run(
             lower_is_better=ascending, is_primary=key == primary,
         ))
 
+    from harness.model_lab.declarative_dev_evidence import measured_dev_rows
+
+    dev_measurements = [DeclarativeDevMeasurement.model_validate(row) for row in measured_dev_rows(state)] if not holdout_scored else []
+    dev_advice = dev_recommended = None
+    if dev_measurements and status == "search_only":
+        advice = (state.get("research") or {}).get("decision") or {}
+        reason, ident = state.get("stop_rationale"), advice.get("experiment_id")
+        if (advice.get("action") == "report_dev_results" and advice.get("source") == "researcher"
+                and isinstance(reason, str) and 0 < len(reason.strip()) <= 500
+                and (ident is None or ident in {row.experiment_id for row in dev_measurements})):
+            dev_advice, dev_recommended = reason, ident
     completed, diagnostics = _search_evidence(state, primary)
     search_gates = chosen.get("gates") or {}
     eligible = sum((entry.get("search", {}).get("gates") or {}).get("search") is True for entry in completed)
@@ -1402,7 +1429,7 @@ def build_report_from_run(
         failure_stage = "finalization"
     enrichment = state.get("enrichment") if status == "needs_enrichment" else None
     design_summary = DesignJournalSummary(
-        status=status or "unknown", turns=state.get("turns", 0), completed_search=len(completed),
+        status=status or "unknown", turns=state.get("turns", 0), completed_search=len(completed) + len(dev_measurements),
         eligible_search=eligible, journal_entries=event_count, selected_bundle_id=selected,
         recommended_rule=recommended_rule, selection_explanation=selection_explanation,
         failure_stage=failure_stage,
@@ -1485,7 +1512,7 @@ def build_report_from_run(
         else:
             limitations.append("최종 평가를 시작할 수 있는 결정이 확인되지 않았습니다.")
     if rec_code == "research_budget_exhausted":
-        limit = "토큰" if status == "token_budget_exhausted" else "시간"
+        limit = {"token_budget_exhausted": "토큰", "runtime_exhausted": "시간"}.get(status, "호출·실험")
         limitations.append(f"모델 설계 {limit} 한도에 도달해 공식 검증을 마치지 못했습니다.")
     if not holdout_scored and not completed and not recommended_rule:
         limitations.append("모델과 기준 규칙의 성능 비교를 완료하지 못했습니다.")
@@ -1609,6 +1636,8 @@ def build_report_from_run(
         design_summary=design_summary,
         comparison_stage=comparison_stage, comparison_subject=comparison_subject, holdout_scored=holdout_scored,
         executive_points=points, comparisons=comparisons, safety_gates=safety, search_diagnostics=diagnostics,
+        declarative_dev_measurements=dev_measurements, declarative_dev_advice=dev_advice,
+        declarative_dev_recommended=dev_recommended,
         slice_comparisons=slices,
         feature_importance=importance,
         limitations=limitations, large_error_cases=_extract_large_errors(referee_dir, evaluation) if holdout_scored else [],
@@ -2177,6 +2206,17 @@ def _brief(report: CustomerFeedbackReport) -> _Brief:
         baseline = _amount(item.baseline_value, item.unit, reference_metric)
         model = _amount(item.model_value, item.unit, reference_metric)
         facts.append((stage, f"{measure} · {_reference(item.label)} {baseline}, 새 예측 {model} ({change})"))
+    for index, item in enumerate(report.declarative_dev_measurements, 1):
+        label, _ = humanize_metric(item.metric_id)
+        family = {"linear_regularized": "정규화 선형 모델", "hist_gbdt": "히스토그램 그라디언트 부스팅"}[item.estimator_id]
+        family += " (AI의 개발 단계 추천)" if item.experiment_id == report.declarative_dev_recommended else ""
+        params = ", ".join(f"{key}={value:.6g}" for key, value in sorted(item.parameters.items()))
+        settings = (f"입력 {item.feature_count}개 · " if item.feature_count else "") + (f"{params} · " if params else "")
+        facts.append((f"개발 실험 {index} · {family}",
+                      f"{settings}{item.search_rows:,}행, {item.fold_count}개 검증 묶음 · {label} 평균 {item.mean_score:.6g}, "
+                      f"최저 성능 묶음 {item.worst_score:.6g}. 공식 평가·배포 승인 아님."))
+    if report.declarative_dev_advice:
+        facts.append(("AI의 개발 연구 결론", report.declarative_dev_advice))
     facts.extend((f"별도 연구 · {item.target}", item.note()) for item in report.alternative_results)
     reusable = bool(report.prediction_template and (
         approved and code in {"deploy_ml", "deploy_rule"} and report.prediction_command
