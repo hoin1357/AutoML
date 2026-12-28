@@ -42,17 +42,19 @@ def _read(raw):
     return list(csv.DictReader(io.StringIO(raw.decode(),newline="")))
 
 
-def _case(*,metric="mae",comparator="constant_median",calendar_predictor=False):
+def _case(*,metric="mae",comparator="constant_median",calendar_predictor=False,clock_format="iso-day"):
+    timestamp=clock_format=="local-timestamp-calendar-day"
+    grain=["observation_day"] if timestamp else ["observation_day","slot"]
     method=TemporalResearchMethod.model_validate({"schema_version":"temporal-research-method.v1",
         "metric_id":metric,"comparison_rule_id":comparator,"criterion_mode":"absolute",
         "max_score":20.0,"min_gain":None,"seed":53})
     d=ArchivePublisherDescriptor.model_validate({"schema_version":"archive-publisher-descriptor.v1",
-        "table_id":"input","clock_format":"iso-day","observation_coverage":{"start":_day(0),"end":_day(80)},
+        "table_id":"input","clock_format":clock_format,"observation_coverage":{"start":_day(0),"end":_day(80)},
         "columns":[{"name":name,"role":role,"data_type":kind,"unit":None} for name,role,kind in
-            (("observation_day","clock","date"),("slot","input" if calendar_predictor else "key","integer"),("x","input","number"),
+            (("observation_day","clock","timestamp" if timestamp else "date"),("slot","input" if calendar_predictor else "key","integer"),("x","input","number"),
              ("z","input","number"),("outcome","outcome","number"))],
         "documented_observation_dates":[{"observation_date_col":"observation_day","description":"Recorded period."}],
-        "documented_grain_keys":[["observation_day","slot"]],"observation_description":"Two documented separate observations per period.",
+        "documented_grain_keys":[grain],"observation_description":"Two documented separate observations per period.",
         "documented_row_grain":{"kind":"separate_observation_rows_documented","description":"Each row is one period and slot."},
         "documented_feature_semantics":[{"feature_col":name,"relationship":"same_period_measured",
             "description":"Independent measured same-period numeric input."} for name in ("x","z")] +
@@ -60,8 +62,8 @@ def _case(*,metric="mae",comparator="constant_median",calendar_predictor=False):
                "description":"Documented hour within the observation day; both numeric input and physical grain component."}]
              if calendar_predictor else [])})
     p=ArchiveChronologyPlan.model_validate({"schema_version":"archive-chronology-plan.v1","task":"regression",
-        "target_col":"outcome","feature_cols":["x","z"]+(["slot"] if calendar_predictor else []),"grain_columns":["observation_day","slot"],
-        "row_grain_table":None,"observation_date_col":"observation_day","clock_format":"iso-day",
+        "target_col":"outcome","feature_cols":["x","z"]+(["slot"] if calendar_predictor else []),"grain_columns":grain,
+        "row_grain_table":None,"observation_date_col":"observation_day","clock_format":clock_format,
         "search_windows":[{"fold_id":"fold-1","train_cutoff":_day(15),"validation_start":_day(17),"validation_end":_day(22)},
                           {"fold_id":"fold-2","train_cutoff":_day(30),"validation_start":_day(34),"validation_end":_day(40)}],
         "freeze_cutoff":_day(44),"confirmation_start":_day(47),"confirmation_end":_day(56),
@@ -74,7 +76,12 @@ def _case(*,metric="mae",comparator="constant_median",calendar_predictor=False):
         for slot in (1,0):
             x=day*2+slot
             label=2*x+1 if day<30 or 34<=day<40 else "UNAVAILABLE_TO_SEARCH"
-            rows.append([_day(day),slot,x,x%7,label])
+            observed=_day(day)
+            if clock_format=="dmy-slash-day":
+                observed=date.fromisoformat(observed).strftime("%d/%m/%Y")
+            elif timestamp:
+                observed+= " 23:59:59" if slot else " 00:00:00"
+            rows.append([observed,slot,x,x%7,label])
     raw=_csv(["observation_day","slot","x","z","outcome"],rows)
     parts=materialize_archive_partitions(raw,p,d,expected_source_sha256=sha256(raw).hexdigest(),
         expected_plan_sha256=p.plan_sha256,descriptor_sha256=d.descriptor_sha256,role_evidence_sha256="a"*64)
@@ -191,8 +198,9 @@ def test_bad_receipts_and_semantic_changes_reject_before_estimator(monkeypatch):
     with pytest.raises(ValueError):measure_archive_baseline(_baseline("constant_mean"),release,plan,method,**pins)
 
 
-def test_forged_hash_consistent_projection_does_not_misassign_same_day(monkeypatch):
-    release,plan,method,pins,_=_case()
+@pytest.mark.parametrize("clock_format",["iso-day","dmy-slash-day","local-timestamp-calendar-day"])
+def test_forged_hash_consistent_projection_does_not_misassign_same_day(monkeypatch,clock_format):
+    release,plan,method,pins,_=_case(clock_format=clock_format)
     # Even a structurally self-consistent forged receipt with caller-updated
     # pin cannot put a same-day validation observation in the first train.
     monkeypatch.setattr(numeric,"make_standard_estimator",lambda *a,**k:pytest.fail("No fit after date mismatch."))
@@ -233,3 +241,68 @@ def test_explicit_documented_calendar_grain_input_is_not_an_opaque_identity():
     info=read_archive_frozen_manifest(artifact,sha256(artifact).hexdigest(),b)
     assert info["feature_cols"]==["slot","x"] and model.mean_score<1e-2
     np.testing.assert_allclose(predict_archive_frozen(artifact,sha256(artifact).hexdigest(),b,b"slot,x\n1,10\n"),[21],atol=1e-2)
+
+
+@pytest.mark.parametrize("clock_format",["dmy-slash-day","local-timestamp-calendar-day"])
+def test_explicit_archive_clock_format_actual_fit_freeze_and_label_free_replay(clock_format):
+    release,plan,method,pins,raw=_case(clock_format=clock_format)
+    # Same exact source ordinals as ISO-day; different physical CSV identity.
+    iso,_,_,_,_=_case()
+    assert release.frozen_search_indices==iso.frozen_search_indices
+    assert release.dev_receipt.frozen_search.membership_sha256==iso.dev_receipt.frozen_search.membership_sha256
+    assert release.dev_receipt.frozen_search.csv_sha256!=iso.dev_receipt.frozen_search.csv_sha256
+    assert release.frozen_search_csv!=iso.frozen_search_csv and b"UNAVAILABLE_TO_SEARCH" not in release.frozen_search_csv
+    for fold,iso_fold in zip(release.folds,iso.folds,strict=True):
+        assert fold.training_indices==iso_fold.training_indices and fold.validation_indices==iso_fold.validation_indices
+        assert fold.training_csv!=iso_fold.training_csv and fold.validation_csv!=iso_fold.validation_csv
+    if clock_format=="local-timestamp-calendar-day":
+        # Full original timestamps are unique physical observations, while
+        # their printed days are shared grouping keys, not inferred UTC.
+        assert plan.grain_columns==["observation_day"]
+        observed=[r["observation_day"] for r in _read(release.frozen_search_csv)]
+        assert len(set(observed))==72 and len({v[:10] for v in observed})==36
+        assert any(v.endswith("00:00:00") for v in observed) and any(v.endswith("23:59:59") for v in observed)
+    with pytest.raises(ValueError):
+        measure_archive_search(_action(feature_cols=["observation_day"]),release,plan,method,**pins)
+    model=measure_archive_search(_action(),release,plan,method,**pins)
+    baseline=measure_archive_baseline(_baseline("constant_median"),release,plan,method,**pins)
+    assert model.training_rows==baseline.training_rows==72 and model.mean_score<1e-6
+    assert model.source_sha256==sha256(raw).hexdigest()
+    b=_binding(model,model.selection_id,baseline.selection_id)
+    bb=_binding(baseline,model.selection_id,baseline.selection_id,"baseline")
+    artifact=fit_archive_frozen(release,plan,method,model,b)
+    base=freeze_archive_baseline(release,plan,method,baseline,bb)
+    assert read_archive_frozen_manifest(artifact,sha256(artifact).hexdigest(),b)["claim_scope"]==ARCHIVE_CLAIM_SCOPE
+    np.testing.assert_allclose(predict_archive_frozen(artifact,sha256(artifact).hexdigest(),b,b"x\n6\n42\n"),[13,85],atol=1e-6)
+    value=np.median([float(row["outcome"]) for row in _read(release.frozen_search_csv)])
+    assert np.all(predict_archive_baseline(base,sha256(base).hexdigest(),bb,2)==value)
+
+
+@pytest.mark.parametrize("clock_format,bad",[
+    ("dmy-slash-day","2010-01-01"),("dmy-slash-day","1/01/2010"),("dmy-slash-day","31/02/2010"),
+    ("local-timestamp-calendar-day","2010-01-01T00:00:00Z"),
+    ("local-timestamp-calendar-day","2010-01-01 24:00:00"),
+    ("local-timestamp-calendar-day","2010-01-01 00:00:00+01:00"),
+])
+def test_hash_consistent_release_with_wrong_observation_grammar_cannot_fit(monkeypatch,clock_format,bad):
+    release,plan,method,pins,_=_case(clock_format=clock_format)
+    # Invalid observation text could not come from the trusted kernel. Forge
+    # every relevant disclosed-slice digest and pin anyway, to exercise the
+    # independent Search-only parser rather than a simple hash mismatch.
+    monkeypatch.setattr(numeric,"make_standard_estimator",lambda *a,**k:pytest.fail("Invalid date must not reach fit."))
+    all_rows=list(csv.reader(io.StringIO(release.frozen_search_csv.decode(),newline="")))
+    row_by_idx=dict(zip(release.frozen_search_indices,all_rows[1:],strict=True))
+    first=release.frozen_search_indices[0]
+    row_by_idx[first][0]=bad
+    pop=lambda raw,idx:TemporalPopulation(len(idx),sha256(raw).hexdigest(),canonical_sha256(list(idx)))
+    project=lambda idx:_csv(all_rows[0],[row_by_idx[i] for i in idx])
+    folds=[];commits=[]
+    for fold,commit in zip(release.folds,release.dev_receipt.folds,strict=True):
+        traw,vraw=project(fold.training_indices),project(fold.validation_indices)
+        folds.append(replace(fold,training_csv=traw,validation_csv=vraw))
+        commits.append(replace(commit,training=pop(traw,fold.training_indices),validation=pop(vraw,fold.validation_indices)))
+    frozen=project(release.frozen_search_indices)
+    receipt=replace(release.dev_receipt,folds=tuple(commits),frozen_search=pop(frozen,release.frozen_search_indices))
+    forged=replace(release,dev_receipt=receipt,folds=tuple(folds),frozen_search_csv=frozen)
+    with pytest.raises(ValueError,match="Archive Search projection could not be verified"):
+        measure_archive_search(_action(),forged,plan,method,**(pins|{"expected_dev_receipt_sha256":receipt.receipt_sha256}))

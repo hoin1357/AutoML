@@ -8,6 +8,7 @@ explicit boundaries before source acquisition. No body IO or scoring here.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date, datetime
 import re
 from typing import Literal
 
@@ -30,7 +31,7 @@ from .declarative_limits import (
 from .declarative_temporal_method import TemporalResearchMethod
 from .declarative_temporal_plan import (
     TemporalColumnDescriptor, TemporalOriginCoverage, TemporalSearchWindow,
-    _ClockFormat, _metadata_text, _physical_name, _close_schema, parse_temporal_clock,
+    _metadata_text, _physical_name, _close_schema, parse_temporal_clock,
 )
 
 MAX_ARCHIVE_PLAN_ATTEMPTS = 3
@@ -38,6 +39,43 @@ MAX_ARCHIVE_FOLDS = 5
 _MAX_RESPONSE_BYTES = 64 * 1024
 _URL = re.compile(r"(?i)\b(?:https?://|ftp://|file:|www\.)")
 ARCHIVE_CLAIM_SCOPE = "retrospective_same_period_archive"
+ARCHIVE_OBSERVATION_DAY_FORMATS = ("iso-day", "dmy-slash-day", "local-timestamp-calendar-day")
+_ArchiveObservationDayFormat = Literal["iso-day", "dmy-slash-day", "local-timestamp-calendar-day"]
+# Keep legacy unsupported UTC metadata representable for defer/replay. It
+# is not a supported archive partition plan and is never converted to a day.
+_ArchiveDocumentedFormat = Literal["iso-day", "rfc3339-utc", "dmy-slash-day", "local-timestamp-calendar-day"]
+_DMY_DAY = re.compile(r"([0-9]{2})/([0-9]{2})/([0-9]{4})\Z")
+_LOCAL_TIMESTAMP = re.compile(r"([0-9]{4})-([0-9]{2})-([0-9]{2}) ([0-9]{2}):([0-9]{2}):([0-9]{2})\Z")
+
+
+def parse_archive_boundary_day(value: str) -> date:
+    """Every admitted archive cutoff and coverage bound is exact ISO day."""
+    return parse_temporal_clock(value, "iso-day")
+
+
+def parse_archive_observation_day(value: str, clock_format: str) -> date:
+    """Read only the declared physical observation-period representation.
+
+    The local timestamp's printed calendar day groups observations; the raw
+    full timestamp remains the physical key. Neither timezone nor information
+    availability follows from that date. No format detection or coercion.
+    """
+    if type(value) is not str or type(clock_format) is not str:
+        raise ValueError("Require exact declared archive observation text and format.")
+    if clock_format == "iso-day":
+        return parse_archive_boundary_day(value)
+    if clock_format == "dmy-slash-day":
+        match = _DMY_DAY.fullmatch(value)
+        if match is not None:
+            day, month, year = map(int, match.groups())
+            return date(year, month, day)
+    if clock_format == "local-timestamp-calendar-day":
+        match = _LOCAL_TIMESTAMP.fullmatch(value)
+        if match is not None:
+            # Validate the entire physical timestamp, not just its date prefix.
+            # Naive datetime is deliberately not interpreted as an instant.
+            return datetime(*map(int, match.groups())).date()
+    raise ValueError("Observation day does not match the exact documented archive format.")
 _NUMERIC_FEATURE = frozenset({"number", "integer", "boolean"})
 _NUMERIC_TARGET = frozenset({"number", "integer"})
 _FAILURES = {
@@ -97,7 +135,7 @@ class ArchivePublisherDescriptor(Contract):
     schema_version: Literal["archive-publisher-descriptor.v1"]
     table_id: Literal["input"]
     columns: list[TemporalColumnDescriptor] = Field(min_length=1, max_length=MAX_COLUMNS)
-    clock_format: _ClockFormat | None
+    clock_format: _ArchiveDocumentedFormat | None
     observation_coverage: TemporalOriginCoverage | None
     documented_observation_dates: list[ArchiveObservationDate] = Field(max_length=MAX_COLUMNS)
     documented_grain_keys: list[list[str]] = Field(max_length=MAX_COLUMNS)
@@ -114,15 +152,18 @@ class ArchivePublisherDescriptor(Contract):
             _metadata_text(self.observation_description, multiline=True)
         if self.observation_coverage is not None:
             cover = self.observation_coverage
-            if self.clock_format is None or not parse_temporal_clock(cover.start,self.clock_format)<parse_temporal_clock(cover.end,self.clock_format):
+            # Unsupported legacy UTC descriptors retain their old metadata
+            # validation and wire; no ArchiveChronologyPlan can admit them.
+            boundary = (lambda value: parse_temporal_clock(value, "rfc3339-utc")) if self.clock_format == "rfc3339-utc" else parse_archive_boundary_day
+            if self.clock_format is None or not boundary(cover.start)<boundary(cover.end):
                 raise ValueError("Documented period requires ordered exact boundaries.")
         seen = set()
         for entry in self.documented_observation_dates:
             name = entry.observation_date_col
             if (name in seen or name not in columns or columns[name].role != "clock"
                     or columns[name].data_type not in {"date","timestamp"}
-                    or (self.clock_format == "iso-day" and columns[name].data_type != "date")
-                    or (self.clock_format == "rfc3339-utc" and columns[name].data_type != "timestamp")):
+                    or (self.clock_format in {"iso-day", "dmy-slash-day"} and columns[name].data_type != "date")
+                    or (self.clock_format in {"rfc3339-utc", "local-timestamp-calendar-day"} and columns[name].data_type != "timestamp")):
                 raise ValueError("Documented observation dates must refer to declared physical date fields.")
             seen.add(name)
             _metadata_text(entry.description, multiline=True)
@@ -158,7 +199,7 @@ class ArchiveChronologyPlan(Contract):
     grain_columns: list[str] = Field(max_length=MAX_COLUMNS)
     row_grain_table: Literal["input"] | None
     observation_date_col: str
-    clock_format: Literal["iso-day"]
+    clock_format: _ArchiveObservationDayFormat
     search_windows: list[TemporalSearchWindow] = Field(min_length=2,max_length=MAX_ARCHIVE_FOLDS)
     freeze_cutoff: str = Field(min_length=1,max_length=20)
     confirmation_start: str = Field(min_length=1,max_length=20)
@@ -179,7 +220,7 @@ class ArchiveChronologyPlan(Contract):
                 or self.target_col in grains | {self.observation_date_col}
                 or bool(grains)==(self.row_grain_table is not None)):
             raise ValueError("Require distinct target/predictors/date and explicit one observation grain choice.")
-        def clock(value):return parse_temporal_clock(value,self.clock_format)
+        clock = parse_archive_boundary_day
         freeze, c0, c1, f0, f1 = map(clock,(self.freeze_cutoff,self.confirmation_start,self.confirmation_end,self.final_start,self.final_end))
         if not freeze<=c0<c1<=f0<f1:
             raise ValueError("Require chronological disjoint Search, Confirmation and later final interval.")
@@ -217,12 +258,33 @@ This route supports documented ISO-day YYYY-MM-DD observation date groups only; 
 Before seeing any score, choose the explicit method: MAE or RMSE, seed, and immutable criterion. Absolute requires nonnegative max_score and null min_gain; comparator may be absent. Relative named_baseline_gain needs exact constant_mean or constant_median comparator, positive min_gain meaning baseline error minus model error (absolute delta), null max_score. A named comparator must be actually measured. Honor any explicit accepted goal constraints; choose or defer, no invented customer threshold, no fallback. Later roles may select actual model experiments within the locked plan/method, but cannot change target/grain/date/method or claim prospective forecasting. The app owns all fitting, measurements, scoring and final access; this proposal grants no access or scoring permission."""
 
 
+_LEGACY_DAY_GUIDANCE = "This route supports documented ISO-day YYYY-MM-DD observation date groups only; every cutoff is a date. Timestamp grouping requires a distinct documented supported contract; do not convert or truncate timestamps, guess a timezone, or claim support for a timestamp archive. Defer if the only period field is a timestamp."
+_EXTENDED_DAY_GUIDANCE = "This route uses only the exact documented physical observation format in publisher_descriptor.clock_format: iso-day YYYY-MM-DD; dmy-slash-day DD/MM/YYYY; or local-timestamp-calendar-day YYYY-MM-DD HH:MM:SS. For a local timestamp, mechanically group by its printed calendar date, not an inferred timezone or availability clock; preserve the full physical timestamp if it is a documented observation key. Internal comparison uses the printed calendar day for each admitted format. Every coverage, train cutoff, validation, freeze, Confirmation and Final boundary must be an exact ISO YYYY-MM-DD day regardless of physical representation. Do not auto-detect formats, convert timezones, infer availability or split observations from the same printed day."
+
+
+def _archive_instruction(descriptor):
+    # Old ISO and unsupported legacy descriptor role requests must be
+    # reconstructible byte-for-byte with existing role evidence receipts.
+    if descriptor.clock_format in {"dmy-slash-day", "local-timestamp-calendar-day"}:
+        return _ARCHIVE_INSTRUCTION.replace(_LEGACY_DAY_GUIDANCE, _EXTENDED_DAY_GUIDANCE, 1)
+    return _ARCHIVE_INSTRUCTION
+
+
+def archive_observation_day_contract(clock_format):
+    """Technical grouping facts for the newly supported documented formats."""
+    if clock_format not in ARCHIVE_OBSERVATION_DAY_FORMATS:
+        raise ValueError("Unsupported documented archive observation format.")
+    return {"physical_format": clock_format, "boundary_format": "iso-day",
+        "grouping": "printed_calendar_day", "physical_grain_preserved": True,
+        "timezone_inferred": False, "information_availability_inferred": False}
+
+
 def _checked_descriptor(descriptor):
     try:
         raw=descriptor.model_dump(mode="json") if type(descriptor) is ArchivePublisherDescriptor else descriptor
         if type(raw) is not dict:raise ValueError("Require exact documentary metadata.")
         value=ArchivePublisherDescriptor.model_validate(raw)
-        validate_output(value.model_dump(mode="json"),_ARCHIVE_INSTRUCTION)
+        validate_output(value.model_dump(mode="json"),_archive_instruction(value))
         return value
     except (ValueError,TypeError,KeyError):raise ArchivePlanRejected("invalid_archive_descriptor") from None
 
@@ -264,7 +326,7 @@ def validate_archive_plan_against_descriptor(plan,descriptor)->ArchiveChronology
         raise ArchivePlanRejected("archive_undocumented_grain")
     coverage=descriptor.observation_coverage
     if coverage is None:raise ArchivePlanRejected("archive_coverage_unavailable")
-    def clock(v):return parse_temporal_clock(v,value.clock_format)
+    clock = parse_archive_boundary_day
     lo,hi=clock(coverage.start),clock(coverage.end)
     if (value.final_end!=coverage.end or any(not lo<clock(w.train_cutoff)<hi for w in value.search_windows)
             or not lo<clock(value.final_start)<hi):
@@ -288,7 +350,21 @@ def archive_admission_schema(descriptor)->dict:
         if values:plan[field]["items"]["enum"]=values
         else:plan[field]["maxItems"]=0
     schema["$defs"]["TemporalSearchWindow"]["properties"]["fold_id"]["enum"]=[f"fold-{n}" for n in range(1,MAX_ARCHIVE_FOLDS+1)]
-    if descriptor.clock_format == "iso-day":plan["clock_format"]["enum"]=["iso-day"]
+    # Match the old Literal["iso-day"] schema bytes for old contexts.
+    # The actual documented new format is an exact explicit wire choice,
+    # and new date boundary fields advertise ISO syntax (not physical syntax).
+    if descriptor.clock_format in {"dmy-slash-day", "local-timestamp-calendar-day"}:
+        chosen = descriptor.clock_format
+        plan["clock_format"] = {"const": chosen, "enum": [chosen], "title": "Clock Format", "type": "string"}
+        pattern = r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        for name in ("freeze_cutoff", "confirmation_start", "confirmation_end", "final_start", "final_end"):
+            plan[name]["pattern"] = pattern
+        windows = schema["$defs"]["TemporalSearchWindow"]["properties"]
+        for name in ("train_cutoff", "validation_start", "validation_end"):
+            windows[name]["pattern"] = pattern
+    else:
+        plan["clock_format"] = {"const": "iso-day", "title": "Clock Format", "type": "string"}
+        if descriptor.clock_format == "iso-day": plan["clock_format"]["enum"] = ["iso-day"]
     if descriptor.observation_coverage is not None:plan["final_end"]["enum"]=[descriptor.observation_coverage.end]
     return schema
 
@@ -305,7 +381,7 @@ def decode_archive_admission_proposal(raw, descriptor) -> ArchiveAdmissionPropos
             raise ValueError("Expected bounded closed proposal.")
     except (ValueError, TypeError, KeyError, UnicodeError):
         raise ArchivePlanRejected("invalid_archive_plan_schema") from None
-    _check_boundary(raw)
+    _check_boundary(raw, _archive_instruction(descriptor))
     try:
         result = ArchiveAdmissionProposal.model_validate(raw)
     except (ValueError, TypeError, KeyError, UnicodeError):
@@ -315,9 +391,9 @@ def decode_archive_admission_proposal(raw, descriptor) -> ArchiveAdmissionPropos
     return result
 
 
-def _check_boundary(content):
+def _check_boundary(content, instruction=_ARCHIVE_INSTRUCTION):
     try:
-        validate_output(content, _ARCHIVE_INSTRUCTION)
+        validate_output(content, instruction)
         if _URL.search(canonical_json(content)):
             raise ValueError("Unexpected locator.")
     except (ValueError, TypeError, RecursionError):
@@ -341,10 +417,13 @@ def build_archive_admission_role_context(*,descriptor,accepted_goal,attempt_ordi
                 "max_data_bytes":MAX_DATA_BYTES,"max_features":MAX_FEATURES,"legacy_max_rows":LEGACY_MAX_ROWS,
                 "legacy_max_data_bytes":LEGACY_MAX_DATA_BYTES,"max_expanded_cells":MAX_EXPANDED_CELLS}},
         "plan_attempt_ordinal":attempt_ordinal,"max_plan_attempts":MAX_ARCHIVE_PLAN_ATTEMPTS}
+    if descriptor.clock_format in {"dmy-slash-day", "local-timestamp-calendar-day"}:
+        payload["capabilities"]["calendar_formats"] = [descriptor.clock_format]
+        payload["capabilities"]["observation_day_contract"] = archive_observation_day_contract(descriptor.clock_format)
     if previous_validation_error is not None:
         payload["previous_validation_error"]={"reason":previous_validation_error,
             "guidance":_FAILURES[previous_validation_error],"approved_scope_unchanged":True}
-    return RoleContext((("system",_ARCHIVE_INSTRUCTION),("user",canonical_json(payload))),
+    return RoleContext((("system",_archive_instruction(descriptor)),("user",canonical_json(payload))),
         "split_designer","ArchiveAdmissionProposal",canonical_json(archive_admission_schema(descriptor)),is_recovery=attempt_ordinal>1)
 
 
@@ -435,7 +514,7 @@ def _checked_relay(*, descriptor, accepted_goal, attempt_ordinal, previous_valid
         content = _llm_json.loads(raw)
     except ValueError:
         content = {"rejected_response": raw}
-    _check_boundary(content)
+    _check_boundary(content, context.messages[0][1])
     if status != "schema_valid" and not allow_schema_rejection:
         raise ArchivePlanRejected("invalid_archive_plan_schema")
     return descriptor, goal, context, status, raw

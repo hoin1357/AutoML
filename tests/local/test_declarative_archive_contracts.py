@@ -12,14 +12,14 @@ from harness.source_intake_reservation import ApprovedSource
 from harness.model_lab.declarative_archive_contracts import (
     ArchiveHostAuthority,ArchiveScopeLock,ArchiveFrozenTrainingBinding,ArchiveJudgeManifest,ArchiveFinalBinding,
     archive_authority_json,archive_authority_from_json,register_archive,claim_archive,verify_archive_claim,
-    archive_claimed_for_publication,archive_public_status,verify_archive_manifest,
+    archive_claimed_for_publication,archive_public_status,verify_archive_manifest,verify_archive_training_binding,
     build_archive_confirmation_receipt,verify_archive_confirmation_receipt,
     build_archive_final_receipt,verify_archive_final_receipt,
     archive_final_receipt_json,archive_final_receipt_from_json,
 )
 from harness.model_lab.declarative_archive_receipt import (
     ArchiveSourceReceipt,archive_partition_receipt_json,archive_partition_receipt_from_json,
-    archive_source_receipt_json,archive_source_receipt_from_json,
+    archive_source_receipt_json,archive_source_receipt_from_json,verify_archive_source_receipt,
 )
 from harness.model_lab.declarative_archive_source import materialize_archive_partitions
 from harness.model_lab.declarative_source_intake import normalize_development_csv
@@ -27,10 +27,10 @@ from test_app_archive_evaluator_process import _case as planning_case
 from test_app_evaluator_process import provision
 
 
-def _archive(registry,tmp_path,*,actual=False):
+def _archive(registry,tmp_path,*,actual=False,clock_format="iso-day",project_id="1"*32):
     role=tmp_path/"archive-role"
     role.mkdir()
-    case,plan,raw=planning_case(role,actual=actual)
+    case,plan,raw=planning_case(role,actual=actual,clock_format=clock_format)
     normalized=normalize_development_csv(raw,case["normalization"])
     parts=materialize_archive_partitions(normalized,plan,case["descriptor"],
         expected_source_sha256=sha256(normalized),expected_plan_sha256=plan.plan_sha256,
@@ -42,7 +42,7 @@ def _archive(registry,tmp_path,*,actual=False):
         normalized_sha256=sha256(normalized),custody_artifact_sha256=sha256(b"invented archive envelope"),
         derivation=parts.derivation)
     receipt=ArchiveSourceReceipt(original,parts.receipt,tuple(sorted({original.raw_sha256,original.normalized_sha256})))
-    a=ArchiveHostAuthority(draft_id="1"*32,project_id="1"*32,development_sha256=receipt.development_sha256,
+    a=ArchiveHostAuthority(draft_id=project_id,project_id=project_id,development_sha256=receipt.development_sha256,
         approved_scope_sha256=case["planning"].approved_scope_sha256,receipt=receipt,intake_store_id=intake.store_id,
         confirmation_store_id=confirmation.store_id,final_store_id=final.store_id,planning=case["planning"],
         scope_lock=ArchiveScopeLock.from_plan_descriptor(plan=plan,descriptor=case["descriptor"]),
@@ -257,3 +257,102 @@ def test_explicit_nonfixture_archive_authority_is_distinct_but_not_yet_an_offici
     claim=_claim(registry,a,registered["handle"])
     assert claim.authority.fixture_only is False
     assert claim.authority.study_mode=="retrospective_same_period_archive"
+
+
+@pytest.mark.parametrize("clock_format",["dmy-slash-day","local-timestamp-calendar-day"])
+def test_archive_physical_format_is_pinned_but_boundaries_always_iso(tmp_path,clock_format):
+    from datetime import date
+    _,registry,*_=provision(tmp_path)
+    authority,args,parts=_archive(registry,tmp_path,clock_format=clock_format)
+    receipt=parts.receipt
+    plan=authority.scope_lock.plan
+    assert receipt.clock_format==plan.clock_format==clock_format
+    assert receipt.final.rows==20
+    assert all(date.fromisoformat(value).isoformat()==value for value in (
+        receipt.freeze_cutoff,receipt.confirmation_start,receipt.confirmation_end,
+        receipt.final_start,receipt.final_end,*[v for fold in receipt.folds for v in
+            (fold.train_cutoff,fold.validation_start,fold.validation_end)]))
+    raw=archive_partition_receipt_json(receipt)
+    assert archive_partition_receipt_from_json(raw)==receipt
+    for unsupported in ("rfc3339-utc","guessed","ISO-DAY",None):
+        with pytest.raises(ValueError):replace(receipt,clock_format=unsupported)
+    for invalid_boundary in ("20/02/2031","2031-02-20 00:00:00","2031-2-20"):
+        with pytest.raises(ValueError):replace(receipt,final_start=invalid_boundary)
+        with pytest.raises(ValueError):replace(receipt,folds=(replace(receipt.folds[0],
+            train_cutoff=invalid_boundary),*receipt.folds[1:]))
+    # Both formats use identical ISO boundaries, but their source semantics
+    # cannot be exchanged without changing the original role/authority.
+    forged=replace(receipt,clock_format="iso-day")
+    assert forged.receipt_sha256!=receipt.receipt_sha256
+    assert forged.plan_sha256==receipt.plan_sha256
+    forged_source=replace(authority.receipt,partition_receipt=forged)
+    with pytest.raises(ValueError,match="exact committed source and chronology"):
+        replace(authority,receipt=forged_source)
+    # A self-consistent replacement of the record and selected ID still
+    # cannot claim the original plan's physical encoding at freeze time.
+    # These are invented metadata commitments, not measured model results.
+    for item in (receipt,forged):
+        experiment=sha256(b"invented experiment identity")
+        candidate="archive-candidate-"+canonical_sha256({"measurement_kind":"model",
+            "plan_sha256":plan.plan_sha256,"method_sha256":plan.method.method_sha256,
+            "dev_receipt_sha256":item.receipt_sha256,"experiment_sha256":experiment})[:24]
+        search,measurement,freeze,engine=tuple(sha256(text) for text in
+            (b"invented search",b"invented measurement",b"invented freeze",b"invented engine"))
+        binding=ArchiveFrozenTrainingBinding(item.full_source.csv_sha256,item.frozen_search.csv_sha256,
+            item.frozen_search.membership_sha256,item.frozen_search.rows,plan.plan_sha256,item.descriptor_sha256,
+            item.role_evidence_sha256,item.receipt_sha256,authority.authority_sha256,plan.method.method_sha256,
+            search,engine,experiment,measurement,freeze,candidate,None,"candidate")
+        expected=dict(dev_receipt=item,plan=plan,expected_authority_sha256=authority.authority_sha256,
+            expected_method_sha256=plan.method.method_sha256,expected_search_evidence_sha256=search,
+            expected_experiment_sha256=experiment,expected_measurement_sha256=measurement,
+            expected_freeze_choice_sha256=freeze,expected_engine_sha256=engine,candidate_id=candidate,
+            baseline_id=None,artifact_kind="candidate")
+        if item is receipt:
+            assert verify_archive_training_binding(binding,**expected)==binding.binding_sha256
+        else:
+            with pytest.raises(ValueError):verify_archive_training_binding(binding,**expected)
+    handle=register_archive(registry,authority,**args)["handle"]
+    claim=_claim(registry,authority,handle)
+    assert claim.verify_source()==authority.receipt.receipt_sha256
+
+
+@pytest.mark.parametrize("clock_format",["dmy-slash-day","local-timestamp-calendar-day"])
+def test_prior_iso_archive_and_new_encodings_keep_exact_mixed_registry_reads(tmp_path,monkeypatch,clock_format):
+    import test_app_archive_evaluator_process as fixtures
+    _,registry,*_=provision(tmp_path)
+    old_path=tmp_path/"old";old_path.mkdir()
+    old,args,_=_archive(registry,old_path)
+    old_claim=_claim(registry,old,register_archive(registry,old,**args)["handle"])
+    old_encoded=archive_authority_json(old)
+    old_receipt_encoded=archive_source_receipt_json(old.receipt)
+    original=fixtures.fixture
+    def unrelated_fixture(**kwargs):
+        source,normalization,descriptor,plan,raw=original(**kwargs)
+        source=replace(source,family="synthetic:other-encoding-family",aliases=("synthetic:other-encoding-alias",),
+                       locator="https://example.invalid/another-invented-archive.csv")
+        return source,normalization,descriptor,plan,raw
+    monkeypatch.setattr(fixtures,"fixture",unrelated_fixture)
+    new_path=tmp_path/"new";new_path.mkdir()
+    new,args,_=_archive(registry,new_path,clock_format=clock_format,project_id="2"*32)
+    new_claim=_claim(registry,new,register_archive(registry,new,**args)["handle"])
+    assert new.plan_sha256!=old.plan_sha256 and new.dev_receipt.full_source.rows==old.dev_receipt.full_source.rows
+    assert new.dev_receipt.final.membership_sha256==old.dev_receipt.final.membership_sha256
+    assert new.dev_receipt.final.csv_sha256!=old.dev_receipt.final.csv_sha256
+    # Metadata-only restart. No receipt migration, source reopening, or
+    # reissuance of either already-consumed host claim.
+    intake,confirmation,final=registry._ledgers()
+    restarted=AssessmentHostRegistry(registry.path,registry.store_id,intake_ledger=intake,
+        confirmation_ledger=confirmation,final_ledger=final)
+    for a,claim,expected_format in ((old,old_claim,"iso-day"),(new,new_claim,clock_format)):
+        same=archive_claimed_for_publication(restarted,a.project_id)
+        assert same.authority==verify_archive_claim(restarted,claim.handle,claim.claim_id,a.authority_sha256)==a
+        assert same.authority.dev_receipt.clock_format==expected_format
+        assert not hasattr(same,"verify_source")  # publication identity is not a live claim
+        assert verify_archive_source_receipt(same.authority.receipt,intake_ledger=intake,
+            expected_receipt_sha256=a.receipt.receipt_sha256)==a.receipt.receipt_sha256
+        with pytest.raises(ValueError):_claim(restarted,a,claim.handle)
+    with restarted._transaction(False) as db:
+        assert db.execute("SELECT authority FROM authorities WHERE project_id=?",(old.project_id,)).fetchone()==(old_encoded.decode(),)
+        assert db.execute("SELECT COUNT(*) FROM authorities").fetchone()==(2,)
+    assert archive_authority_json(archive_authority_from_json(old_encoded))==old_encoded
+    assert archive_source_receipt_json(archive_source_receipt_from_json(old_receipt_encoded))==old_receipt_encoded

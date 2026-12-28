@@ -694,6 +694,9 @@ def _assessment_details(meta, state, *, folder=None, verified_publication=None):
     if failure is not None:
         stage = failure["stage"]
     stop = public_assessment_stop(state) if worker_status == "failed" else None
+    if worker_status == "failed" and _is_archive_assessment(meta):
+        from .archive_progress import public_archive_freeze_stop
+        stop = public_archive_freeze_stop(state) or stop
     if (stop is not None and failure is not None
             and (failure["stage"] != stop["stage"] or failure["kind"] not in ("_Stopped", "_BudgetExhausted"))):
         # Do not disguise a technical exception as a prior research decision.
@@ -800,9 +803,11 @@ def _assessment_details(meta, state, *, folder=None, verified_publication=None):
     elif source_kind == "temporal-publisher-separated" and source_rows is None and _is_temporal_assessment(meta) and fixture:
         view["assessment_source_kind"] = source_kind
     elif (source_kind == "retrospective-archive-derived" and source_rows is None and _is_archive_assessment(meta)
-            and publication.get("claim_scope")=="retrospective_same_period_archive"):
+            and publication.get("claim_scope")=="retrospective_same_period_archive"
+            and publication.get("archive_clock_format") in ("iso-day","dmy-slash-day","local-timestamp-calendar-day")):
         view.update(assessment_source_kind=source_kind,study_mode="retrospective_same_period_archive",
-                    claim_scope="retrospective_same_period_archive")
+                    claim_scope="retrospective_same_period_archive",
+                    archive_clock_format=publication["archive_clock_format"])
     elif source_kind is not None or source_rows is not None:
         return view
     for key in ("assessment_verified", "assessment_status", "fixture_only", "synthetic", "official_evaluation",

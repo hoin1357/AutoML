@@ -32,23 +32,25 @@ EFFORT="ultra"
 def day(i):
     return (date(2031,1,1)+timedelta(days=i)).isoformat()
 
-def descriptor_plan():
-    cols=[("period","date","clock"),("hour","integer","key"),("a","number","input"),
+def descriptor_plan(clock_format="iso-day"):
+    period_type="timestamp" if clock_format=="local-timestamp-calendar-day" else "date"
+    grain=["period"] if period_type=="timestamp" else ["period","hour"]
+    cols=[("period",period_type,"clock"),("hour","integer","key"),("a","number","input"),
           ("b","number","input"),("observed","number","outcome")]
     descriptor=ArchivePublisherDescriptor.model_validate({
         "schema_version":"archive-publisher-descriptor.v1","table_id":"input",
         "columns":[dict(name=n,data_type=t,role=r,unit=None) for n,t,r in cols],
-        "clock_format":"iso-day","observation_coverage":{"start":day(0),"end":day(60)},
+        "clock_format":clock_format,"observation_coverage":{"start":day(0),"end":day(60)},
         "documented_observation_dates":[{"observation_date_col":"period","description":"Invented day of archived measurement."}],
-        "documented_grain_keys":[["period","hour"]],
+        "documented_grain_keys":[grain],
         "observation_description":"Invented twice-daily observations.",
         "documented_row_grain":{"kind":"separate_observation_rows_documented","description":"Invented distinct observations within each day."},
         "documented_feature_semantics":[{"feature_col":name,"relationship":"same_period_measured",
             "description":"Invented same period independent measurement."} for name in ("a","b")]})
     plan=ArchiveChronologyPlan.model_validate({
         "schema_version":"archive-chronology-plan.v1","task":"regression","target_col":"observed",
-        "feature_cols":["a","b"],"grain_columns":["period","hour"],"row_grain_table":None,
-        "observation_date_col":"period","clock_format":"iso-day",
+        "feature_cols":["a","b"],"grain_columns":grain,"row_grain_table":None,
+        "observation_date_col":"period","clock_format":clock_format,
         "search_windows":[dict(fold_id="fold-1",train_cutoff=day(15),validation_start=day(17),validation_end=day(21)),
             dict(fold_id="fold-2",train_cutoff=day(25),validation_start=day(27),validation_end=day(31))],
         "freeze_cutoff":day(35),"confirmation_start":day(38),"confirmation_end":day(44),
@@ -59,15 +61,27 @@ def descriptor_plan():
     return descriptor,plan
 
 
-def fixture(*,change=None,actual=False):
-    descriptor,plan=descriptor_plan()
+def _printed(i,h,clock_format):
+    iso=day(i)
+    if clock_format=="dmy-slash-day":
+        return date.fromisoformat(iso).strftime("%d/%m/%Y")
+    if clock_format=="local-timestamp-calendar-day":
+        return f"{iso} {h:02d}:00:00"
+    return iso
+
+
+def fixture(*,change=None,actual=False,clock_format="iso-day",interleaved=False):
+    descriptor,plan=descriptor_plan(clock_format)
     rows=[]
-    for i in reversed(range(60)): # deliberately not date-sorted
-        for h in (0,12):
-            row=[day(i),str(h),str(i),str(h),str(2*i+h)]
-            if change:
-                row=change(i,h,row)
-            rows.append(row)
+    # Deliberately unsorted; optional global interleave places observations
+    # of each shared day far apart, across original source ordinals.
+    order=((i,h) for h in (0,12) for i in reversed(range(60))) if interleaved else (
+        (i,h) for i in reversed(range(60)) for h in (0,12))
+    for i,h in order:
+        row=[_printed(i,h,clock_format),str(h),str(i),str(h),str(2*i+h)]
+        if change:
+            row=change(i,h,row)
+        rows.append(row)
     stream=io.StringIO(newline="")
     writer=csv.writer(stream,lineterminator="\n")
     cols=tuple(c.name for c in descriptor.columns)
@@ -86,8 +100,8 @@ def population_dates(raw):
     return {r["period"] for r in csv.DictReader(io.StringIO(raw.decode()))}
 
 
-def parts_for(change=None):
-    _,norm,descriptor,plan,raw=fixture(change=change)
+def parts_for(change=None,**fixture_options):
+    _,norm,descriptor,plan,raw=fixture(change=change,**fixture_options)
     normalized=normalize_development_csv(raw,norm)
     return descriptor,plan,materialize_archive_partitions(normalized,plan,descriptor,
         expected_source_sha256=sha256(normalized),expected_plan_sha256=plan.plan_sha256,
@@ -130,9 +144,10 @@ def test_archive_excluded_numeric_uninspected_and_late_held_numeric_only_judge()
         validate_archive_judge_population(p.holdout_csv,plan,descriptor,p.receipt.final,phase="final")
 
 
-def _case(tmp_path,*,actual=False,change=None,named_baseline=False,max_calls=12):
+def _case(tmp_path,*,actual=False,change=None,named_baseline=False,max_calls=12,
+          clock_format="iso-day",interleaved=False):
     from harness.broker.dot_archive_planning_transport import DotArchivePlanningTransport
-    source,normalization,descriptor,plan,raw=fixture(actual=actual,change=change)
+    source,normalization,descriptor,plan,raw=fixture(actual=actual,change=change,clock_format=clock_format,interleaved=interleaved)
     if named_baseline:
         method={**plan.method.model_dump(mode="json"),"comparison_rule_id":"constant_mean"}
         plan=ArchiveChronologyPlan.model_validate({**plan.model_dump(mode="json"),"method":method})
@@ -232,10 +247,11 @@ def test_archive_prebody_invalid_wire_and_mode_never_consume(tmp_path,monkeypatc
     assert intake.state_combined(case["source"],**pins(case)).status=="unattempted"
 
 
-def test_archive_actual_reserved_fetch_order_invented_fake_no_network(tmp_path,monkeypatch):
+@pytest.mark.parametrize("clock_format",["iso-day","dmy-slash-day","local-timestamp-calendar-day"])
+def test_archive_actual_reserved_fetch_order_invented_fake_no_network(tmp_path,monkeypatch,clock_format):
     pytest.importorskip("cryptography")
     root,registry,intake,_,_=provision(tmp_path)
-    case,plan,raw=_case(tmp_path,actual=True)
+    case,plan,raw=_case(tmp_path,actual=True,clock_format=clock_format,interleaved=True)
     destination=root/"actual-fake";destination.mkdir(mode=0o700)
     command={**case,"source":asdict(case["source"]),"normalization":asdict(case["normalization"]),
         "descriptor":case["descriptor"].model_dump(mode="json"),"planning":asdict(case["planning"]),
@@ -349,3 +365,118 @@ def test_archive_scope_evidence_commitment_binds_exact_phase_receipts():
     assert process._scope_evidence_sha256({"consultation":ontology,"ontology":consultation})!=expected
     assert process._scope_evidence_sha256({**evidence,"ontology":SimpleNamespace(
         role_evidence_sha256=sha256(b"different ontology receipt"))})!=expected
+
+
+
+def _assert_exact_ordered_groups(raw,indices,snapshot,expected_dates,clock_format):
+    from harness.model_lab.declarative_archive_plan import parse_archive_observation_day
+    whole=list(csv.DictReader(io.StringIO(raw.decode())))
+    rows=list(csv.DictReader(io.StringIO(snapshot.decode())))
+    assert rows==[whole[i] for i in indices]
+    dates=[parse_archive_observation_day(r["period"],clock_format).isoformat() for r in rows]
+    assert set(dates)==expected_dates
+    assert all(dates.count(d)==2 for d in expected_dates)
+
+
+@pytest.mark.parametrize("clock_format",["iso-day","dmy-slash-day","local-timestamp-calendar-day"])
+def test_archive_declared_date_formats_atomic_interleaved_groups_exact_values(clock_format):
+    _,_,_,_,raw=fixture(clock_format=clock_format,interleaved=True)
+    descriptor,plan,p=parts_for(clock_format=clock_format,interleaved=True)
+    assert p.receipt.clock_format==clock_format
+    assert p.receipt.final_start==day(50) and p.receipt.final_end==day(60)
+    assert p.receipt.full_source.rows==120 and p.receipt.full_development.rows==100
+    assert p.receipt.frozen_search.rows==58 and p.receipt.confirmation.rows==12 and p.receipt.final.rows==20
+    expected={day(i) for i in (*range(25),*range(27,31))}
+    _assert_exact_ordered_groups(raw,p.frozen_search_indices,p.frozen_search_csv,expected,clock_format)
+    for f,w in zip(p.folds,plan.search_windows,strict=True):
+        exact_train={day(i) for i in range(60) if day(i)<w.train_cutoff}
+        exact_val={day(i) for i in range(60) if w.validation_start<=day(i)<w.validation_end}
+        _assert_exact_ordered_groups(raw,f.training_indices,f.training_csv,exact_train,clock_format)
+        _assert_exact_ordered_groups(raw,f.validation_indices,f.validation_csv,exact_val,clock_format)
+    validate_archive_judge_population(p.confirmation_csv,plan,descriptor,p.receipt.confirmation,phase="confirmation")
+    validate_archive_judge_population(p.holdout_csv,plan,descriptor,p.receipt.final,phase="final")
+    assert p.receipt.frozen_search.membership_sha256==canonical_sha256(list(p.frozen_search_indices))
+    if clock_format=="local-timestamp-calendar-day":
+        assert b"2031-01-01 00:00:00" in p.frozen_search_csv and b"2031-01-01 12:00:00" in p.frozen_search_csv
+    elif clock_format=="dmy-slash-day":
+        assert b"02/01/2031" in p.frozen_search_csv
+
+
+@pytest.mark.parametrize("clock_format,bad_value",[
+    ("dmy-slash-day","2031-02-01"),
+    ("dmy-slash-day","1/02/2031"),
+    ("dmy-slash-day","02/30/2031"),
+    ("dmy-slash-day"," 01/02/2031"),
+    ("local-timestamp-calendar-day","2031-02-01T00:00:00"),
+    ("local-timestamp-calendar-day","2031-02-01 00:00:00Z"),
+    ("local-timestamp-calendar-day","2031-02-01 00:00:00+00:00"),
+    ("local-timestamp-calendar-day","2031-02-01 00:00:00.1"),
+    ("local-timestamp-calendar-day","2031-02-01 24:00:00"),
+    ("local-timestamp-calendar-day","2031-02-30 00:00:00"),
+])
+def test_archive_declared_date_format_rejects_malformed_or_other_format(clock_format,bad_value):
+    # Deliberately a held observation to confirm the mechanical intake
+    # cannot unknowingly partition a malformed date.
+    with pytest.raises(ValueError):
+        parts_for(lambda i,h,row:[bad_value,*row[1:]] if i==58 and h==12 else row,
+            clock_format=clock_format,interleaved=True)
+
+
+def test_archive_duplicate_timestamp_not_same_day_is_grain_overlap():
+    fmt="local-timestamp-calendar-day"
+    # Two rows on same day are allowed; exact duplicate physical timestamp
+    # fails even with different other numeric fields, across interleaved rows.
+    with pytest.raises(ValueError,match="grain overlaps"):
+        parts_for(lambda i,h,row:[_printed(i,0,fmt),*row[1:]] if i==58 and h==12 else row,
+            clock_format=fmt,interleaved=True)
+
+
+@pytest.mark.parametrize("clock_format",["dmy-slash-day","local-timestamp-calendar-day"])
+def test_archive_new_date_format_child_reserves_before_body_and_never_releases_later_rows(tmp_path,monkeypatch,clock_format):
+    from harness.model_lab.declarative_archive_plan import parse_archive_observation_day
+    root,registry,intake,_,_=provision(tmp_path)
+    case,plan,raw=_case(tmp_path,clock_format=clock_format,interleaved=True)
+    original=process._send
+    sends=[]
+    def guarded(pipe,message):
+        if message.get("kind")=="archive_fixture":
+            assert intake.state_combined(case["source"],**pins(case)).status=="reserved"
+            sends.append(True)
+        return original(pipe,message)
+    monkeypatch.setattr(process,"_send",guarded)
+    with process.ArchiveAppEvaluatorProcess(root/"format",registry) as child:
+        admitted=child.acquire_fixture(fixture_bytes=raw,**case)
+        assert sends==[True]
+        low=admitted.dev_receipt
+        assert low.clock_format==clock_format and low.full_source.rows==120
+        expected={day(i) for i in (*range(25),*range(27,31))}
+        _assert_exact_ordered_groups(raw,admitted.frozen_search_indices,admitted.frozen_search_csv,expected,clock_format)
+        assert all(parse_archive_observation_day(r["period"],clock_format).isoformat()<day(38)
+            for r in csv.DictReader(io.StringIO(admitted.frozen_search_csv.decode())))
+        assert intake.state_combined(case["source"],**pins(case)).status=="committed"
+        assert admitted.source_receipt.raw_sha256==sha256(raw)
+        assert not (root/"format"/"confirmation.json").exists()
+    with process.ArchiveAppEvaluatorProcess(root/"format-replay",registry) as child:
+        with pytest.raises(EvaluatorProcessFailure):
+            child.acquire_fixture(fixture_bytes=raw,**case)
+    assert sends==[True]
+
+
+def test_archive_duplicate_timestamp_after_acquisition_reservation_is_spent(tmp_path,monkeypatch):
+    root,registry,intake,_,_=provision(tmp_path)
+    fmt="local-timestamp-calendar-day"
+    case,plan,raw=_case(tmp_path,clock_format=fmt,interleaved=True,
+        change=lambda i,h,row:[_printed(i,0,fmt),*row[1:]] if i==58 and h==12 else row)
+    with process.ArchiveAppEvaluatorProcess(root/"duplicate-ts",registry) as child:
+        with pytest.raises(EvaluatorProcessFailure):
+            child.acquire_fixture(fixture_bytes=raw,**case)
+    assert intake.state_combined(case["source"],**pins(case)).status=="closed_without_receipt"
+    assert not (root/"duplicate-ts"/"source.sealed").exists()
+    original=process._send
+    def guarded(pipe,message):
+        assert message.get("kind")!="archive_fixture"
+        return original(pipe,message)
+    monkeypatch.setattr(process,"_send",guarded)
+    with process.ArchiveAppEvaluatorProcess(root/"duplicate-ts-replay",registry) as child:
+        with pytest.raises(EvaluatorProcessFailure):
+            child.acquire_fixture(fixture_bytes=raw,**case)

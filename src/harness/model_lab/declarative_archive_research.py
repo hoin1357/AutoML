@@ -30,7 +30,7 @@ from .declarative_temporal_method import (
 )
 from .declarative_archive_plan import (
     ARCHIVE_CLAIM_SCOPE, ArchiveChronologyPlan, ArchivePublisherDescriptor, _checked_goal, _metadata_text,
-    validate_archive_plan_against_descriptor,
+    validate_archive_plan_against_descriptor, archive_observation_day_contract,
 )
 
 
@@ -198,9 +198,14 @@ def _reviewed_scope(plan, descriptor, accepted_goal):
     # Documentary scope only: no body, raw counts, partitions, source identities.
     public_plan = plan.model_dump(mode="json")
     public_plan.pop("rationale")
-    return {"accepted_goal": goal, "registered_archive_scope": public_plan,
+    scope = {"accepted_goal": goal, "registered_archive_scope": public_plan,
         "claim_scope": ARCHIVE_CLAIM_SCOPE, "as_of_or_forecast_supported": False,
         "publisher_descriptor": descriptor.model_dump(mode="json")}
+    # Keep previously committed ISO-day app packets byte-exact. New physical
+    # encodings need an explicit distinction from ISO partition boundaries.
+    if plan.clock_format != "iso-day":
+        scope["observation_day_contract"] = archive_observation_day_contract(plan.clock_format)
+    return scope
 
 
 def _locked_method(plan, method):
@@ -229,7 +234,12 @@ def build_archive_scope_packet(*, phase, plan, descriptor, accepted_goal, expect
     binding=canonical_sha256({"descriptor_sha256":descriptor.descriptor_sha256,
         "accepted_goal_sha256":canonical_sha256(accepted_goal),"consultation_evidence_sha256":consultation_evidence_sha256,
         "attempt_ordinal":attempt_ordinal})
-    return _packet(phase,payload,_CONSULTATION_INSTRUCTION if phase=="consultation" else _ONTOLOGY_INSTRUCTION,
+    instruction = _CONSULTATION_INSTRUCTION if phase == "consultation" else _ONTOLOGY_INSTRUCTION
+    if phase == "ontology" and plan.clock_format != "iso-day":
+        instruction = instruction.replace("exact ISO-day observation date", "exact documented physical observation format and ISO-day boundaries", 1).replace(
+            "Same-date observations remain together.",
+            "All observations sharing the printed calendar date remain together. Preserve the full timestamp if it is a documented physical grain key; infer neither timezone nor availability.", 1)
+    return _packet(phase,payload,instruction,
         _closed_schema(ArchiveScopeChoice),"ArchiveConsultationChoice" if phase=="consultation" else "ArchiveOntologyChoice",
         expected_research_authority_sha256,plan.plan_sha256,plan.method.method_sha256,binding,recovery=attempt_ordinal>1)
 
@@ -452,6 +462,8 @@ def build_archive_prefinal_packet(*, plan, method, manifest, confirmation, expec
             "score": confirmation.score, "baseline_rule_id": confirmation.baseline_rule_id,
             "baseline_score": confirmation.baseline_score, "baseline_gain": confirmation.baseline_gain, "passed": passed},
         "official_evaluation_performed": False}
+    if plan.clock_format != "iso-day":
+        payload["observation_day_contract"] = archive_observation_day_contract(plan.clock_format)
     binding = canonical_sha256({"manifest_sha256": manifest.digest(),
         "confirmation_receipt_sha256": confirmation.receipt_sha256, "candidate_id": manifest.candidate_id,
         "baseline_id": manifest.baseline_id})

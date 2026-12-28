@@ -136,6 +136,22 @@ class ArchiveScopeLock:
         return cls(canonical_json(plan.model_dump(mode="json")).decode(),canonical_json(descriptor.model_dump(mode="json")).decode())
 
 
+def _matches_archive_chronology(receipt,plan):
+    """Compare both the plan digest and exact declared chronology metadata.
+
+    The physical clock encoding is a committed semantic distinction, even
+    where different encodings have precisely the same ISO-day windows and
+    membership sizes. It must never be replaced by a canonical day label.
+    """
+    return (receipt.plan_sha256==plan.plan_sha256
+        and (receipt.clock_format,receipt.observation_date_col,receipt.freeze_cutoff,
+             receipt.confirmation_start,receipt.confirmation_end,receipt.final_start,receipt.final_end)
+            ==(plan.clock_format,plan.observation_date_col,plan.freeze_cutoff,
+               plan.confirmation_start,plan.confirmation_end,plan.final_start,plan.final_end)
+        and tuple((f.fold_id,f.train_cutoff,f.validation_start,f.validation_end) for f in receipt.folds)
+            ==tuple((w.fold_id,w.train_cutoff,w.validation_start,w.validation_end) for w in plan.search_windows))
+
+
 @dataclass(frozen=True,repr=False)
 class ArchiveHostAuthority:
     draft_id:str
@@ -168,13 +184,8 @@ class ArchiveHostAuthority:
         plan,descriptor=self.scope_lock.plan,self.scope_lock.descriptor
         if (self.receipt.store_id!=self.intake_store_id or self.development_sha256!=d.development_sha256
                 or p.source_binding_sha256!=self.receipt.source.binding_sha256 or p.descriptor_sha256!=d.descriptor_sha256
-                or p.approved_scope_sha256!=self.approved_scope_sha256 or plan.plan_sha256!=d.plan_sha256
-                or descriptor.descriptor_sha256!=d.descriptor_sha256
-                or (d.clock_format,d.observation_date_col,d.freeze_cutoff,d.confirmation_start,d.confirmation_end,d.final_start,d.final_end)
-                    !=(plan.clock_format,plan.observation_date_col,plan.freeze_cutoff,plan.confirmation_start,
-                       plan.confirmation_end,plan.final_start,plan.final_end)
-                or tuple((f.fold_id,f.train_cutoff,f.validation_start,f.validation_end) for f in d.folds)
-                    !=tuple((w.fold_id,w.train_cutoff,w.validation_start,w.validation_end) for w in plan.search_windows)):
+                or p.approved_scope_sha256!=self.approved_scope_sha256 or not _matches_archive_chronology(d,plan)
+                or descriptor.descriptor_sha256!=d.descriptor_sha256):
             raise ValueError("Archive authority differs from exact committed source and chronology.")
         markers=[value.startswith("synthetic:") for value in (self.receipt.source.family,self.receipt.source.edition,*self.receipt.source.aliases)]
         if (self.fixture_only and not all(markers)) or (not self.fixture_only and any(markers)):
@@ -482,7 +493,7 @@ def verify_archive_training_binding(binding,*,dev_receipt,plan,expected_authorit
     from .declarative_archive_plan import ArchiveChronologyPlan
     if (type(binding) is not ArchiveFrozenTrainingBinding or type(dev_receipt) is not ArchivePartitionReceipt
             or type(plan) is not ArchiveChronologyPlan
-            or plan.plan_sha256!=dev_receipt.plan_sha256 or plan.method.method_sha256!=expected_method_sha256
+            or not _matches_archive_chronology(dev_receipt,plan) or plan.method.method_sha256!=expected_method_sha256
             or (binding.source_sha256,binding.training_sha256,binding.training_membership_sha256,binding.training_rows)
                 !=(dev_receipt.full_source.csv_sha256,dev_receipt.frozen_search.csv_sha256,
                    dev_receipt.frozen_search.membership_sha256,dev_receipt.frozen_search.rows)

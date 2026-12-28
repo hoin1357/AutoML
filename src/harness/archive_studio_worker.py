@@ -19,6 +19,7 @@ from .model_lab.declarative_archive_contracts import (
 from .model_lab.declarative_archive_numeric import ArchiveSearchRelease
 from .model_lab.declarative_archive_frozen import fit_archive_frozen,freeze_archive_baseline
 from . import studio_lifecycle as lifecycle
+from .archive_progress import archive_freeze_failure_reason
 
 
 def _training_binding(measurement,research,kind):
@@ -45,10 +46,10 @@ def run_archive_studio_worker(project,claim,generation,release,evaluator,deadlin
     stage="bootstrap"
 
     def cancelled():return (project/"cancel").exists()
-    def publish(phase,status="running",reason=None):
+    def publish(phase,status="running",reason=None,*,assessment_status=None):
         nonlocal stage
         stage=phase
-        state.update(status=status,assessment_stage=stage,assessment_reason=reason,assessment_status=status,
+        state.update(status=status,assessment_stage=stage,assessment_reason=reason,assessment_status=assessment_status if assessment_status is not None else status,
             usage_missing=True,total_tokens=None,provider_cost=None)
         if transport is not None:
             state.update(llm_calls=claim.authority.admission_calls+transport.calls_consumed,
@@ -93,7 +94,10 @@ def run_archive_studio_worker(project,claim,generation,release,evaluator,deadlin
         if (research.status!="freeze_selected" or research.selected_model is None
                 or research.freeze_choice is None
                 or research.freeze_choice.decision["action"]!="freeze_for_confirmation"):
-            publish("search","failed",research.status)
+            if research.status in ("freeze_invalid","freeze_selected"):
+                publish("freeze","failed",archive_freeze_failure_reason(research,transport),assessment_status="freeze_invalid")
+            else:
+                publish("search","failed",research.status)
             return 1
         publish("freeze")
         model_binding=_training_binding(research.selected_model,research,"candidate")

@@ -16,7 +16,6 @@ from harness.contracts.common import canonical_sha256
 from harness.source_intake_reservation import ApprovedSource, CombinedDerivation
 from .declarative_limits import MAX_DATA_BYTES, validate_csv_bounds, validate_shape_bounds
 from .declarative_source_intake import NormalizationPlan
-from .declarative_temporal_plan import parse_temporal_clock
 from .declarative_temporal_partition import (
     MIN_TRAINING_ROWS, MIN_VALIDATION_ROWS, MIN_CONFIRMATION_ROWS, parse_temporal_numeric,
 )
@@ -66,8 +65,14 @@ class ArchivePartitions:
     holdout_csv: bytes
 
 
-def _clock(value, plan):
-    return parse_temporal_clock(value,plan.clock_format)
+def _observation_day(value, plan):
+    from .declarative_archive_plan import parse_archive_observation_day
+    return parse_archive_observation_day(value,plan.clock_format)
+
+
+def _boundary_day(value):
+    from .declarative_archive_plan import parse_archive_boundary_day
+    return parse_archive_boundary_day(value)
 
 
 def _scan(raw, plan, descriptor):
@@ -76,7 +81,7 @@ def _scan(raw, plan, descriptor):
     dates=[]
     seen=set()
     coverage=descriptor.observation_coverage
-    low,high=_clock(coverage.start,plan),_clock(coverage.end,plan)
+    low,high=_boundary_day(coverage.start),_boundary_day(coverage.end)
     with io.TextIOWrapper(io.BytesIO(raw),encoding="utf-8-sig",newline="") as stream:
         reader=csv.reader(stream,strict=True)
         header=next(reader)
@@ -89,7 +94,7 @@ def _scan(raw, plan, descriptor):
         for row in reader:
             if any("\x00" in value for value in row):
                 raise ValueError("Invalid archive row structure.")
-            date=_clock(row[date_pos],plan)
+            date=_observation_day(row[date_pos],plan)
             if not low<=date<high:
                 raise ValueError("Observation date outside approved archive coverage.")
             if unique_date and date in seen_dates:
@@ -115,8 +120,11 @@ def _scan(raw, plan, descriptor):
                             raise ValueError("Archive numeric grain is not canonical.") from None
                         values.append((kind,key))
                     else:
-                        # Exact documented text/date key identity; never
-                        # infer category, locale, case or time-zone conversion.
+                        # Exact documented physical key identity. The
+                        # observation parser has already validated the
+                        # printed date or full local timestamp. Keep the
+                        # full original timestamp here, not its day group;
+                        # never infer locale, offset, category or UTC.
                         values.append((kind,value))
                 identity=tuple(values)
                 if identity in seen:
@@ -132,6 +140,10 @@ def materialize_archive_partitions(normalized_csv,plan,descriptor,*,expected_sou
                                    expected_plan_sha256,descriptor_sha256,role_evidence_sha256):
     """Execute a single explicit chronological plan; keep same-date ties together.
 
+    All physical observation values are interpreted only by the declared
+    date-format grammar. Plan and documentary coverage boundaries remain
+    ISO dates; no timestamp conversion or timezone inference is performed.
+    Full keys and physical field values are unchanged by date grouping.
     Logical row ordinals refer to the original normalized whole archive,
     regardless of its physical ordering by date. All output CSVs maintain
     that source order, with canonical CRLF records. All non-final rows,
@@ -148,7 +160,7 @@ def materialize_archive_partitions(normalized_csv,plan,descriptor,*,expected_sou
     # Metadata only, including the held dates and declared grain. Numeric
     # outcomes/inputs outside Search are not inspected before their judge.
     header,dates=_scan(normalized_csv,plan,descriptor)
-    fstart,fend,cstart,cend=(_clock(value,plan) for value in (
+    fstart,fend,cstart,cend=(_boundary_day(value) for value in (
         plan.final_start,plan.final_end,plan.confirmation_start,plan.confirmation_end))
     final=tuple(i for i,date in enumerate(dates) if fstart<=date<fend)
     dev=tuple(i for i,date in enumerate(dates) if date<fstart)
@@ -158,7 +170,7 @@ def materialize_archive_partitions(normalized_csv,plan,descriptor,*,expected_sou
     folds=[]
     frozen=set()
     for window in plan.search_windows:
-        cutoff,start,end=(_clock(value,plan) for value in (window.train_cutoff,window.validation_start,window.validation_end))
+        cutoff,start,end=(_boundary_day(value) for value in (window.train_cutoff,window.validation_start,window.validation_end))
         training=tuple(i for i,date in enumerate(dates) if date<cutoff)
         validation=tuple(i for i,date in enumerate(dates) if start<=date<end)
         if len(training)<MIN_TRAINING_ROWS or len(validation)<MIN_VALIDATION_ROWS:
@@ -225,7 +237,7 @@ def validate_archive_judge_population(raw,plan,descriptor,population,*,phase):
             or type(raw) is not bytes or sha256(raw)!=population.csv_sha256):
         raise ValueError("Archive judge population differs from its commitment.")
     header,dates=_scan(raw,plan,descriptor)
-    start,end=(_clock(v,plan) for v in (
+    start,end=(_boundary_day(v) for v in (
         (plan.confirmation_start,plan.confirmation_end) if phase=="confirmation" else
         (plan.final_start,plan.final_end)))
     if len(dates)!=population.rows or not all(start<=date<end for date in dates):

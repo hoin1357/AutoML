@@ -26,8 +26,9 @@ from .declarative_temporal_numeric import (
     read_temporal_xy, score_temporal_metric, temporal_baseline_value,
     temporal_engine_digest,
 )
-from .declarative_temporal_plan import parse_temporal_clock
-from .declarative_archive_plan import ARCHIVE_CLAIM_SCOPE, ArchiveChronologyPlan
+from .declarative_archive_plan import (
+    ARCHIVE_CLAIM_SCOPE, ArchiveChronologyPlan, parse_archive_boundary_day, parse_archive_observation_day,
+)
 from .declarative_archive_receipt import ArchivePartitionReceipt, ArchiveFoldMaterialization
 
 
@@ -169,10 +170,13 @@ def _validate_fold_projection(release,plan):
     if used!=frozen:
         raise ValueError("Frozen archive Search must equal the exact union of admitted fold memberships.")
 
-    to_clock=lambda value:parse_temporal_clock(value,plan.clock_format)
-    freeze=to_clock(plan.freeze_cutoff)
-    windows=[(to_clock(w.train_cutoff),to_clock(w.validation_start),to_clock(w.validation_end))
-             for w in plan.search_windows]
+    # Registered boundaries are ISO calendar days; only actual observation
+    # strings use the explicitly admitted physical format. A printed local
+    # timestamp contributes its printed day (never a guessed instant), while
+    # its exact original text remains the physical grain and CSV commitment.
+    freeze=parse_archive_boundary_day(plan.freeze_cutoff)
+    windows=[(parse_archive_boundary_day(w.train_cutoff),parse_archive_boundary_day(w.validation_start),
+              parse_archive_boundary_day(w.validation_end)) for w in plan.search_windows]
     memberships=[frozen,*[indices for pair in zip(trains,validations,strict=True) for indices in pair]]
     hashers=[sha256() for _ in memberships];sizes=[0 for _ in memberships]
     grain_seen=set()
@@ -192,7 +196,7 @@ def _validate_fold_projection(release,plan):
             for i,hasher in enumerate(hashers):
                 hasher.update(encoded);sizes[i]=len(encoded)
             for ordinal,row in zip(release.frozen_search_indices,reader,strict=True):
-                observation=to_clock(row[positions[plan.observation_date_col]])
+                observation=parse_archive_observation_day(row[positions[plan.observation_date_col]],plan.clock_format)
                 if not observation<freeze:
                     raise ValueError("Search observation is outside the admitted retrospective period.")
                 if plan.grain_columns:

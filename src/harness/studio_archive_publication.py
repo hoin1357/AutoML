@@ -107,7 +107,8 @@ class ArchivePublication:
         except _UNAVAILABLE:return None
         return {"assessment_verified":True,"assessment_status":"fixture_final_committed" if final.fixture_only else "app_owned_final_committed",
             "fixture_only":final.fixture_only,"synthetic":final.synthetic,"official_evaluation":final.official_evaluation,"provider_verified":False,
-            "assessment_source_kind":_KIND,"claim_scope":"retrospective_same_period_archive","report":True,"fixture_prediction_available":final.fixture_only and final.passed,
+            "assessment_source_kind":_KIND,"claim_scope":"retrospective_same_period_archive",
+            "archive_clock_format":evidence["dev_receipt"].clock_format,"report":True,"fixture_prediction_available":final.fixture_only and final.passed,
             "assessment_prediction_available":final.passed,"report_formats":["report","markdown"]+(["template"] if final.passed else []),
             "predictions":history,"assessment_result":{"metric_id":final.metric_id,"lower_is_better":True,
                 "rows":final.rows,"score":final.score,"baseline_rule_id":final.baseline_rule_id,
@@ -132,7 +133,9 @@ class ArchivePublication:
               ("등록 지표",f.metric_id.upper()),("동결 기준일",clock.freeze_cutoff),
               ("Confirmation 구간",clock.confirmation_start+" ~ "+clock.confirmation_end),
               ("최종 구간",clock.final_start+" ~ "+clock.final_end),
-              ("관측 날짜 열",clock.observation_date_col),("Confirmation 행",str(c.rows)),
+              ("관측 날짜 열",clock.observation_date_col),("관측 날짜 원본 형식",clock.clock_format),
+              ("관측일 분할 기준","원본에 표기된 달력 날짜별로 묶어 분할. 구간 경계는 ISO YYYY-MM-DD이며, 시간대·UTC 환산·실제 정보 공개 시점을 추정하지 않습니다."),
+              ("Confirmation 행",str(c.rows)),
               ("Confirmation 오차",str(c.score)),("최종 평가 행",str(f.rows)),("최종 평가 오차",str(f.score)),
               ("통과 여부","통과" if f.passed else "미통과")]
         if f.baseline_rule_id is not None:

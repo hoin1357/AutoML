@@ -36,6 +36,13 @@ _MAX_RESPONSE_BYTES=64*1024
 _URL=re.compile(r"(?i)\b(?:https?://|ftp://|file:|www\.)")
 
 
+class _SettledArchiveRejection(ValueError):
+    """Fixed technical category after exact settlement binding."""
+    def __init__(self, code):
+        self.code=code
+        super().__init__(code)
+
+
 class DotArchiveResearchTransport:
     """One fresh bounded archive research session, never an ordinary DEV role."""
     live=True
@@ -66,6 +73,7 @@ class DotArchiveResearchTransport:
         self._phase=0
         self._lock_counts={_CONSULT:0,_ONTOLOGY:0}
         self._lock_rejection=None
+        self._freeze_failure_reason=None
         self._active_context=None
         self._last=None
         self._seen=set()
@@ -80,6 +88,9 @@ class DotArchiveResearchTransport:
 
     @property
     def lock_rejection(self):return self._lock_rejection
+
+    @property
+    def freeze_failure_reason(self):return self._freeze_failure_reason
 
     def run_spec(self):
         return {"provider":"dot-archive-research-mailbox","relay_scope":_SCOPE,
@@ -155,6 +166,8 @@ class DotArchiveResearchTransport:
         if status!="schema_valid":
             if ((context.role,context.schema_name) not in (_CONSULT,_ONTOLOGY)
                     or raw_output is not None or status not in {"schema_invalid","invalid_json"}):
+                if status in {"schema_invalid","invalid_json"} and raw_output is None:
+                    raise _SettledArchiveRejection("archive_freeze_wire_invalid")
                 raise ValueError("Ineligible archive role response.")
             try: content=_llm_json.loads(answer)
             except ValueError: content={"rejected_response":answer}
@@ -166,9 +179,14 @@ class DotArchiveResearchTransport:
         from harness.model_lab.declarative_archive_research import _FREEZE_INSTRUCTION, _PREFINAL_INSTRUCTION
         choice_context = (((context.role,context.schema_name)==_FREEZE and context.messages[0]==("system",_FREEZE_INSTRUCTION))
                           or ((context.role,context.schema_name)==_FINAL and context.messages[0]==("system",_PREFINAL_INSTRUCTION)))
-        validate_output(content,context.messages[0][1],allow_assessment_capability_quote=choice_context)
-        if _URL.search(json_bytes(content).decode()):
-            raise ValueError("Unexpected locator in archive reply.")
+        try:
+            validate_output(content,context.messages[0][1],allow_assessment_capability_quote=choice_context)
+            if _URL.search(json_bytes(content).decode()):
+                raise ValueError("Unexpected locator in archive reply.")
+        except ValueError:
+            # Binding and schema were checked above. A failed output guard
+            # gets only this app-authored category, never the blocked text.
+            raise _SettledArchiveRejection("archive_freeze_boundary_rejected") from None
         return files
 
     def relay_evidence(self,context,raw_output):
@@ -203,6 +221,7 @@ class DotArchiveResearchTransport:
             self._seen.add(context_sha)
             self._last=None
             self._lock_rejection=None
+            self._freeze_failure_reason=None
             if pair in self._lock_counts:self._lock_counts[pair]+=1
             else:self._phase={_SEARCH:3,_FREEZE:4,_FINAL:5}[pair]
             self._calls+=1
@@ -217,14 +236,24 @@ class DotArchiveResearchTransport:
             finally:self._active_context=None
             if len(settlements)!=1:
                 self._terminal=True
+                if pair==_FREEZE:
+                    self._freeze_failure_reason=("archive_freeze_timed_out" if result.status=="timeout"
+                        else "archive_freeze_transport_unsettled")
                 return result
             status=settlements[0][1]
             try:
                 if (result.status=="completed")!=(status=="schema_valid"):
                     raise ValueError("Archive wire result mismatch.")
                 self._verify(context,settlements[0],result.output)
+            except _SettledArchiveRejection as error:
+                self._terminal=True
+                if pair==_FREEZE:
+                    self._freeze_failure_reason=error.code
+                return TransportResult("rejected")
             except (ValueError,TypeError,OSError,ArtifactIntegrityError,UnicodeError,RecursionError):
                 self._terminal=True
+                if pair==_FREEZE:
+                    self._freeze_failure_reason="archive_freeze_evidence_invalid"
                 return TransportResult("rejected")
             self._last=(context,settlements[0])
             if status in {"schema_invalid","invalid_json"}:

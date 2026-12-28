@@ -20,7 +20,6 @@ from harness.source_intake_reservation import (
 )
 from .declarative_limits import MAX_DATA_BYTES,validate_csv_bounds,validate_shape_bounds
 from .declarative_temporal_receipt import TemporalPopulation,_indices,_snapshot
-from .declarative_temporal_plan import parse_temporal_clock
 
 STUDY_MODE="retrospective_same_period_archive"
 _PARTITION="archive-partition-receipt.v4"
@@ -89,9 +88,16 @@ class ArchivePartitionReceipt:
     schema_version:str=_PARTITION
 
     def __post_init__(self):
+        # The declared clock format describes physical observation values,
+        # not the chronology boundaries in the commitment. All boundaries
+        # are ISO calendar days, including local-timestamp archives; no
+        # conversion to UTC or change to physical grain is implied.
+        from .declarative_archive_plan import ARCHIVE_OBSERVATION_DAY_FORMATS,parse_archive_boundary_day
         for value in (self.plan_sha256,self.descriptor_sha256,self.role_evidence_sha256):_digest(value)
         all_pop=(self.full_source,self.full_development,self.frozen_search,self.confirmation,self.excluded,self.final)
         if (self.study_mode!=STUDY_MODE or self.schema_version!=_PARTITION
+                or type(self.clock_format) is not str
+                or self.clock_format not in ARCHIVE_OBSERVATION_DAY_FORMATS
                 or type(self.observation_date_col) is not str or not self.observation_date_col
                 or any(type(p) is not TemporalPopulation for p in all_pop)
                 or any(p.rows<=0 for p in (*all_pop[:4],self.final))
@@ -104,14 +110,13 @@ class ArchivePartitionReceipt:
                 or any(type(fold) is not ArchiveFoldReceipt for fold in self.folds)
                 or tuple(f.fold_id for f in self.folds)!=tuple(f"fold-{i}" for i in range(1,len(self.folds)+1))):
             raise ValueError("Invalid disjoint exhaustive archive population receipt.")
-        clock=lambda value:parse_temporal_clock(value,self.clock_format)
-        freeze,c_start,c_end,final_start,final_end=map(clock,(self.freeze_cutoff,self.confirmation_start,
+        freeze,c_start,c_end,final_start,final_end=map(parse_archive_boundary_day,(self.freeze_cutoff,self.confirmation_start,
             self.confirmation_end,self.final_start,self.final_end))
         if not freeze<=c_start<c_end<=final_start<final_end:
             raise ValueError("Archive chronology differs from retrospective registered windows.")
         prev_train,prev_end=None,None
         for fold in self.folds:
-            train,start,end=map(clock,(fold.train_cutoff,fold.validation_start,fold.validation_end))
+            train,start,end=map(parse_archive_boundary_day,(fold.train_cutoff,fold.validation_start,fold.validation_end))
             if (not train<=start<end<=freeze or (prev_train is not None and train<=prev_train)
                     or (prev_end is not None and start<prev_end)
                     or fold.training.rows+fold.validation.rows>self.frozen_search.rows):
