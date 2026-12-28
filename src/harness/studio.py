@@ -112,6 +112,12 @@ def _is_assessment(meta):
             or meta.get("provider") == "dot-assessment-research-mailbox")
 
 
+def _is_temporal_assessment(meta):
+    return (meta.get("temporal_fixture") is True and meta.get("assessment_mode") is True
+            and meta.get("execution_kind") == "trusted_temporal_fixture_assessment"
+            and meta.get("provider") == "dot-temporal-research-mailbox")
+
+
 def _dot_dev_settings(body: Start, profile: dict):
     """Validate the app's explicit DEV-only launch before claiming the draft."""
     if body.dot_dev is None:
@@ -725,6 +731,9 @@ def _assessment_details(meta, state, *, folder=None, verified_publication=None):
             "coverage": None, "experiments": [], "predictions": [], "reasoning_effort_policy": "as_selected",
             "official_evaluation": False, "assessment_prediction_available": False,
             "fixture_prediction_available": False, "report_formats": []}
+    if _is_temporal_assessment(meta):
+        view.update(provider="dot-temporal-research-mailbox",execution_kind="trusted_temporal_fixture_assessment",
+                    fixture_only=True,synthetic=True)
     # Explicit host verifier only; never infer a measurement or authorization
     # from worker state or files. Keep native and synthetic receipts distinct.
     publication = verified_publication
@@ -779,6 +788,8 @@ def _assessment_details(meta, state, *, folder=None, verified_publication=None):
         view.update(assessment_source_kind=source_kind, assessment_source_rows=source_rows)
     elif source_kind == "separate-publisher-holdout" and source_rows is None:
         view["assessment_source_kind"] = source_kind
+    elif source_kind == "temporal-publisher-separated" and source_rows is None and _is_temporal_assessment(meta) and fixture:
+        view["assessment_source_kind"] = source_kind
     elif source_kind is not None or source_rows is not None:
         return view
     for key in ("assessment_verified", "assessment_status", "fixture_only", "synthetic", "official_evaluation",
@@ -798,12 +809,18 @@ def _assessment_details(meta, state, *, folder=None, verified_publication=None):
     return view
 
 
-def _details(folder, assessment_publication=None):
+def _details(folder, assessment_publication=None, temporal_publication=None):
     meta, state = _status(folder)
     if _is_assessment(meta):
         from .studio_assessment_publication import AssessmentPublication
         publication = None
-        if type(assessment_publication) is AssessmentPublication:
+        if _is_temporal_assessment(meta):
+            if temporal_publication is not None:
+                from .studio_temporal_publication import TemporalFixturePublication
+                if type(temporal_publication) is TemporalFixturePublication:
+                    with suppress(OSError,ArtifactIntegrityError,ValueError,KeyError,TypeError):
+                        publication=temporal_publication.details(folder.name)
+        elif type(assessment_publication) is AssessmentPublication:
             with suppress(OSError, ArtifactIntegrityError, ValueError, KeyError, TypeError):
                 publication = assessment_publication.details(folder.name)
         return _assessment_details(meta, state, folder=folder, verified_publication=publication)
@@ -920,10 +937,11 @@ def _finish_interrupted_report(folder):
 class RunSupervisor:
     """Keep one watcher per live generation, including workers surviving an app restart."""
 
-    def __init__(self, lock, in_use, settings, projects, assessment_publication=None):
+    def __init__(self, lock, in_use, settings, projects, assessment_publication=None, temporal_publication=None):
         self.lock, self.in_use = lock, in_use
         self.settings, self.projects = settings, projects
         self.assessment_publication = assessment_publication
+        self.temporal_publication = temporal_publication
         self.watching = {}
 
     def watch(self, folder, process):
@@ -1011,13 +1029,14 @@ class RunSupervisor:
         return data
 
     def details(self, folder):
-        if self.assessment_publication is None:
+        if self.assessment_publication is None and self.temporal_publication is None:
             return self.visible(folder, _details)
-        return self.visible(folder, lambda project: _details(project, self.assessment_publication))
+        return self.visible(folder, lambda project: _details(project, self.assessment_publication, self.temporal_publication))
 
 
 def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
-               assessment_registry=None, assessment_launcher=None, assessment_publication=None, combined_admission=None):
+               assessment_registry=None, assessment_launcher=None, assessment_publication=None, combined_admission=None,
+               temporal_admission=None, temporal_publication=None):
     # No default host or evaluator: CLI, native and ordinary DEV launch have
     # no assessment authority. Only a trusted host explicitly injecting both
     # dependencies can claim a handle. The callback owns registration of the
@@ -1032,6 +1051,18 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
                 or combined_admission.private_root.resolve().is_relative_to(storage.resolve())
                 or storage.resolve().is_relative_to(combined_admission.private_root.resolve())):
             raise ValueError("Require private, explicitly host-approved combined admission outside Studio storage.")
+    if temporal_admission is not None:
+        from .temporal_admission_runtime import TemporalAdmissionRuntime
+        if (type(temporal_admission) is not TemporalAdmissionRuntime
+                or temporal_admission.private_root.resolve().is_relative_to(storage.resolve())
+                or storage.resolve().is_relative_to(temporal_admission.private_root.resolve())
+                or (assessment_registry is not None and temporal_admission.registry is not assessment_registry)):
+            raise ValueError("Require private fixture-only temporal admission outside Studio storage.")
+    if temporal_publication is not None:
+        from .studio_temporal_publication import TemporalFixturePublication
+        if (type(temporal_publication) is not TemporalFixturePublication
+                or (temporal_admission is not None and temporal_publication.registry is not temporal_admission.registry)):
+            raise ValueError("Require fixture-only temporal publication bound to its registry.")
     session = secrets.token_urlsafe(32)
     drafts = storage / ".drafts"
     drafts.mkdir(exist_ok=True)
@@ -1084,7 +1115,8 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
             if path != "/api/session" and not secrets.compare_digest(request.cookies.get(cookie, ""), session):
                 return JSONResponse({"detail": "시작 창의 주소로 다시 열어 주세요."}, 401)
             if (request.method == "POST" and (path.startswith("/api/combined-sources/") or
-                    path.startswith("/api/combined-admissions/")) and int(length) > 32_768):
+                    path.startswith("/api/combined-admissions/") or path.startswith("/api/temporal-sources/") or
+                    path.startswith("/api/temporal-admissions/")) and int(length) > 32_768):
                 return JSONResponse({"detail":"자료 설명과 명시적 동의만 전송할 수 있어요."}, 400)
             if request.method == "POST" and int(length) > 71_000_000:
                 if not re.fullmatch(r"/api/projects/[a-f0-9]{32}/predict", path):
@@ -1244,7 +1276,7 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
                               "status": public_status})
         return sorted(items, key=lambda r: r["created"], reverse=True)
 
-    supervisor = RunSupervisor(lock, in_use, conn.settings, projects, assessment_publication)
+    supervisor = RunSupervisor(lock, in_use, conn.settings, projects, assessment_publication, temporal_publication)
     supervisor.reattach(storage)
 
     def start_assessment(body: Start, draft, profile, *, combined_launcher=None):
@@ -1359,7 +1391,8 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
             raise HTTPException(409, "승인된 단일 원본 평가 연결이 준비되지 않았습니다.")
         try:
             with lock:
-                if any(p["status"] in ("running","recovering") for p in projects()):
+                if (any(p["status"] in ("running","recovering") for p in projects())
+                        or (temporal_admission is not None and temporal_admission.active())):
                     raise ValueError("Another project is processing.")
                 return combined_admission.begin(handle, name=body.name, message=body.message,
                     research_mode=body.research_mode, consent=body.consent, stage_and_start=_stage_start_combined)
@@ -1384,6 +1417,44 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
         except Exception:
             raise HTTPException(409, "단일 원본 접수 상태를 확인하세요.") from None
 
+    def _stage_start_temporal(prepared):
+        with lock:
+            # Private evaluator Search-only delivery; no normal upload/draft.
+            temporal_admission.stage_and_launch(storage,prepared,supervisor)
+
+    @app.get("/api/temporal-sources")
+    def temporal_sources():
+        if temporal_admission is None:
+            return {"enabled":False,"sources":[]}
+        try:return {"enabled":True,"sources":temporal_admission.cards()}
+        except Exception:return {"enabled":False,"sources":[]}
+
+    @app.post("/api/temporal-sources/{handle}/start")
+    def temporal_source_start(handle:str,body:CombinedStart):
+        if temporal_admission is None:
+            raise HTTPException(409,"승인된 시계열 합성 시험 연결이 준비되지 않았습니다.")
+        try:
+            with lock:
+                if (any(p["status"] in ("running","recovering") for p in projects())
+                        or (combined_admission is not None and combined_admission.active())):
+                    raise ValueError("Another project is processing.")
+                return temporal_admission.begin(handle,name=body.name,message=body.message,
+                    research_mode=body.research_mode,consent=body.consent,stage_and_start=_stage_start_temporal)
+        except Exception:
+            raise HTTPException(409,"승인된 시계열 합성 자료와 연구 범위를 확인하세요. 이미 사용한 접수는 재시작하지 않아요.") from None
+
+    @app.get("/api/temporal-admissions/{ident}")
+    def temporal_admission_status(ident:str):
+        if temporal_admission is None:raise HTTPException(404,"시계열 합성 접수를 찾지 못했습니다.")
+        try:return temporal_admission.status(ident)
+        except Exception:raise HTTPException(404,"시계열 합성 접수를 찾지 못했습니다.") from None
+
+    @app.post("/api/temporal-admissions/{ident}/cancel")
+    def temporal_admission_cancel(ident:str):
+        if temporal_admission is None:raise HTTPException(404,"시계열 합성 접수를 찾지 못했습니다.")
+        try:return temporal_admission.cancel(ident)
+        except Exception:raise HTTPException(409,"시계열 합성 접수 상태를 확인하세요.") from None
+
     @app.post("/api/projects")
     def start(body: Start):
         if not body.consent or not body.message.strip() or not body.name.strip():
@@ -1391,6 +1462,8 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
         with lock:
             if combined_admission is not None and combined_admission.active():
                 raise HTTPException(409, "승인된 단일 원본 접수를 처리 중이에요.")
+            if temporal_admission is not None and temporal_admission.active():
+                raise HTTPException(409,"승인된 시계열 합성 접수를 처리 중이에요.")
             if body.assessment_handle is not None and (assessment_registry is None or assessment_launcher is None):
                 raise HTTPException(409, "별도로 승인된 평가 연결이 아직 준비되지 않았습니다.")
             draft = _checked(drafts, body.draft)
@@ -1615,15 +1688,17 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
 
     @app.get("/api/projects/{ident}/files/{kind}")
     def download(ident: str, kind: str, inline: bool = False):
-        if _is_assessment(read_json(_checked(storage, ident) / "meta.json")):
+        meta = read_json(_checked(storage,ident)/"meta.json")
+        if _is_assessment(meta):
             from urllib.parse import quote
             from fastapi.responses import Response
 
-            if assessment_publication is None:
+            publication_service=temporal_publication if _is_temporal_assessment(meta) else assessment_publication
+            if publication_service is None:
                 raise HTTPException(404, "검증된 평가 결과가 아직 없습니다.")
             with use_project(ident):
                 try:
-                    content, media, name = assessment_publication.report(ident, kind)
+                    content, media, name = publication_service.report(ident, kind)
                 except (OSError, ValueError, ArtifactIntegrityError):
                     raise HTTPException(404, "검증된 평가 파일이 아직 없습니다.") from None
                 headers = {} if inline and kind == "report" else {
@@ -1690,10 +1765,12 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
             return run_prediction(folder, selection=request)
 
     def run_prediction(folder, *, file=None, selection=None):
-        if _is_assessment(read_json(folder / "meta.json")):
+        meta=read_json(folder/"meta.json")
+        if _is_assessment(meta):
+            publication_service=temporal_publication if _is_temporal_assessment(meta) else assessment_publication
             if selection is not None or file is None:
                 raise HTTPException(409, "검증된 평가의 입력 양식에 맞는 CSV 파일을 첨부하세요.")
-            if assessment_publication is None:
+            if publication_service is None:
                 raise HTTPException(409, "검증된 평가 결과가 아직 없습니다.")
             try:
                 # Read the bounded original feature-only CSV. Never run the
@@ -1701,7 +1778,7 @@ def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
                 data = file.file.read(MAX_DATA_BYTES + 1)
                 if len(data) > MAX_DATA_BYTES:
                     raise ValueError("Assessment prediction exceeds its input limit.")
-                return assessment_publication.predict(folder.name, data)
+                return publication_service.predict(folder.name, data)
             except (OSError, ValueError, ArtifactIntegrityError):
                 raise HTTPException(409, "검증된 평가 결과와 입력 양식에 맞는 수치 CSV를 확인하세요.") from None
         if not _details(folder)["can_predict"]:
