@@ -24,6 +24,8 @@ import sqlite3
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from .model_lab.declarative_limits import MAX_ROWS
+
 
 def _digest(value):
     if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
@@ -105,6 +107,118 @@ class SourceIntakeReceipt:
 class IntakeState:
     status: str
     receipt: SourceIntakeReceipt | None = None
+
+
+def _combined_digest(value):
+    if type(value) is not str:
+        raise ValueError("Expected an actual lowercase SHA-256 digest.")
+    return _digest(value)
+
+
+@dataclass(frozen=True)
+class CombinedDerivation:
+    """Private commitment to an evaluator's exact, pre-planned partition.
+
+    The trusted caller computes all hashes/counts from the one admitted full
+    body and its disjoint logical-row membership. This ledger cannot itself
+    reconstruct or prove membership from digests, or choose a split.
+    """
+    full_normalized_sha256: str
+    development_sha256: str
+    holdout_sha256: str
+    full_rows: int
+    development_rows: int
+    holdout_rows: int
+    development_membership_sha256: str
+    holdout_membership_sha256: str
+    plan_sha256: str
+    role_evidence_sha256: str
+
+    def __post_init__(self):
+        for digest in (self.full_normalized_sha256, self.development_sha256, self.holdout_sha256,
+                       self.development_membership_sha256, self.holdout_membership_sha256,
+                       self.plan_sha256, self.role_evidence_sha256):
+            _combined_digest(digest)
+        if (any(type(count) is not int or not 0 < count <= MAX_ROWS
+                for count in (self.full_rows, self.development_rows, self.holdout_rows))
+                or self.full_rows != self.development_rows + self.holdout_rows
+                or len({self.full_normalized_sha256, self.development_sha256, self.holdout_sha256}) != 3
+                or self.development_membership_sha256 == self.holdout_membership_sha256):
+            raise ValueError("Combined derivation requires distinct nonempty exhaustive partition identities.")
+
+    @property
+    def derivation_sha256(self):
+        return _sha("combined-source-derivation-v1\0" + _canonical(self))
+
+
+def _combined_content(raw, normalized, artifact, derivation):
+    """Full and both slice identities share the existing global content index."""
+    _combined_digest(raw)
+    _combined_digest(normalized)
+    _combined_digest(artifact)
+    if (type(derivation) is not CombinedDerivation
+            or normalized != derivation.full_normalized_sha256
+            or raw in {derivation.development_sha256, derivation.holdout_sha256}):
+        raise ValueError("Combined source digests differ from their exact derivation.")
+    return {raw, normalized, derivation.development_sha256, derivation.holdout_sha256}
+
+
+@dataclass(frozen=True)
+class CombinedSourceIntakeReceipt:
+    """Distinct v2 receipt, never substitutable as a separated v1 receipt.
+
+    raw/normalized still identify the entire publisher body, not its final
+    slice. Only the explicit holdout_sha256 property identifies that slice.
+    """
+    source: ApprovedSource
+    store_id: str
+    attempt_id: str
+    raw_sha256: str
+    normalized_sha256: str
+    custody_artifact_sha256: str
+    derivation: CombinedDerivation
+
+    def __post_init__(self):
+        if (type(self.source) is not ApprovedSource
+                or any(type(value) is not str or not re.fullmatch(r"[0-9a-f]{32}", value)
+                       for value in (self.store_id, self.attempt_id))):
+            raise ValueError("Existing exact combined source intake identity is required.")
+        _combined_content(self.raw_sha256, self.normalized_sha256,
+                          self.custody_artifact_sha256, self.derivation)
+
+    @property
+    def holdout_sha256(self):
+        return self.derivation.holdout_sha256
+
+    @property
+    def receipt_sha256(self):
+        return _sha("source-intake-receipt-v2\0" + _canonical(self))
+
+
+@dataclass(frozen=True)
+class CombinedIntakeState:
+    status: str
+    receipt: CombinedSourceIntakeReceipt | None = None
+
+
+@dataclass(frozen=True)
+class _CombinedBinding:
+    source: ApprovedSource
+    plan_sha256: str
+    role_evidence_sha256: str
+    derivation: CombinedDerivation | None = None
+    schema_version: str = "combined-intake-binding.v1"
+
+    def __post_init__(self):
+        if type(self.source) is not ApprovedSource:
+            raise ValueError("An exact approved combined source descriptor is required.")
+        _combined_digest(self.plan_sha256)
+        _combined_digest(self.role_evidence_sha256)
+        if self.derivation is not None and (
+                type(self.derivation) is not CombinedDerivation
+                or (self.derivation.plan_sha256, self.derivation.role_evidence_sha256)
+                != (self.plan_sha256, self.role_evidence_sha256)):
+            raise ValueError("Combined derivation differs from the pre-body plan and role evidence.")
 
 
 class SourceIntakeLedger:
@@ -261,4 +375,145 @@ class SourceIntakeLedger:
         if (not isinstance(receipt, SourceIntakeReceipt) or receipt.store_id != self.store_id
                 or self.state(receipt.source) != IntakeState("committed", receipt)):
             raise ValueError("No matching committed source intake receipt.")
+        return receipt.receipt_sha256
+
+    @staticmethod
+    def _read_combined(db, binding):
+        """Read a tagged combined record without accepting a v1 reservation.
+
+        The existing table and pinned store identity are unchanged. All
+        earlier v1 readers reject the tagged binding rather than granting a
+        fresh alias or interpreting it as a separated publisher test source.
+        """
+        source = binding.source
+        keys = sorted(source._keys())
+        families = {row[0] for row in db.execute(
+            f"SELECT family FROM aliases WHERE key IN ({','.join('?' for _ in keys)})", keys)}
+        row = db.execute("SELECT binding,attempt,status,raw,normalized,artifact FROM intakes WHERE family=?",
+                         (source.family,)).fetchone()
+        if not families and row is None:
+            return None
+        if (families != {source.family} or row is None
+                or {item[0] for item in db.execute("SELECT key FROM aliases WHERE family=?", (source.family,))}
+                != set(keys)):
+            raise ValueError("Combined source alias, locator or approved descriptor conflict.")
+        derivation = None
+        try:
+            if type(row[1]) is not str or not re.fullmatch(r"[0-9a-f]{32}", row[1]):
+                raise ValueError("Invalid stored attempt.")
+            if row[2] == "committed":
+                doc = json.loads(row[0])
+                derivation = CombinedDerivation(**doc["derivation"])
+                expected_binding = _CombinedBinding(source, binding.plan_sha256,
+                                                    binding.role_evidence_sha256, derivation)
+                expected_content = _combined_content(*row[3:], derivation)
+            elif row[2] in {"reserved", "closed_without_receipt"} and row[3:] == (None, None, None):
+                expected_binding = _CombinedBinding(source, binding.plan_sha256, binding.role_evidence_sha256)
+                expected_content = set()
+            else:
+                raise ValueError("Invalid stored combined status.")
+            # Canonical comparison rejects earlier v1 records, changed
+            # descriptors/plan/evidence, unknown fields and noncanonical JSON.
+            if row[0] != _canonical(expected_binding):
+                raise ValueError("Inexact stored combined binding.")
+        except (TypeError, ValueError, KeyError, RecursionError):
+            raise ValueError("Combined source descriptor, mode, plan or role evidence conflict.") from None
+        if {item[0] for item in db.execute("SELECT digest FROM content WHERE family=?", (source.family,))} != expected_content:
+            raise ValueError("Combined source custody content index conflict.")
+        return row, derivation
+
+    def state_combined(self, source, *, plan_sha256, role_evidence_sha256):
+        """Status/receipt only. No state, even committed, grants retrieval."""
+        binding = _CombinedBinding(source, plan_sha256, role_evidence_sha256)
+        with self._transaction(False) as db:
+            record = self._read_combined(db, binding)
+            if record is None:
+                return CombinedIntakeState("unattempted")
+            row, derivation = record
+            receipt = (CombinedSourceIntakeReceipt(source, self.store_id, row[1], *row[3:], derivation)
+                       if row[2] == "committed" else None)
+            return CombinedIntakeState(row[2], receipt)
+
+    def reserve_combined(self, source, *, plan_sha256, role_evidence_sha256):
+        """One full-body retrieval permit, durably bound to the exact plan."""
+        binding = _CombinedBinding(source, plan_sha256, role_evidence_sha256)
+        attempt = uuid4().hex
+        with self._transaction(True) as db:
+            if self._read_combined(db, binding) is not None:
+                raise ValueError("This combined source intake attempt is already spent.")
+            db.execute("INSERT INTO intakes VALUES (?,?,?,'reserved',NULL,NULL,NULL)",
+                       (source.family, _canonical(binding), attempt))
+            db.executemany("INSERT INTO aliases VALUES (?,?)",
+                           ((key, source.family) for key in sorted(source._keys())))
+        # No retrieval grant on an uncertain commit or readback.
+        with self._transaction(False) as db:
+            exact = ((_canonical(binding), attempt, "reserved", None, None, None), None)
+            if self._read_combined(db, binding) != exact:
+                raise ValueError("Could not verify the committed combined source intake reservation.")
+        return attempt
+
+    def commit_combined(self, source, attempt, *, retrieved_locator, raw_sha256, normalized_sha256,
+                        custody_artifact_sha256, derivation):
+        """Attach verified derivation atomically; never returns source bytes.
+
+        The host must already have computed the exact plan-derived identities
+        from its reserved retrieval and durably verified the sealed artifact.
+        A repeated exact metadata commit is only receipt recovery, not a
+        retrieval, DEV publication or evaluation permit.
+        """
+        if type(source) is not ApprovedSource or retrieved_locator != source.locator:
+            raise ValueError("Retrieved locator does not exactly match the approved combined source.")
+        expected = CombinedSourceIntakeReceipt(source, self.store_id, attempt, raw_sha256,
+                                               normalized_sha256, custody_artifact_sha256, derivation)
+        binding = _CombinedBinding(source, derivation.plan_sha256, derivation.role_evidence_sha256)
+        committed_binding = _CombinedBinding(source, binding.plan_sha256, binding.role_evidence_sha256, derivation)
+        hashes = (raw_sha256, normalized_sha256, custody_artifact_sha256)
+        keys = sorted(_combined_content(*hashes, derivation))
+        duplicate = False
+        with self._transaction(True) as db:
+            record = self._read_combined(db, binding)
+            if record is None or record[0][1] != attempt:
+                raise ValueError("No matching combined source intake reservation.")
+            row, stored = record
+            if row[2] == "reserved":
+                prior = db.execute(
+                    f"SELECT family FROM content WHERE digest IN ({','.join('?' for _ in keys)})", keys).fetchone()
+                if prior is not None:
+                    db.execute("UPDATE intakes SET status='closed_without_receipt' WHERE family=?", (source.family,))
+                    duplicate = True
+                else:
+                    db.executemany("INSERT INTO content VALUES (?,?)", ((key, source.family) for key in keys))
+                    db.execute("UPDATE intakes SET binding=?,status='committed',raw=?,normalized=?,artifact=? WHERE family=?",
+                               (_canonical(committed_binding), *hashes, source.family))
+            elif row[2:] != ("committed", *hashes) or stored != derivation:
+                raise ValueError("Terminal combined source intake outcome cannot change.")
+        if duplicate:
+            raise ValueError("Combined source content already admitted under another identity; intake spent without receipt.")
+        if self.state_combined(source, plan_sha256=binding.plan_sha256,
+                               role_evidence_sha256=binding.role_evidence_sha256) != CombinedIntakeState("committed", expected):
+            raise ValueError("Could not verify the committed combined source intake receipt.")
+        return expected
+
+    def close_combined_without_receipt(self, source, attempt, *, plan_sha256, role_evidence_sha256):
+        """Keep a known failed or uncertain full-body attempt spent."""
+        binding = _CombinedBinding(source, plan_sha256, role_evidence_sha256)
+        with self._transaction(True) as db:
+            record = self._read_combined(db, binding)
+            if record is None or record[0][1] != attempt:
+                raise ValueError("No matching combined source intake reservation.")
+            row, _ = record
+            if row[2] == "reserved":
+                db.execute("UPDATE intakes SET status='closed_without_receipt' WHERE family=?", (source.family,))
+            elif row[2] != "closed_without_receipt":
+                raise ValueError("Terminal combined source intake outcome cannot change.")
+        return self.state_combined(source, plan_sha256=plan_sha256, role_evidence_sha256=role_evidence_sha256)
+
+    def verify_combined_receipt(self, receipt):
+        """Read back exact committed metadata without granting retrieval authority."""
+        if type(receipt) is not CombinedSourceIntakeReceipt or receipt.store_id != self.store_id:
+            raise ValueError("No matching committed combined source intake receipt.")
+        state = self.state_combined(receipt.source, plan_sha256=receipt.derivation.plan_sha256,
+                                    role_evidence_sha256=receipt.derivation.role_evidence_sha256)
+        if state != CombinedIntakeState("committed", receipt):
+            raise ValueError("No matching committed combined source intake receipt.")
         return receipt.receipt_sha256
