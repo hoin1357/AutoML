@@ -120,12 +120,12 @@ class SupervisedHostCompletionObservation:
 class NativeCompletionArchiveEvidence:
     """Trusted host's original native backup transfer and current scope reader.
 
-    `read_current_metadata` returns an intact fresh native current-head item
-    for this exact pin at each review. `current_private_scope` independently
-    authenticates the separate authorized/current owner-private scope, never
-    derives that from a path. The verifier only reads evidence and rechecks
-    bytes, not re-uploads or repeats connector materialization. Synthetic test
-    hosts use native-shaped invented evidence; no actual activation here.
+    The earlier `read_current_metadata` and boolean `current_private_scope`
+    ports remain for invented fixtures only. The available native Library
+    metadata does not establish authoritative current owner-private ACLs.
+    Actual completion cannot infer such approval from a digest or callback.
+    The verifier only reads evidence and rechecks bytes, never re-uploads or
+    repeats connector materialization. No actual connector is called here.
     """
     pin:PrivateArchivePin
     creation_result:dict
@@ -142,7 +142,10 @@ class NativeCompletionArchiveEvidence:
         _need(type(self.pin) is PrivateArchivePin and type(self.scope_evidence) is PrivateArchiveScopeEvidence
               and callable(self.read_current_metadata) and callable(self.current_private_scope))
 
-    def verify(self,original_bytes):
+    def verify(self,original_bytes,*,actual=False):
+        _need(type(actual) is bool)
+        if actual:
+            raise CompletionEvidenceUnsupported('Actual archive review unavailable: no authenticated authoritative current owner-private ACL observation is supported.')
         return verify_archive_connector_readback(self.pin,creation_result=self.creation_result,
                     current_metadata=self.read_current_metadata(self.pin),materialize_args=self.materialize_args,
                     materialize_result=self.materialize_result,materialized_bytes=self.materialized_bytes,
@@ -221,6 +224,8 @@ class NativeHostCompletionReviewContext:
               and self.observation.before.source_binding_sha256==self.source.binding_sha256
               and self.archived.source_binding_sha256==self.source.binding_sha256
               and self.archived.synthetic is self.observation.before.synthetic is self.wrapper.base.fixture_only)
+        if self.wrapper.base.fixture_only is not True:
+            raise CompletionEvidenceUnsupported('Actual completion unavailable: authoritative current owner-private archive ACL proof is not supported.')
         pin=self.archive_evidence.pin
         _need((pin.source_binding_sha256,pin.archive_sha256,pin.witness_sha256)==
               (self.source.binding_sha256,self.archived.archive_sha256,self.archived.witness_sha256)
@@ -314,6 +319,11 @@ class NativeHostCompletionReviewContext:
         return files
 
     def review(self,*,current_version,current_journal,binding,expected_binding_sha256,manifest):
+        # Reassert on every review, including the second operator readback.
+        # A context allocated without its constructor or retained from a
+        # different scope cannot bypass the missing authoritative ACL proof.
+        if self.wrapper.base.fixture_only is not True:
+            raise CompletionEvidenceUnsupported('Actual completion unavailable: authoritative current owner-private archive ACL proof is not supported.')
         try:
             prior=self._verified_prior(current_version=current_version,current_journal=current_journal,binding=binding,
                                       expected_binding_sha256=expected_binding_sha256,manifest=manifest)
@@ -329,7 +339,7 @@ class NativeHostCompletionReviewContext:
             raw=_private_archive_bytes(archived.path,pin.archive_size_bytes)
             _need(_hash(raw)==pin.archive_sha256==archived.archive_sha256)
             _exact_members(raw,files)
-            receipt=self.archive_evidence.verify(raw)
+            receipt=self.archive_evidence.verify(raw,actual=not self.wrapper.base.fixture_only)
             evidence=_hash(_canonical(dict(schema='reviewed-publication-residency.v1',archive_sha256=pin.archive_sha256,
                                 witness_sha256=pin.witness_sha256,archive_receipt_sha256=receipt.sha256,synthetic=archived.synthetic)))
             reviewed=ReviewedTransition(self.source.binding_sha256,'completed',evidence)

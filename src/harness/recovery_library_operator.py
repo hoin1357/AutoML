@@ -330,13 +330,33 @@ def prepare_library_checkpoint(request_path, *, staging_directory, pin, prior_cu
               and score_review is None and fixture_source is None,
               'Native non-score CAS requires the exact phase-specific original app review.')
         if event.phase=='completed':
-            # Original app currently cannot authenticate a real serving-process
-            # restart and original submitted prediction evidence independently.
-            # Typed archive review is therefore fixture-only until native
-            # evidence is available. Never infer a real completion from a zip.
-            fixture=_fixture_only_source(native_host_review.source)
-            _need((event.family,event.source_binding_sha256)==(fixture.family,fixture.binding_sha256),
-                  'Native completion proof is currently invented-fixture-only.')
+            from .recovery_host_completion_review import SupervisedHostCompletionObservation,NativeCompletionArchiveEvidence,CompletionEvidenceUnsupported
+            source=native_host_review.source
+            _need(type(source) is ApprovedSource and (event.family,event.source_binding_sha256)==(source.family,source.binding_sha256),
+                  'Completion proof differs from the independently selected source.')
+            source.__post_init__()
+            try: _fixture_only_source(source)
+            except ValueError:
+                # A genuine supervisor and v3 record can now substantiate
+                # prediction/restart, but cannot manufacture native ACL proof.
+                # The available checkpoint connector scope evidence is
+                # explicitly invented-fixture-only, and personal-root native
+                # metadata is not an authoritative current owner-private ACL.
+                # Do not dispatch or even stage a payload for an actual
+                # source until both journal and archive have independently
+                # authenticated real current ACL/approval observations.
+                from .recovery_publication_backup import PreRestartObservation,ArchivedPublication
+                wrapper=getattr(native_host_review,'wrapper',None)
+                observation=getattr(native_host_review,'observation',None)
+                archived=getattr(native_host_review,'archived',None)
+                archive=getattr(native_host_review,'archive_evidence',None)
+                _need(wrapper is not None and wrapper.base.fixture_only is False
+                      and type(observation) is SupervisedHostCompletionObservation
+                      and type(getattr(observation,'before',None)) is PreRestartObservation and observation.before.synthetic is False
+                      and type(archived) is ArchivedPublication and archived.synthetic is False
+                      and type(archive) is NativeCompletionArchiveEvidence,
+                      'Actual completion requires exact supervised original prediction/restart and native archive evidence.')
+                raise CompletionEvidenceUnsupported('Actual completed CAS unavailable: authoritative current owner-private journal and archive ACL proof is not available.')
         verified = native_host_review.verify(claim,binding=binding,expected_binding_sha256=expected_binding_sha256,
                                             manifest=manifest,prior=prior)
         _need(type(verified) is ReviewedTransition)

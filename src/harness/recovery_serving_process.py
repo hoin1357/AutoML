@@ -9,7 +9,7 @@ readback are still required. Loss of this live supervisor loses restart proof.
 """
 from __future__ import annotations
 
-from dataclasses import asdict,dataclass,replace
+from dataclasses import asdict,dataclass,field,replace
 import base64
 import json
 import multiprocessing as mp
@@ -32,7 +32,9 @@ from .recovery_epoch_journal import RecoveryCheckpointJournal,_canonical,_hash,_
 from .recovery_runtime_gate import NativeLoopRecoveryConfig,runtime_build_pins
 
 _SCHEMA='recovery-owned-serving-ipc.v1'
-_LIMIT=6*1024*1024
+_LIMIT=48*1024*1024  # bounded opaque native-result frame (32 MiB + base64)
+_NATIVE_FRAME_LIMIT=32*1024*1024
+_REQUEST_FRAME_LIMIT=16*1024
 _TIMEOUT=30.0
 
 
@@ -51,6 +53,18 @@ def _receive(connection,timeout=_TIMEOUT):
 def _send(connection,**fields):
     raw=_message(**fields);_need(len(raw)<=_LIMIT)
     connection.send_bytes(raw)
+
+
+def _frame(raw,limit):
+    _need(type(raw) is bytes and 0<len(raw)<=limit)
+    return base64.b64encode(raw).decode('ascii')
+
+
+def _unframe(value,limit):
+    _need(type(value) is str and 0<len(value)<=4*((limit+2)//3))
+    raw=base64.b64decode(value,validate=True)
+    _need(_frame(raw,limit)==value)
+    return raw
 
 
 def _secure_path(path,*,directory):
@@ -125,6 +139,40 @@ class ServingLaunchConfig:
               and journal.history_manifest_sha256==self.recovery.expected_manifest_sha256)
         return replace(self,recovery=replace(self.recovery,initial_version=version,initial_journal_bytes=journal.bytes,
                             expected_initial_checkpoint_sha256=journal.sha256,reviewed_cards=()),sources=(),enable_live_sources=False)
+
+
+@dataclass(frozen=True,repr=False)
+class _CheckpointBootstrap:
+    """Trusted independently pinned parent configuration, not an IPC action.
+
+    No reusable ACL boolean; each transaction requires new exact evidence of
+    current owner-private scope from the trusted connector host.
+    """
+    pin:object
+    creation_result:dict
+    staging_directory:Path
+    expected_authorization_sha256:str
+    staging_identity:tuple[int,int]=field(init=False)
+
+    def __post_init__(self):
+        from .recovery_library_operator import PrivateLibraryPin
+        from .recovery_host_relay import _native_json_value
+        _need(type(self.pin) is PrivateLibraryPin and type(self.creation_result) is dict)
+        _native_json_value(self.creation_result)
+        _digest(self.expected_authorization_sha256)
+        p,s=_secure_path(self.staging_directory,directory=True)
+        object.__setattr__(self,'staging_directory',p)
+        object.__setattr__(self,'staging_identity',(s.st_dev,s.st_ino))
+        raw=_canonical(self.creation_result);_need(0<len(raw)<=16*1024*1024)
+        object.__setattr__(self,'creation_result',json.loads(raw.decode('utf-8'),object_pairs_hook=_unique))
+
+    @property
+    def sha256(self):
+        p,s=_secure_path(self.staging_directory,directory=True)
+        _need((s.st_dev,s.st_ino)==self.staging_identity,'Approved staging directory identity differs.')
+        return _hash(_canonical(dict(pin=asdict(self.pin),creation_sha256=_hash(_canonical(self.creation_result)),
+                                  staging_directory=str(p),staging_identity=self.staging_identity,
+                                  expected_authorization_sha256=self.expected_authorization_sha256)))
 
 
 @dataclass(frozen=True,slots=True,repr=False)
@@ -221,7 +269,37 @@ def _child_inventory(host,value):
     return dict(snapshot=asdict(snapshot),ids=ids,record=record)
 
 
-def _serving_child(pipe,listener,launch,mode,project_id,token):
+def _checkpoint_child_command(port,kind,value):
+    """Exact private checkpoint operations only. Any uncertainty burns port."""
+    from .recovery_host_runtime import PendingCheckpoint
+    from .recovery_connector_adapter import PrivateCheckpointScopeEvidence
+    from .recovery_library_operator import PrivateLibraryPin
+    try:
+        _need(port is not None)
+        if kind=='checkpoint_abort':
+            _need(value is None);port.abort();return {'kind':'blocked'}
+        if kind=='checkpoint_pending':
+            _need(value is None)
+            pending=port.pending()
+            _need(pending is None or type(pending) is PendingCheckpoint)
+            return {'kind':'pending','pending':None if pending is None else asdict(pending)}
+        if kind=='checkpoint_begin':
+            _need(type(value) is dict and set(value)=={'pending','prior_current_read','native_metadata','scope_evidence'}
+                  and type(value['prior_current_read']) is dict and type(value['native_metadata']) is dict)
+            frame=port.begin(PendingCheckpoint.read(value['pending']),prior_current_read=value['prior_current_read'],
+                             native_metadata=value['native_metadata'],scope_evidence=PrivateCheckpointScopeEvidence.read(value['scope_evidence']))
+            return {'kind':'call','frame_b64':_frame(frame,_REQUEST_FRAME_LIMIT)}
+        _need(kind=='checkpoint_result' and type(value) is dict and set(value)=={'frame_b64'})
+        answer=port.accept_result(_unframe(value['frame_b64'],_NATIVE_FRAME_LIMIT))
+        if type(answer) is bytes:return {'kind':'call','frame_b64':_frame(answer,_REQUEST_FRAME_LIMIT)}
+        _need(type(answer) is PrivateLibraryPin)
+        return {'kind':'done','pin':asdict(answer)}
+    except Exception:
+        if port is not None:port.abort()
+        return {'kind':'blocked'}
+
+
+def _serving_child(pipe,listener,launch,mode,project_id,token,checkpoint_bootstrap=None):
     """Fixed trusted spawn target. Only metadata enters the live IPC protocol."""
     import uvicorn
     from .recovery_host_runtime import build_recovery_studio_host,current_serving_snapshot
@@ -229,6 +307,13 @@ def _serving_child(pipe,listener,launch,mode,project_id,token):
             private_root=launch.private_root,storage=launch.storage,sources=launch.sources,mode=mode,
             origin=f'http://127.0.0.1:{listener.getsockname()[1]}',token=token,project_id=project_id,
             enable_live_sources=launch.enable_live_sources)
+    port=None
+    if checkpoint_bootstrap is not None:
+        from .recovery_host_runtime import RecoveryHostCheckpointPort
+        _need(type(checkpoint_bootstrap) is _CheckpointBootstrap and mode=='original')
+        port=RecoveryHostCheckpointPort(host,pin=checkpoint_bootstrap.pin,creation_result=checkpoint_bootstrap.creation_result,
+              staging_directory=checkpoint_bootstrap.staging_directory,
+              expected_authorization_sha256=checkpoint_bootstrap.expected_authorization_sha256)
     pin=launch.validate()
     server=uvicorn.Server(uvicorn.Config(host.app,log_level='warning',access_log=False,timeout_graceful_shutdown=10))
     thread=Thread(target=lambda:server.run(sockets=[listener]),daemon=True);thread.start()
@@ -236,15 +321,18 @@ def _serving_child(pipe,listener,launch,mode,project_id,token):
         until=monotonic()+_TIMEOUT
         while not server.started and thread.is_alive() and monotonic()<until:sleep(.02)
         _need(server.started and thread.is_alive(),'Native app did not start.')
-        _send(pipe,kind='ready',pid=os.getpid(),mode=mode,port=listener.getsockname()[1],
-              store_sha256=_hash(_canonical(pin)),build=list(runtime_build_pins()))
+        readiness=dict(kind='ready',pid=os.getpid(),mode=mode,port=listener.getsockname()[1],
+                       store_sha256=_hash(_canonical(pin)),build=list(runtime_build_pins()))
+        if checkpoint_bootstrap is not None:readiness['checkpoint_bridge_sha256']=checkpoint_bootstrap.sha256
+        _send(pipe,**readiness)
         seen=set()
         while True:
             if not pipe.poll(.2):
                 if not thread.is_alive():return
                 continue
             req=_receive(pipe,1)
-            _need(set(req)=={'schema_version','kind','nonce','value'} and req['kind'] in ('probe','snapshot','inventory','stop','abort')
+            _need(set(req)=={'schema_version','kind','nonce','value'} and req['kind'] in ('probe','snapshot','inventory','stop','abort',
+                  'checkpoint_pending','checkpoint_begin','checkpoint_result','checkpoint_abort')
                   and _id(req['nonce']) not in seen)
             seen.add(req['nonce'])
             # Bound the lifetime's status operations; no arbitrary command or
@@ -256,12 +344,15 @@ def _serving_child(pipe,listener,launch,mode,project_id,token):
                 answer=dict(pid=os.getpid(),mode=mode,port=listener.getsockname()[1])
             elif kind=='inventory':
                 answer=_child_inventory(host,value)
+            elif kind in ('checkpoint_pending','checkpoint_begin','checkpoint_result','checkpoint_abort'):
+                answer=_checkpoint_child_command(port,kind,value)
             else:
                 snapshot=current_serving_snapshot(host,**_decode_status(value))
                 answer=asdict(snapshot)
             _send(pipe,kind=kind,nonce=req['nonce'],value=answer)
             if kind in ('stop','abort'):break
     finally:
+        if port is not None:port.abort()
         server.should_exit=True
         thread.join(_TIMEOUT)
         listener.close();pipe.close()
@@ -270,7 +361,7 @@ def _serving_child(pipe,listener,launch,mode,project_id,token):
 
 class _OwnedChild:
     """Only this supervisor-created handle may establish or stop a server."""
-    def __init__(self,*,target,launch,mode,project_id):
+    def __init__(self,*,target,launch,mode,project_id,checkpoint_bootstrap=None):
         _need(os.name=='posix' and hasattr(os,'pidfd_open') and Path('/proc/self/stat').is_file(),
               'Require POSIX/Linux owned process identity and exit handle.')
         ctx=mp.get_context('spawn');parent,child=ctx.Pipe(duplex=True)
@@ -278,14 +369,18 @@ class _OwnedChild:
         listener.bind(('127.0.0.1',0));listener.listen(32)
         self.port=listener.getsockname()[1];self.mode=mode;self.origin=f'http://127.0.0.1:{self.port}'
         self.token=secrets.token_urlsafe(32);self.pipe=parent;self.client=None;self.pidfd=None
-        self.process=ctx.Process(target=target,args=(child,listener,launch,mode,project_id,self.token),daemon=False)
+        args=(child,listener,launch,mode,project_id,self.token)
+        if checkpoint_bootstrap is not None:args=(*args,checkpoint_bootstrap)
+        self.process=ctx.Process(target=target,args=args,daemon=False)
         try:
             self.process.start()
             self.pidfd=os.pidfd_open(self.process.pid)
             child.close();listener.close()
             ready=_receive(self.pipe)
-            _need(ready==dict(schema_version=_SCHEMA,kind='ready',pid=self.process.pid,mode=mode,port=self.port,
-                 store_sha256=_hash(_canonical(launch.validate())),build=list(runtime_build_pins())),
+            expected=dict(schema_version=_SCHEMA,kind='ready',pid=self.process.pid,mode=mode,port=self.port,
+                 store_sha256=_hash(_canonical(launch.validate())),build=list(runtime_build_pins()))
+            if checkpoint_bootstrap is not None:expected['checkpoint_bridge_sha256']=checkpoint_bootstrap.sha256
+            _need(ready==expected,
                  'Private server readiness differs from trusted launch.')
             self.identity=_identity(self.process,mode);_listener(self.identity.pid,self.port)
             self.probe()
@@ -392,12 +487,217 @@ class TrustedServingSupervisor:
         self._lock=Lock();self._launch=launch;self._store=launch.validate()
         self._old=None;self._child=None;self._evidence=None;self._before=None;self._head=None;self._spent=False
         self._armed=None;self._record_attempted=False
+        self._checkpoint_bootstrap=None;self._checkpoint_bootstrap_sha256=None;self._checkpoint_pin=None;self._checkpoint_blocked=False
+        self._checkpoint_pending=None;self._checkpoint_request=None;self._checkpoint_next=None
+        self._checkpoint_scope_reviews=set()
+
+    def configure_checkpoint_bridge(self,*,pin,creation_result,staging_directory,expected_authorization_sha256):
+        """Opt in before original launch; retains independently authorized file pin.
+
+        This config performs no Library operation. The separately trusted host
+        supplies original create receipt, initial external pin and authorization
+        digest. Fresh exact owner-private ACL evidence is required per advance.
+        """
+        with self._lock:
+            from .recovery_epoch_journal import _fixture_only_source
+            _need(not self._spent and self._child is None and self._checkpoint_bootstrap is None)
+            # The present native ACL verifier is an invented fixture only;
+            # never infer actual owner-private authorization from metadata.
+            for wrapper in self._launch.sources:
+                _need(wrapper.base.fixture_only is True)
+                _fixture_only_source(wrapper.base.source)
+            bootstrap=_CheckpointBootstrap(pin,creation_result,staging_directory,expected_authorization_sha256)
+            r=self._launch.recovery;p=bootstrap.staging_directory
+            _need((pin.version,pin.checkpoint_sha256)==(r.initial_version,r.expected_initial_checkpoint_sha256)
+                  and pin.directory_id=='personal-root:v1'
+                  and all(not p.is_relative_to(root) and not root.is_relative_to(p)
+                          for root in (self._launch.private_root,self._launch.storage)))
+            self._checkpoint_bootstrap=bootstrap;self._checkpoint_bootstrap_sha256=bootstrap.sha256;self._checkpoint_pin=pin
+            return True
+
+    @property
+    def checkpoint_pin(self):return self._checkpoint_pin
+
+    @property
+    def checkpoint_authorization_sha256(self):
+        _need(self._checkpoint_bootstrap is not None)
+        return self._checkpoint_bootstrap.expected_authorization_sha256
+
+    @property
+    def checkpoint_staging_directory(self):
+        _need(self._checkpoint_bootstrap is not None)
+        return self._checkpoint_bootstrap.staging_directory
+
+    def _checkpoint_alive(self):
+        _need(self._checkpoint_bootstrap is not None and self._checkpoint_pin is not None and not self._checkpoint_blocked
+              and self._child is self._old and self._old is not None and self._evidence is None,
+              'Original co-located checkpoint bridge is unavailable or spent.')
+        _need(self._checkpoint_bootstrap.sha256==self._checkpoint_bootstrap_sha256)
+
+    def _fixture_checkpoint_source(self,pending):
+        from .recovery_epoch_journal import _fixture_only_source
+        cards=[w for w in self._launch.sources if w.base.source.binding_sha256==pending.source_binding_sha256]
+        _need(len(cards)==1 and cards[0].base.fixture_only is True,
+              'Actual source checkpoint bridge requires authoritative ACL evidence; fixtures only here.')
+        _fixture_only_source(cards[0].base.source)
+
+    def _block_checkpoint(self):
+        already_blocked=self._checkpoint_blocked
+        self._checkpoint_blocked=True;self._checkpoint_pending=None
+        self._checkpoint_request=None;self._checkpoint_next=None
+        # Abort only this exact live private port (no new operation/retry).
+        if not already_blocked and self._checkpoint_bootstrap is not None and self._child is self._old and self._old is not None:
+            try:self._old.exchange('checkpoint_abort',None)
+            except Exception:pass
+
+    def abort_checkpoint(self):
+        with self._lock:self._block_checkpoint()
+
+    def pending_checkpoint(self):
+        """Return the original parked app gate's typed metadata, not a request body."""
+        from .recovery_host_runtime import PendingCheckpoint
+        with self._lock:
+            try:
+                self._checkpoint_alive();_need(self._checkpoint_request is None)
+                result=self._old.exchange('checkpoint_pending',None)
+                _need(type(result) is dict and set(result)=={'kind','pending'} and result['kind']=='pending')
+                pending=None if result['pending'] is None else PendingCheckpoint.read(result['pending'])
+                if self._checkpoint_pending is not None:
+                    _need(pending==self._checkpoint_pending,'Original pending checkpoint changed; no retry.')
+                    self._fixture_checkpoint_source(pending)
+                    return self._checkpoint_pending
+                if pending is not None:
+                    pin=self._checkpoint_pin
+                    _need((pending.expected_version,pending.prior_checkpoint_sha256)==(pin.version,pin.checkpoint_sha256)
+                          and pending.source_binding_sha256 in {w.base.source.binding_sha256 for w in self._launch.sources},
+                          'Pending source or external head differs from trusted launch.')
+                    self._fixture_checkpoint_source(pending)
+                self._checkpoint_pending=pending
+                return pending
+            except BaseException as exc:
+                self._block_checkpoint()
+                if isinstance(exc,Exception):raise ValueError('native_checkpoint_bridge_blocked') from None
+                raise
+
+    def _prepared_checkpoint_pin(self,request,pending,prior):
+        """Validate only the child-produced bounded canonical journal payload."""
+        from .recovery_library_operator import PrivateLibraryPin
+        from .recovery_checkpoint_mailbox import _read
+        from .recovery_host_relay import HostRequest
+        pin=self._checkpoint_pin
+        _need(type(request) is HostRequest and request.step=='replace' and request.library_file_id==pin.library_file_id
+              and request.expected_current_version==pin.version)
+        path,st=_secure_path(Path(request.file),directory=False)
+        folder,_=_secure_path(path.parent,directory=True)
+        _need(st.st_nlink==1 and path.name==pin.basename and folder.parent==self.checkpoint_staging_directory
+              and folder.name.startswith('one-replacement-'),
+              'Child payload path disagrees with approved isolated staging directory.')
+        raw=_read(path);old=RecoveryCheckpointJournal.read(prior.content);new=RecoveryCheckpointJournal.read(raw)
+        _need(old.schema_version==new.schema_version=='recovery-checkpoint-journal.v2' and len(new.events)==len(old.events)+1
+              and new.events[:-1]==old.events and (new.epoch_id,new.history_manifest_sha256,new.store_identity_sha256)==
+                    (old.epoch_id,old.history_manifest_sha256,old.store_identity_sha256)
+              and (new.events[-1].phase,new.events[-1].source_binding_sha256)==(pending.phase,pending.source_binding_sha256),
+              'Child payload is not exactly one independently parked transition.')
+        return PrivateLibraryPin(pin.library_file_id,pin.basename,pin.directory_id,pin.version+1,new.sha256)
+
+    def _request_frame(self,result):
+        from .recovery_host_relay import HostRequest
+        _need(type(result) is dict and set(result)=={'kind','frame_b64'} and result['kind']=='call')
+        return HostRequest.read(_unframe(result['frame_b64'],_REQUEST_FRAME_LIMIT))
+
+    def begin_checkpoint(self,pending,*,prior_current_read,native_metadata,scope_evidence):
+        """Prepare exactly the retained parked phase, from native connector reads.
+
+        Returns a typed one-use replacement request. The caller invokes only
+        this native Library call and returns the entire result.
+        """
+        from .recovery_host_runtime import PendingCheckpoint
+        from .recovery_connector_adapter import PrivateCheckpointScopeEvidence
+        from .recovery_library_operator import checked_current_read,verify_write_scope
+        from .recovery_host_relay import _native_json_value
+        with self._lock:
+            try:
+                self._checkpoint_alive()
+                _need(type(pending) is PendingCheckpoint and pending is self._checkpoint_pending
+                      and self._checkpoint_request is None and self._checkpoint_next is None
+                      and type(scope_evidence) is PrivateCheckpointScopeEvidence
+                      and scope_evidence.review_id not in self._checkpoint_scope_reviews)
+                self._fixture_checkpoint_source(pending)
+                # Consume retained pending before the first dispatch attempt.
+                self._checkpoint_pending=None
+                self._checkpoint_scope_reviews.add(scope_evidence.review_id)
+                _need(type(prior_current_read) is dict and type(native_metadata) is dict)
+                _native_json_value(prior_current_read);_native_json_value(native_metadata)
+                _need(len(_canonical(prior_current_read))<=16*1024*1024 and len(_canonical(native_metadata))<=512*1024)
+                pin=self._checkpoint_pin;prior=checked_current_read(prior_current_read,pin)
+                def scope(p,f):
+                    return p==pin and f==prior.content_file_id and scope_evidence.verify(p,prior,native_metadata,
+                                      expected_authorization_sha256=self.checkpoint_authorization_sha256) is True
+                verify_write_scope(pin,prior,creation_result=self._checkpoint_bootstrap.creation_result,
+                                   metadata=native_metadata,current_private_scope=scope)
+                result=self._old.exchange('checkpoint_begin',dict(pending=asdict(pending),prior_current_read=prior_current_read,
+                             native_metadata=native_metadata,scope_evidence=asdict(scope_evidence)))
+                request=self._request_frame(result)
+                self._checkpoint_next=self._prepared_checkpoint_pin(request,pending,prior)
+                self._checkpoint_request=request
+                return request
+            except BaseException as exc:
+                self._block_checkpoint()
+                if isinstance(exc,Exception):raise ValueError('native_checkpoint_bridge_blocked') from None
+                raise
+
+    def accept_checkpoint_result(self,request,native_result):
+        """Consume the exact current native call result, not a selected subset.
+
+        Replacement leads to exactly the original unversioned current read;
+        only verified readback advances this parent's pin. No result replay.
+        """
+        from .recovery_host_relay import HostRequest
+        from .recovery_library_operator import PrivateLibraryPin,checked_current_read
+        with self._lock:
+            try:
+                self._checkpoint_alive()
+                _need(type(request) is HostRequest and request is self._checkpoint_request
+                      and type(native_result) is dict and type(self._checkpoint_next) is PrivateLibraryPin)
+                self._checkpoint_request=None
+                next_pin=self._checkpoint_next
+                if request.step=='read':checked_current_read(native_result,next_pin)
+                # Native tool result is opaque exact JSON inside relay frame.
+                result=self._old.exchange('checkpoint_result',dict(frame_b64=_frame(request.result_bytes(native_result),
+                                                                                      _NATIVE_FRAME_LIMIT)))
+                if request.step=='replace':
+                    following=self._request_frame(result)
+                    _need(following.step=='read' and following.nonce==request.nonce
+                          and following.library_file_id==request.library_file_id and following.args==next_pin.read_args())
+                    self._checkpoint_request=following
+                    return following
+                _need(request.step=='read' and type(result) is dict and set(result)=={'kind','pin'} and result['kind']=='done'
+                      and type(result['pin']) is dict and set(result['pin'])==set(PrivateLibraryPin.__dataclass_fields__))
+                returned=PrivateLibraryPin(**result['pin'])
+                _need(returned==next_pin)
+                self._checkpoint_pin=returned;self._checkpoint_next=None
+                return returned
+            except BaseException as exc:
+                self._block_checkpoint()
+                if isinstance(exc,Exception):raise ValueError('native_checkpoint_bridge_blocked') from None
+                raise
 
     def start(self):
         with self._lock:
+            from .recovery_epoch_journal import _fixture_only_source
             _need(not self._spent and self._child is None and self._old is None)
+            # The current co-located bridge has invented ACL evidence only.
+            # A real source remains unsupported rather than running an
+            # unserviceable app or accepting synthetic proof as authorization.
+            for wrapper in self._launch.sources:
+                _need(wrapper.base.fixture_only is True,
+                      'Actual native host requires authoritative current ACL evidence, not fixture proof.')
+                _fixture_only_source(wrapper.base.source)
+            if self._checkpoint_bootstrap is not None:
+                _need(self._checkpoint_bootstrap.sha256==self._checkpoint_bootstrap_sha256)
             self._spent=True
-            child=_OwnedChild(target=_serving_child,launch=self._launch,mode='original',project_id=None)
+            child=_OwnedChild(target=_serving_child,launch=self._launch,mode='original',project_id=None,
+                              checkpoint_bootstrap=self._checkpoint_bootstrap)
             try:child.authenticate()
             except BaseException:child.abort();raise
             self._old=self._child=child
@@ -520,6 +820,10 @@ class TrustedServingSupervisor:
                   and self._old is not None and self._evidence is None)
             args,j,snap,ids,record=self._head
             _need(current_journal==j and current_version==args['current_version'])
+            if self._checkpoint_bootstrap is not None:
+                _need(not self._checkpoint_blocked and self._checkpoint_pending is None and self._checkpoint_request is None
+                      and self._checkpoint_next is None and (self._checkpoint_pin.version,self._checkpoint_pin.checkpoint_sha256)==
+                        (current_version,j.sha256), 'Original co-located checkpoint bridge has unresolved state.')
             prediction=dict(prediction_id=before.prediction_id,input_sha256=before.prediction_input_sha256,
                             input_kind=before.prediction_input_kind)
             _need(self._inventory(self._old,args,**prediction)==(snap,ids,record))

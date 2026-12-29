@@ -119,3 +119,57 @@ def test_completed_cannot_activate_actual_or_mismatched_source_even_with_typed_r
     kw['native_host_review']=typed_stub(monkeypatch,'completed',source if source_mode=='actual' else A,calls)
     with pytest.raises(ValueError):prepare_library_checkpoint(path,**kw)
     assert not calls and not list(kw['staging_directory'].iterdir()) and not list(path.parent.glob('*.response.json'))
+
+
+def test_actual_style_supervised_zip_context_still_cannot_use_fixture_acl(tmp_path,monkeypatch):
+    """Fabricated shape used only to reach actual conditional operator guard.
+
+    No actual supervisor, source, archive, ACL observation or remote call is
+    present. Even all apparent native identities and a permissive fixture
+    scope callback must not stage/dispatch an actual completed update.
+    """
+    from types import SimpleNamespace
+    from harness.recovery_host_completion_review import (
+        CompletionEvidenceUnsupported,SupervisedHostCompletionObservation,NativeCompletionArchiveEvidence,
+    )
+    from harness.recovery_publication_backup import PreRestartObservation,ArchivedPublication
+    from harness.recovery_archive_connector_review import PrivateArchivePin,PrivateArchiveScopeEvidence
+    source=replace(A,family='reviewed:example',edition='reviewed:edition',locator='https://example.test/no-body')
+    path,kw,nxt,_=fixture(tmp_path,'completed',source); calls=[]
+    ctx=typed_stub(monkeypatch,'completed',source,calls)
+    before=PreRestartObservation('1'*32,source.binding_sha256,'2'*64,'3'*64,'4'*64,'5'*32,'6'*64,
+              '7'*64,'8'*64,'9'*64,'a'*32,False,'b'*64,'flat_feature_csv',(),1,kw['pin'].version)
+    # Deliberately allocate without constructors to exercise operator refusal
+    # even on a typed lookalike. Never present this as genuine process proof.
+    obs=object.__new__(SupervisedHostCompletionObservation)
+    object.__setattr__(obs,'before',before)
+    archived=ArchivedPublication(tmp_path/'invented.zip','c'*64,'d'*64,source.binding_sha256,False)
+    pin=PrivateArchivePin('1'*32,source.binding_sha256,archived.witness_sha256,archived.archive_sha256,1,
+                          'invented-lib','invented-file',archived.path.name)
+    scope=PrivateArchiveScopeEvidence(pin.review_id,pin.sha256,'e'*64,'f'*64,True,True)
+    archive=NativeCompletionArchiveEvidence(pin,{}, {},{},b'x',[],'/invented',scope,lambda _: {},lambda *_:True)
+    object.__setattr__(ctx,'wrapper',SimpleNamespace(base=SimpleNamespace(fixture_only=False)))
+    object.__setattr__(ctx,'observation',obs)
+    object.__setattr__(ctx,'archived',archived)
+    object.__setattr__(ctx,'archive_evidence',archive)
+    kw['native_host_review']=ctx
+    with pytest.raises(CompletionEvidenceUnsupported,match='authoritative current owner-private journal and archive ACL'):
+        prepare_library_checkpoint(path,**kw)
+    assert not calls and not archived.path.exists()
+    assert not list(kw['staging_directory'].iterdir()) and not list(path.parent.glob('*.response.json'))
+
+
+def test_actual_archive_callback_cannot_be_promoted_to_authoritative_scope():
+    """Static digest/boolean fixture evidence cannot authenticate actual ACL."""
+    from harness.recovery_host_completion_review import CompletionEvidenceUnsupported,NativeCompletionArchiveEvidence
+    from harness.recovery_archive_connector_review import PrivateArchivePin,PrivateArchiveScopeEvidence
+    from harness.recovery_epoch_journal import _hash
+    raw=b'invented'
+    pin=PrivateArchivePin('1'*32,'2'*64,'3'*64,_hash(raw),len(raw),'invented-lib','invented-file','invented.zip')
+    scope=PrivateArchiveScopeEvidence(pin.review_id,pin.sha256,'4'*64,'5'*64,True,True)
+    calls=[]
+    e=NativeCompletionArchiveEvidence(pin,{},{},{},raw,[],'/invented',scope,
+                                  lambda _:calls.append('metadata'),lambda *_:calls.append('scope') or True)
+    with pytest.raises(CompletionEvidenceUnsupported,match='authoritative current owner-private ACL'):
+        e.verify(raw,actual=True)
+    assert calls==[]

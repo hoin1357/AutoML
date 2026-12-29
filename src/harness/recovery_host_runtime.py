@@ -341,3 +341,300 @@ def current_serving_snapshot(host,*,project_id,source_binding_sha256,current_ver
                 authority.fixture_only)
     except (ValueError,OSError,sqlite3.Error,TypeError,AttributeError,IndexError,KeyError,OverflowError,RecursionError):
         raise ValueError("recovery_serving_publication_unverified") from None
+
+
+_CHECKPOINT_PHASES=("source","intake_committed","confirmation","confirmation_committed",
+                    "final","final_committed","closed")
+
+
+@dataclass(frozen=True,slots=True)
+class PendingCheckpoint:
+    """Only the original parked app phase; no path, evidence hash or grant."""
+    project_id:str
+    phase:str
+    expected_version:int
+    prior_checkpoint_sha256:str
+    source_binding_sha256:str
+
+    def __post_init__(self):
+        _id(self.project_id)
+        _need(type(self.phase) is str and self.phase in _CHECKPOINT_PHASES and
+              0<=_version(self.expected_version)<(1<<53)-1)
+        _digest(self.prior_checkpoint_sha256)
+        _digest(self.source_binding_sha256)
+
+    @classmethod
+    def read(cls,obj):
+        _need(type(obj) is dict and set(obj)==set(cls.__dataclass_fields__))
+        return cls(**obj)
+
+
+class RecoveryHostCheckpointPort:
+    """Co-located, one-shot original-app checkpoint transaction driver.
+
+    Bootstrap only from independently pinned, owner-approved checkpoint
+    identity/current head and exact native creation result. Current private
+    scope evidence is supplied by a separate trusted reviewer for *each*
+    native current read. The caller can neither supply a path, role decision,
+    spend hash, arbitrary request nor a permissive ACL callback.
+
+    This object stays in the original serving process and transfers only the
+    bounded relay's exact native operation/result frames. The port has no
+    connector client, no completion/archive operation, no source/model body
+    access, no retry or reconstruction of a lost transaction. An external
+    scope digest must come from independently verified owner/ACL evidence;
+    this class cannot establish such permission from a native Library result.
+    """
+    def __init__(self,host,*,pin,creation_result,staging_directory,expected_authorization_sha256,timeout_seconds=60):
+        import math
+        from ._artifact_io import json_bytes
+        from .recovery_library_operator import PrivateLibraryPin,_success
+        from .recovery_host_relay import _native_json_value,_NATIVE_LIMIT
+        _need(type(host) is RecoveryStudioHost and host.mode=="original" and host._owner is host and
+              host._pid==os.getpid() and host.app is host._app_pin and
+              type(host.runtime) is NativeLoopAdmissionRuntime and type(pin) is PrivateLibraryPin)
+        cfg=host.runtime._recovery
+        _need(type(cfg) is NativeLoopRecoveryConfig and pin.directory_id=="personal-root:v1" and
+              pin.version==cfg.initial_version and pin.checkpoint_sha256==cfg.expected_initial_checkpoint_sha256 and
+              pin.version<(1<<53)-1 and not host.runtime._gates and not host.runtime._used_pin and
+              type(timeout_seconds) in (int,float) and math.isfinite(timeout_seconds) and 0<timeout_seconds<=1800)
+        cfg.verify_local(host.runtime.registry)
+        # The current connector-scope proof is explicitly an invented fixture
+        # review. An actual publisher/card cannot enter this bridge until a
+        # separately authorized authoritative ACL route exists.
+        from .recovery_epoch_journal import _fixture_only_source
+        _need(host.runtime._cards and all(c.base.fixture_only is True for c in host.runtime._cards.values()))
+        for card in host.runtime._cards.values():_fixture_only_source(card.base.source)
+        stage=_canonical_private_dir(staging_directory)
+        _need(stat.S_IMODE(stage.stat().st_mode)==0o700 and
+              not any(stage.is_relative_to(path) or path.is_relative_to(stage)
+                      for path in (host.storage,host.runtime.private_root)))
+        details=_success(creation_result)
+        _need(details.get("operation")=="create_library_file" and details.get("status")=="succeeded" and
+              details.get("library_file_id")==pin.library_file_id and details.get("file_name")==pin.basename and
+              details.get("directory_id")==pin.directory_id and type(details.get("current_version_number")) is int and
+              details["current_version_number"]==0 and details.get("external_connectors_accessed") is False)
+        _native_json_value(creation_result)
+        creation=json_bytes(creation_result)
+        _need(0<len(creation)<=_NATIVE_LIMIT)
+        self._host=host
+        self._staging=stage
+        self._creation=creation
+        self._authorization=_digest(expected_authorization_sha256)
+        self._timeout=timeout_seconds
+        self._pin=pin
+        self._state="idle"
+        self._relay=None
+        self._active=None
+        self._last=None
+        self._review_ids=set()
+        self._owner,self._pid=self,os.getpid()
+        self._lock=Lock()
+
+    def __reduce_ex__(self,protocol):
+        raise TypeError("Original checkpoint transaction is not portable.")
+
+    def _own(self):
+        _need(type(self) is RecoveryHostCheckpointPort and self._owner is self and self._pid==os.getpid()
+              and self._host._owner is self._host and self._host._pid==self._pid and
+              self._host.app is self._host._app_pin and self._host.mode=="original")
+
+    @property
+    def pin(self):
+        self._own()
+        with self._lock:return self._pin
+
+    @property
+    def state(self):
+        self._own()
+        with self._lock:return self._state
+
+    def _block(self):
+        if self._relay is not None:self._relay.abort()
+        self._relay=None
+        self._active=None
+        self._state="blocked"
+
+    def abort(self):
+        self._own()
+        with self._lock:self._block()
+
+    def _select(self):
+        """Independently see the original live source and single parked gate."""
+        from .recovery_checkpoint_mailbox import _path,_sibling
+        rt=self._host.runtime
+        cfg=rt._recovery
+        gates=tuple(rt._gates.items())
+        if not gates:
+            _need(self._last is None and self._pin.version==cfg.initial_version and
+                  self._pin.checkpoint_sha256==cfg.expected_initial_checkpoint_sha256)
+            return None
+        _need(len(gates)==1 and rt._used_pin)
+        project_id,gate=gates[0]
+        _id(project_id)
+        project=_canonical_private_dir(rt.private_root/project_id)
+        directory=_canonical_private_dir(project/"checkpoint")
+        _need(type(gate) is RecoveryCheckpointMailbox and gate._directory==directory and
+              gate.binding==cfg.binding and gate.manifest==cfg.manifest and
+              gate.expected_binding_sha256==cfg.expected_binding_sha256 and
+              gate.expected_store_identity_sha256==cfg.expected_store_identity_sha256 and not gate.blocked)
+        phase=gate.waiting_phase
+        version=gate.current_version
+        # A successful external readback has been acknowledged, but the
+        # original child may still be consuming that one ACK. Never redispatch
+        # the prior phase or infer readiness while its cursor is advancing.
+        if self._last is not None and phase==self._last.phase and project_id==self._last.project_id:
+            _need(version in (self._last.expected_version,self._pin.version))
+            return None
+        _need(version==self._pin.version and gate.checkpoint_sha256==self._pin.checkpoint_sha256)
+        if phase is None:return None
+        _need(phase in _CHECKPOINT_PHASES)
+        registry=rt.registry
+        with registry._transaction(False) as db:
+            rt._check_location(db)
+            run=db.execute("SELECT kind,source,authority,stage,cancelled,pid FROM loop16_runs WHERE id=?",(project_id,)).fetchone()
+            reviewed=db.execute("SELECT card_sha256 FROM loop17_reviewed WHERE project_id=?",(project_id,)).fetchone()
+            _need(run is not None and reviewed is not None and run[3] in ACTIVE and run[4:]==(0,os.getpid())
+                  and run[1]==gate.expected_source_binding_sha256)
+            (row,)=rt._rows(db,project_id,reconcile=False)
+            _need(row[:3]==(project_id,run[0],run[3]) and row[4] is False)
+            matches=[c for c in rt._cards.values() if (_kind(c),c.base.source.binding_sha256,c.expected_planning_sha256,
+                      reviewed_card_sha256(c))==(*run[:3],reviewed[0])]
+            _need(len(matches)==1)
+            wrapper=_frozen_card(matches[0])
+            _need(set(rt._keys(wrapper))=={r[0] for r in db.execute("SELECT key FROM loop16_aliases WHERE id=?",(project_id,))})
+        # The pending operation derives only from original app owner/phase,
+        # never from request contents. Waiting state appears a few instructions
+        # before exclusive request publication; allow a harmless not-ready read.
+        request=_path(directory,gate.binding.epoch_id,version)
+        if not os.path.lexists(request):return None
+        _need(request.is_file() and not request.is_symlink() and
+              not any(os.path.lexists(_sibling(request,ext)) for ext in (".claim",".response.json",".abandoned")))
+        pending=PendingCheckpoint(project_id,phase,version,gate.checkpoint_sha256,wrapper.base.source.binding_sha256)
+        return pending,gate,wrapper,request
+
+    def pending(self):
+        """Read only. None means original app has not parked another phase."""
+        self._own()
+        with self._lock:
+            _need(self._state=="idle")
+            try:
+                selected=self._select()
+                return None if selected is None else selected[0]
+            except BaseException as exc:
+                self._block()
+                if isinstance(exc,Exception):raise ValueError("native_host_checkpoint_port_blocked") from None
+                raise
+
+    def begin(self,pending,*,prior_current_read,native_metadata,scope_evidence):
+        """Derive and dispatch one live-native CAS, or terminal refusal."""
+        from ._llm_json import loads
+        from ._artifact_io import json_bytes
+        from .recovery_connector_adapter import PrivateCheckpointScopeEvidence
+        from .recovery_host_relay import LibraryHostRelay,_native_json_value,_NATIVE_LIMIT
+        from .recovery_library_operator import checked_current_read,prepare_library_checkpoint,ScoreReviewContext
+        from .recovery_host_review import NativeHostReviewContext
+        from .recovery_host_closed_review import NativeHostClosedReviewContext
+        self._own()
+        with self._lock:
+            try:
+                _need(self._state=="idle" and type(pending) is PendingCheckpoint
+                      and type(scope_evidence) is PrivateCheckpointScopeEvidence)
+                selected=self._select()
+                _need(selected is not None and selected[0]==pending)
+                _,gate,wrapper,request=selected
+                rt=self._host.runtime;cfg=rt._recovery;source=wrapper.base.source
+                from .recovery_epoch_journal import _fixture_only_source
+                _need(wrapper.base.fixture_only is True and scope_evidence.evidence_kind=="invented_fixture")
+                _fixture_only_source(source)
+                _need(self._pin.version==pending.expected_version and
+                      self._pin.checkpoint_sha256==pending.prior_checkpoint_sha256)
+                # Store exact native JSON values, not selective field
+                # reconstructions. Caller mutations cannot alter a review
+                # between preparation and dispatch.
+                def snapshot(value):
+                    _need(type(value) is dict)
+                    _native_json_value(value)
+                    raw=json_bytes(value)
+                    _need(0<len(raw)<=_NATIVE_LIMIT)
+                    return loads(raw)
+                native_read=snapshot(prior_current_read)
+                metadata=snapshot(native_metadata)
+                creation=loads(self._creation)
+                prior=checked_current_read(native_read,self._pin)
+                _need(RecoveryCheckpointJournal.read(prior.content)==gate.journal)
+                _need(scope_evidence.review_id not in self._review_ids)
+                _need(scope_evidence.verify(self._pin,prior,metadata,expected_authorization_sha256=self._authorization) is True)
+                self._review_ids.add(scope_evidence.review_id)
+
+                def current_scope(pin,content_file_id):
+                    return (type(pin) is type(self._pin) and pin==self._pin and
+                            content_file_id==prior.content_file_id and
+                            scope_evidence.verify(pin,prior,metadata,expected_authorization_sha256=self._authorization) is True)
+
+                score=None;native=None
+                if pending.phase in ("confirmation","final"):
+                    score=ScoreReviewContext(project_dir=request.parent.parent,registry=rt.registry,
+                           project_id=pending.project_id,bundle=_kind(wrapper)=="bundle",source=source,phase=pending.phase)
+                elif pending.phase=="closed":
+                    native=NativeHostClosedReviewContext(rt,pending.project_id,wrapper)
+                else:
+                    native=NativeHostReviewContext(rt,pending.project_id,wrapper,pending.phase)
+
+                def cancelled():
+                    try:
+                        return (rt._gates.get(pending.project_id) is not gate or gate.blocked or
+                                gate.waiting_phase!=pending.phase or gate.current_version!=pending.expected_version or
+                                gate.checkpoint_sha256!=pending.prior_checkpoint_sha256 or
+                                (gate._cancel is not None and gate._cancel() is not False))
+                    except (OSError,ValueError,TypeError,AttributeError,sqlite3.Error):
+                        return True
+
+                _need(cancelled() is False)
+                op=prepare_library_checkpoint(request,staging_directory=self._staging,pin=self._pin,
+                            prior_current_read=native_read,binding=cfg.binding,expected_binding_sha256=cfg.expected_binding_sha256,
+                            manifest=cfg.manifest,reviewed_transition=None,creation_result=creation,
+                            native_metadata=metadata,current_private_scope=current_scope,
+                            score_review=score,native_host_review=native)
+                self._active=(pending,request)
+                self._relay=LibraryHostRelay(op,timeout_seconds=self._timeout,cancelled=cancelled)
+                frame=self._relay.begin()
+                self._state="replace"
+                return frame
+            except BaseException as exc:
+                self._block()
+                if isinstance(exc,Exception):raise ValueError("native_host_checkpoint_port_blocked") from None
+                raise
+
+    def accept_result(self,raw):
+        """Return exact next frame or the verified next pin, never a bare ACK."""
+        from .recovery_checkpoint_mailbox import _sibling
+        from .recovery_library_operator import PrivateLibraryPin
+        from .recovery_host_relay import HostRequest
+        self._own()
+        with self._lock:
+            try:
+                _need(self._state in ("replace","read") and self._relay is not None and self._active is not None)
+                result=self._relay.accept_result(raw)
+                if type(result) is bytes:
+                    _need(self._state=="replace" and HostRequest.read(result).step=="read")
+                    self._state="read"
+                    return result
+                pending,request=self._active
+                path,pin=result
+                old=self._pin
+                _need(self._state=="read" and type(pin) is PrivateLibraryPin and path==_sibling(request,".response.json")
+                      and pin.version==old.version+1 and
+                      (pin.library_file_id,pin.basename,pin.directory_id)==
+                          (old.library_file_id,old.basename,old.directory_id))
+                # LibraryHostRelay.finish has checked the complete matching
+                # current native bytes and published the exact durable ACK.
+                # Only now may this process advance its retained head.
+                self._pin,self._last=pin,pending
+                self._active=self._relay=None
+                self._state="idle"
+                return pin
+            except BaseException as exc:
+                self._block()
+                if isinstance(exc,Exception):raise ValueError("native_host_checkpoint_port_blocked") from None
+                raise
