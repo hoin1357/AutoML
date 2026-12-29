@@ -66,11 +66,14 @@ class EquivalencePublication:
         if create: path.mkdir(mode=0o700,exist_ok=True)
         return _private(path)
 
+    def _record_fields(self,doc,v,fields):
+        return set(doc)==fields
+
     def _record(self,path,v):
         info=require_plain(path)
         _need(stat.S_ISREG(info.st_mode) and info.st_nlink==1 and not info.st_mode&0o077 and info.st_uid==os.geteuid())
         doc=_llm_json.loads(read_artifact_bytes(path,limit=MAX_DATA_BYTES))
-        _need(type(doc) is dict and set(doc)=={'id','created','columns','predictions','model','final','digest'}
+        _need(type(doc) is dict and self._record_fields(doc,v,{'id','created','columns','predictions','model','final','digest'})
               and path.stem==doc['id'] and _ID.fullmatch(doc['id'])
               and doc['digest']==canonical_sha256({k:value for k,value in doc.items() if k!='digest'})
               and doc['final']==v['receipt_sha256'] and doc['model']==v['final'].artifact_sha256

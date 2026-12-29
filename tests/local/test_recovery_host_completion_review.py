@@ -13,7 +13,8 @@ from harness._artifact_io import sha256
 from harness.recovery_archive_connector_review import PrivateArchivePin,PrivateArchiveScopeEvidence
 from harness.recovery_checkpoint_mailbox import ClaimedCheckpoint
 from harness.recovery_host_completion_review import (
-    CompletionEvidenceUnsupported,InventedHostCompletionObservation,NativeCompletionArchiveEvidence,NativeHostCompletionReviewContext,
+    CompletionEvidenceUnsupported,InventedHostCompletionObservation,SupervisedHostCompletionObservation,
+    NativeCompletionArchiveEvidence,NativeHostCompletionReviewContext,
 )
 from harness.recovery_library_operator import LibraryReadback
 from harness.recovery_publication_backup import observe_new_prediction,archive_after_restart
@@ -115,3 +116,61 @@ def test_actual_documentary_completion_requires_missing_authenticated_process_wi
     assert card.base.fixture_only is False
     with pytest.raises(CompletionEvidenceUnsupported,match='serving-process restart witness'):
         NativeHostCompletionReviewContext(rt,'1'*32,card,Path(tmp_path),None,None,None)
+
+
+def test_supervised_genuine_subprocess_restart_with_invented_fixture(tmp_path):
+    """Actual owned Studio subprocess lifecycle, only invented fixture/source.
+
+    The operator emulates the independent journal and Library. This proves
+    original serving PID/one submitted prediction/exit/reopened app mechanics,
+    NOT a production dataset, real private ACL, provider or official count.
+    """
+    from harness.recovery_serving_process import ServingLaunchConfig,TrustedServingSupervisor
+    from harness.model_lab.app_evaluator_process import _registry_config
+    rt,reg,card,_,cfg,fake=_recovery_host(tmp_path,False,timeout=60)
+    storage=tmp_path/'projects';storage.mkdir(mode=0o700)
+    launch=ServingLaunchConfig(_registry_config(reg),cfg,rt.private_root,storage,(card,))
+    supervisor=TrustedServingSupervisor(launch)
+    try:
+        client=supervisor.start()
+        entry,=client.get('/api/native-loop-sources').json()['sources']
+        result=client.post('/api/native-loop-sources/'+entry['handle']+'/start',
+                        json={k:entry[k] for k in ('name','message','research_mode')}|{'consent':True})
+        assert result.is_success,result.text
+        pid=result.json()['id']
+        _drive(client,rt,reg,card,pid,cfg,fake,bundle=False,terminal='final')
+        j=fake.journal;version=fake.version
+        # Host's local read-only mirror with independently pinned current head;
+        # the only HTTP client submitting prediction is supervisor's real child.
+        view_rt=_restore(rt,reg,cfg,fake); pub=NativeLoopPublication(view_rt)
+        raw=(','.join(single.HEADER[:2])+'\n81,4\n82,5\n').encode()
+        fresh=lambda s,h,o:s==card.base.source and h==sha256(raw) and o=='a'*64
+        args=dict(project_id=pid,source=card.base.source,binding=cfg.binding,journal=j,expected_checkpoint_sha256=j.sha256,
+            new_input=raw,expected_input_sha256=sha256(raw),input_origin_sha256='a'*64,
+            boot_id=supervisor.current_boot_id(),verify_fresh_input=fresh,supervisor=supervisor,current_version=version)
+        before=observe_new_prediction(pub,client,**args)
+        # Failed rearm occurs before any second POST. No re-submission.
+        with pytest.raises(ValueError): observe_new_prediction(pub,client,**args)
+        assert [p['id'] for p in client.get('/api/projects/'+pid).json()['predictions']]==[before.prediction_id]
+        proof=supervisor.restart_publication(before=before,current_journal=j,current_version=version)
+        assert proof.old_boot_id==before.boot_id and proof.new_boot_id!=before.boot_id and proof.synthetic
+        assert supervisor.current_boot_id()==proof.new_boot_id
+        client2=supervisor.client
+        args2=dict(source=card.base.source,binding=cfg.binding,journal=j,expected_checkpoint_sha256=j.sha256,
+                   before=before,expected_before_sha256=before.sha256,new_boot_id=proof.new_boot_id,
+                   restart_proof_sha256=proof.sha256,supervisor=supervisor,restart_evidence=proof,
+                   destination=tmp_path/'verified.zip')
+        with pytest.raises(ValueError): archive_after_restart(pub,client2,**(args2|{'restart_evidence':replace(proof)}))
+        saved=archive_after_restart(pub,client2,**args2)
+        o=SupervisedHostCompletionObservation(before,before.sha256,raw,proof.new_boot_id,proof.sha256,supervisor,proof,fresh)
+        mailbox=tmp_path/'complete';mailbox.mkdir(mode=0o700)
+        review=NativeHostCompletionReviewContext(view_rt,pid,card,mailbox,saved,o,archive_evidence(saved))
+        kw=dict(current_version=version,current_journal=j,binding=cfg.binding,
+                expected_binding_sha256=cfg.binding.sha256,manifest=cfg.manifest)
+        reviewed=review.review(**kw)
+        assert reviewed.phase=='completed' and review.review(**kw)==reviewed
+        assert _counts(reg)==[1,1,1] and fake.journal==j and saved.synthetic
+        with pytest.raises(ValueError): replace(review,observation=replace(o,verify_fresh_input=lambda *_:False)).review(**kw)
+        supervisor.close()
+        with pytest.raises(ValueError): review.review(**kw)
+    finally: supervisor.close()

@@ -26,6 +26,10 @@ def test_invented_final_publication_backup_after_restarted_http_app(tmp_path,bun
         with pytest.raises(ValueError):observe_new_prediction(NativeLoopPublication(rt),c,**(arg|{'verify_fresh_input':None}))
         before=observe_new_prediction(NativeLoopPublication(rt),c,**arg)
         assert before.synthetic
+        assert before.prediction_record_sha256==NativeLoopPublication(rt).verify_prediction_input(pid,before.prediction_id,
+            expected_input_sha256=sha256(raw),expected_kind='bundle_fact_csv' if bundle else 'flat_feature_csv')
+        assert before.prediction_ids_before==() and before.prediction_rows==(1 if bundle else 2)
+        assert before.checkpoint_version==fake.version
     rt2=_restore(rt,reg,cfg,fake)
     with _client(app(rt2)) as c2:
         assert c2.post('/api/session',headers={'X-Launch':'start'}).is_success
@@ -36,6 +40,15 @@ def test_invented_final_publication_backup_after_restarted_http_app(tmp_path,bun
         for bad in ({'verify_restart':None},{'new_boot_id':'1'*32},{'expected_before_sha256':'0'*64},
                     {'before':replace(before,prediction_sha256='0'*64)}):
             with pytest.raises(ValueError):archive_after_restart(p,c2,**(kw|bad))
+        forged=replace(before,prediction_record_sha256='0'*64)
+        with pytest.raises(ValueError):archive_after_restart(p,c2,**(kw|dict(before=forged,expected_before_sha256=forged.sha256)))
+        # UI history can filter malformed records; the backup must not.
+        malformed=rt2.private_root/pid/'published-predictions'/('e'*32+'.json')
+        malformed.write_bytes(b'{}');malformed.chmod(0o600)
+        try:
+            with pytest.raises(ValueError):archive_after_restart(p,c2,**kw)
+        finally: malformed.unlink()
+        assert not kw['destination'].exists()
         saved=archive_after_restart(p,c2,**kw)
         assert sha256(saved.path.read_bytes())==saved.archive_sha256 and saved.synthetic
         with ZipFile(saved.path) as z:

@@ -1193,9 +1193,210 @@ class RunSupervisor:
         return self.visible(folder, lambda project: _details(project, self.assessment_publication, self.temporal_publication, self.archive_publication, self.development_publication, self.equivalence_publication, self.bundle_publication, self.native_loop_publication))
 
 
+def create_recovery_publication_app(storage: Path, origin: str, token: str, *,
+                                    assessment_registry, native_loop_admission, project_id: str, root=None):
+    """Explicit restarted publication-only service. No worker or connection setup.
+
+    This is a separate minimal HTTP surface, not a sandbox bypass that merely
+    hides normal Studio buttons. A trusted host must reopen the original
+    marked registry against independently checked external checkpoint bytes
+    and select exactly one original project. No startup draft cleanup, saved
+    provider load/connect, mutable project path, or role/admission endpoint is
+    registered. Only authenticated verified reads can leave this app.
+    """
+    import sqlite3
+    from urllib.parse import quote
+    from fastapi.responses import Response
+    from .assessment_host import AssessmentHostRegistry
+    from .native_loop_admission_runtime import NativeLoopAdmissionRuntime
+    from .recovery_runtime_gate import NativeLoopRecoveryConfig, recovery_marked
+    from .studio_native_loop_publication import NativeLoopPublication
+    from .recovery_publication_backup import _prediction_inventory
+    from ._artifact_io import sha256
+
+    invalid=(OSError, ValueError, KeyError, TypeError, AttributeError, IndexError,
+             ArtifactIntegrityError, sqlite3.Error, HTTPException)
+    def need(ok):
+        if not ok:
+            raise ValueError("Require one original independently verified recovery publication.")
+    try:
+        need(type(origin) is str and re.fullmatch(r"http://127\.0\.0\.1:[0-9]{1,5}",origin) is not None
+             and 1 <= int(origin.rsplit(":",1)[-1]) <= 65535)
+        need(type(token) is str and 0 < len(token) <= 1024 and token.isascii()
+             and type(project_id) is str and re.fullmatch("[a-f0-9]{32}",project_id) is not None)
+        storage=Path(storage).absolute()
+        require_plain(storage)
+        need(storage.is_dir() and storage.resolve()==storage)
+        rt=native_loop_admission
+        need(type(assessment_registry) is AssessmentHostRegistry
+             and type(rt) is NativeLoopAdmissionRuntime and rt.registry is assessment_registry
+             and type(rt._recovery) is NativeLoopRecoveryConfig
+             and not rt._cards and not rt._gates and not rt._used_pin
+             and recovery_marked(assessment_registry)
+             and not rt.private_root.is_relative_to(storage) and not storage.is_relative_to(rt.private_root)
+             and not assessment_registry.path.resolve().is_relative_to(storage)
+             and all(not ld.path.resolve().is_relative_to(storage) for ld in assessment_registry._ledgers()))
+        rt._recovery.verify_local(assessment_registry)
+        folder=_checked(storage,project_id)
+        require_plain(folder)
+        meta_pin=sha256(read_artifact_bytes(folder/"meta.json"))
+        state_pin=sha256(read_artifact_bytes(folder/"state.json"))
+        meta=read_json(folder/"meta.json")
+        need(meta.get("id")==project_id and _is_native_loop(meta))
+        state=rt.status(project_id)
+        need(state["stage"]=="completed" and state["recovery_guarded"] is True
+             and state["checkpoint_waiting_phase"] is None and not state["cancel_requested"]
+             and state["checkpoint_phase"] in ("final_committed","completed"))
+        publication=NativeLoopPublication(rt)
+        def strict_prediction_pins(saved):
+            ids=_prediction_inventory(publication,project_id,saved)
+            snap=publication._snapshot(project_id,saved)
+            result={}
+            for ident in sorted(ids):
+                record=snap._record(snap._pred_dir(project_id)/(ident+".json"),saved)
+                result[ident]=(record["created"],record["digest"])
+            return result
+        original=publication.read(project_id)
+        final_pin=original["final"].receipt_sha256
+        record_pins=strict_prediction_pins(original)
+        del original
+        initial=_details(folder,native_loop_publication=publication)
+        need(initial.get("id")==project_id and initial.get("assessment_verified") is True
+             and initial.get("report") is True and initial.get("status")=="completed"
+             and initial.get("counts_toward_100") is False)
+        history=tuple((r["id"],r["created"]) for r in initial["predictions"])
+        prediction_ids=frozenset(p for p,_ in history)
+        need(len(prediction_ids)==len(history) and prediction_ids==record_pins.keys()
+             and all(re.fullmatch("[a-f0-9]{32}",p) and record_pins[p][0]==created for p,created in history))
+        allowed_files=frozenset(("report","markdown","template"))|prediction_ids
+        # Pin exact bytes, not a cached copy: rendering must still use the
+        # verified original app publication on each request and match this
+        # opening snapshot. A mutable rehashed local prediction is not safe.
+        file_pins={kind:sha256(publication.report(project_id,kind)[0]) for kind in allowed_files}
+    except invalid:
+        raise ValueError("Require one original independently verified recovery publication.") from None
+
+    # Bind the returned HTTP data to the same original verified project. A
+    # subsequently changed local record cannot stand in for the restarted
+    # report; no cached response or generic filesystem fallback is permitted.
+    def verified_view():
+        try:
+            require_plain(storage)
+            need(storage.resolve()==storage and _checked(storage,project_id)==folder
+                 and not rt._cards and not rt._gates and not rt._used_pin)
+            require_plain(folder)
+            need(sha256(read_artifact_bytes(folder/"meta.json"))==meta_pin
+                 and sha256(read_artifact_bytes(folder/"state.json"))==state_pin)
+            state=rt.status(project_id)
+            need(state["stage"]=="completed" and state["recovery_guarded"] is True
+                 and state["checkpoint_waiting_phase"] is None and not state["cancel_requested"]
+                 and state["checkpoint_phase"] in ("final_committed","completed"))
+            saved=publication.read(project_id)
+            need(saved["final"].receipt_sha256==final_pin and strict_prediction_pins(saved)==record_pins)
+            del saved
+            view=_details(folder,native_loop_publication=publication)
+            need(view.get("id")==project_id and view.get("status")=="completed"
+                 and view.get("assessment_verified") is True and view.get("report") is True
+                 and view.get("counts_toward_100") is False
+                 and tuple((r["id"],r["created"]) for r in view["predictions"])==history)
+            # The saved model/results remain evidence, not permission to run
+            # a new prediction, score or project from this publication process.
+            view.update(publication_only=True,can_predict=False,can_review_prediction=False,
+                        can_forecast=False,can_resume=False,can_skip_comparisons=False,
+                        new_prediction_allowed=False)
+            return view
+        except invalid:
+            raise HTTPException(404,"검증된 복구 게시 결과가 없습니다.") from None
+
+    app=FastAPI(docs_url=None,redoc_url=None,openapi_url=None,redirect_slashes=False)
+    session=secrets.token_urlsafe(32)
+    host=origin.removeprefix("http://")
+    cookie="studio_"+origin.rsplit(":",1)[-1]
+    prefix="/api/projects/"+project_id
+    files=prefix+"/files/"
+    reads=frozenset(("/api/health",prefix))|frozenset(files+k for k in allowed_files)
+
+    @app.middleware("http")
+    async def publication_guard(request: Request, call_next):
+        path,method=request.url.path,request.method
+        def reject(code):
+            return JSONResponse({"detail":"허용된 읽기 전용 게시 경로를 사용하세요."},code)
+        if (request.headers.get("host")!=host or request.headers.get("origin",origin)!=origin
+                or request.headers.get("sec-fetch-site")=="cross-site"):
+            response=reject(403)
+        elif method=="POST" and path=="/api/session":
+            length=request.headers.get("content-length","")
+            if (request.url.query or request.headers.get("x-studio")!="1" or not length.isascii()
+                    or not length.isdecimal() or len(length)>4 or int(length)>4096
+                    or "transfer-encoding" in request.headers):
+                response=reject(400)
+            else:
+                response=await call_next(request)
+        elif method!="GET" or path not in reads:
+            # Refuse arbitrary methods and path aliases before any body parse.
+            response=reject(403 if method!="GET" else 404)
+        elif not secrets.compare_digest(request.cookies.get(cookie,"").encode("utf-8"),session.encode("ascii")):
+            response=reject(401)
+        elif request.headers.get("content-length","") not in ("","0") or "transfer-encoding" in request.headers:
+            response=reject(400)
+        elif request.url.query and not (path==files+"report" and request.url.query in ("inline=true","inline=false")):
+            response=reject(400)
+        else:
+            response=await call_next(request)
+        response.headers["Cache-Control"]="no-store"
+        response.headers["Referrer-Policy"]="no-referrer"
+        response.headers["X-Content-Type-Options"]="nosniff"
+        response.headers["Content-Security-Policy"]=("default-src 'none'; style-src 'unsafe-inline'; "
+                  "img-src data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
+        return response
+
+    @app.post("/api/session")
+    def unlock(request: Request):
+        # A separate publication session cannot reuse the old Studio cookie.
+        if not secrets.compare_digest(request.headers.get("x-launch","").encode("utf-8"),token.encode("ascii")):
+            raise HTTPException(403,"시작 창의 주소로 다시 열어 주세요.")
+        response=JSONResponse({"ok":True})
+        response.set_cookie(cookie,session,httponly=True,samesite="strict")
+        return response
+
+    @app.get("/api/health")
+    def health():
+        verified_view()
+        return {"ok":True,"publication_only":True}
+
+    @app.get(prefix)
+    def project():
+        return verified_view()
+
+    @app.get(files+"{kind}")
+    def download(kind: str, inline: bool=False):
+        verified_view()
+        if kind not in allowed_files:
+            raise HTTPException(404,"검증된 게시 파일이 없습니다.")
+        try:
+            content,media,name=publication.report(project_id,kind)
+            need(type(content) is bytes and sha256(content)==file_pins[kind])
+        except invalid:
+            raise HTTPException(404,"검증된 게시 파일이 없습니다.") from None
+        headers={} if inline and kind=="report" else {"Content-Disposition":"attachment; filename*=UTF-8''"+quote(name)}
+        return Response(content,media_type=media,headers=headers)
+
+    return app
+
+
 def create_app(storage: Path, origin: str, token: str, *, root=None, drops=None,
                assessment_registry=None, assessment_launcher=None, assessment_publication=None, combined_admission=None,
-               temporal_admission=None, temporal_publication=None, archive_admission=None, archive_publication=None, equivalence_admission=None, bundle_admission=None, native_loop_admission=None):
+               temporal_admission=None, temporal_publication=None, archive_admission=None, archive_publication=None, equivalence_admission=None, bundle_admission=None, native_loop_admission=None,
+               recovery_publication_only_project=None):
+    if recovery_publication_only_project is not None:
+        # Branch before any normal app initialization or cleanup. No legacy
+        # launcher/provider/drafts or parallel admission can be attached.
+        if any(x is not None for x in (drops,assessment_launcher,assessment_publication,combined_admission,
+                    temporal_admission,temporal_publication,archive_admission,archive_publication,
+                    equivalence_admission,bundle_admission)):
+            raise ValueError("Publication-only Studio cannot attach active launch dependencies.")
+        return create_recovery_publication_app(storage,origin,token,assessment_registry=assessment_registry,
+                 native_loop_admission=native_loop_admission,project_id=recovery_publication_only_project,root=root)
     # No default host or evaluator: CLI, native and ordinary DEV launch have
     # no assessment authority. Only a trusted host explicitly injecting both
     # dependencies can claim a handle. The callback owns registration of the

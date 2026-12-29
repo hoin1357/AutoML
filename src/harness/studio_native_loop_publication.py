@@ -7,6 +7,7 @@ from html import escape
 import json
 import math
 import os
+import re
 import sqlite3
 from time import time
 from uuid import uuid4
@@ -19,6 +20,15 @@ from .studio_equivalence_publication import EquivalencePublication
 from .studio_bundle_publication import BundlePublication, selected_feature_origins
 
 _MISSING=(ValueError,OSError,KeyError,TypeError,ArtifactIntegrityError,sqlite3.Error)
+_PREDICTION_SCHEMA='native-loop-prediction.v3'
+_FLAT_INPUT='flat_feature_csv'
+_FACT_INPUT='bundle_fact_csv'
+_ZIP_INPUT='bundle_archive_zip'
+_SUBMITTED_FIELDS={'schema_version','submitted_input_kind','submitted_input_sha256'}
+
+
+def _input_sha256(value):
+    return type(value) is str and re.fullmatch('[a-f0-9]{64}',value) is not None
 
 
 def _experiment_rows(summary,selected,bundle_binding=None):
@@ -84,6 +94,21 @@ class _VerifiedSnapshot:
     def read(self,pid):
         _need(pid==self.pid)
         return self.saved
+
+    def _record_fields(self,doc,v,fields):
+        # Keep old native histories and reports readable, but do not silently
+        # invent the missing original upload digest. Only v3 can prove it.
+        if set(doc)==fields:
+            return True
+        if (set(doc)!=fields|_SUBMITTED_FIELDS or doc['schema_version']!=_PREDICTION_SCHEMA
+                or not _input_sha256(doc['submitted_input_sha256'])
+                or type(doc['submitted_input_kind']) is not str or type(v['bundle']) is not bool):
+            return False
+        kind=doc['submitted_input_kind']
+        if v['bundle']:
+            return ((kind==_ZIP_INPUT and doc['submitted_input_sha256']==doc['input_zip'])
+                    or (kind==_FACT_INPUT and doc['submitted_input_sha256']!=doc['input_zip']))
+        return kind==_FLAT_INPUT
 
 
 class _Single(_VerifiedSnapshot,EquivalencePublication):
@@ -240,32 +265,51 @@ class NativeLoopPublication:
     def predict(self,pid,feature_csv):
         v=self.read(pid)
         _need(not v['bundle'])
-        return self._save_prediction(pid,v,feature_csv)
+        return self._save_prediction(pid,v,feature_csv,submitted_input=feature_csv,submitted_kind=_FLAT_INPUT)
 
     def predict_bundle(self,pid,raw_archive):
         v=self.read(pid)
         _need(v['bundle'])
-        return self._bundle_prediction(pid,v,raw_archive)
+        return self._bundle_prediction(pid,v,raw_archive,submitted_input=raw_archive,submitted_kind=_ZIP_INPUT)
 
     def predict_new_fact(self,pid,new_fact_csv):
         from .model_lab.bundle_reference_snapshot import pack_new_fact
         v=self.read(pid)
         _need(v['bundle'])
         archive=pack_new_fact(self._directory(pid)/'evaluator',v['source_receipt'],new_fact_csv)
-        return self._bundle_prediction(pid,v,archive)
+        return self._bundle_prediction(pid,v,archive,submitted_input=new_fact_csv,submitted_kind=_FACT_INPUT)
 
-    def _bundle_prediction(self,pid,v,archive):
+    def _bundle_prediction(self,pid,v,archive,*,submitted_input,submitted_kind):
         from .model_lab.declarative_bundle_actual_materialize import predict_bundle_features
         _need(type(archive) is bytes and 0<len(archive)<=MAX_DATA_BYTES)
+        _need(type(submitted_input) is bytes and 0<len(submitted_input)<=MAX_DATA_BYTES
+              and submitted_kind in (_FACT_INPUT,_ZIP_INPUT)
+              and (submitted_kind!=_ZIP_INPUT or submitted_input==archive))
         csv=predict_bundle_features(archive,binding=v['binding'],expected_binding_sha256=v['binding'].binding_sha256,
             prediction_contract=v['prediction_contract'],expected_contract_sha256=v['source_receipt'].prediction_contract_sha256,
             feature_cols=tuple(v['manifest']['feature_cols']))
-        return self._save_prediction(pid,v,csv,input_zip=sha256(archive),feature_projection=sha256(csv),
-                                     prediction_contract=v['source_receipt'].prediction_contract_sha256)
+        return self._save_prediction(pid,v,csv,submitted_input=submitted_input,submitted_kind=submitted_kind,
+                                     input_archive=archive)
 
-    def _save_prediction(self,pid,v,feature_csv,**provenance):
+    def _save_prediction(self,pid,v,feature_csv,*,submitted_input,submitted_kind,input_archive=None):
         from .model_lab.declarative_native_loop_frozen import predict_actual_frozen
-        _need(type(feature_csv) is bytes and 0<len(feature_csv)<=MAX_DATA_BYTES)
+        _need(type(feature_csv) is bytes and 0<len(feature_csv)<=MAX_DATA_BYTES
+              and type(submitted_input) is bytes and 0<len(submitted_input)<=MAX_DATA_BYTES
+              and type(submitted_kind) is str and type(v['bundle']) is bool)
+        if v['bundle']:
+            _need(submitted_kind in (_FACT_INPUT,_ZIP_INPUT)
+                  and type(input_archive) is bytes and 0<len(input_archive)<=MAX_DATA_BYTES
+                  and (submitted_kind!=_ZIP_INPUT or submitted_input==input_archive))
+            provenance=dict(input_zip=sha256(input_archive),feature_projection=sha256(feature_csv),
+                            prediction_contract=v['source_receipt'].prediction_contract_sha256)
+        else:
+            _need(submitted_kind==_FLAT_INPUT and input_archive is None and submitted_input==feature_csv)
+            provenance={}
+        # Hash the original, bounded bytes delivered to the app's entrypoint,
+        # not a caller hash, CSV normalization, reassembled ZIP or projection.
+        # Persist only the digest and input kind, never the input bytes.
+        provenance.update(schema_version=_PREDICTION_SCHEMA,submitted_input_kind=submitted_kind,
+                          submitted_input_sha256=sha256(submitted_input))
         snap=self._snapshot(pid,v)
         arr=predict_actual_frozen(v['model_bytes'],v['final'].artifact_sha256,feature_csv,bundle=v['bundle'])
         columns=snap._cols(v)
@@ -275,7 +319,8 @@ class NativeLoopPublication:
         directory,ident=snap._pred_dir(pid,True),uuid4().hex
         doc=dict(id=ident,created=time(),columns=columns,predictions=values,model=v['final'].artifact_sha256,
                  final=v['receipt_sha256'],**provenance)
-        raw=json_bytes({**doc,'digest':canonical_sha256(doc)})
+        saved={**doc,'digest':canonical_sha256(doc)}
+        raw=json_bytes(saved)
         _need(len(raw)<=MAX_DATA_BYTES)
         path=directory/(ident+'.json')
         fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
@@ -284,7 +329,27 @@ class NativeLoopPublication:
         fd=os.open(directory,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
         try: os.fsync(fd)
         finally: os.close(fd)
-        snap._record(path,v)
+        _need(snap._record(path,v)==saved)
         fixture=v['final'].transport_kind=='invented_test_transport'
         return dict(id=ident,rows=len(values),actions=None,fixture_only=fixture,synthetic=fixture,
                     official_evaluation=not fixture,provider_verified=False,native_loop_version=VERSION)
+
+    def verify_prediction_input(self,pid,prediction_id,*,expected_input_sha256,expected_kind):
+        """Read-only proof against a separately observed original submitted SHA.
+
+        The caller must pin the actual new input and returned prediction ID
+        independently. A legacy record or its own digest cannot supply those
+        facts. Return only the verified canonical record digest, not input
+        bytes or prediction values. Re-reading after restart never predicts.
+        """
+        _need(type(prediction_id) is str and _ID.fullmatch(prediction_id)
+              and _input_sha256(expected_input_sha256) and type(expected_kind) is str
+              and expected_kind in (_FLAT_INPUT,_FACT_INPUT,_ZIP_INPUT))
+        v=self.read(pid)
+        snap=self._snapshot(pid,v)
+        doc=snap._record(snap._pred_dir(pid)/(prediction_id+'.json'),v)
+        if not (doc.get('schema_version')==_PREDICTION_SCHEMA
+                and doc['submitted_input_kind']==expected_kind
+                and doc['submitted_input_sha256']==expected_input_sha256):
+            raise ValueError('Original submitted prediction input evidence differs or is unavailable.')
+        return doc['digest']
